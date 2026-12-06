@@ -2687,24 +2687,143 @@ lx_frames_in(void)
  * ath11k switches it off when the interface is made and nothing here ever turned it on, so every beacon reached the
  * host. Called from the kernel's display path (alioth_dsi.c, boot-arg wifi_ps_dark=1) in a thread: on while the panel
  * sleeps, off when it wakes. 0 done; -1 no joined network (nothing changed).
+ * (2026-12-07) Two may want it now: the sleeping panel (this) and the system's sleep (lx_station_sleep() below, the
+ * kernel's sleep_wifi=); it is on while either does. With only wifi_ps_dark=1 nothing changes.
  */
+static bool ps_panel, ps_sleep;		/* who wants the station's power save (written under the wiphy's lock) */
+
+/* (the wiphy's lock held, the interface up) the power save as the two want it; true if it changed now */
+static bool
+ps_apply(struct lx_radio *radio)
+{
+	bool want = ps_panel || ps_sleep;
+
+	if (radio->vif->cfg.ps == want) {
+		return (false);
+	}
+	radio->vif->cfg.ps = want;
+	radio->ops->bss_info_changed(&radio->hw, radio->vif, &radio->vif->bss_conf, BSS_CHANGED_PS);
+	return (true);
+}
+
 int lx_station_ps(int on);
 
 int
 lx_station_ps(int on)
 {
 	struct lx_radio *radio = the_radio;
+	bool changed;
 
 	if (radio == NULL || radio->vif == NULL || !radio->joined) {
+		ps_panel = on != 0;
 		return (-1);
 	}
-	if (radio->vif->cfg.ps == (on != 0)) {
+	mutex_lock(&radio->wiphy->mtx);
+	ps_panel = on != 0;
+	changed = radio->vif != NULL && ps_apply(radio);
+	mutex_unlock(&radio->wiphy->mtx);
+	if (changed) {
+		lx_tell("lx: the station's power save %s (the panel %s)\n", on ? "ON" : "off", on ? "sleeps" : "is awake");
+	}
+	return (0);
+}
+
+/*
+ * (2026-12-07; work/notes/w8-tests-sleeppwr.md) The system's sleep: the kernel's sleep_wifi= (bsd/dev/hakios.sta.c),
+ * from the root domain's sleep notice in a thread -- `sleeping` 1 before the system sleeps, 0 on the next full wake.
+ * level 1: the station's power save on for the sleep (as for the panel above), back as the panel wants it.
+ * level 2: also, as Qualcomm's own driver does for a suspend (qcacld-3.0 wma_set_vdev_suspend_dtim / _resume_dtim;
+ * ath11k's wow.c for the keepalive), the radio's listen interval stretched to `dtims` of the access point's DTIMs --
+ * never past the 10 beacons our association request promised it (station_join_once()) -- with the DTIM policy
+ * "normal" and a keepalive null frame every 30 s; and back: "stick" (as ath11k sets it at association), 1, no
+ * keepalive (lx_bus.c lx_bus_station_sleep()). Returns 0, or -1: no joined network (nothing set; on waking whatever was
+ * set is undone all the same).
+ */
+int lx_station_sleep(int sleeping, int level, unsigned dtims);
+int lx_bus_station_sleep(struct ieee80211_hw *hw, struct ieee80211_vif *vif, unsigned listen);	/* (lx_bus.c) */
+
+/* ---- sleep_listen: begin (work/wsl/sleeppwr-hosttest checks it on the PC) ---- */
+/* `dtims` DTIMs of `dtim` beacons each, a whole number of them within the 10 beacons promised; 0: nothing to stretch */
+static unsigned
+sleep_listen(unsigned dtims, unsigned dtim)
+{
+	unsigned listen;
+
+	if (dtim == 0) {
+		dtim = 1;
+	}
+	if (dtims == 0 || dtim >= 10) {
 		return (0);
 	}
-	radio->vif->cfg.ps = on != 0;
-	bss_changed(radio, BSS_CHANGED_PS);
-	lx_tell("lx: the station's power save %s (the panel %s)\n", on ? "ON" : "off", on ? "sleeps" : "is awake");
-	return (0);
+	listen = dtims * dtim;
+	if (listen > 10) {
+		listen = 10 / dtim * dtim;
+	}
+	return (listen > dtim ? listen : 0);
+}
+/* ---- sleep_listen: end ---- */
+
+int
+lx_station_sleep(int sleeping, int level, unsigned dtims)
+{
+	static struct ieee80211_vif *stretched;	/* the interface whose listen interval was stretched (level 2) */
+	struct lx_radio *radio = the_radio;
+	unsigned listen = 0, dtim = 1;
+	bool changed = false, on = false, undone = false;
+	int wmi = 0, ret = 0;
+
+	if (radio == NULL) {
+		ps_sleep = sleeping != 0;
+		lx_tell("lx: the system's sleep (sleep_wifi=%d): no radio\n", level);
+		return (-1);
+	}
+	mutex_lock(&radio->wiphy->mtx);
+	ps_sleep = sleeping != 0;
+	if (sleeping) {
+		if (radio->vif == NULL || !radio->joined || radio->joining) {
+			ret = -1;
+		} else {
+			changed = ps_apply(radio);
+			on = radio->vif->cfg.ps;
+			if (radio->vif->bss_conf.dtim_period != 0) {
+				dtim = radio->vif->bss_conf.dtim_period;
+			}
+			if (level >= 2 && stretched == NULL && (listen = sleep_listen(dtims, dtim)) != 0) {
+				wmi = lx_bus_station_sleep(&radio->hw, radio->vif, listen);
+				stretched = radio->vif;
+			}
+		}
+	} else {
+		if (stretched != NULL && stretched == radio->vif) {
+			wmi = lx_bus_station_sleep(&radio->hw, radio->vif, 0);
+			undone = true;
+		}
+		stretched = NULL;
+		if (radio->vif != NULL && radio->joined) {
+			changed = ps_apply(radio);
+			on = radio->vif->cfg.ps;
+		}
+	}
+	mutex_unlock(&radio->wiphy->mtx);
+	if (sleeping && ret != 0) {
+		lx_tell("lx: the system's sleep (sleep_wifi=%d): no joined network: nothing set for it\n", level);
+	} else if (sleeping && listen != 0) {
+		lx_tell("lx: the system's sleep (sleep_wifi=%d): the station's power save %s; listen interval %u beacons (%u DTIMs "
+		    "of %u), DTIM policy normal, keepalive every 30 s (firmware: %d)\n", level, changed ? "ON" : "on already",
+		    listen, listen / dtim, dtim, wmi);
+	} else if (sleeping) {
+		lx_tell("lx: the system's sleep (sleep_wifi=%d): the station's power save %s%s\n", level, changed ? "ON" :
+		    on ? "on already" : "OFF (?)", level >= 2 ? "; the listen interval left as it is (the access point's DTIM "
+		    "leaves no room within the 10 beacons promised)" : "");
+	} else {
+		lx_tell("lx: a full wake (sleep_wifi=%d): the station's power save %s%s%s\n", level, on ? "on" : "off",
+		    on && !changed ? " (the panel still sleeps, or it was on before)" : "", undone ?
+		    "; listen interval 1, DTIM policy stick, no keepalive" : "");
+		if (undone && wmi != 0) {
+			lx_tell("lx: a full wake: a firmware command failed (%d)\n", wmi);
+		}
+	}
+	return (ret);
 }
 
 /* What has passed since the network was joined. */

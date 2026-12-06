@@ -160,16 +160,25 @@ static bool dsi_dead;
 static unsigned dsi_failures, mdp_waits;
 static uint32_t panel_rate;              /* what the panel was last switched to, 0 = the UEFI's */
 static bool flip_ready;                  /* the framebuffer presents by page flips (no copy into the scanned buffer) */
+/*
+ * (2026-12-07, sleep_disp=, at the end of this file) A clock of the MDP side did not come back after the system's
+ * sleep: its registers (INTF_1's, VIG0's, CTL0's, DSPP0's) are read as 0 and not written from then on -- an access to
+ * an unclocked MDP may hang the whole SoC -- and the panel is not woken again (no frozen picture on the OLED).
+ */
+static volatile bool disp_sleep_broken;
 
 bool alioth_flip_ready(void) { return flip_ready; }
 void alioth_flip_set_ready(bool on) { flip_ready = on; }
 
 static inline uint32_t dsi_rd(uint32_t off) { return dsi[off / 4]; }
 static inline void dsi_wr(uint32_t off, uint32_t v) { dsi[off / 4] = v; }
-static inline uint32_t intf_rd(uint32_t off) { return *(volatile uint32_t *)(intf + off); }
+static inline uint32_t intf_rd(uint32_t off) { return disp_sleep_broken ? 0 : *(volatile uint32_t *)(intf + off); }
 static inline void
 intf_wr(uint32_t off, uint32_t v)
 {
+	if (disp_sleep_broken) {
+		return;
+	}
 	__asm__ volatile("dmb oshst" ::: "memory");
 	*(volatile uint32_t *)(intf + off) = v;
 	__asm__ volatile("dsb osh" ::: "memory");
@@ -603,6 +612,8 @@ alioth_panel_set_rate(uint32_t hz)
  * own risks -- a rate's gamma, three failures turning every DCS off -- and is left for later.)
  */
 static bool panel_asleep;               /* the panel was put to sleep with the display (alioth_panel_power) */
+/* (2026-12-07) alioth_panel_power() is between its start and its end (a sleep can stop its thread there: sleep_disp=) */
+static volatile bool panel_moving;
 
 /* (for others in the kernel: the battery's screen-off lines, hakios.battery.c) */
 bool
@@ -812,7 +823,7 @@ census_work(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		return;
 	}
 	lck_mtx_lock(panel_mtx);
-	if (panel_asleep) {
+	if (panel_asleep && !disp_sleep_broken) {
 		frames = intf_rd(INTF_FRAME_COUNT);
 		absolutetime_to_nanoseconds(mach_absolute_time() - census_slept_at, &ns);
 		printf("alioth panel: disp_census: %u frames sent to the sleeping panel in %llu ms (INTF frame count %#x -> %#x), "
@@ -890,19 +901,14 @@ census_arm(void)                        /* (panel_mtx held: the panel just went 
 	thread_call_enter_delayed(census_call, census_slept_at + later);
 }
 
-int
-alioth_panel_power(bool on)
+/* (panel_mtx held; alioth_panel_power() below) */
+static int
+panel_power_locked(bool on)
 {
 	static const uint8_t display_off[] = { 0x28, 0x00 }, control[] = { 0x53, 0x20 }, sleep_in[] = { 0x10, 0x00 };
-	uint32_t enabled = 0;
 	uint64_t wake_started, wake_ns;
 	int rc;
 
-	PE_parse_boot_argn("panel_sleep", &enabled, sizeof(enabled));
-	if (!enabled || on == !panel_asleep || !dsi_init()) {
-		return 0;
-	}
-	lck_mtx_lock(panel_mtx);
 	if (!on) {
 		if (refresh_call != NULL) {
 			thread_call_cancel(refresh_call);
@@ -925,7 +931,6 @@ alioth_panel_power(bool on)
 			census_arm();
 			wifi_ps_panel(true);    /* (wifi_ps_dark=1) */
 		}
-		lck_mtx_unlock(panel_mtx);
 		return rc;
 	}
 	if (census_call != NULL) {
@@ -941,6 +946,32 @@ alioth_panel_power(bool on)
 	if (rc == 0 && panel_rate == 120) {
 		refresh_arm();
 	}
+	return rc;
+}
+
+int
+alioth_panel_power(bool on)
+{
+	uint32_t enabled = 0;
+	int rc;
+
+	PE_parse_boot_argn("panel_sleep", &enabled, sizeof(enabled));
+	if (!enabled || on == !panel_asleep || !dsi_init()) {
+		return 0;
+	}
+	if (on && disp_sleep_broken) {
+		static unsigned said;
+
+		if (said++ < 4) {
+			printf("alioth panel: NOT woken: a display clock did not come back from the system's sleep (sleep_disp): "
+			    "the panel stays asleep until a restart\n");
+		}
+		return -1;
+	}
+	lck_mtx_lock(panel_mtx);
+	panel_moving = true;            /* (sleep_disp: a sleep that stops this thread before the end finds the panel moving) */
+	rc = panel_power_locked(on);
+	panel_moving = false;
 	lck_mtx_unlock(panel_mtx);
 	return rc;
 }
@@ -1057,7 +1088,7 @@ static uint64_t flip_issued;
 int alioth_flip_to(uint64_t phys, uint32_t timeout_us);
 int alioth_flip_wait(uint32_t timeout_us);
 
-static inline uint32_t md_rd(uint32_t off) { return *(volatile uint32_t *)(mdss + off); }
+static inline uint32_t md_rd(uint32_t off) { return disp_sleep_broken ? 0 : *(volatile uint32_t *)(mdss + off); }
 
 /*
  * (2026-12-01) What VIG0 was last told to scan, as written here: hakios.screen.c's screenshot reads it, so that it never
@@ -1068,6 +1099,9 @@ static volatile uint32_t shown_addr, shown_size, shown_stride;
 static inline void
 md_wr(uint32_t off, uint32_t v)
 {
+	if (disp_sleep_broken) {
+		return;                                 /* (sleep_disp: an MDP clock did not come back) */
+	}
 	__asm__ volatile("dsb sy" ::: "memory");       /* the pixels before the address */
 	*(volatile uint32_t *)(mdss + off) = v;
 	__asm__ volatile("dsb sy" ::: "memory");
@@ -1345,6 +1379,14 @@ void
 alioth_display_quiesce(void)
 {
 	if (mdss == 0) return;
+	if (disp_sleep_broken) {
+		/* (2026-12-07, sleep_disp) no frames could reach a woken panel: it stays asleep rather than lit with an old picture */
+		for (const char *s = "alioth panel: left asleep for the loader: a display clock did not come back from the "
+		    "system's sleep (sleep_disp)\n"; *s != 0; s++) {
+			loader_log_putc(*s);
+		}
+		return;
+	}
 	if (dsi != NULL && !dsi_dead) {
 		static const uint8_t dim[] = { 0x51, 0x00, 0xaf };
 		const char *said = NULL;
@@ -1498,3 +1540,448 @@ alioth_panel_frame_ns(void)
 	absolutetime_to_nanoseconds(last - first, &ns);
 	return ns / (wraps - 1);
 }
+
+/* ---- sleep_disp (2026-12-07): what the steps below need of the kernel ----------------------------------------- */
+
+extern void loader_log_line(const char *line);          /* osfmk/arm64/loader_return.c: the log the loader keeps whole */
+extern bool psci_sleep_notifier_add(void (*fn)(bool asleep, void *context), void *context, const char *name)
+__attribute__((weak_import));                           /* osfmk/arm64/psci_smp.c (syssleep=1) */
+
+static inline uint32_t dcc_rd(uint32_t off) { return *(volatile uint32_t *)(dispcc + off); }
+
+static inline void
+dcc_wr(uint32_t off, uint32_t v)
+{
+	__asm__ volatile("dsb sy" ::: "memory");
+	*(volatile uint32_t *)(dispcc + off) = v;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* the generic timer's counter: it goes on while the system sleeps, when mach_absolute_time()'s timers stand still */
+static uint64_t
+sd_ticks(void)
+{
+	__builtin_arm_isb(0xf);
+	return __builtin_arm_rsr64("CNTVCT_EL0");
+}
+
+static uint64_t
+sd_hz(void)
+{
+	return __builtin_arm_rsr64("CNTFRQ_EL0");
+}
+
+static void
+sd_log(const char *line)
+{
+	loader_log_line(line);
+}
+
+/* ---- sleep_disp: begin (work/wsl/sleeppwr-hosttest builds what lies between begin and end on the PC) ---- */
+/*
+ * (2026-12-07; work/notes/display-off-power-1206.md R-6 steps S1 and S2; tests: work/notes/w8-tests-sleeppwr.md)
+ * Boot-arg sleep_disp=1|2, with syssleep=1 and usbfree=1: while the system sleeps with the panel asleep, the display
+ * engine's clocks are off. The steps are the sleeping boot processor's own (osfmk/arm64/psci_smp.c's sleep notifiers):
+ * right before its first WFI and right after its last, interrupts off, every other processor off. So nothing else
+ * touches the engine meanwhile: no thread runs, and the loader's screenshot, which reads VIG0's registers itself, is not
+ * served (usbfree=1: the loader has lent USB to the kernel; and a cable wakes the system first).
+ *   1: INTF_1's auto-refresh off (unless disp_off_ar=1 has done it), and the DSI controller let finish what it sends
+ *      (20 ms at most); then the MDP side's branch clocks off -- vsync, rotator, LUT, MDP core (disp_cc CBCRs 0x2024,
+ *      0x2014, 0x201c, 0x200c; the MDP's RCG root follows them, having HW_CLK_CTRL). The MDSS GDSC, the AHB clocks, the
+ *      DSI controller, its PHY and its PLL stay on, so every register keeps its value: only enable bits change.
+ *   2: also disp_cc PLL1 (the MDP's 600 MHz) in standby, the MDP and rotator RCGs parked on XO first as Linux's
+ *      clk_rcg2_shared_ops park them (clk-rcg2.c), with Lucid's own off and on (clk-alpha-pll.c clk_trion_pll_disable,
+ *      _enable) -- unless the AHB clock, or another running RCG, is fed from PLL1.
+ * On waking all of it goes back in the reverse order, before anything else runs. If PLL1 does not lock again, the MDP
+ * stays on XO (19.2 MHz: slow, but it runs and its registers answer). If a branch clock that ran does not run again,
+ * disp_sleep_broken: the MDP's registers are left alone and the panel is not woken again (no frozen picture on the
+ * OLED) until a restart. Left on, with a line saying why: the panel awake or between sleep and wake, the GDSC not simply
+ * on (hardware control, collapsed), the AHB clock off, a transfer that does not end, an earlier failure.
+ * Not done (display-off-power-1206.md): the DSI link, PHY and PLL (S3: the 7 nm PLL cannot be set up from scratch here
+ * if it does not come back, and its registers' offsets are not checked offline), the GDSC (S5: retention unproven), the
+ * MMCX/DDR votes (S4: they need a per-client aggregator in umi_rpmh.c, and a thread).
+ */
+#define DCC_MDP_CBCR            0x200c
+#define DCC_ROT_CBCR            0x2014
+#define DCC_LUT_CBCR            0x201c
+#define DCC_VSYNC_CBCR          0x2024
+#define DCC_AHB_CBCR            0x2080
+#define DCC_MDP_RCGR            0x20c8          /* an RCG's CMD; its CFG at +4 */
+#define DCC_ROT_RCGR            0x20e0
+#define DCC_AHB_RCGR            0x22bc
+#define DCC_PLL1_RCGR           0x22a4          /* the one other RCG PLL1 can feed (dispcc-sm8250.c parent map 7) */
+#define DCC_GDSCR               0x3000
+#define DCC_PLL1_MODE           0x1000          /* Lucid PLL1's MODE, USER_CTL, OPMODE */
+#define DCC_PLL1_USER           0x100c
+#define DCC_PLL1_OPMODE         0x1038
+#define CBCR_ENABLE             (1u << 0)
+#define CBCR_OFF                (1u << 31)
+#define RCG_CMD_ROOT_EN         (1u << 1)
+#define RCG_CMD_ROOT_OFF        (1u << 31)
+#define RCG_ON_PLL1(cfg)        (((cfg) >> 8 & 7u) == 4u || ((cfg) >> 8 & 7u) == 5u)
+#define PLL_MODE_OUTCTRL        (1u << 0)
+#define PLL_MODE_RESET_N        (1u << 2)
+#define PLL_MODE_FSM            (1u << 20)
+#define PLL_MODE_LOCKED         (1u << 31)
+#define PLL_USER_OUTS           0x7u
+#define PLL_STANDBY             0u
+#define PLL_RUN                 1u
+#define GDSC_SW_COLLAPSE        (1u << 0)
+#define GDSC_HW_CONTROL         (1u << 1)
+#define GDSC_PWR_ON             (1u << 31)
+#define DSI_STATUS_SENDING      0x7u            /* DSI 6G STATUS0: the command engine, its DMA, the MDP's stream busy */
+#define DSI_LANE_STATUS_6G      0x0a8           /* (read for the log only: Linux REG_DSI_LANE_STATUS 0xa4 + the 6G shift 4) */
+#define DSI_LANE_CTRL_6G        0x0ac           /* (... REG_DSI_LANE_CTRL 0xa8 + 4; bit 28: the clock lane held in HS) */
+
+static const struct {
+	const char *name;
+	uint32_t cbcr;
+	bool voted;                             /* (Linux BRANCH_VOTED: its off bit says nothing) */
+} sd_branches[] = {
+	{ "vsync", DCC_VSYNC_CBCR, false }, { "rotator", DCC_ROT_CBCR, false }, { "LUT", DCC_LUT_CBCR, true },
+	{ "MDP", DCC_MDP_CBCR, false },
+};
+#define SD_BRANCHES             ((uint32_t)(sizeof(sd_branches) / sizeof(sd_branches[0])))
+static const uint32_t sd_rcgs[2] = { DCC_MDP_RCGR, DCC_ROT_RCGR };
+
+static uint32_t sleep_disp_level;               /* boot-arg sleep_disp (0: off), set by alioth_sleep_disp_start() */
+static struct {
+	bool active;                            /* this sleep turned something off */
+	bool ar_off;                            /* ... INTF_1's auto-refresh */
+	bool pll_off;                           /* ... PLL1 */
+	bool parked[2];                         /* ... after the MDP's, the rotator's RCG went to XO */
+	uint32_t ar, cbcr[SD_BRANCHES], gated;  /* as found; the branches this sleep turned off (a bit each) */
+	uint32_t rcg_cfg[2], pll_mode, pll_user;
+} sdisp;
+/* for kern.hakios.sleep_disp */
+static uint32_t sd_sleeps, sd_left_on, sd_failures, sd_on_xo, sd_last_us, sd_max_us, sd_lock_us;
+static const char *sd_last_why = "";
+
+static uint64_t
+sd_us_ticks(uint32_t us)
+{
+	return sd_hz() * us / 1000000;
+}
+
+static uint32_t
+sd_since_us(uint64_t then)
+{
+	uint64_t hz = sd_hz();
+
+	return hz != 0 ? (uint32_t)((sd_ticks() - then) * 1000000 / hz) : 0;
+}
+
+/* a disp_cc register's bits `mask` at `want` within `us` microseconds: true if they got there */
+static bool
+sd_wait(uint32_t off, uint32_t mask, uint32_t want, uint32_t us)
+{
+	uint64_t until = sd_ticks() + sd_us_ticks(us);
+
+	while ((dcc_rd(off) & mask) != want) {
+		if (sd_ticks() > until) {
+			return (dcc_rd(off) & mask) == want;
+		}
+	}
+	return true;
+}
+
+/* an RCG to the configuration `cfg` as clk-rcg2.c sets a shared one: forced on, CFG written, updated, force off */
+static bool
+sd_rcg_set(uint32_t rcgr, uint32_t cfg)
+{
+	bool on, taken;
+
+	dcc_wr(rcgr, dcc_rd(rcgr) | RCG_CMD_ROOT_EN);
+	on = sd_wait(rcgr, RCG_CMD_ROOT_OFF, 0, 500);
+	if (on) {
+		dcc_wr(rcgr + 4, cfg);
+		dcc_wr(rcgr, dcc_rd(rcgr) | RCG_CMD_UPDATE);
+	}
+	taken = on && sd_wait(rcgr, RCG_CMD_UPDATE, 0, 500);
+	dcc_wr(rcgr, dcc_rd(rcgr) & ~RCG_CMD_ROOT_EN);
+	return taken;
+}
+
+/* sleep_disp=2: PLL1 in standby, the MDP and rotator RCGs on XO first (`stopped`: the branches whose clock stopped) */
+static const char *
+sd_pll1_down(uint32_t stopped)
+{
+	uint32_t mode = dcc_rd(DCC_PLL1_MODE);
+
+	if ((mode & PLL_MODE_FSM) || !(mode & PLL_MODE_LOCKED) || !(mode & PLL_MODE_OUTCTRL) ||
+	    dcc_rd(DCC_PLL1_OPMODE) != PLL_RUN) {
+		return "left on (not running, or voted by the hardware)";
+	}
+	if (RCG_ON_PLL1(dcc_rd(DCC_AHB_RCGR + 4))) {
+		return "left on (the AHB clock runs from it)";
+	}
+	if (RCG_ON_PLL1(dcc_rd(DCC_PLL1_RCGR + 4)) && !(dcc_rd(DCC_PLL1_RCGR) & RCG_CMD_ROOT_OFF)) {
+		return "left on (another running clock is fed from it)";
+	}
+	for (uint32_t i = 0; i < SD_BRANCHES; i++) {
+		if ((sdisp.gated & (1u << i)) && !sd_branches[i].voted && !(stopped & (1u << i))) {
+			return "left on (a branch clock did not stop)";
+		}
+	}
+	for (uint32_t r = 0; r < 2; r++) {
+		sdisp.rcg_cfg[r] = dcc_rd(sd_rcgs[r] + 4);
+		if (!RCG_ON_PLL1(sdisp.rcg_cfg[r])) {
+			continue;
+		}
+		if (!sd_rcg_set(sd_rcgs[r], 0)) {
+			/* (back as it was, and the one parked before it) */
+			(void)sd_rcg_set(sd_rcgs[r], sdisp.rcg_cfg[r]);
+			if (r == 1 && sdisp.parked[0]) {
+				(void)sd_rcg_set(sd_rcgs[0], sdisp.rcg_cfg[0]);
+				sdisp.parked[0] = false;
+			}
+			return "left on (an RCG could not be parked on XO)";
+		}
+		sdisp.parked[r] = true;
+	}
+	sdisp.pll_mode = mode;
+	sdisp.pll_user = dcc_rd(DCC_PLL1_USER);
+	dcc_wr(DCC_PLL1_MODE, dcc_rd(DCC_PLL1_MODE) & ~PLL_MODE_OUTCTRL);
+	dcc_wr(DCC_PLL1_USER, sdisp.pll_user & ~PLL_USER_OUTS);
+	dcc_wr(DCC_PLL1_OPMODE, PLL_STANDBY);
+	dcc_wr(DCC_PLL1_MODE, dcc_rd(DCC_PLL1_MODE) | PLL_MODE_RESET_N);
+	sdisp.pll_off = true;
+	return "in standby (the MDP and rotator clocks on XO)";
+}
+
+/* ... and running again: true when PLL1 locked and the RCGs went back to it (else they stay on XO) */
+static bool
+sd_pll1_up(void)
+{
+	uint64_t began = sd_ticks();
+	bool locked;
+
+	dcc_wr(DCC_PLL1_OPMODE, PLL_RUN);
+	locked = sd_wait(DCC_PLL1_MODE, PLL_MODE_LOCKED, PLL_MODE_LOCKED, 2000);
+	if (!locked) {
+		/* once more from standby (clk-alpha-pll.c gives up after 200 us; here a second try costs nothing) */
+		dcc_wr(DCC_PLL1_OPMODE, PLL_STANDBY);
+		(void)sd_wait(DCC_PLL1_MODE, PLL_MODE_LOCKED, 0, 100);
+		dcc_wr(DCC_PLL1_OPMODE, PLL_RUN);
+		locked = sd_wait(DCC_PLL1_MODE, PLL_MODE_LOCKED, PLL_MODE_LOCKED, 5000);
+	}
+	sd_lock_us = sd_since_us(began);
+	sdisp.pll_off = false;
+	if (!locked) {
+		return false;
+	}
+	dcc_wr(DCC_PLL1_USER, (dcc_rd(DCC_PLL1_USER) & ~PLL_USER_OUTS) | (sdisp.pll_user & PLL_USER_OUTS));
+	dcc_wr(DCC_PLL1_MODE, dcc_rd(DCC_PLL1_MODE) | (sdisp.pll_mode & PLL_MODE_OUTCTRL));
+	for (uint32_t r = 0; r < 2; r++) {
+		if (sdisp.parked[r] && sd_rcg_set(sd_rcgs[r], sdisp.rcg_cfg[r])) {
+			sdisp.parked[r] = false;
+		}
+	}
+	return !sdisp.parked[0] && !sdisp.parked[1];
+}
+
+/* the boot processor, right before its first WFI */
+static void
+sleep_disp_off(void)
+{
+	char line[320];
+	const char *why = NULL, *pll = "on (sleep_disp=1)";
+	uint32_t gdsc = 0, status = 0, stopped = 0;
+
+	bzero(&sdisp, sizeof(sdisp));
+	if (sleep_disp_level == 0) {
+		return;
+	}
+	if (disp_sleep_broken) {
+		why = "a clock did not come back from an earlier sleep";
+	} else if (!panel_asleep) {
+		why = "the panel is awake";
+	} else if (panel_moving) {
+		why = "the panel is going to sleep or waking";
+	} else if (dsi == NULL || intf == 0 || dispcc == 0) {
+		why = "its registers are not mapped";
+	} else if (!((gdsc = dcc_rd(DCC_GDSCR)) & GDSC_PWR_ON) || (gdsc & (GDSC_HW_CONTROL | GDSC_SW_COLLAPSE)) != 0) {
+		why = "the MDSS GDSC is not simply on";
+	} else if (dcc_rd(DCC_AHB_CBCR) & CBCR_OFF) {
+		why = "the display's AHB clock is off";
+	}
+	if (why == NULL) {
+		uint64_t until;
+
+		/* no new frame for the sleeping panel; the one under way, if any, let finish */
+		sdisp.ar = intf_rd(TEAR_AUTOREFRESH_CONFIG);
+		if (sdisp.ar & (1u << 31)) {
+			intf_wr(TEAR_AUTOREFRESH_CONFIG, sdisp.ar & ~(1u << 31));
+			sdisp.ar_off = true;
+		}
+		until = sd_ticks() + sd_us_ticks(20000);
+		while (((status = dsi_rd(DSI_STATUS)) & DSI_STATUS_SENDING) != 0 && sd_ticks() < until) {
+		}
+		if (status & DSI_STATUS_SENDING) {
+			if (sdisp.ar_off) {
+				intf_wr(TEAR_AUTOREFRESH_CONFIG, sdisp.ar);
+				sdisp.ar_off = false;
+			}
+			why = "the DSI controller does not stop sending";
+		}
+	}
+	if (why != NULL) {
+		sd_left_on++;
+		sd_last_why = why;
+		snprintf(line, sizeof(line), "hakios: sleep_disp: the display engine left on: %s (GDSC %#x, DSI status %#x)\n",
+		    why, gdsc, status);
+		sd_log(line);
+		return;
+	}
+	sdisp.active = true;
+	for (uint32_t i = 0; i < SD_BRANCHES; i++) {
+		sdisp.cbcr[i] = dcc_rd(sd_branches[i].cbcr);
+		if (sdisp.cbcr[i] & CBCR_ENABLE) {
+			dcc_wr(sd_branches[i].cbcr, sdisp.cbcr[i] & ~CBCR_ENABLE);
+			sdisp.gated |= 1u << i;
+		}
+	}
+	for (uint32_t i = 0; i < SD_BRANCHES; i++) {
+		if ((sdisp.gated & (1u << i)) && (sd_branches[i].voted || sd_wait(sd_branches[i].cbcr, CBCR_OFF, CBCR_OFF, 200))) {
+			stopped |= 1u << i;
+		}
+	}
+	if (sleep_disp_level >= 2) {
+		pll = sd_pll1_down(stopped);
+	}
+	snprintf(line, sizeof(line), "hakios: sleep_disp: the display engine's clocks off: auto-refresh %s; branch clocks "
+	    "%#x turned off, %#x stopped (1 vsync, 2 rotator, 4 LUT, 8 MDP); PLL1 %s; DSI lane status %#x, control %#x\n",
+	    sdisp.ar_off ? "off" : "was off", sdisp.gated, stopped, pll, dsi_rd(DSI_LANE_STATUS_6G), dsi_rd(DSI_LANE_CTRL_6G));
+	sd_log(line);
+}
+
+/* ... and right after its last WFI: everything back, in the reverse order */
+static void
+sleep_disp_on(void)
+{
+	char line[320];
+	uint64_t began;
+	uint32_t missing = 0, us;
+	bool on_xo = false, pll_was_off = sdisp.pll_off;
+
+	if (!sdisp.active) {
+		return;
+	}
+	sdisp.active = false;
+	began = sd_ticks();
+	if (pll_was_off && !sd_pll1_up()) {
+		on_xo = true;
+	}
+	for (uint32_t i = SD_BRANCHES; i-- > 0;) {
+		if (sdisp.gated & (1u << i)) {
+			dcc_wr(sd_branches[i].cbcr, sdisp.cbcr[i]);
+		}
+	}
+	for (uint32_t i = SD_BRANCHES; i-- > 0;) {
+		/* (what ran must run again; one that was idle under hardware control may stay idle, a voted one says nothing) */
+		if ((sdisp.gated & (1u << i)) && !sd_branches[i].voted && !(sdisp.cbcr[i] & CBCR_OFF) &&
+		    !sd_wait(sd_branches[i].cbcr, CBCR_OFF, 0, 500)) {
+			missing |= 1u << i;
+		}
+	}
+	if (missing == 0 && sdisp.ar_off) {
+		intf_wr(TEAR_AUTOREFRESH_CONFIG, sdisp.ar);
+	}
+	us = sd_since_us(began);
+	sd_sleeps++;
+	sd_last_us = us;
+	if (us > sd_max_us) {
+		sd_max_us = us;
+	}
+	if (on_xo) {
+		sd_on_xo++;
+	}
+	if (missing != 0) {
+		sd_failures++;
+		disp_sleep_broken = true;
+		snprintf(line, sizeof(line), "hakios: sleep_disp: BRANCH CLOCKS %#x DID NOT COME BACK (1 vsync, 2 rotator, 4 LUT, "
+		    "8 MDP) in %u us: the MDP is left alone and the panel stays asleep until a restart\n", missing, us);
+	} else if (on_xo) {
+		snprintf(line, sizeof(line), "hakios: sleep_disp: the display engine's clocks back in %u us, but PLL1 DID NOT "
+		    "LOCK in %u us, or an RCG did not go back to it (parked %d %d): the MDP runs on XO (19.2 MHz, slow) until a "
+		    "restart\n", us, sd_lock_us, sdisp.parked[0], sdisp.parked[1]);
+	} else if (pll_was_off) {
+		snprintf(line, sizeof(line), "hakios: sleep_disp: the display engine's clocks back in %u us (PLL1 locked again in "
+		    "%u us)\n", us, sd_lock_us);
+	} else {
+		snprintf(line, sizeof(line), "hakios: sleep_disp: the display engine's clocks back in %u us\n", us);
+	}
+	sd_log(line);
+}
+
+static void
+sleep_disp_notifier(bool asleep, __unused void *context)
+{
+	if (asleep) {
+		sleep_disp_off();
+	} else {
+		sleep_disp_on();
+	}
+}
+/* ---- sleep_disp: end ---- */
+
+/*
+ * sleep_disp's boot-args, once, from the framebuffer's start (MiniIOMobileFramebuffer.cpp, in a thread): the notifier
+ * is added only with syssleep=1 and usbfree=1, and with the engine's registers mapped.
+ */
+void alioth_sleep_disp_start(void);
+
+void
+alioth_sleep_disp_start(void)
+{
+	static bool looked;
+	uint32_t level = 0, syssleep = 0, lent = 0;
+
+	if (looked || !hakios_board_is_alioth()) {
+		return;
+	}
+	looked = true;
+	if (!PE_parse_boot_argn("sleep_disp", &level, sizeof(level)) || level == 0) {
+		return;
+	}
+	if (!PE_parse_boot_argn("syssleep", &syssleep, sizeof(syssleep)) || syssleep == 0) {
+		printf("alioth panel: sleep_disp=%u does nothing without syssleep=1\n", level);
+		return;
+	}
+	if (!PE_parse_boot_argn("usbfree", &lent, sizeof(lent)) || lent != 1) {
+		printf("alioth panel: sleep_disp=%u NOT ON: the loader keeps USB this run (no usbfree=1), and its screenshot "
+		    "reads the display engine's registers\n", level);
+		return;
+	}
+	if (dispcc == 0) {
+		dispcc = ml_io_map(DISP_CC_PHYS, 0x10000);
+	}
+	if (!dsi_init() || intf == 0 || dispcc == 0) {
+		printf("alioth panel: sleep_disp=%u NOT ON: the display's registers are not mapped\n", level);
+		return;
+	}
+	sleep_disp_level = level >= 2 ? 2 : 1;
+	if (psci_sleep_notifier_add == NULL || !psci_sleep_notifier_add(sleep_disp_notifier, NULL, "sleep_disp")) {
+		sleep_disp_level = 0;
+		printf("alioth panel: sleep_disp=%u NOT ON: no sleep notifier (osfmk/arm64/psci_smp.c)\n", level);
+		return;
+	}
+	printf("alioth panel: sleep_disp=%u: while the system sleeps with the panel asleep, the MDP side's clocks are off%s\n",
+	    sleep_disp_level, sleep_disp_level >= 2 ? ", and disp_cc PLL1 in standby" : "");
+}
+
+static int
+sleep_disp_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char text[400];
+
+	snprintf(text, sizeof(text), "sleep_disp=%u: %u sleeps with the display engine's clocks off, %u with them left on (the "
+	    "last because %s), %u with a clock that did not come back%s, %u with PLL1 not locked again (the MDP on XO); the "
+	    "last back in %u us (PLL1 locked in %u us), the longest %u us", sleep_disp_level, sd_sleeps, sd_left_on,
+	    sd_left_on != 0 ? sd_last_why : "-", sd_failures, disp_sleep_broken ? " (THE PANEL STAYS ASLEEP)" : "", sd_on_xo,
+	    sd_last_us, sd_lock_us, sd_max_us);
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep_disp, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sleep_disp_sysctl,
+    "A", "the display engine's clocks across the system's sleep (boot-arg sleep_disp=1|2)");

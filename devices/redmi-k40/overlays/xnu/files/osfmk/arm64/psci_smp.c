@@ -463,6 +463,8 @@ extern uint32_t psci_sleep_count;
 extern uint64_t psci_sleep_last_ticks;
 extern const char *psci_sleep_last_reason;
 extern void (*psci_sleep_clock_hook)(bool asleep);
+typedef void (*psci_sleep_notifier_t)(bool asleep, void *context);
+bool psci_sleep_notifier_add(psci_sleep_notifier_t fn, void *context, const char *name);
 
 /*
  * Any other processor at the system's sleep (GenericARMCPU::quiesceCPU(), at the end of cpu_sleep()): it says it is on
@@ -502,6 +504,79 @@ const char *psci_sleep_last_reason;
  * fastest row under screen_off_mhz (1000 MHz), hakios_screen_power(), and with cpugov=1 its bottom row at rest.
  */
 void (*psci_sleep_clock_hook)(bool asleep);
+
+/*
+ * (2026-12-07) Sleep notifiers: the register-level part of a platform driver's own sleep (bsd/dev/alioth_dsi.c's
+ * sleep_disp=), run on the boot processor around its sleep -- with true right before its first WFI, in the order they
+ * were added (before psci_sleep_clock_hook), and with false right after its last WFI, in the reverse order (after
+ * psci_sleep_clock_hook). Only for a sleep that begins: one refused at the last moment (USB power) calls none, and the
+ * false call goes to exactly those that had the true one.
+ *
+ * A notifier runs with interrupts off and every other processor off. It must not block, sleep, take a mutex or any
+ * lock another processor could have held (it would be held for ever), allocate, or call printf/IOLog (the console is
+ * suspended: loader_log_line() is the way to say something); it may wait on the counter only (CNTVCT_EL0, with a bound),
+ * since mach_absolute_time()'s timers stand still. It must be short: it delays the sleep and the wake (a power key's
+ * wake waits for every false call). Anything that needs a thread, an interrupt or a firmware's answer -- the radio's
+ * power save, a QMI or WMI round trip, an RPMh vote -- belongs before the sleep, in a thread: the root domain's
+ * kIOMessageSystemWillSleep to a priority sleep/wake interest (registerPrioritySleepWakeInterest(), as
+ * MiniIOMobileFramebuffer.cpp registers one for the Wi-Fi's sleep_wifi=). Added from a thread, once, never removed; at
+ * most PSCI_SLEEP_NOTIFIERS.
+ */
+#define PSCI_SLEEP_NOTIFIERS    8
+
+static struct {
+	psci_sleep_notifier_t   fn;
+	void                    *context;
+	const char              *name;
+} psci_sleep_notifiers[PSCI_SLEEP_NOTIFIERS];
+static uint32_t psci_sleep_notifier_slots;      /* slots handed out (past PSCI_SLEEP_NOTIFIERS: refused) */
+static uint32_t psci_sleep_notifier_ready;      /* a bit per slot whose notifier is wholly written */
+
+bool
+psci_sleep_notifier_add(psci_sleep_notifier_t fn, void *context, const char *name)
+{
+	uint32_t slot;
+
+	if (fn == NULL) {
+		return false;
+	}
+	slot = os_atomic_inc_orig(&psci_sleep_notifier_slots, relaxed);
+	if (slot >= PSCI_SLEEP_NOTIFIERS) {
+		printf("psci: no room for the sleep notifier %s (%d at most)\n", name != NULL ? name : "?", PSCI_SLEEP_NOTIFIERS);
+		return false;
+	}
+	psci_sleep_notifiers[slot].fn = fn;
+	psci_sleep_notifiers[slot].context = context;
+	psci_sleep_notifiers[slot].name = name;
+	os_atomic_or(&psci_sleep_notifier_ready, 1u << slot, release);
+	return true;
+}
+
+/* the true calls, in the order added; what was called (a bit per slot) is for psci_sleep_notify_back() */
+static uint32_t
+psci_sleep_notify(void)
+{
+	uint32_t ready = os_atomic_load(&psci_sleep_notifier_ready, acquire), called = 0;
+
+	for (uint32_t slot = 0; slot < PSCI_SLEEP_NOTIFIERS; slot++) {
+		if (ready & (1u << slot)) {
+			psci_sleep_notifiers[slot].fn(true, psci_sleep_notifiers[slot].context);
+			called |= 1u << slot;
+		}
+	}
+	return called;
+}
+
+/* ... and the false calls to the same notifiers, in the reverse order */
+static void
+psci_sleep_notify_back(uint32_t called)
+{
+	for (uint32_t slot = PSCI_SLEEP_NOTIFIERS; slot-- > 0;) {
+		if (called & (1u << slot)) {
+			psci_sleep_notifiers[slot].fn(false, psci_sleep_notifiers[slot].context);
+		}
+	}
+}
 
 static uint64_t
 psci_sleep_counter(void)
@@ -549,7 +624,7 @@ psci_smp_sleep_boot_cpu(void)
 	uint64_t frequency = __builtin_arm_rsr64("CNTFRQ_EL0");
 	uint64_t tick = frequency * PSCI_SLEEP_TICK_MS / 1000, alive = frequency * PSCI_SLEEP_ALIVE_S;
 	uint64_t began, now, next, last_alive, wake_at = 0, test_at = 0, pending = 0, isr = 0, iar, other = 0;
-	uint32_t after = 0, others_on = 0, looks = 0, early = 0, others = 0, key_misses = 0, key_failed = 0;
+	uint32_t after = 0, others_on = 0, looks = 0, early = 0, others = 0, key_misses = 0, key_failed = 0, notified = 0;
 	int vbus;
 	const char *reason = NULL;
 	char line[320];
@@ -600,6 +675,9 @@ psci_smp_sleep_boot_cpu(void)
 		reason = "USB power was there already (it came after the sleep was decided): no sleep";
 	}
 
+	if (reason == NULL) {
+		notified = psci_sleep_notify();         /* (2026-12-07) the drivers' register-level steps (sleep_disp=) */
+	}
 	if (psci_sleep_clock_hook != NULL) {
 		psci_sleep_clock_hook(true);
 	}
@@ -672,6 +750,7 @@ psci_smp_sleep_boot_cpu(void)
 	if (psci_sleep_clock_hook != NULL) {
 		psci_sleep_clock_hook(false);
 	}
+	psci_sleep_notify_back(notified);               /* (2026-12-07) ... and back, before anything else runs */
 	psci_sleep_count++;
 	psci_sleep_last_ticks = now - began;
 	psci_sleep_last_reason = reason;

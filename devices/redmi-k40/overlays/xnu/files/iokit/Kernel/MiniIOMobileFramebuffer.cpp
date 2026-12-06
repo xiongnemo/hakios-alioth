@@ -36,6 +36,8 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 }
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 
 #include "MiniIOSurface.h"
 
@@ -50,6 +52,8 @@ extern "C" void hakios_screen_power(bool on);           /* bsd/dev/hakios.cpufre
 extern "C" void hakios_gpu_screen(bool on);             /* iokit/Kernel/hakios.gpu.cpp: the GPU asleep while dark (gpu_sleep=1) */
 extern "C" int alioth_panel_power(bool on);             /* bsd/dev/alioth_dsi.c */
 extern "C" void alioth_refresh_activity(void);          /* (a swap: a frame every TE again, if a still screen had fewer) */
+extern "C" void alioth_sleep_disp_start(void);          /* (12-07) bsd/dev/alioth_dsi.c: sleep_disp=, the display across a sleep */
+extern "C" void hakios_sta_system_sleep(bool sleeping); /* (12-07) bsd/dev/hakios.sta.c: sleep_wifi=, the Wi-Fi across a sleep */
 /* the panel's scan (bsd/dev/hakios.display.c; sys/hakios.display.h, which iokit/ does not see) */
 struct hakios_display_scan {
 	int ok;
@@ -1085,6 +1089,57 @@ IOMobileFramebuffer::publishModes(void)
 	OSSafeReleaseNULL(color);
 }
 
+/*
+ * (2026-12-07) The system's sleep (boot-arg syssleep=1), in a thread, for the kernel's C drivers: the root domain's
+ * priority sleep/wake interest. kIOMessageSystemWillSleep comes before the system goes to sleep, with every thread still
+ * running: the place for what needs a thread, an interrupt or a firmware's answer (sleep_wifi=: the radio's power save,
+ * bsd/dev/hakios.sta.c); the root domain waits for the call to return. Kernel priority clients hear it only after a full
+ * wake -- a dark (maintenance) wake goes back to sleep without it, and kIOMessageSystemWillPowerOn / HasPoweredOn come
+ * with the next full wake -- so what was set for the sleep stays through dark wakes and goes back with the next full
+ * one. WillNotSleep (a sleep given up before WillSleep) counts as back too; each is told once (hakios.sta.c). The
+ * display's register-level steps (sleep_disp=) are the sleeping boot processor's own: osfmk/arm64/psci_smp.c's sleep
+ * notifiers, added by alioth_sleep_disp_start().
+ */
+static IONotifier * gSystemSleepNotifier;
+
+static IOReturn
+systemSleepNotice(void *, void *, UInt32 messageType, IOService *, void *, vm_size_t)
+{
+	switch (messageType) {
+	case kIOMessageSystemWillSleep:
+		hakios_sta_system_sleep(true);
+		break;
+	case kIOMessageSystemWillNotSleep:
+	case kIOMessageSystemWillPowerOn:
+	case kIOMessageSystemHasPoweredOn:
+		hakios_sta_system_sleep(false);
+		break;
+	default:
+		break;
+	}
+	return kIOReturnSuccess;
+}
+
+static void
+systemSleepNoticeStart(void)
+{
+	uint32_t syssleep = 0, wifi = 0;
+
+	alioth_sleep_disp_start();
+	if (gSystemSleepNotifier != NULL || !PE_parse_boot_argn("syssleep", &syssleep, sizeof(syssleep)) || syssleep == 0 ||
+	    !PE_parse_boot_argn("sleep_wifi", &wifi, sizeof(wifi)) || wifi == 0) {
+		return;
+	}
+	if (IOService::getPMRootDomain() == NULL) {
+		IOLog("MiniIOMobileFramebuffer: sleep_wifi=%u: no root domain yet: the Wi-Fi is left as it is across a sleep\n", wifi);
+		return;
+	}
+	gSystemSleepNotifier = registerPrioritySleepWakeInterest(&systemSleepNotice, NULL, NULL);
+	IOLog("MiniIOMobileFramebuffer: sleep_wifi=%u: the Wi-Fi's part of the system's sleep is %s\n", wifi,
+	    gSystemSleepNotifier != NULL ? "told of it (the root domain's priority sleep/wake interest)" :
+	    "NOT told of it (no notifier)");
+}
+
 bool
 IOMobileFramebuffer::start(IOService * provider)
 {
@@ -1233,6 +1288,7 @@ IOMobileFramebuffer::start(IOService * provider)
 		}
 		OSSafeReleaseNULL(refresh);
 	}
+	systemSleepNoticeStart();               /* (12-07) sleep_disp= / sleep_wifi= with syssleep=1; nothing without them */
 	setName("disp0");
 	registerService();
 	return true;

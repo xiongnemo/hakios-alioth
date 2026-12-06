@@ -676,3 +676,55 @@ hakios_sta_address(uint8_t *address)
 	}
 	return ops != NULL;
 }
+
+/* ---- the system's sleep --------------------------------------------------------------------------------- */
+
+/*
+ * (2026-12-07; work/notes/w8-tests-sleeppwr.md) Boot-arg sleep_wifi=1|2, with syssleep=1: the station set for the
+ * system's sleep, in a thread before the system goes to sleep (the root domain's kIOMessageSystemWillSleep, which
+ * iokit/Kernel/MiniIOMobileFramebuffer.cpp passes on), and back as it was on the next full wake (WillPowerOn,
+ * HasPoweredOn; a dark wake keeps it). The Wi-Fi layer does it (lx_80211.c lx_station_sleep(): the radio's lock and
+ * firmware commands, so never on the sleeping boot processor itself):
+ *   1: the station's power save on for the sleep -- wifi_ps_dark's switch (lx_station_ps()), which ath11k makes WMI
+ *      power-save mode: the radio sleeps between beacons instead of listening all the time -- and back as it was.
+ *   2: also what Qualcomm's own driver sets for a suspend (qcacld-3.0 wma_set_vdev_suspend_dtim, ath11k's WoW for the
+ *      keepalive): the listen interval stretched to sleep_wifi_dtim=N DTIMs (default 3; never past the 10 beacons our
+ *      association request promised the access point), the DTIM policy "normal", and a null frame every 30 s so that
+ *      the access point keeps us; back to "stick to every DTIM" (as ath11k sets it at association), a listen interval
+ *      of 1 and no keepalive. Broadcasts sent at a skipped DTIM are missed while it sleeps.
+ * What is not done: WoW and the radio's PCIe link in D3 (ath11k_core_suspend: its WoW part, wow.c, is not built in the
+ * Wi-Fi object, and MHI's M3 and the link's L2/D3 are umi_mhi.c's and umi_pcie.c's, with nothing on this side able to
+ * wake the system from the radio). Without a joined network nothing changes. 0 / absent: nothing, as before.
+ */
+extern int lx_station_sleep(int sleeping, int level, unsigned dtims) __attribute__((weak_import));
+void hakios_sta_system_sleep(bool sleeping);
+
+void
+hakios_sta_system_sleep(bool sleeping)
+{
+	static int level = -1;
+	static uint32_t dtims = 3;
+	static bool set;
+	int rc;
+
+	if (level < 0) {
+		uint32_t value = 0;
+
+		level = PE_parse_boot_argn("sleep_wifi", &value, sizeof(value)) && value >= 1 && value <= 2 ? (int)value : 0;
+		PE_parse_boot_argn("sleep_wifi_dtim", &dtims, sizeof(dtims));
+		if (dtims < 1 || dtims > 10) {
+			dtims = 3;
+		}
+		if (level != 0 && lx_station_sleep == NULL) {
+			hakios_wifi_tell("wifi: sleep_wifi=%d: NOT AVAILABLE (a kernel without the Wi-Fi object's lx_station_sleep)\n",
+			    level);
+		}
+	}
+	if (level == 0 || lx_station_sleep == NULL || sleeping == set) {
+		return;                         /* (WillPowerOn and HasPoweredOn both come: once) */
+	}
+	set = sleeping;
+	rc = lx_station_sleep(sleeping ? 1 : 0, level, dtims);
+	hakios_wifi_tell("wifi: sleep_wifi=%d: %s%s\n", level, sleeping ? "the station set for the system's sleep" :
+	    "the station as it was again (a full wake)", rc < 0 ? ": no joined network, nothing changed" : "");
+}

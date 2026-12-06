@@ -1157,6 +1157,39 @@ lx_start(void)
 	return (ret);
 }
 
+/*
+ * (2026-12-07; the kernel's sleep_wifi=2, from lx_80211.c lx_station_sleep() with the wiphy's lock held) The station's
+ * settings for the system's sleep, as Qualcomm's own driver makes them for a suspend (qcacld-3.0
+ * wma_set_vdev_suspend_dtim and _resume_dtim; ath11k's wow.c for the keepalive): a listen interval of `listen` beacons
+ * with the DTIM policy "normal" and a keepalive null frame every 30 s; `listen` 0: back to a listen interval of 1,
+ * the policy "stick" (ath11k_bss_assoc()'s) and no keepalive. 0, or the first firmware command's error (the others are
+ * sent all the same).
+ */
+int lx_bus_station_sleep(struct ieee80211_hw *hw, struct ieee80211_vif *vif, unsigned listen);
+
+int
+lx_bus_station_sleep(struct ieee80211_hw *hw, struct ieee80211_vif *vif, unsigned listen)
+{
+	struct ath11k *ar = hw->priv;
+	struct ath11k_vif *arvif = ath11k_vif_to_arvif(vif);
+	int first, ret;
+
+	mutex_lock(&ar->conf_mutex);
+	first = ath11k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id, WMI_VDEV_PARAM_LISTEN_INTERVAL, listen != 0 ? listen : 1);
+	ret = ath11k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id, WMI_VDEV_PARAM_DTIM_POLICY, listen != 0 ?
+	    WMI_DTIM_POLICY_NORMAL : WMI_DTIM_POLICY_STICK);
+	if (first == 0) {
+		first = ret;
+	}
+	ret = ath11k_mac_vif_set_keepalive(arvif, WMI_STA_KEEPALIVE_METHOD_NULL_FRAME, listen != 0 ?
+	    WMI_STA_KEEPALIVE_INTERVAL_DEFAULT : WMI_STA_KEEPALIVE_INTERVAL_DISABLE);
+	if (first == 0) {
+		first = ret;
+	}
+	mutex_unlock(&ar->conf_mutex);
+	return (first);
+}
+
 /* The thread that counts the ticks, and the memory the radio is shown: once. 0, or an errno. */
 int
 lx_prepare(void)
