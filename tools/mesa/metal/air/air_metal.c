@@ -893,7 +893,36 @@ enum {
 enum {   /* MTLTextureUsage, a mask */
    RWA_USAGE_SHADER_READ = 0x1, RWA_USAGE_SHADER_WRITE = 0x2,
    RWA_USAGE_RENDER_TARGET = 0x4, RWA_USAGE_PIXEL_FORMAT_VIEW = 0x10,
+   RWA_USAGE_SHADER_ATOMIC = 0x20,
 };
+
+/*
+ * (the K40's, 2026-12-06; from oosexgang/hakios-xnu-kernel common 6ed22de7 "texture usage bits past Metal's
+ * published ones are hints" and the idea of 22e6af71 "a texture read whatever its usage") Boot-arg
+ * metal_usage_relax=1 (or RWA_USAGE_RELAX=1 in a host build): usage bits past the published ones are hints, not a
+ * refusal; ShaderAtomic counts as a write; and a colour texture made without ShaderRead is still made sampleable where
+ * the GPU allows it, as Apple's driver samples it (only Metal's validation layer holds a draw to the usage). Off: as
+ * before. Asked once.
+ */
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+static bool
+rwa_usage_relax(void)
+{
+   static int relax = -1;
+   if (relax < 0) {
+      const char *e = getenv("RWA_USAGE_RELAX");
+      relax = e != NULL && e[0] == '1';
+#ifdef __APPLE__
+      char args[1100] = "";
+      size_t len = sizeof(args) - 1;
+      if (!relax && sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0)
+         relax = strstr(args, "metal_usage_relax=1") != NULL;
+#endif
+   }
+   return relax != 0;
+}
 
 enum {   /* MTLSamplerAddressMode -- and see sampler_state_from_air about its numbering */
    RWA_ADDRESS_CLAMP_TO_EDGE = 0, RWA_ADDRESS_MIRROR_CLAMP_TO_EDGE = 1,
@@ -1488,13 +1517,27 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
     */
    unsigned known = RWA_USAGE_SHADER_READ | RWA_USAGE_SHADER_WRITE |
                     RWA_USAGE_RENDER_TARGET | RWA_USAGE_PIXEL_FORMAT_VIEW;
+   bool relax = rwa_usage_relax();
+   if (relax)
+      known |= RWA_USAGE_SHADER_ATOMIC;
+   unsigned usage = shape->usage & known;
    if (shape->usage & ~known) {
-      say(why, why_size, "usage bits 0x%x are not MTLTextureUsage's, and this library will "
-                         "not guess what they allow", shape->usage & ~known);
-      return NULL;
+      if (!relax) {
+         say(why, why_size, "usage bits 0x%x are not MTLTextureUsage's, and this library will "
+                            "not guess what they allow", shape->usage & ~known);
+         return NULL;
+      }
+      /* (metal_usage_relax=1) hints: the binding is decided by the published bits; said once per bit */
+      static unsigned said;
+      if (!(said & (shape->usage & ~known))) {
+         said |= shape->usage & ~known;
+         fprintf(stderr, "hakiosmetal: texture usage bits 0x%x are not MTLTextureUsage's published ones; "
+                         "taken as hints, the texture made from the rest (0x%x) (metal_usage_relax=1)\n",
+                 shape->usage & ~known, usage);
+      }
    }
-   bool read = shape->usage == 0 || (shape->usage & RWA_USAGE_SHADER_READ);
-   bool write = shape->usage == 0 || (shape->usage & RWA_USAGE_SHADER_WRITE);
+   bool read = usage == 0 || (usage & RWA_USAGE_SHADER_READ);
+   bool write = usage == 0 || (usage & (RWA_USAGE_SHADER_WRITE | RWA_USAGE_SHADER_ATOMIC));
 
    /* A depth or stencil format turns the same usage bits into a different binding, and
     * the difference is not a convention: Gallium has PIPE_BIND_DEPTH_STENCIL where it
@@ -1519,7 +1562,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
     * explicit MTLTextureUsageShaderWrite is refused by name, and usage 0 -- Metal's
     * "assume anything" -- simply does not assume the write.
     */
-   if (multisample && (shape->usage & RWA_USAGE_SHADER_WRITE)) {
+   if (multisample && (usage & RWA_USAGE_SHADER_WRITE)) {
       say(why, why_size, "a %s with MTLTextureUsageShaderWrite: Metal has no multisample "
                          "texture a shader stores to (texture2d_ms takes access::read and "
                          "nothing else) and neither has this GPU, which declines an image "
@@ -1531,7 +1574,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
       write = false;
 
    bool depth_stencil = format_is_depth_stencil(fmt->pipe);
-   if (depth_stencil && (shape->usage & RWA_USAGE_SHADER_WRITE)) {
+   if (depth_stencil && (usage & RWA_USAGE_SHADER_WRITE)) {
       say(why, why_size, "a %s of %s with MTLTextureUsageShaderWrite: no shader stores to "
                          "a depth or stencil texture, in Metal or on this GPU, so there is "
                          "no binding this could be given", type_name, fmt->name);
@@ -1542,7 +1585,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
 
    unsigned bind = (read ? PIPE_BIND_SAMPLER_VIEW : 0) |
                    (write ? PIPE_BIND_SHADER_IMAGE : 0) |
-                   ((shape->usage & RWA_USAGE_RENDER_TARGET) || (depth_stencil && !shape->usage)
+                   ((usage & RWA_USAGE_RENDER_TARGET) || (depth_stencil && !usage)
                        ? (depth_stencil ? PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET)
                        : 0);
    if (!bind) {
@@ -1615,6 +1658,17 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
        device->screen->is_format_supported(device->screen, pf, target, query_samples,
                                            query_samples, bind | attach))
       bind |= attach;
+
+   /* (metal_usage_relax=1) ... and sampleable whatever its usage says, the same way: a colour texture made
+    * without ShaderRead (PosterBoard samples such a one upstream, 22e6af71) gets the sampled binding where the GPU
+    * gives it for this format, and the dispatch check (shader_read) then lets a draw sample it. An import keeps
+    * exactly what it was asked for; a depth/stencil texture is left as it was. */
+   if (relax && !read && !import && !depth_stencil &&
+       device->screen->is_format_supported(device->screen, pf, target, query_samples,
+                                           query_samples, bind | PIPE_BIND_SAMPLER_VIEW)) {
+      bind |= PIPE_BIND_SAMPLER_VIEW;
+      read = true;
+   }
 
    struct rwa_texture *texture = calloc(1, sizeof(*texture));
    if (!texture) {

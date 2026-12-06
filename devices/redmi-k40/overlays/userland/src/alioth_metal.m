@@ -6477,12 +6477,32 @@ alioth_clear_semaphore_debt(id commandBuffer)
 }
 
 /* (the K40's) One serial queue per command queue, made when first wanted: its buffers' GPU waits and completed
- * handlers run there one after another, which is Metal's promise -- a queue's buffers complete in commit order. */
+ * handlers run there one after another, which is Metal's promise -- a queue's buffers complete in commit order.
+ * (2026-12-06, the idea of oosexgang/hakios-xnu-kernel common 529d602e: "metal: the completion waiter at the
+ * user-interactive class") The queue had no class of its own: its waits usually inherit the run queue's
+ * user-interactive class, but not when a buffer is committed at a lower class or with metal_run_thread=0, and then a
+ * completion -- the next drawable for an app that waits on it -- can sit behind busier threads (upstream saw completions
+ * held 150-350 ms under load). Boot-arg metal_wait_qos=1: the queue made at the user-interactive class; 0 (the default
+ * for now): as before. */
 - (dispatch_queue_t)aliothWaitQueue
 {
+	static int wait_qos = -1;
+
+	if (wait_qos < 0) {
+		char args[1100] = "";
+		size_t len = sizeof(args) - 1;
+
+		wait_qos = sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 && strstr(args, "metal_wait_qos=1") != NULL;
+		if (wait_qos) {
+			rw_print("metal_wait_qos=1: command buffers complete on a user-interactive queue\n");
+		}
+	}
 	@synchronized (self) {
 		if (_waitQueue == nil) {
-			_waitQueue = dispatch_queue_create("aliothmetal.completion", DISPATCH_QUEUE_SERIAL);
+			dispatch_queue_attr_t attr = wait_qos ? dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+			    QOS_CLASS_USER_INTERACTIVE, 0) : DISPATCH_QUEUE_SERIAL;
+
+			_waitQueue = dispatch_queue_create("aliothmetal.completion", attr);
 		}
 		return _waitQueue;
 	}
