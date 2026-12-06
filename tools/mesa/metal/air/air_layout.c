@@ -117,14 +117,17 @@ static uint64_t type_alloc_size(const struct air_module *m, const struct air_typ
 
 /* (the K40's, 11-17) the two below are memos in the type (air_module.h layout_align / layout_size): a type belongs
  * to one module and one translation, and its layout never changes once it has a body (an opaque struct is not
- * kept) */
+ * kept). (12-06) air_module.c check_types fills them for the whole table once a module is read. */
 unsigned
 air_type_abi_align(const struct air_module *m, const struct air_type *t)
 {
    if (t->layout_align)
       return t->layout_align;
-   unsigned a = type_abi_align(m, t);
-   if (a && !(t->kind == AIR_TYPE_STRUCT && t->opaque))
+   /* (12-06, from oosexgang/hakios-xnu-kernel common e6585602: "the AIR bitcode reader bounds every count ...")
+    * The datalayout is the module's: "f32:4" makes an alignment of 4 bits, which is 0 bytes, and every
+    * ALIGN_NPOT by it a division by zero -- so never less than 1. (Apple's layout never gives 0: no change there.) */
+   unsigned a = MAX2(type_abi_align(m, t), 1);
+   if (!(t->kind == AIR_TYPE_STRUCT && t->opaque))
       ((struct air_type *)t)->layout_align = a;
    return a;
 }
@@ -166,7 +169,9 @@ type_abi_align(const struct air_module *m, const struct air_type *t)
       unsigned a = layout_lookup(m, 'v', bits, &found);
       if (found)
          return a / 8;
-      return MAX2(1, util_next_power_of_two64(store_size(m, t)));
+      /* (e6585602: a vector of 2^40 elements is not one, but its power of two must not come out as 0 when it is
+       * made an unsigned; air_module.c refuses a vector of more than 2^32 - 1 elements, as LLVM does) */
+      return MIN2(util_next_power_of_two64(store_size(m, t)), 1u << 30);
    }
    case AIR_TYPE_ARRAY:
       return air_type_abi_align(m, t->elem);

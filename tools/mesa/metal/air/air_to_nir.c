@@ -1057,6 +1057,7 @@ enum air_sysval {
    AIR_SV_THREADS_PER_GRID, AIR_SV_SIMD_LANE, AIR_SV_SIMD_INDEX, AIR_SV_SIMD_WIDTH,
    AIR_SV_SIMDS_PER_TG,
    AIR_SV_QUAD_LANE, AIR_SV_QUAD_INDEX, AIR_SV_QUADS_PER_TG,
+   AIR_SV_AMPLIFICATION_ID, AIR_SV_AMPLIFICATION_COUNT, AIR_SV_VIEWPORT_INDEX,
 };
 
 static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
@@ -1083,6 +1084,11 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
    { "air.thread_index_in_quadgroup", AIR_SV_QUAD_LANE },
    { "air.quadgroup_index_in_threadgroup", AIR_SV_QUAD_INDEX },
    { "air.quadgroups_per_threadgroup", AIR_SV_QUADS_PER_TG },
+   /* (12-06) from oosexgang/hakios-xnu-kernel common e0366c91: "air: amplification id and count, and a fragment's
+    * viewport index" -- load_sysval says why they are constants here */
+   { "air.amplification_id", AIR_SV_AMPLIFICATION_ID },
+   { "air.amplification_count", AIR_SV_AMPLIFICATION_COUNT },
+   { "air.viewport_array_index", AIR_SV_VIEWPORT_INDEX },
 };
 
 /* (the K40's, 11-17) three 32-bit kernel inputs from byte offset `at` (grid_inputs): one word a load, as ir3 takes
@@ -1160,6 +1166,18 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
                                   nir_channel(&c->b, size, 2));
       return nir_ushr_imm(&c->b, nir_iadd_imm(&c->b, threads, 3), 2);
    }
+   /* (12-06, from oosexgang/hakios-xnu-kernel common e0366c91: "air: amplification id and count, and a fragment's
+    * viewport index") Which of the amplified views this vertex is, and which viewport a fragment was rasterised for:
+    * our device answers count <= 1 to -supportsVertexAmplificationCount: and draws through one viewport
+    * (alioth_metal.m -setViewports:count: takes the first), so the view is 0 of 1 and the viewport 0. RealityKit's
+    * (CoreRE) and VFX's shaders read them behind the constants that turn stereo and layered rendering on, and read
+    * them all the same when those are off. Before, such a module was refused ("interface: input air.amplification_id"):
+    * nothing that translated before changes. */
+   case AIR_SV_AMPLIFICATION_ID:
+   case AIR_SV_VIEWPORT_INDEX:
+      return nir_imm_int(&c->b, 0);
+   case AIR_SV_AMPLIFICATION_COUNT:
+      return nir_imm_int(&c->b, 1);
    }
    return NULL;
 }
@@ -1980,6 +1998,386 @@ argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
    return air_val_ptr(c, p);
 }
 
+/*
+ * (12-06, W8) RESOURCE INDICES COMPUTED FROM FUNCTION CONSTANTS -- the idea of oosexgang/hakios-xnu-kernel common
+ * 80dfcc2e: "AIR front end: resource indices computed from function constants" (written there for the plug-in's copy
+ * of the frontend, which folds the globals as it translates; ours has no such folding, so this works them out on the
+ * AIR instead). VideoToolbox's VTMTSComputeFunction1x1 and kin name each of their textures by
+ * `!"air.location_index", ptr addrspace(2) @__metal_implicit_attr_int_expr_N`: a program-scope variable the module's
+ * air.static_init computes from the pipeline's function constants, not a number. md_key_int read no number there,
+ * so every such texture was bound at index 0 IN SILENCE -- harmless only while every module that does it was
+ * refused for something else (all 15 of the iOS 16.5 image's were), and wrong the moment one was not.
+ *
+ * Boot-arg metal_fc_locations=1 (HAKIOS_AIR_FC_LOCATIONS=1 in a host build) works the index out: the static
+ * initializers are run on the constants here (fc_evaluate, a small interpreter of their integer arithmetic,
+ * compares, selects, branches, switches and phis), and the resource takes the value the global is left with; one
+ * whose argument's air.function_constant predicate comes out false is no resource at all (VideoToolbox gives ~0 to
+ * every texture a transfer does not use). An index the initializers do not decide is refused by name. Off (the
+ * default): such a resource is refused by name instead of bound at 0 -- nothing that translated before has one in
+ * the corpus, and a module that would newly translate is never misbound. Asked once.
+ */
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+bool
+air_fc_locations_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *e = getenv("HAKIOS_AIR_FC_LOCATIONS");
+      on = e != NULL && e[0] == '1';
+#ifdef __APPLE__
+      char args[1100] = "";
+      size_t len = sizeof(args) - 1;
+      if (!on && sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0)
+         on = strstr(args, "metal_fc_locations=1") != NULL;
+#endif
+   }
+   return on != 0;
+}
+
+static int function_constant_index(struct air_ctx *c, const struct air_global *g);
+
+/* the global a value is, through constant casts (a bitcast or addrspacecast of it), as its index; or -1 */
+static int
+fc_global_of(const struct air_module *m, const struct air_value *v)
+{
+   for (unsigned depth = 0; v && depth < 8; depth++) {
+      if (v->kind == AIR_VALUE_GLOBAL) {
+         for (unsigned g = 0; g < m->num_globals; g++)
+            if (&m->globals[g]->base == v)
+               return (int)g;
+         return -1;
+      }
+      const struct air_constant *k = air_value_as_constant(v);
+      if (!k || k->ckind != AIR_CONST_EXPR || k->expr_op != AIR_OP_CAST || k->num_operands != 1)
+         return -1;
+      v = k->operands[0];
+   }
+   return -1;
+}
+
+/* the global metadata operand I names (`ptr addrspace(2) @g`), as its index; or -1 */
+static int
+md_op_global(const struct air_module *m, const struct air_md *node, unsigned i)
+{
+   if (!node || i >= node->num_ops || !node->ops[i] || node->ops[i]->kind != AIR_MD_VALUE)
+      return -1;
+   return fc_global_of(m, node->ops[i]->value);
+}
+
+static unsigned
+fc_bits(const struct air_type *t)
+{
+   unsigned b = t && t->kind == AIR_TYPE_INT ? t->bits : 0;
+   return b >= 1 && b <= 64 ? b : 0;
+}
+
+static uint64_t
+fc_mask(unsigned bits, uint64_t v)
+{
+   return bits >= 64 ? v : v & ((1ull << bits) - 1);
+}
+
+static int64_t
+fc_sext(unsigned bits, uint64_t v)
+{
+   return bits >= 64 ? (int64_t)v : (int64_t)(v << (64 - bits)) >> (64 - bits);
+}
+
+/* what a global holds after the static initializers: a function constant's value, what they stored, or its
+ * initializer; false when that is not known */
+static bool
+fc_global_value(struct air_ctx *c, int g, uint64_t *out)
+{
+   const struct air_global *gl = c->m->globals[g];
+   unsigned bits = fc_bits(gl->value_type);
+   if (!bits)
+      return false;
+   if (gl->externally_initialized) {
+      int idx = function_constant_index(c, gl);
+      for (unsigned i = 0; idx >= 0 && c->options && i < c->options->num_constants; i++) {
+         if (c->options->constants[i].index == (unsigned)idx) {
+            *out = fc_mask(bits, c->options->constants[i].bits);
+            return true;
+         }
+      }
+      return false;
+   }
+   if (!c->fc_globals || c->fc_failed || c->fc_globals[g].poisoned)
+      return false;
+   if (c->fc_globals[g].known) {
+      *out = c->fc_globals[g].v;
+      return true;
+   }
+   uint64_t u;
+   if (gl->init && air_const_uint(gl->init, &u)) {
+      *out = fc_mask(bits, u);
+      return true;
+   }
+   return false;
+}
+
+/* a value of the static initializer being run: a constant, or one it computed (vals); false when not known */
+static bool
+fc_value(struct air_ctx *c, struct hash_table *vals, const struct air_value *v, uint64_t *out)
+{
+   uint64_t u;
+   if (air_const_uint(v, &u)) {
+      unsigned bits = fc_bits(v->type);
+      *out = bits ? fc_mask(bits, u) : u;
+      return true;
+   }
+   struct hash_entry *e = _mesa_hash_table_search(vals, v);
+   if (!e)
+      return false;
+   *out = *(const uint64_t *)e->data;
+   return true;
+}
+
+static void
+fc_set(struct hash_table *vals, const struct air_inst *in, uint64_t v)
+{
+   uint64_t *slot = ralloc(vals, uint64_t);
+   *slot = fc_mask(fc_bits(in->base.type) ? fc_bits(in->base.type) : 64, v);
+   _mesa_hash_table_insert(vals, in, slot);
+}
+
+/* one air.static_init function, run on the constants; false when a branch it takes is not known */
+static bool
+fc_run(struct air_ctx *c, const struct air_function *f)
+{
+   struct hash_table *vals = _mesa_pointer_hash_table_create(NULL);
+   const struct air_block *b = f->num_blocks ? &f->blocks[0] : NULL, *prev = NULL;
+   unsigned steps = 0;
+   bool ok = false;
+
+   while (b) {
+      const struct air_block *next = NULL;
+      bool leave = false;
+      for (unsigned k = 0; k < b->num_insts && !leave; k++) {
+         const struct air_inst *in = b->insts[k];
+         uint64_t x = 0, y = 0, z = 0;
+         unsigned bits = fc_bits(in->base.type);
+         if (++steps > (1u << 16))
+            goto out;   /* (a loop the constants do not end: nothing in an initializer seen is one) */
+         switch (in->op) {
+         case AIR_OP_PHI:
+            for (unsigned i = 0; i < in->num_operands && i < in->num_targets; i++) {
+               if (in->targets[i] == prev) {
+                  if (fc_value(c, vals, in->operands[i], &x))
+                     fc_set(vals, in, x);
+                  break;
+               }
+            }
+            break;
+         case AIR_OP_BINOP: {
+            if (!bits || in->num_operands != 2 || !fc_value(c, vals, in->operands[0], &x) ||
+                !fc_value(c, vals, in->operands[1], &y))
+               break;
+            int64_t sx = fc_sext(bits, x), sy = fc_sext(bits, y);
+            bool have = true;
+            switch (in->sub) {
+            case AIR_BINOP_ADD: z = x + y; break;
+            case AIR_BINOP_SUB: z = x - y; break;
+            case AIR_BINOP_MUL: z = x * y; break;
+            case AIR_BINOP_UDIV: have = y != 0; z = have ? x / y : 0; break;
+            case AIR_BINOP_UREM: have = y != 0; z = have ? x % y : 0; break;
+            case AIR_BINOP_SDIV: have = sy != 0 && !(sy == -1 && sx == INT64_MIN); z = have ? (uint64_t)(sx / sy) : 0; break;
+            case AIR_BINOP_SREM: have = sy != 0 && !(sy == -1 && sx == INT64_MIN); z = have ? (uint64_t)(sx % sy) : 0; break;
+            case AIR_BINOP_SHL: have = y < bits; z = have ? x << y : 0; break;
+            case AIR_BINOP_LSHR: have = y < bits; z = have ? x >> y : 0; break;
+            case AIR_BINOP_ASHR: have = y < bits; z = have ? (uint64_t)(sx >> y) : 0; break;
+            case AIR_BINOP_AND: z = x & y; break;
+            case AIR_BINOP_OR: z = x | y; break;
+            case AIR_BINOP_XOR: z = x ^ y; break;
+            default: have = false; break;
+            }
+            if (have)
+               fc_set(vals, in, z);
+            break;
+         }
+         case AIR_OP_CAST: {
+            unsigned from = in->num_operands == 1 ? fc_bits(in->operands[0]->type) : 0;
+            if (!bits || !from || !fc_value(c, vals, in->operands[0], &x))
+               break;
+            if (in->sub == AIR_CAST_TRUNC || in->sub == AIR_CAST_ZEXT || (in->sub == AIR_CAST_BITCAST && from == bits))
+               fc_set(vals, in, x);
+            else if (in->sub == AIR_CAST_SEXT)
+               fc_set(vals, in, (uint64_t)fc_sext(from, x));
+            break;
+         }
+         case AIR_OP_CMP: {
+            unsigned w = in->num_operands == 2 ? fc_bits(in->operands[0]->type) : 0;
+            if (!w || !fc_value(c, vals, in->operands[0], &x) || !fc_value(c, vals, in->operands[1], &y))
+               break;
+            int64_t sx = fc_sext(w, x), sy = fc_sext(w, y);
+            bool r, have = true;
+            switch (in->sub) {
+            case AIR_ICMP_EQ: r = x == y; break;
+            case AIR_ICMP_NE: r = x != y; break;
+            case AIR_ICMP_UGT: r = x > y; break;
+            case AIR_ICMP_UGE: r = x >= y; break;
+            case AIR_ICMP_ULT: r = x < y; break;
+            case AIR_ICMP_ULE: r = x <= y; break;
+            case AIR_ICMP_SGT: r = sx > sy; break;
+            case AIR_ICMP_SGE: r = sx >= sy; break;
+            case AIR_ICMP_SLT: r = sx < sy; break;
+            case AIR_ICMP_SLE: r = sx <= sy; break;
+            default: r = false; have = false; break;
+            }
+            if (have)
+               fc_set(vals, in, r);
+            break;
+         }
+         case AIR_OP_SELECT:
+            /* condition first (the reader's order) */
+            if (in->num_operands == 3 && fc_value(c, vals, in->operands[0], &x) &&
+                fc_value(c, vals, in->operands[x & 1 ? 1 : 2], &y))
+               fc_set(vals, in, y);
+            break;
+         case AIR_OP_FREEZE:
+            if (in->num_operands == 1 && fc_value(c, vals, in->operands[0], &x))
+               fc_set(vals, in, x);
+            break;
+         case AIR_OP_LOAD: {
+            int g = in->num_operands == 1 ? fc_global_of(c->m, in->operands[0]) : -1;
+            if (bits && g >= 0 && fc_global_value(c, g, &x))
+               fc_set(vals, in, x);
+            break;
+         }
+         case AIR_OP_STORE: {
+            /* value first, then the place; a store anywhere but a global is nothing the indices read */
+            int g = in->num_operands == 2 ? fc_global_of(c->m, in->operands[1]) : -1;
+            if (g < 0)
+               break;
+            unsigned gbits = fc_bits(c->m->globals[g]->value_type);
+            if (gbits && fc_value(c, vals, in->operands[0], &x)) {
+               c->fc_globals[g].known = true;
+               c->fc_globals[g].v = fc_mask(gbits, x);
+            } else {
+               c->fc_globals[g].poisoned = true;
+            }
+            break;
+         }
+         case AIR_OP_CALL: {
+            const struct air_value *callee = in->num_operands ? in->operands[0] : NULL;
+            const char *name = callee && callee->kind == AIR_VALUE_FUNCTION ? callee->name : NULL;
+            if (!name)
+               break;
+            if (!strcmp(name, "air.is_function_constant_defined") && in->num_operands == 2) {
+               int g = fc_global_of(c->m, in->operands[1]);
+               int idx = g >= 0 && c->m->globals[g]->externally_initialized
+                            ? function_constant_index(c, c->m->globals[g]) : -1;
+               if (idx < 0)
+                  break;
+               bool defined = false;
+               for (unsigned i = 0; c->options && i < c->options->num_constants; i++)
+                  defined |= c->options->constants[i].index == (unsigned)idx;
+               fc_set(vals, in, defined);
+            } else if (!strncmp(name, "air.normalize_function_constant_predicate", 41) && in->num_operands == 2 &&
+                       fc_value(c, vals, in->operands[1], &x)) {
+               fc_set(vals, in, x != 0);   /* as air_intrinsics.c reads it */
+            }
+            break;
+         }
+         case AIR_OP_BR:
+            if (in->num_targets == 1) {
+               next = in->targets[0];
+            } else if (in->num_targets == 2 && in->num_operands == 1 && fc_value(c, vals, in->operands[0], &x)) {
+               next = in->targets[x & 1 ? 0 : 1];
+            } else {
+               goto out;
+            }
+            leave = true;
+            break;
+         case AIR_OP_SWITCH:
+            if (!in->num_operands || !in->num_targets || !fc_value(c, vals, in->operands[0], &x))
+               goto out;
+            next = in->targets[0];
+            for (unsigned i = 1; i < in->num_operands && i < in->num_targets; i++) {
+               if (fc_value(c, vals, in->operands[i], &y) && y == x) {
+                  next = in->targets[i];
+                  break;
+               }
+            }
+            leave = true;
+            break;
+         case AIR_OP_RET:
+            ok = true;
+            goto out;
+         case AIR_OP_UNREACHABLE:
+            goto out;
+         default:
+            break;   /* a value nothing here needs: left unknown */
+         }
+      }
+      if (!leave)
+         goto out;   /* (a block without its terminator: not one the reader returns) */
+      prev = b;
+      b = next;
+   }
+out:
+   ralloc_free(vals);
+   return ok;
+}
+
+/* the module's static initializers, run once on the pipeline's constants (into c->fc_globals) */
+static void
+fc_evaluate(struct air_ctx *c)
+{
+   if (c->fc_evaluated)
+      return;
+   c->fc_evaluated = true;
+   c->fc_globals = rzalloc_array(c->mem_ctx, struct air_fc_global, MAX2(c->m->num_globals, 1));
+   for (unsigned i = 0; i < c->m->num_functions && !c->fc_failed; i++) {
+      const struct air_function *f = c->m->functions[i];
+      if (f->is_declaration || !f->section || strcmp(f->section, "air.static_init") || f->num_args)
+         continue;
+      if (!fc_run(c, f))
+         c->fc_failed = true;
+   }
+}
+
+/*
+ * The index of a resource whose air.location_index names a global (above), into *index; *absent when its argument's
+ * air.function_constant predicate comes out false (then it is no resource). True with nothing changed for a resource
+ * whose index is a number, as every other module's is; false, with the error said, when the index is computed and
+ * cannot be had.
+ */
+static bool
+fc_location(struct air_ctx *c, const struct air_md *node, uint64_t *index, bool *absent)
+{
+   *absent = false;
+   int li = md_key(node, "air.location_index");
+   int g = li >= 0 ? md_op_global(c->m, node, (unsigned)li + 1) : -1;
+   if (g < 0)
+      return true;
+   const char *arg = md_key_str(node, "air.arg_name");
+   const char *gname = c->m->globals[g]->base.name;
+   if (!air_fc_locations_enabled())
+      return air_error(c, "interface: %s's air.location_index is the value of %s, which the module's "
+                          "air.static_init computes from function constants (metal_fc_locations=1 works it out)",
+                       arg ? arg : "a resource", gname ? gname : "a global");
+   fc_evaluate(c);
+   const struct air_md *pn = md_key_node(node, "air.function_constant");
+   int pg = pn ? md_op_global(c->m, pn, 0) : -1;
+   uint64_t v;
+   if (pg >= 0 && fc_global_value(c, pg, &v) && v == 0) {
+      *absent = true;
+      return true;
+   }
+   if (!fc_global_value(c, g, &v))
+      return air_error(c, "interface: %s's air.location_index is the value of %s, which the module's "
+                          "air.static_init does not decide on these function constants",
+                       arg ? arg : "a resource", gname ? gname : "a global");
+   if (v >= 128)
+      return air_error(c, "interface: %s's air.location_index comes to %llu, past the 128 resources of a kind "
+                          "Metal has", arg ? arg : "a resource", (unsigned long long)v);
+   *index = v;
+   return true;
+}
+
 static bool
 translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_varying)
 {
@@ -2002,6 +2400,13 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       if (!md_key_int(node, "air.address_space", &as) && t && t->kind == AIR_TYPE_POINTER)
          as = t->addrspace;
       md_key_int(node, "air.location_index", &index);
+      /* (12-06, metal_fc_locations) an index computed from function constants: fc_location */
+      bool absent = false;
+      int li = md_key(node, "air.location_index");
+      if (li >= 0 && md_op_global(c->m, node, (unsigned)li + 1) >= 0 && as == 3)
+         return air_error(c, "interface: a threadgroup buffer whose air.location_index is computed");
+      if (!fc_location(c, node, &index, &absent))
+         return false;
       md_key_int(node, "air.buffer_size", &size);
       bool read = md_key(node, "air.read") >= 0 || md_key(node, "air.read_write") >= 0;
       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
@@ -2033,7 +2438,10 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       default:
          return air_error(c, "interface: a buffer in address space %u", (unsigned)as);
       }
-      add_resource(c, rk, index, size, read, write, param, node);
+      /* (12-06) an argument its function-constant predicate leaves out: no resource; its uses are dead under the
+       * same constant */
+      if (!absent)
+         add_resource(c, rk, index, size, read, write, param, node);
       c->params[param] = air_val_ptr(c, p);
       return true;
    }
@@ -2044,6 +2452,10 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
    if (md_key(node, "air.texture") >= 0) {
       uint64_t index = 0;
       md_key_int(node, "air.location_index", &index);
+      /* (12-06, metal_fc_locations) an index computed from function constants: fc_location */
+      bool absent = false;
+      if (!fc_location(c, node, &index, &absent))
+         return false;
       bool sample = md_key(node, "air.sample") >= 0;
       bool read = md_key(node, "air.read") >= 0;
       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
@@ -2073,15 +2485,17 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       if (count > 1 && air_pointer_slots_enabled()) {
          if (count > 32)
             return air_error(c, "interface: an array of %u textures", (unsigned)count);
-         for (unsigned k = 0; k < count; k++)
+         for (unsigned k = 0; k < count && !absent; k++)
             add_resource(c, write || cube_read ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index + k, 0,
                          sample || read, write, param, node);
          p.class = AIR_PTR_TEXTURE_TABLE;
          c->params[param] = air_val_ptr(c, p);
          return true;
       }
-      add_resource(c, write || cube_read ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index, 0,
-                   sample || read, write, param, node);
+      /* (12-06) left out by its function-constant predicate: no resource (as for a buffer above) */
+      if (!absent)
+         add_resource(c, write || cube_read ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index, 0,
+                      sample || read, write, param, node);
       c->params[param] = air_val_ptr(c, p);
       return true;
    }
@@ -2089,8 +2503,13 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
    if (md_key(node, "air.sampler") >= 0) {
       uint64_t index = 0;
       md_key_int(node, "air.location_index", &index);
+      /* (12-06, metal_fc_locations) an index computed from function constants: fc_location */
+      bool absent = false;
+      if (!fc_location(c, node, &index, &absent))
+         return false;
       struct air_ptr p = { .class = AIR_PTR_SAMPLER, .binding = index };
-      add_resource(c, AIR_RESOURCE_SAMPLER, index, 0, true, false, param, node);
+      if (!absent)
+         add_resource(c, AIR_RESOURCE_SAMPLER, index, 0, true, false, param, node);
       c->params[param] = air_val_ptr(c, p);
       return true;
    }
@@ -2099,6 +2518,12 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
    for (unsigned i = 0; i < ARRAY_SIZE(sysvals); i++) {
       if (md_key(node, sysvals[i].key) < 0)
          continue;
+      /* (12-06) an UNUSED viewport index or amplification id/count (air.arg_unused) goes on to the undef the
+       * paths below give it, as before e0366c91's three were known here: a module that translated then keeps its
+       * NIR to the instruction (58 of CoreRE's and SceneKit's fragment shaders declare one so) */
+      if ((sysvals[i].sv == AIR_SV_AMPLIFICATION_ID || sysvals[i].sv == AIR_SV_AMPLIFICATION_COUNT ||
+           sysvals[i].sv == AIR_SV_VIEWPORT_INDEX) && md_key(node, "air.arg_unused") >= 0)
+         break;
       nir_def *def = load_sysval(c, sysvals[i].sv);
       if (!def)
          return air_error(c, "interface: %s", sysvals[i].key);
@@ -4134,7 +4559,7 @@ ptr_offset_is_runtime(enum air_ptr_class k)
 static bool
 resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *reachable)
 {
-   struct air_val *first = NULL;
+   struct air_val *first = NULL, *null_texture = NULL;
    bool missing = false, differ = false;
    for (unsigned k = 0; k < in->num_operands; k++) {
       if (!in->targets[k] || !reachable[in->targets[k]->index])
@@ -4150,6 +4575,13 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *re
                              "%s", v && v->kind == AIR_VAL_PTR_SELECT
                                       ? "itself a pointer chosen at run time"
                                       : "not a resolved pointer");
+      /* (12-06, W8; as upstream's first-generation resolve_pointer_phi, 5dc6b008) Metal's null texture beside a real
+       * one: the real one. Where the null one is the side taken, the function constant that chose it also guards
+       * every use, so what is bound there is never read. (No phi had a null texture before: nothing changes.) */
+      if (v->ptr.class == AIR_PTR_TEXTURE && v->ptr.binding == AIR_NULL_BINDING) {
+         null_texture = v;
+         continue;
+      }
       if (!first)
          first = v;
       else if (!same_ptr(&first->ptr, &v->ptr)) {
@@ -4159,6 +4591,8 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *re
          differ = true;
       }
    }
+   if (!first && !missing)
+      first = null_texture;
    if (!first)
       return air_error(c, missing ? "instruction: a phi of pointers whose every operand comes in over a loop "
                                     "edge"

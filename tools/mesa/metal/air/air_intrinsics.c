@@ -602,6 +602,37 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
        * "not known to be", which only ever sends a shader down the path that does not assume it.
        */
       r = nir_imm_bool(&c->b, a[0]->parent_instr->type == nir_instr_type_load_const);
+   } else if (!strcmp(op, "pack") && n->num >= 3 && !strcmp(n->part[1], "unorm") &&
+              !strcmp(n->part[2], "rgb10a2") && argc >= 1 && a[0]->num_components == 4) {
+      /* (12-06, from oosexgang/hakios-xnu-kernel common 5dc6b008: "Merge remote-tracking branch 'origin/main' into
+       * renoir" -- the commit that brought upstream's first-generation air_intrinsics.c its rgb10a2 pack and unpack,
+       * as they stand at hxk/common e72c3edd) Metal's pack_float_to_unorm10a2: each channel saturated, times its maximum, rounded
+       * to even, at 10, 10, 10 and 2 bits from the low end. RenderBox's three effect shaders on iOS 16.5 were refused
+       * on it ("air.pack.unorm (a packing this frontend does not know)"): nothing that translated before changes. */
+      nir_def *f = nir_fsat(&c->b, nir_f2f32(&c->b, a[0]));
+      static const unsigned width[4] = { 10, 10, 10, 2 }, shift[4] = { 0, 10, 20, 30 };
+      r = nir_imm_int(&c->b, 0);
+      for (unsigned i = 0; i < 4; i++) {
+         nir_def *q = nir_f2u32(&c->b, nir_fround_even(&c->b,
+            nir_fmul_imm(&c->b, nir_channel(&c->b, f, i), (1u << width[i]) - 1)));
+         r = nir_ior(&c->b, r, nir_ishl_imm(&c->b, q, shift[i]));
+      }
+   } else if (!strcmp(op, "pack") && n->num >= 3 && !strcmp(n->part[1], "unorm") &&
+              !strcmp(n->part[2], "rgb565") && argc >= 1 && a[0]->num_components == 3) {
+      /* (12-06, from oosexgang/hakios-xnu-kernel common 5dc6b008: "Merge remote-tracking branch 'origin/main' into
+       * renoir", the first-generation rgb565 pack) RenderBox's resolve shaders (uber_resolve_fragment,
+       * resolve_color_fragment, resolve_sample_fragment -- iOS 16.5's as Darwin 26's): three channels into one 16-bit
+       * word at 5, 6 and 5 bits, component 0 the LOW field as in unorm4x8, each clamped to [0, 1] and rounded to
+       * nearest even. Refused before: nothing that translated then changes. */
+      nir_def *f = nir_fsat(&c->b, nir_f2f32(&c->b, a[0]));
+      static const unsigned width[3] = { 5, 6, 5 }, shift[3] = { 0, 5, 11 };
+      r = nir_imm_int(&c->b, 0);
+      for (unsigned i = 0; i < 3; i++) {
+         nir_def *q = nir_f2u32(&c->b, nir_fround_even(&c->b,
+            nir_fmul_imm(&c->b, nir_channel(&c->b, f, i), (1u << width[i]) - 1)));
+         r = nir_ior(&c->b, r, nir_ishl_imm(&c->b, q, shift[i]));
+      }
+      r = nir_u2uN(&c->b, r, air_nir_bit_size(c, in->base.type));
    } else if (!strcmp(op, "pack") && n->num >= 2) {
       /* (the K40's) pack_float_to_unorm2x16, _snorm2x16, _unorm4x8, _snorm4x8 (VectorKit: 18, 9 and 3
        * modules): GLSL's packUnorm2x16 and kin, component 0 in the low bits, so NIR's opcodes are the
@@ -802,6 +833,21 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = !strcmp(n->part[1], "snorm4x8") ? nir_unpack_snorm_4x8(&c->b, a[0]) :
           !strcmp(n->part[1], "unorm2x16") ? nir_unpack_unorm_2x16(&c->b, a[0]) :
                                              nir_unpack_snorm_2x16(&c->b, a[0]);
+      if (air_nir_bit_size(c, in->base.type) == 16)
+         r = nir_f2f16(&c->b, r);
+   } else if (!strcmp(op, "unpack") && n->num >= 3 && !strcmp(n->part[1], "unorm") &&
+              !strcmp(n->part[2], "rgb10a2")) {
+      /* (12-06, from oosexgang/hakios-xnu-kernel common 5dc6b008: "Merge remote-tracking branch 'origin/main' into
+       * renoir", the first-generation rgb10a2 unpack) Metal's unpack_unorm10a2_to_float: 10, 10, 10 and 2 bits from the low end, each over
+       * its own maximum (VideoToolbox's VTMTSComputeFunction1x1 and kin; refused before, so nothing changes). */
+      nir_def *w = nir_u2u32(&c->b, a[0]);
+      static const unsigned width[4] = { 10, 10, 10, 2 }, shift[4] = { 0, 10, 20, 30 };
+      nir_def *ch[4];
+      for (unsigned i = 0; i < 4; i++)
+         ch[i] = nir_fmul_imm(&c->b, nir_u2f32(&c->b, nir_ubitfield_extract(&c->b, w,
+                     nir_imm_int(&c->b, shift[i]), nir_imm_int(&c->b, width[i]))),
+                     1.0 / ((1u << width[i]) - 1));
+      r = nir_vec(&c->b, ch, 4);
       if (air_nir_bit_size(c, in->base.type) == 16)
          r = nir_f2f16(&c->b, r);
    } else if ((!strcmp(op, "hadd") || !strcmp(op, "rhadd")) && n->num >= 2 && argc == 2 &&
@@ -1901,8 +1947,26 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
     * reading nothing. Core Image's depth-aware applyCoefficients* kernels ask it (6 modules of
     * its default.metallib); refused, the whole pipeline was.
     */
+   /* (12-06, W8) ... except of Metal's null texture itself (air.get_null_texture_* below), which is null: the value is
+    * looked up as it stands, without translating anything, so no module that asked before is answered otherwise */
    if (!strncmp(n->part[0], "is_null_", 8)) {
-      air_set(c, &in->base, air_val_ssa(c, nir_imm_false(&c->b)));
+      struct hash_entry *e = in->num_operands > 1 ? _mesa_hash_table_search(c->values, in->operands[1]) : NULL;
+      const struct air_val *tv = e ? e->data : NULL;
+      bool null = tv && tv->kind == AIR_VAL_PTR && tv->ptr.class == AIR_PTR_TEXTURE &&
+                  tv->ptr.binding == AIR_NULL_BINDING;
+      air_set(c, &in->base, air_val_ssa(c, nir_imm_bool(&c->b, null)));
+      return true;
+   }
+   /* (12-06, W8; from oosexgang/hakios-xnu-kernel common 5dc6b008: "Merge remote-tracking branch 'origin/main' into
+    * renoir", the first-generation frontend's null texture, and 3043b50b: "air: a read of the null texture has the
+    * result's own width") Metal's null texture: what a shader puts where a texture its function constants leave out
+    * would be -- VideoToolbox's VTMTSComputeComposite and VTMTSFragmentToR_RG* sample and read it in code those
+    * constants rule out. A texture with no binding (AIR_NULL_BINDING): it is no resource, a read or a sample of it is
+    * zero, a query zero, a write goes nowhere (below). Refused before ("a texture name this cannot take apart"): nothing
+    * that translated then changes. */
+   if (!strncmp(n->part[0], "get_null_texture", 16)) {
+      air_set(c, &in->base, air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_TEXTURE,
+                                                             .binding = AIR_NULL_BINDING }));
       return true;
    }
    if (!parse_tex_name(n->part[0], &t))
@@ -1935,6 +1999,22 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    struct air_ptr tex;
    if (!tex_handle(c, in, 1, AIR_PTR_TEXTURE, &tex))
       return false;
+   if (tex.binding == AIR_NULL_BINDING) {
+      /* (12-06, W8: 5dc6b008 and 3043b50b, above) Metal's null texture: every read and sample of it is zero, with as
+       * many components as the result has (a depth texture's sample or compare is one), a query is zero, a write goes
+       * nowhere */
+      if (!strcmp(t.op, "write"))
+         return true;
+      unsigned zbits = nir_alu_type_get_type_size(tex_dest_type(c, in->base.type, n));
+      if (!strcmp(t.op, "get")) {
+         air_set(c, &in->base, air_val_ssa(c, nir_imm_intN_t(&c->b, 0, zbits)));
+         return true;
+      }
+      const struct air_type *rt = in->base.type;
+      const struct air_type *vt = rt->kind == AIR_TYPE_STRUCT && rt->num_members ? rt->members[0] : rt;
+      set_tex_result(c, in, nir_imm_zero(&c->b, MAX2(air_nir_components(vt), 1), zbits));
+      return true;
+   }
 
    unsigned arg = 2;   /* operands[0] is the callee, [1] the texture */
    struct air_ptr samp = { 0 };

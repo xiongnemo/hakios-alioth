@@ -296,6 +296,38 @@ print_buffer_stores(nir_shader *nir, const struct air_shader_info *info)
    return printed;
 }
 
+/* (12-06, W8; as upstream's first-generation air2nir.c does -- oosexgang/hakios-xnu-kernel common 5dc6b008: "Merge
+ * remote-tracking branch 'origin/main' into renoir", apply_fc_env) AIR_FC="INDEX=VALUE ..." gives function constant
+ * INDEX a value instead of zero, and INDEX=undef leaves it out (air.is_function_constant_defined false): a module run
+ * the way a pipeline would make it (metal_fc_locations' VideoToolbox check). Unset, nothing changes. Returns the new
+ * count. */
+static unsigned
+apply_fc_env(struct air_constant_value *fc, unsigned num_fc)
+{
+   const char *env = getenv("AIR_FC");
+   if (!env)
+      return num_fc;
+   char *copy = strdup(env), *save = NULL;
+   for (char *item = strtok_r(copy, " ,", &save); item; item = strtok_r(NULL, " ,", &save)) {
+      char *eq = strchr(item, '=');
+      if (!eq)
+         continue;
+      *eq = 0;
+      unsigned idx = strtoul(item, NULL, 0);
+      for (unsigned i = 0; i < num_fc; i++) {
+         if (fc[i].index != idx)
+            continue;
+         if (!strcmp(eq + 1, "undef")) {
+            fc[i] = fc[--num_fc];
+            break;
+         }
+         fc[i].bits = strtoull(eq + 1, NULL, 0);
+      }
+   }
+   free(copy);
+   return num_fc;
+}
+
 static int
 eval_module(const struct module_ref *mod)
 {
@@ -396,6 +428,7 @@ interface_module(const struct module_ref *mod)
    const char *err = NULL;
    struct air_constant_value *fc;
    unsigned num_fc = air_module_function_constants(ctx, mod->bitcode, mod->size, &fc);
+   num_fc = apply_fc_env(fc, num_fc);
    struct air_to_nir_options options = { .constants = fc, .num_constants = num_fc,
                                         .library_wrapper = library_wrapper };
    struct air_shader_info info;
@@ -580,6 +613,7 @@ report_one(const struct module_ref *mod)
     */
    struct air_constant_value *fc;
    unsigned num_fc = air_module_function_constants(ctx, mod->bitcode, mod->size, &fc);
+   num_fc = apply_fc_env(fc, num_fc);
    struct air_to_nir_options options = { .constants = fc, .num_constants = num_fc,
                                         .library_wrapper = library_wrapper };
    if (num_fc)
@@ -713,6 +747,7 @@ main(int argc, char **argv)
       }
       struct air_constant_value *fc;
       unsigned num_fc = air_module_function_constants(ctx, mods[k].bitcode, mods[k].size, &fc);
+      num_fc = apply_fc_env(fc, num_fc);
       struct air_to_nir_options options = { .constants = fc, .num_constants = num_fc,
                                         .library_wrapper = library_wrapper };
       struct air_shader_info info;

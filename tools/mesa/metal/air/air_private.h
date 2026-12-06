@@ -46,6 +46,12 @@ enum air_ptr_class {
    AIR_PTR_TEXTURE_TABLE,
 };
 
+/* (12-06, W8; as upstream's first-generation frontend names it, oosexgang/hakios-xnu-kernel common 5dc6b008: "Merge
+ * remote-tracking branch 'origin/main' into renoir") the binding of Metal's null texture, air.get_null_texture_*:
+ * an AIR_PTR_TEXTURE with no texture behind it, which reads as zero (air_intrinsics.c texture_op) and never becomes a
+ * resource or a NIR texture index */
+#define AIR_NULL_BINDING 0xFFFFFFFEu
+
 struct air_ptr {
    enum air_ptr_class class;
    unsigned binding;
@@ -225,6 +231,13 @@ struct air_ctx {
 
    /* module-scope variables, by their air_global */
    struct hash_table *globals;
+
+   /* (12-06, metal_fc_locations=1; the idea of oosexgang/hakios-xnu-kernel common 80dfcc2e "AIR front end: resource
+    * indices computed from function constants") what the module's air.static_init leaves in each global, worked out
+    * once on the pipeline's function constants (air_to_nir.c fc_evaluate): the resource indices and predicates
+    * VideoToolbox's transfer kernels name by a global. fc_failed: a branch the constants did not decide. */
+   bool fc_evaluated, fc_failed;
+   struct air_fc_global { bool known, poisoned; uint64_t v; } *fc_globals;
 
    char error[256];
 };

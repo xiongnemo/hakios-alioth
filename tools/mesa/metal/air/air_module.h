@@ -60,7 +60,10 @@ struct air_type {
    bool vararg;                   /* FUNCTION */
    const char *name;              /* named STRUCT */
    /* (the K40's, 11-17) air_layout.c's memo: the ABI alignment (0 = not worked out yet) and the allocation size
-    * (when layout_size_known) -- a GEP asked for them member by member, a sixth of a translation (callgrind) */
+    * (when layout_size_known) -- a GEP asked for them member by member, a sixth of a translation (callgrind).
+    * (12-06, from oosexgang/hakios-xnu-kernel common e6585602: "the AIR bitcode reader bounds every count ...":
+    * air_module.c check_types fills both for every type of the table once the module is read, members first, so
+    * that a struct of n structs of n structs... costs linear time and not n^depth.) */
    unsigned layout_align;
    bool layout_size_known;
    uint64_t layout_size;

@@ -474,6 +474,11 @@ int air_module_stage(void *mem_ctx, const void *bitcode, size_t size, const char
  * translated (air_to_nir.c store_pointer_slot); read once a process */
 bool air_pointer_slots_enabled(void);
 
+/* (12-06, W8) boot-arg metal_fc_locations=1 (HAKIOS_AIR_FC_LOCATIONS=1 in a host build): a resource index computed
+ * from function constants is worked out (air_to_nir.c fc_location; the idea of oosexgang/hakios-xnu-kernel common
+ * 80dfcc2e); off, such a resource is refused by name. Read once a process. */
+bool air_fc_locations_enabled(void);
+
 #ifdef __cplusplus
 }
 #endif
