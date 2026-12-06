@@ -118,7 +118,7 @@ copy_activation_record(id gate, SEL selector, NSError **error)
  * asks MAEGetActivationStateWithError -> getActivationStateThroughMAD -> -[MadGate getActivationState:]. With
  * /private/var carried over from an earlier boot, mobileactivationd ends at its start every ten seconds ("Failed to
  * create data ark.", work TODO A7) and that call never returns: eapolclient sent not one 802.1X frame and every
- * WPA2-Enterprise join timed out (-3905; the school run of 12-06). On a fresh /private/var the daemon answers
+ * WPA2-Enterprise join timed out (-3905; an 802.1X test run of 12-06). On a fresh /private/var the daemon answers
  * "Unactivated" at once and the join goes on (11-20). Here: no state, with an error, at once -- the same "not
  * activated" branch (_isActivated: compares the state with a constant); nothing is claimed. mad_eap=1, off by default.
  */
