@@ -221,6 +221,7 @@ BTLEServer；`BTLE=0` 不放进去，见 `devices/redmi-k40/overlays/userland/bu
 | `psci_probe=1` | 1 | 只读：PSCI 版本和空闲功能，放在 `sysctl kern.hakios.psci` | PSCI 1.1；CPU_SUSPEND 支持 OS 发起模式和扩展的状态 ID；没有 SYSTEM_SUSPEND |
 | `syssleep=1` | 1 | powerd 要求时系统真正睡眠（来自上游 8637bd1a）：另外 6 个核心通过 PSCI CPU_OFF 关掉，启动核心在 WFI 里等，只放行自己的定时器，每秒看 10 次侧边键、USB 供电和时钟；侧边键、插线、powerd 定的唤醒（闹钟、维护）或 `sleep_wake_after` 到时会叫醒它。插着线、调制解调器驱动在跑、开了 `cpu_suspend`，或者 7 个核心还没全部跑起来（开机约 29 秒内）时拒绝睡眠。这时一天中的时间改按硬件计数器走，睡着的时间也算进时钟。头几次要有人在手机旁边（卡住时需要长按，或者插上线，插线会把它叫醒） | 还没在手机上跑过 |
 | `sleep_wake_after=S` | 秒（配合 `syssleep=1`） | 每次睡眠 S 秒后自己醒：测试用的保险 | 还没在手机上跑过 |
+| `sleep_clock=0` | 0（开了 `syssleep=1` 时默认 1） | 系统睡眠时，启动核心所在的组（最大的那个核心）在最低的频率档上等，醒来时恢复原来的投票——A77 在高频高压下 WFI 漏电，会吃掉睡眠省下的很大一部分（上游没做）。0：保持睡前的频率档 | 还没跑（12-06：能编译） |
 
 ## 定位
 

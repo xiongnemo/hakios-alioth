@@ -233,6 +233,7 @@ With the system image installed as an Android DSU image, `gsi_tool` also made a 
 | `psci_probe=1` | 1 | read-only: the PSCI version and idle features, in `sysctl kern.hakios.psci` | PSCI 1.1; CPU_SUSPEND with OS-initiated mode and the extended state ID; no SYSTEM_SUSPEND |
 | `syssleep=1` | 1 | the system sleeps when powerd asks (from upstream 8637bd1a): the other six cores switch off through PSCI CPU_OFF, and the boot core waits in WFI with only its timer unmasked, looking at the side key, USB power and the clock ten times a second; it wakes for the side key, a cable, a wake powerd set (alarms, maintenance) or `sleep_wake_after`. It is refused while a cable is in, while the modem driver runs, with `cpu_suspend`, and until all 7 cores run (about 29 s after boot). The time of day then counts on the hardware counter, so the clock takes in the time asleep. The first runs need someone at the phone (a hang needs a long press, or a cable plugged in, which wakes it) | not run on the phone yet |
 | `sleep_wake_after=S` | s (with `syssleep=1`) | every sleep ends after S seconds: a safety net for tests | not run on the phone yet |
+| `sleep_clock=0` | 0 (default 1 with `syssleep=1`) | with the system's sleep on, the boot core's group (the biggest core) waits at its lowest clock row while the system sleeps, and gets its votes back on waking -- an A77 in WFI at a high row and voltage leaks much of what the sleep saves (upstream left it out). 0: it sleeps at whatever row it had | not yet run (12-06: compiles) |
 
 ## Location
 
