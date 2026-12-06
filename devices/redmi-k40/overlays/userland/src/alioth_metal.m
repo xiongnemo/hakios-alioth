@@ -1347,6 +1347,10 @@ alioth_finish(struct rwa_device *device, char *why, size_t size)
 }
 
 static NSUInteger alioth_texel_bytes(NSUInteger format);     /* (with the blit encoder, below) */
+/* (2026-12-07, R-9 G3) MTLPixelFormatYCBCR8_420_2P, in Metal's private block 500-629, and whether this process serves it
+ * (as an RGBA8 copy: -[AliothMetalDevice aliothYCbCrTextureFor:surface:plane:] says how) */
+#define ALIOTH_YCBCR8_420_2P    500u
+static BOOL alioth_ycbcr_on(void);
 
 /* (the K40's, 11-16) one of freedreno's trace lines (metal_fd_trace=1, tools/mesa/metal/fd6-msrtt-trace.patch) */
 static void
@@ -1833,6 +1837,11 @@ rw_blend_result(unsigned enabled_mask, unsigned write_masks)
  * which is precisely the invitation this file accepts. */
 @interface _MTLDevice : NSObject
 - (instancetype)init;
+/* (2026-12-07, R-9) MTLDeviceSPI getters _MTLDevice answers from its limits table and feature queries (0x181a30d3c,
+ * 0x181aaba10, 0x181aa89c4), sent to super where ca_metal=1 does not answer them itself */
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes;
+- (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes;
+- (BOOL)supportsRasterOrderGroups;
 @end
 
 /* The private bases this driver stands on. Only what is used of each is declared, and
@@ -2382,6 +2391,14 @@ alioth_keep_release(struct alioth_keep *k)
 	void *_shadowSurface;                    /* (the K40's) the IOSurface this texture stands in for, retained */
 	NSUInteger _shadowPlane;
 	void *_peekSurface;                      /* (the K40's, 11-16) metal_drawable_peek=1: the IOSurface, retained */
+	/* (2026-12-07, R-9 G3) an RGBA8 copy of a 4:2:0 two-plane IOSurface, asked for as MTLPixelFormatYCBCR8_420_2P:
+	 * the surface (retained), its seed at the last conversion, its matrix (1 BT.601, 2 BT.709, 3 BT.2020, 4 SMPTE 240M)
+	 * and range, and the format -pixelFormat answers (the one asked for) */
+	void *_ycbcrSurface;
+	uint32_t _ycbcrSeed;
+	int _ycbcrMatrix;
+	BOOL _ycbcrFull;
+	NSUInteger _askedFormat;
 }
 @property (readonly) struct rwa_texture *mesaTexture;
 /* (the K40's, 11-16) made with no compiler-library texture yet: memoryless, given memory at the first -mesaTexture */
@@ -2404,6 +2421,12 @@ alioth_keep_release(struct alioth_keep *k)
 - (BOOL)aliothShadowSurface:(void *)surface plane:(NSUInteger)plane;
 - (AliothMetalTexture *)aliothShadowRoot;      /* the shadow this texture is, or is a view of; nil for none */
 - (void)aliothShadowWriteBack;
+/* (2026-12-07, R-9 G3) this RGBA8 texture is the copy of a 4:2:0 IOSurface ('420v'/'420f') CoreAnimation asked for as
+ * MTLPixelFormatYCBCR8_420_2P: converted now, and again by -aliothYCbCrUpdate once the surface's seed has moved
+ * (-[AliothMetalCommandBuffer aliothYCbCrRefresh], before a buffer that reads it is run). NO: not converted. */
+- (BOOL)aliothYCbCrSurface:(void *)surface matrix:(int)matrix full:(BOOL)full;
+- (BOOL)aliothYCbCrUpdate;      /* NO: the surface could not be read (the copy keeps what it had) */
+- (void)aliothSetAskedFormat:(NSUInteger)format;        /* what -pixelFormat answers from now on (500 over RGBA8) */
 /* Not part of MTLTexture: the depth or stencil aspect of this texture, one float and one
  * byte per texel. Metal's own -getBytes: has no aspect to name and the compiler library
  * refuses a depth texture through it by name, so a caller that wants to know what a depth
@@ -3143,6 +3166,17 @@ alioth_keep_release(struct alioth_keep *k)
 		.usage = (unsigned)[descriptor usage],
 	};
 	/*
+	 * (2026-12-07, R-9 G3) MTLPixelFormatYCBCR8_420_2P with metal_ycbcr=1 or ca_metal=1: on this device a texture of
+	 * format 500 holds RGB (the IOSurface import's RGBA8 copy, -aliothYCbCrTextureFor:...), so a plain one is RGBA8 too
+	 * and answers 500 -- what CoreAnimation's update_surface makes for an image it wants mipmapped, copies the imported
+	 * texture into (-copyFromTexture:...) and gives mipmaps (-generateMipmapsForTexture:). Off, refused as before.
+	 */
+	BOOL ycbcr = shape.pixel_format == ALIOTH_YCBCR8_420_2P && alioth_ycbcr_on();
+
+	if (ycbcr) {
+		shape.pixel_format = MTLPixelFormatRGBA8Unorm;
+	}
+	/*
 	 * (the K40's, 11-16) MTLStorageModeMemoryless: a texture whose contents live only in the GPU's tile memory during a
 	 * pass (Metal allows it only as an attachment that is not loaded or stored). Its memory is made at its first real
 	 * use (-mesaTexture), not here: a multisample attachment resolved in the tiles (alioth_tile_resolve_fits) is never
@@ -3170,6 +3204,9 @@ alioth_keep_release(struct alioth_keep *k)
 	if (made != nil && ![made aliothSetSwizzle:[descriptor swizzle]]) {
 		[made release];
 		return nil;
+	}
+	if (made != nil && ycbcr) {
+		[made aliothSetAskedFormat:ALIOTH_YCBCR8_420_2P];
 	}
 	return made;
 }
@@ -3767,6 +3804,38 @@ alioth_memoryless_targets(void)
 
 - (BOOL)supportsMemorylessRenderTargets { return alioth_memoryless_targets(); }
 
+static BOOL alioth_ca_metal_armed;      /* (a tentative definition: the variable is ca_metal=1's, further down) */
+
+/*
+ * (2026-12-07, R-9 follow-up) Three more answers new_metal_context reads, given here ONLY in the process where ca_metal=1
+ * registered this device (backboardd; alioth_ca_metal_armed) -- everywhere else Apple's table answers as before, so no
+ * application sees a change:
+ *   - iosurfaceReadOnlyTextureAlignmentBytes 64: CA hands it to CADeviceSetMinimumAlignment, which is the row alignment
+ *     is_viable_texture_from_iosurface demands before it imports a surface, the one CA gives the IOSurfaces it makes, and
+ *     the one CA::Context::connect_remote passes on to every client's backing store. Freedreno lays a linear texture
+ *     over rows of a multiple of 64 bytes and no other (alioth_drawable.m refuses the rest), so a surface CA judges
+ *     viable at a smaller alignment would be its "Failed to allocate MTLTexture from IOSurface" and an empty layer.
+ *   - deviceLinearReadOnlyTextureAlignmentBytes: an alignment no address meets. copy_image_to_texture tries
+ *     -newBufferWithBytesNoCopy: + -newLinearTextureWithDescriptor: over an image's own memory when the memory is
+ *     aligned to it; both answer nil on this device (the kernel maps no caller's pages, and no texture is laid over a
+ *     buffer), and CA then logs "nil buffer from memory" for that image every time and takes its copying road. Told
+ *     this, it takes that road at once.
+ *   - supportsRasterOrderGroups NO: MetalLimits bit 0x1000 for the compositor's shaders. Apple's answer at profile 1 is
+ *     NO already (Apple4 and up); a metal_profile= of 5 or more would make it YES, and nothing here orders fragments.
+ */
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes
+{
+	return alioth_ca_metal_armed ? 64 : [super iosurfaceReadOnlyTextureAlignmentBytes];
+}
+- (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes
+{
+	return alioth_ca_metal_armed ? ((NSUInteger)1 << 48) : [super deviceLinearReadOnlyTextureAlignmentBytes];
+}
+- (BOOL)supportsRasterOrderGroups
+{
+	return alioth_ca_metal_armed ? NO : [super supportsRasterOrderGroups];
+}
+
 /*
  * One sample, STILL -- and this one needs its reason written down, because it is now the
  * narrower statement of the two this driver could make.
@@ -3892,6 +3961,232 @@ alioth_memoryless_targets(void)
 }
 
 /*
+ * ---- (2026-12-07, R-9 G3) MTLPixelFormatYCBCR8_420_2P (500): a 4:2:0 two-plane IOSurface sampled as RGB ----
+ *
+ * CoreAnimation's Metal compositor imports a '420v' or '420f' IOSurface -- a decoded photo (the home screen's wallpaper),
+ * a video frame, a camera preview -- as ONE texture of Metal's private format 500 whenever the device is in family Apple1
+ * (CA::OGL::four_cc_to_mtl_format: MetalLimits bit 0x4, set by new_metal_context from -supportsFamily:1001, which this
+ * device answers YES at every profile), and its uber shader takes the sample as the colour: Apple's texture unit converts
+ * YCbCr to RGB as it samples. (The builds that sample the planes as textures of their own -- fixed_frag's TimgA2*_Iybr
+ * and _Iy3p, with a ycbcr_matrix buffer -- are another road, update_texture_plane's, and are served by the per-plane
+ * import in alioth_drawable.m.) A refused texture is CA's "Failed to allocate MTLTexture from IOSurface" and the layer is
+ * left empty. The A6xx texture unit has no such conversion, so the texture here is an RGBA8 copy converted on the
+ * processor from the two planes -- the idea of upstream's HakiosMetalCA.m -hakiosShadowYCbCr: (oosexgang/hakios-xnu-kernel
+ * common, components/metal/plugin; its iOS 27 code is not ported) -- with the matrix CoreAnimation itself reads for the
+ * surface (IOSurfaceGetYCbCrMatrix, an H.273 code: 1 BT.709, 9 BT.2020, 7 SMPTE 240M, anything else or no answer BT.601;
+ * CA::Render::iosurface_ycbcr_matrix) and the range of the FourCC ('420f' full, '420v' video), each 2x2 block of luma
+ * with its one chroma sample. The copy is converted again before a command buffer that samples it is run once the
+ * surface's seed has moved (-[AliothMetalCommandBuffer aliothYCbCrRefresh]): CA keeps a non-mipmapped IOSurface texture
+ * over a seed change (update_surface compares seeds only for mipmapped ones), which is right for a texture over the
+ * surface's memory and wrong for a copy.
+ *
+ * Boot-arg metal_ycbcr=1 (any process), or ca_metal=1's registration in backboardd; metal_ycbcr=0 never. Off, 500 is
+ * refused as before (alioth_drawable.m rwd_format_of_metal). Only 500 over '420v'/'420f': the 10-bit and 4:4:4 formats CA
+ * asks for on an Apple2 device (505 for 'x420', 503, 508) are still refused by name.
+ */
+#define ALIOTH_FOURCC_420V      0x34323076u     /* '420v': 8-bit 4:2:0, luma then interleaved Cb Cr, video range */
+#define ALIOTH_FOURCC_420F      0x34323066u     /* '420f': the same, full range */
+
+static unsigned alioth_ycbcr_live;      /* such copies alive (__atomic_*): none, and -commit looks for none */
+
+static struct {
+	uint32_t (*format)(void *);
+	size_t (*planes)(void *);
+	size_t (*plane_width)(void *, size_t), (*plane_height)(void *, size_t);
+	size_t (*plane_row)(void *, size_t), (*plane_element)(void *, size_t);
+	void *(*plane_base)(void *, size_t);
+	uint32_t (*seed)(void *);
+	int (*lock)(void *, uint32_t, uint32_t *), (*unlock)(void *, uint32_t, uint32_t *);
+	int (*matrix)(void *, uint32_t *);      /* IOSurfaceGetYCbCrMatrix (SPI): 0 and an H.273 matrix code; may be absent */
+} alioth_ycbcr_io;
+
+/* the IOSurface calls by name (this library links no IOSurface.framework, as alioth_surface_calls further down) */
+static BOOL
+alioth_ycbcr_calls(void)
+{
+	static dispatch_once_t once;
+	static BOOL all;
+
+	dispatch_once(&once, ^{
+		*(void **)&alioth_ycbcr_io.format = dlsym(RTLD_DEFAULT, "IOSurfaceGetPixelFormat");
+		*(void **)&alioth_ycbcr_io.planes = dlsym(RTLD_DEFAULT, "IOSurfaceGetPlaneCount");
+		*(void **)&alioth_ycbcr_io.plane_width = dlsym(RTLD_DEFAULT, "IOSurfaceGetWidthOfPlane");
+		*(void **)&alioth_ycbcr_io.plane_height = dlsym(RTLD_DEFAULT, "IOSurfaceGetHeightOfPlane");
+		*(void **)&alioth_ycbcr_io.plane_row = dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRowOfPlane");
+		*(void **)&alioth_ycbcr_io.plane_element = dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerElementOfPlane");
+		*(void **)&alioth_ycbcr_io.plane_base = dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddressOfPlane");
+		*(void **)&alioth_ycbcr_io.seed = dlsym(RTLD_DEFAULT, "IOSurfaceGetSeed");
+		*(void **)&alioth_ycbcr_io.lock = dlsym(RTLD_DEFAULT, "IOSurfaceLock");
+		*(void **)&alioth_ycbcr_io.unlock = dlsym(RTLD_DEFAULT, "IOSurfaceUnlock");
+		*(void **)&alioth_ycbcr_io.matrix = dlsym(RTLD_DEFAULT, "IOSurfaceGetYCbCrMatrix");
+		all = alioth_ycbcr_io.format != NULL && alioth_ycbcr_io.planes != NULL && alioth_ycbcr_io.plane_width != NULL &&
+		    alioth_ycbcr_io.plane_height != NULL && alioth_ycbcr_io.plane_row != NULL &&
+		    alioth_ycbcr_io.plane_element != NULL && alioth_ycbcr_io.plane_base != NULL && alioth_ycbcr_io.seed != NULL &&
+		    alioth_ycbcr_io.lock != NULL && alioth_ycbcr_io.unlock != NULL;
+	});
+	return all;
+}
+
+static BOOL
+alioth_ycbcr_on(void)
+{
+	static dispatch_once_t once;
+	static BOOL on;
+
+	dispatch_once(&once, ^{
+		char args[1024] = "";
+		size_t len = sizeof(args) - 1;
+		BOOL asked = NO, refused = NO;
+
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
+			asked = strstr(args, "metal_ycbcr=1") != NULL;
+			refused = strstr(args, "metal_ycbcr=0") != NULL;
+		}
+		if (refused || !(asked || alioth_ca_metal_armed)) {
+			if (refused) {
+				rw_print("metal_ycbcr=0: MTLPixelFormatYCBCR8_420_2P (500) is refused, as before\n");
+			}
+			return;
+		}
+		on = alioth_ycbcr_calls();
+		rw_print("%s: %s\n", asked ? "metal_ycbcr=1" : "ca_metal=1", on ?
+		    "a '420v'/'420f' IOSurface asked for as MTLPixelFormatYCBCR8_420_2P (500) is an RGBA8 copy converted from its "
+		    "planes on the processor, again when the surface changes" :
+		    "the IOSurface calls are missing: MTLPixelFormatYCBCR8_420_2P (500) stays refused");
+	});
+	return on;
+}
+
+/* 0, or -1 and why: a WxH texture of format 500 can be the copy of this surface at this plane; its matrix and range */
+static int
+alioth_ycbcr_check(void *s, NSUInteger plane, NSUInteger w, NSUInteger h, int *matrix, BOOL *full, char *why, size_t size)
+{
+	uint32_t fourcc = alioth_ycbcr_io.format(s), code = 0;
+
+	if (fourcc != ALIOTH_FOURCC_420V && fourcc != ALIOTH_FOURCC_420F) {
+		snprintf(why, size, "the surface is '%c%c%c%c' (%#x), and only '420v' and '420f' are converted",
+		    (char)(fourcc >> 24), (char)(fourcc >> 16), (char)(fourcc >> 8), (char)fourcc, fourcc);
+		return -1;
+	}
+	if (alioth_ycbcr_io.planes(s) != 2 || plane != 0) {
+		snprintf(why, size, "plane %lu of a surface of %zu planes was asked for; the copy is of both planes, as plane 0",
+		    (unsigned long)plane, alioth_ycbcr_io.planes(s));
+		return -1;
+	}
+	if (alioth_ycbcr_io.plane_element(s, 0) != 1 || alioth_ycbcr_io.plane_element(s, 1) != 2) {
+		snprintf(why, size, "its planes have elements of %zu and %zu bytes, not 1 (luma) and 2 (Cb Cr)",
+		    alioth_ycbcr_io.plane_element(s, 0), alioth_ycbcr_io.plane_element(s, 1));
+		return -1;
+	}
+	if (w == 0 || h == 0 || w > alioth_ycbcr_io.plane_width(s, 0) || h > alioth_ycbcr_io.plane_height(s, 0) ||
+	    alioth_ycbcr_io.plane_width(s, 1) < (w + 1) / 2 || alioth_ycbcr_io.plane_height(s, 1) < (h + 1) / 2 ||
+	    w > 16384 || h > 16384) {
+		snprintf(why, size, "the descriptor's %lux%lu does not fit the surface's luma %zux%zu and chroma %zux%zu",
+		    (unsigned long)w, (unsigned long)h, alioth_ycbcr_io.plane_width(s, 0), alioth_ycbcr_io.plane_height(s, 0),
+		    alioth_ycbcr_io.plane_width(s, 1), alioth_ycbcr_io.plane_height(s, 1));
+		return -1;
+	}
+	*full = fourcc == ALIOTH_FOURCC_420F;
+	*matrix = 1;
+	if (alioth_ycbcr_io.matrix != NULL && alioth_ycbcr_io.matrix(s, &code) == 0) {
+		*matrix = code == 1 ? 2 : code == 9 ? 3 : code == 7 ? 4 : 1;
+	}
+	return 0;
+}
+
+static inline uint8_t
+alioth_ycbcr_clamp(int v)
+{
+	return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_t)v;
+}
+
+/*
+ * `rows` rows of RGBA8 from row `y0` of a 4:2:0 surface (locked by the caller) into `out`, w * 4 bytes a row. Fixed point
+ * with 16 fractional bits: Y' = (Y - yo) ys, C' = (C - 128) cs; R = Y' + 2 (1 - Kr) Cr', B = Y' + 2 (1 - Kb) Cb',
+ * G = Y' - 2 Kr (1 - Kr) / Kg Cr' - 2 Kb (1 - Kb) / Kg Cb' (Kg = 1 - Kr - Kb). Each 2x2 block of luma takes its one
+ * chroma sample.
+ */
+static void
+alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, size_t crow, size_t cw, size_t ch,
+		     unsigned w, unsigned y0, unsigned rows, int matrix, BOOL full, uint8_t *out)
+{
+	/* Kr, Kb by matrix: -, BT.601, BT.709, BT.2020, SMPTE 240M */
+	static const double k[5][2] = { { 0.299, 0.114 }, { 0.299, 0.114 }, { 0.2126, 0.0722 }, { 0.2627, 0.0593 },
+					{ 0.212, 0.087 } };
+	const double kr = k[matrix > 0 && matrix < 5 ? matrix : 1][0], kb = k[matrix > 0 && matrix < 5 ? matrix : 1][1];
+	const double kg = 1.0 - kr - kb, cs = full ? 1.0 : 255.0 / 224.0, one = 65536.0;
+	const int yo = full ? 0 : 16, ys = (int)(one * (full ? 1.0 : 255.0 / 219.0) + 0.5);
+	const int rcr = (int)(one * 2.0 * (1.0 - kr) * cs + 0.5), bcb = (int)(one * 2.0 * (1.0 - kb) * cs + 0.5);
+	const int gcr = (int)(one * 2.0 * kr * (1.0 - kr) / kg * cs + 0.5);
+	const int gcb = (int)(one * 2.0 * kb * (1.0 - kb) / kg * cs + 0.5);
+
+	for (unsigned j = 0; j < rows; j++) {
+		const unsigned y = y0 + j;
+		const uint8_t *yl = luma + (size_t)y * lrow;
+		const uint8_t *cl = chroma + (size_t)MIN((size_t)(y / 2), ch - 1) * crow;
+		uint8_t *o = out + (size_t)j * w * 4;
+
+		for (unsigned i = 0; i < w; i++) {
+			const size_t c = MIN((size_t)(i / 2), cw - 1) * 2;
+			const int cb = cl[c] - 128, cr = cl[c + 1] - 128, yy = (yl[i] - yo) * ys + 32768;
+
+			o[4 * i] = alioth_ycbcr_clamp((yy + rcr * cr) >> 16);
+			o[4 * i + 1] = alioth_ycbcr_clamp((yy - gcr * cr - gcb * cb) >> 16);
+			o[4 * i + 2] = alioth_ycbcr_clamp((yy + bcb * cb) >> 16);
+			o[4 * i + 3] = 255;
+		}
+	}
+}
+
+/* a texture of format 500 over a 4:2:0 surface: its RGBA8 copy (-[AliothMetalTexture aliothYCbCrSurface:...]), or nil and
+ * a line saying why */
+- (id)aliothYCbCrTextureFor:(MTLTextureDescriptor *)d surface:(void *)s plane:(NSUInteger)p
+{
+	char why[256] = { 0 };
+	int matrix = 1;
+	BOOL full = NO;
+	MTLTextureDescriptor *own;
+	AliothMetalTexture *copy;
+
+	if (s == NULL || alioth_ycbcr_check(s, p, [d width], [d height], &matrix, &full, why, sizeof(why)) != 0) {
+		RW_AGAIN("no texture of MTLPixelFormatYCBCR8_420_2P (500) over IOSurface: %s\n", s == NULL ? "none given" : why);
+		return nil;
+	}
+	if ([d textureType] != MTLTextureType2D || [d mipmapLevelCount] > 1 || [d sampleCount] > 1) {
+		RW_AGAIN("no texture of MTLPixelFormatYCBCR8_420_2P (500): type %lu, %lu levels, %lu samples asked for; the copy "
+			 "is one 2D level of one sample\n", (unsigned long)[d textureType], (unsigned long)[d mipmapLevelCount],
+			 (unsigned long)[d sampleCount]);
+		return nil;
+	}
+	own = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:[d width]
+								height:[d height] mipmapped:NO];
+	[own setUsage:MTLTextureUsageShaderRead];
+	copy = [self newTextureWithDescriptor:own];
+	if (copy == nil) {
+		RW_AGAIN("no texture of MTLPixelFormatYCBCR8_420_2P (500): its %lux%lu RGBA8 copy could not be made\n",
+			 (unsigned long)[d width], (unsigned long)[d height]);
+		return nil;
+	}
+	if (![copy aliothYCbCrSurface:s matrix:matrix full:full]) {
+		[copy release];
+		RW_AGAIN("no texture of MTLPixelFormatYCBCR8_420_2P (500): the surface's planes could not be read\n");
+		return nil;
+	}
+	{
+		static _Atomic unsigned told;
+
+		if (told < 4) {
+			told++;
+			rw_print("MTLPixelFormatYCBCR8_420_2P (500) over a %lux%lu '%s' IOSurface: an RGBA8 copy, %s %s range\n",
+			    (unsigned long)[d width], (unsigned long)[d height], full ? "420f" : "420v",
+			    matrix == 2 ? "BT.709" : matrix == 3 ? "BT.2020" : matrix == 4 ? "SMPTE 240M" : "BT.601",
+			    full ? "full" : "video");
+		}
+	}
+	return copy;
+}
+
+/*
  * The one method -[CAMetalLayer nextDrawable] asks of a device (docs/metal.md 10.46):
  * allocate_drawable_texture builds an ordinary MTLTextureDescriptor, sets its private
  * rotation/isDrawable/framebufferOnly/usage and sends this. The surface, its geometry and
@@ -3921,6 +4216,23 @@ alioth_memoryless_targets(void)
 		RW_AGAIN("a texture over plane %lu of an IOSurface asked for: MTLPixelFormat %lu, %lux%lu, usage %#lx\n",
 			 (unsigned long)p, (unsigned long)[d pixelFormat], (unsigned long)[d width], (unsigned long)[d height],
 			 (unsigned long)[d usage]);
+	}
+	/* (2026-12-07, R-9 G6) CoreAnimation's get_surface (the display's framebuffer surfaces) and allocate_drawable_texture
+	 * set the descriptor's private rotation; this import lays the texture over the surface as its rows lie and turns
+	 * nothing. Said when one comes that is not 0, so that S2 shows whether this panel's compositor asks for it. */
+	if ([d respondsToSelector:@selector(rotation)]) {
+		NSUInteger rotation = ((NSUInteger (*)(id, SEL))objc_msgSend)(d, @selector(rotation));
+
+		if (rotation != 0) {
+			RW_AGAIN("a texture over an IOSurface asked for with rotation %lu (MTLPixelFormat %lu, %lux%lu): not applied, "
+				 "the texture is the surface as its rows lie\n", (unsigned long)rotation, (unsigned long)[d pixelFormat],
+				 (unsigned long)[d width], (unsigned long)[d height]);
+		}
+	}
+	/* (2026-12-07, R-9 G3) MTLPixelFormatYCBCR8_420_2P with metal_ycbcr=1 or ca_metal=1: an RGBA8 copy of the surface's
+	 * two planes (-aliothYCbCrTextureFor:...); off, refused below as before */
+	if ([d pixelFormat] == ALIOTH_YCBCR8_420_2P && alioth_ycbcr_on()) {
+		return [self aliothYCbCrTextureFor:d surface:s plane:p];
 	}
 	memset(&shape, 0, sizeof(shape));
 	shape.pixel_format = (unsigned)[d pixelFormat];
@@ -4687,7 +4999,93 @@ alioth_present_after_gpu(void)
 	if (_peekSurface != NULL) {
 		CFRelease(_peekSurface);
 	}
+	if (_ycbcrSurface != NULL) {
+		CFRelease(_ycbcrSurface);
+		__atomic_fetch_sub(&alioth_ycbcr_live, 1, __ATOMIC_RELAXED);
+	}
 	[super dealloc];
+}
+
+/*
+ * (2026-12-07, R-9 G3) The copy of a 4:2:0 surface (-[AliothMetalDevice aliothYCbCrTextureFor:...] says why there is one):
+ * converted now; the surface kept, so that -aliothYCbCrUpdate converts it again when its seed moves.
+ */
+- (BOOL)aliothYCbCrSurface:(void *)surface matrix:(int)matrix full:(BOOL)full
+{
+	if (surface == NULL || _ycbcrSurface != NULL || _shape.pixel_format != MTLPixelFormatRGBA8Unorm ||
+	    _shape.mip_levels > 1 || _shape.type != MTLTextureType2D || !alioth_ycbcr_calls()) {
+		return NO;
+	}
+	_ycbcrSurface = (void *)CFRetain(surface);
+	_ycbcrMatrix = matrix;
+	_ycbcrFull = full;
+	_ycbcrSeed = alioth_ycbcr_io.seed(surface) + 1;  /* (not the surface's seed: the first update converts) */
+	_askedFormat = ALIOTH_YCBCR8_420_2P;
+	__atomic_fetch_add(&alioth_ycbcr_live, 1, __ATOMIC_RELAXED);
+	return [self aliothYCbCrUpdate];
+}
+
+- (void)aliothSetAskedFormat:(NSUInteger)format { _askedFormat = format; }
+
+/*
+ * Converted again if the surface's seed has moved since the last conversion (a view asks its parent). In strips of at most
+ * 1 MB of RGBA8 through -replaceRegion: -- a whole 1080x2400 frame would be 10 MB of the process's memory for each
+ * conversion -- under a read-only lock of the surface, whose seed the lock reports.
+ */
+- (BOOL)aliothYCbCrUpdate
+{
+	BOOL done = NO;
+
+	if (_ycbcrSurface == NULL) {
+		if ([_parent isKindOfClass:[AliothMetalTexture class]]) {
+			return [(AliothMetalTexture *)_parent aliothYCbCrUpdate];
+		}
+		return YES;
+	}
+	if (alioth_ycbcr_io.seed(_ycbcrSurface) == __atomic_load_n(&_ycbcrSeed, __ATOMIC_RELAXED)) {
+		return YES;
+	}
+	@synchronized (self) {
+		void *s = _ycbcrSurface;
+		uint32_t seed = 0;
+		const unsigned w = _shape.width, h = _shape.height;
+		const unsigned strip = MAX(1u, MIN(h, (1u << 20) / (w * 4u)));
+		uint8_t *rows;
+
+		if (alioth_ycbcr_io.seed(s) == _ycbcrSeed) {
+			return YES;     /* (another thread converted it meanwhile) */
+		}
+		if ((rows = malloc((size_t)strip * w * 4)) == NULL) {
+			RW_AGAIN("a YCbCr surface's RGBA8 copy: no memory for %u rows of %u pixels; the copy keeps what it had\n",
+				 strip, w);
+			return NO;
+		}
+		if (alioth_ycbcr_io.lock(s, 1 /* kIOSurfaceLockReadOnly */, &seed) != 0) {
+			free(rows);
+			RW_AGAIN("a YCbCr surface's RGBA8 copy: the surface could not be locked; the copy keeps what it had\n");
+			return NO;
+		}
+		const uint8_t *luma = alioth_ycbcr_io.plane_base(s, 0), *chroma = alioth_ycbcr_io.plane_base(s, 1);
+		const size_t lrow = alioth_ycbcr_io.plane_row(s, 0), crow = alioth_ycbcr_io.plane_row(s, 1);
+		const size_t cw = alioth_ycbcr_io.plane_width(s, 1), ch = alioth_ycbcr_io.plane_height(s, 1);
+
+		if (luma != NULL && chroma != NULL && cw != 0 && ch != 0 && lrow >= w && crow >= MIN(cw, (size_t)(w + 1) / 2) * 2) {
+			for (unsigned y = 0; y < h; y += strip) {
+				const unsigned n = MIN(strip, h - y);
+
+				alioth_ycbcr_convert(luma, lrow, chroma, crow, cw, ch, w, y, n, _ycbcrMatrix, _ycbcrFull, rows);
+				[self replaceRegion:MTLRegionMake2D(0, y, w, n) mipmapLevel:0 withBytes:rows bytesPerRow:(NSUInteger)w * 4];
+			}
+			__atomic_store_n(&_ycbcrSeed, seed, __ATOMIC_RELAXED);
+			done = YES;
+		} else {
+			RW_AGAIN("a YCbCr surface's RGBA8 copy: its planes have no address or rows too short; the copy keeps what it "
+				 "had\n");
+		}
+		(void)alioth_ycbcr_io.unlock(s, 1, NULL);
+		free(rows);
+	}
+	return done;
 }
 
 /* (the K40's) the surface's plane as memory: its base, rows and size, or NO (locked by the caller) */
@@ -4839,7 +5237,8 @@ alioth_tile_depth_on(void)
 - (NSUInteger)mipmapLevelCount     { return _shape.mip_levels; }
 - (NSUInteger)arrayLength          { return _shape.array_length; }
 - (NSUInteger)sampleCount          { return _shape.sample_count; }
-- (NSUInteger)pixelFormat          { return _shape.pixel_format; }
+/* (2026-12-07) the format asked for when the texture holds another (500's RGBA8 copy: what CA asked, as upstream answers) */
+- (NSUInteger)pixelFormat          { return _askedFormat != 0 ? _askedFormat : _shape.pixel_format; }
 - (NSUInteger)textureType          { return _shape.type; }
 - (NSUInteger)usage                { return _shape.usage; }
 - (BOOL)isFramebufferOnly          { return NO; }
@@ -7078,6 +7477,9 @@ alioth_texel_bytes(NSUInteger format)
 		return 8;
 	case MTLPixelFormatRGBA32Float: case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRGBA32Sint:
 		return 16;
+	case ALIOTH_YCBCR8_420_2P:
+		/* (2026-12-07, R-9 G3) a texture of this format holds RGBA8 here when metal_ycbcr/ca_metal serves it */
+		return alioth_ycbcr_on() ? 4 : 0;
 	default:
 		return 0;
 	}
@@ -7364,7 +7766,46 @@ alioth_half_texels(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t *
 	if (alioth_ca_metal_armed) {
 		__atomic_add_fetch(&alioth_ca_metal_buffers, 1, __ATOMIC_RELAXED);     /* (12-06: ca_metal=1's count) */
 	}
+	if (__atomic_load_n(&alioth_ycbcr_live, __ATOMIC_RELAXED) != 0) {
+		[self aliothYCbCrRefresh];      /* (12-07, R-9 G3: on the committing thread, before the buffer is run) */
+	}
 	[_queue aliothCommitInOrder:self];
+}
+
+/*
+ * (2026-12-07, R-9 G3) Every MTLPixelFormatYCBCR8_420_2P copy this buffer's draws, dispatches or blits read, converted
+ * again from its IOSurface if the surface has changed since (-[AliothMetalTexture aliothYCbCrUpdate]): CoreAnimation does
+ * not make the texture again for a new frame in the same surface. Looked for only while such copies are alive.
+ */
+- (void)aliothYCbCrRefresh
+{
+	Class texture_class = [AliothMetalTexture class];
+
+	for (id item in _work) {
+		id *lists[2] = { NULL, NULL };
+		unsigned counts[2] = { 0, 0 };
+
+		if ([item isKindOfClass:[AliothMetalWork class]]) {
+			AliothMetalWork *w = item;
+
+			lists[0] = w->textures;
+			counts[0] = MIN(w->textureCount, (unsigned)RW_MAX_BUFFERS);
+			lists[1] = w->vertexTextures;
+			counts[1] = MIN(w->vertexTextureCount, (unsigned)RW_MAX_BUFFERS);
+		} else if ([item isKindOfClass:[AliothMetalBlit class]]) {
+			lists[0] = &((AliothMetalBlit *)item)->source;
+			counts[0] = 1;
+		}
+		for (unsigned l = 0; l < 2; l++) {
+			for (unsigned i = 0; i < counts[l]; i++) {
+				id t = lists[l][i];
+
+				if (t != nil && [t isKindOfClass:texture_class]) {
+					(void)[(AliothMetalTexture *)t aliothYCbCrUpdate];
+				}
+			}
+		}
+	}
 }
 
 /* (the K40's, 11-16) boot-arg metal_strict=1: a refused piece of work fails its whole command buffer (the old way) */
@@ -11920,6 +12361,57 @@ alioth_ca_metal_watch(void)
 	dispatch_resume(timer);
 }
 
+/*
+ * (2026-12-07, R-9 G5) What this device answers to the questions CoreAnimation's new_metal_context asks, read once right
+ * after the registration -- the values Apple's tables give were never seen, and they decide the compositor's roads: the
+ * families make CA's MetalLimits (Apple1: bits 0x1 0x4 0x8, and '420v'/'420f' surfaces asked for as format 500; Apple2:
+ * 0x2 0x10 0x200 0x400, and 'x420' as 505), maxColorAttachments up to 3 the attachments of its passes, the rest its
+ * limits and alignments. Two lines (aliothmetal[backboardd PID]), for S1/S2's log check.
+ */
+static void
+alioth_ca_metal_caps(AliothMetalDevice *device)
+{
+	/* Apple1-8, Mac1-2 (CA asks Mac2 too), Common1-3, Metal3 */
+	static const NSInteger families[] = { 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 2001, 2002, 3001, 3002, 3003,
+					      5001 };
+	char fams[96] = "";
+	NSUInteger (*u)(id, SEL) = (NSUInteger (*)(id, SEL))objc_msgSend;
+	BOOL (*b)(id, SEL) = (BOOL (*)(id, SEL))objc_msgSend;
+	id (*o)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+	SEL s;
+
+	for (size_t i = 0; i < sizeof(families) / sizeof(families[0]); i++) {
+		if ([device supportsFamily:(MTLGPUFamily)families[i]]) {
+			char one[8];
+
+			snprintf(one, sizeof(one), "%s%ld", fams[0] ? " " : "", (long)families[i]);
+			strlcat(fams, one, sizeof(fams));
+		}
+	}
+#define CAP_U(name) ([device respondsToSelector:(s = sel_getUid(name))] ? (long)u(device, s) : -1L)
+#define CAP_B(name) ([device respondsToSelector:(s = sel_getUid(name))] ? (int)b(device, s) : -1)
+	id vendor = [device respondsToSelector:(s = sel_getUid("vendorName"))] ? o(device, s) : nil;
+
+	rw_print("ca_metal=1: the device answers CoreAnimation: families {%s}, vendorName %s, maxFragmentTextures %ld, "
+	         "maxFragmentSamplers %ld, maxColorAttachments %ld, maxTextureWidth2D %ld, maxTextureHeight2D %ld, "
+	         "minConstantBufferAlignmentBytes %ld, iosurfaceReadOnlyTextureAlignmentBytes %ld, "
+	         "deviceLinearReadOnlyTextureAlignmentBytes %#lx\n", fams,
+	         [vendor isKindOfClass:[NSString class]] ? [vendor UTF8String] : "(none)", CAP_U("maxFragmentTextures"),
+	         CAP_U("maxFragmentSamplers"), CAP_U("maxColorAttachments"), CAP_U("maxTextureWidth2D"),
+	         CAP_U("maxTextureHeight2D"), CAP_U("minConstantBufferAlignmentBytes"),
+	         CAP_U("iosurfaceReadOnlyTextureAlignmentBytes"),
+	         (unsigned long)CAP_U("deviceLinearReadOnlyTextureAlignmentBytes"));
+	rw_print("ca_metal=1: ... memoryless %d, tile shaders %d, raster order groups %d, SIMD-group %d, native FP16 %d, "
+	         "YCbCr 12-bit %d, YCbCr packed 12-bit %d, extended XR10 %d (-1: not answered); '420v'/'420f' surfaces come as "
+	         "MTLPixelFormatYCBCR8_420_2P (500) on Apple1, %s\n", CAP_B("supportsMemorylessRenderTargets"),
+	         CAP_B("supportsTileShaders"), CAP_B("supportsRasterOrderGroups"), CAP_B("supportsSIMDGroup"),
+	         CAP_B("supportsNativeHardwareFP16"), CAP_B("supportsYCBCRFormats12"), CAP_B("supportsYCBCRPackedFormats12"),
+	         CAP_B("supportsExtendedXR10Formats"), alioth_ycbcr_on() ? "served as an RGBA8 copy (metal_ycbcr)" :
+	         "REFUSED (metal_ycbcr=0, or no IOSurface calls): such layers stay empty");
+#undef CAP_U
+#undef CAP_B
+}
+
 static void
 alioth_ca_metal_register(void)
 {
@@ -11978,6 +12470,7 @@ alioth_ca_metal_register(void)
 	setenv("CA_DISABLE_TILE_SHADERS", "1", 0);
 	add(device);                    /* (kept for the process's life, as in an application) */
 	alioth_ca_metal_armed = YES;
+	alioth_ca_metal_caps(device);   /* (12-07: after armed, so the answers given for backboardd are the ones read) */
 	alioth_ca_metal_watch();
 	rw_print("ca_metal=1: the port's Metal device is registered in backboardd before its compositor starts -- strike "
 	         "%d of %d (" CA_METAL_STRIKES "), cleared after %d s and %d command buffers\n", strikes + 1,
