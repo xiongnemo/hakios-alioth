@@ -131,6 +131,15 @@ struct lx_radio {
 	volatile int handshake;			/* the last thing lx_wpa_message() said */
 	const char *handshake_why;
 	struct work_struct group_work;		/* a new group key, later on */
+	/*
+	 * (2026-12-06, W8) boot-arg wifi_wpa_strict=MASK as read at this join (lx_wpa.h: LX_WPA_STRICT_...); with 16 the key
+	 * group_work is to give, copied under lx_os_lock() as it came (the receive path writes the handshake's state while the
+	 * work may be reading it, and two renewals close together would hand the driver a key half of each)
+	 */
+	unsigned strict;
+	uint8_t group_next[32];
+	unsigned group_next_length, group_next_index;
+	unsigned unciphered, fcs_failed, mmic_failed;	/* data frames after the keys not deciphered; failing the checksum, Michael's */
 	/* block ack: the access point's requests to send us frames in aggregates, by traffic class (TID) */
 	struct work_struct ba_work;
 	volatile uint8_t ba_asked;		/* TIDs with a request (ADDBA or DELBA) not yet dealt with */
@@ -934,18 +943,31 @@ handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 	printf("lx: the handshake: a message of %u bytes from the access point: %s%s\n", length - 14, said == LX_WPA_ANSWER ?
 	    "its first; answered with ours (message 2)" : said == LX_WPA_KEYS ? "its second, SIGNED WITH THE KEY WE HAVE TOO, and "
 	    "with the group's key; answered (message 4)" : said == LX_WPA_GROUP ? "a new key for the group; answered" :
-	    said == LX_WPA_BAD ? "NOT GOOD: " : "not one to answer", why);
+	    said == LX_WPA_AGAIN ? "a group key already taken, sent again; answered, nothing installed again (wifi_wpa_strict 1)" :
+	    said == LX_WPA_REFUSED ? "REFUSED, the network is left (wifi_wpa_strict 2): " : said == LX_WPA_BAD ? "NOT GOOD: " :
+	    "not one to answer", why);
 	if (said == LX_WPA_GROUP && radio->joined) {
+		if (radio->strict & LX_WPA_STRICT_REKEY) {
+			/* (wifi_wpa_strict 16) the key as it came, for group_rekey(): from oosexgang/hakios-xnu-kernel common
+			 * 6f242b55: lx: a renewed group key copied as it came under the lock, not read by the work while the receive
+			 * path writes it */
+			lx_os_lock();
+			memcpy(radio->group_next, radio->wpa.group, sizeof(radio->group_next));
+			radio->group_next_length = radio->wpa.group_length;
+			radio->group_next_index = radio->wpa.group_index;
+			lx_os_unlock();
+		}
 		queue_work(radio->work, &radio->group_work);
 	}
 	if (said != LX_WPA_NOTHING) {
 		/*
 		 * (11-16, oosexgang b8a901b) The handshake's result is not last-writer-wins: once message 3 has passed its MIC
 		 * (KEYS) a later frame -- an unsigned one from anyone in range can say BAD or ANSWER -- must not hide it, or the
-		 * join would time out although the keys are agreed (IEEE 802.11i 8.5.3: only a verified message counts).
+		 * join would time out although the keys are agreed (IEEE 802.11i 8.5.3: only a verified message counts). Nor a
+		 * signed message 3 that was refused (wifi_wpa_strict 2: REFUSED), for which the join is given up.
 		 */
 		lx_os_lock();
-		if (radio->handshake != LX_WPA_KEYS) {
+		if (radio->handshake != LX_WPA_KEYS && radio->handshake != LX_WPA_REFUSED) {
 			radio->handshake = said;
 			radio->handshake_why = why;
 		}
@@ -980,10 +1002,29 @@ eap_note(const char *way, const uint8_t *frame, unsigned length)
 	    "MSCHAPv2" : method == 43 ? "FAST" : method == 2 ? "Notification" : "other", length);
 }
 
-/* An Ethernet frame the radio has received. */
+/* An Ethernet frame the radio has received; FLAGS: the driver's description of it (RX_FLAG_...). */
 static void
-ethernet_received(struct lx_radio *radio, struct sk_buff *skb)
+ethernet_received(struct lx_radio *radio, struct sk_buff *skb, unsigned flags)
 {
+	/*
+	 * (2026-12-06, W8; wifi_wpa_strict 4) The frame that arrived is not the one that was sent, or not the one its sender
+	 * ciphered: nothing of it is believed. (Michael's failures are dropped and counted; TKIP's countermeasures -- the
+	 * network left for 60 s after two -- are not done here: hakios.sta.c joins it again by itself.)
+	 * from oosexgang/hakios-xnu-kernel common 90ba7305: wifi: ... frames failing the radio's checksum or unciphered
+	 * once keys are set are dropped
+	 */
+	if (flags & RX_FLAG_FAILED_FCS_CRC) {
+		radio->fcs_failed++;
+		if (radio->strict & LX_WPA_STRICT_FRAMES) {
+			return;
+		}
+	}
+	if (flags & RX_FLAG_MMIC_ERROR) {
+		radio->mmic_failed++;
+		if (radio->strict & LX_WPA_STRICT_FRAMES) {
+			return;
+		}
+	}
 	if (skb->len >= 18 && skb->data[12] == 0x88 && skb->data[13] == 0x8e && radio->eap && skb->data[15] != 3) {
 		/* 802.1X (EAPOL of a type other than 3, a key's: EAP mostly): iOS's 802.1X client's, from our access point only */
 		if (radio->eap_open && memcmp(skb->data + 6, radio->target.address, ETH_ALEN) == 0) {
@@ -1003,6 +1044,18 @@ ethernet_received(struct lx_radio *radio, struct sk_buff *skb)
 	} else if (skb->len >= 14 && skb->data[12] == 0x88 && skb->data[13] == 0x8e) {
 		handshake_message(radio, skb->data, skb->len);
 	} else if (radio->joined && skb->len >= 14) {
+		/*
+		 * (wifi_wpa_strict 4) Once the keys are set the network's frames come ciphered, and the driver says it deciphered
+		 * them (ath11k: dp_rx.c, ath11k_dp_rx_h_mpdu()); one that came in the clear can have been sent by anyone in range.
+		 * Only the handshake's, above, may (mac80211 drops the others the same way: ieee80211_drop_unencrypted()). Counted
+		 * with or without the bit (lx_station_say()), so that a run shows whether the driver's word can be gone by.
+		 */
+		if (radio->pairwise_key != NULL && !(flags & RX_FLAG_DECRYPTED)) {
+			radio->unciphered++;
+			if (radio->strict & LX_WPA_STRICT_FRAMES) {
+				return;
+			}
+		}
 		*(skb->data[0] & 1 ? &radio->received_group : &radio->received) += 1;
 		radio->received_broadcast += memcmp(skb->data, "\xff\xff\xff\xff\xff\xff", ETH_ALEN) == 0;
 		lx_os_net_input(skb->data, skb->len);
@@ -1020,17 +1073,35 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length)
 	    memcmp(f + 4, radio->vif->addr, ETH_ALEN) != 0) {
 		return;
 	}
-	if (f[0] == 0xb0 && length >= 30) {		/* authentication: algorithm, step (2: the answer), status */
+	/*
+	 * (2026-12-06, W8; wifi_wpa_strict 8) Each answer only while the join waits for it: an authentication answered again
+	 * by the access point -- our acknowledgement lost -- must not end the wait for the association with "refused", and an
+	 * association response that comes after the first, from the access point or from anyone in range, must not rewrite
+	 * the elements and number station_join_once() is reading.
+	 * from oosexgang/hakios-xnu-kernel common 027b5563: lx_80211: an authentication answer counts only while
+	 * authentication is waited for and an association response only while it is
+	 */
+	bool waited = !(radio->strict & LX_WPA_STRICT_ANSWERS);
+
+	if (f[0] == 0xb0 && length >= 30 && (waited || radio->reached == IEEE80211_STA_NONE)) {
+		/* authentication: algorithm, step (2: the answer), status */
 		status = f[28] | f[29] << 8;
 		answer = (f[26] | f[27] << 8) != 2 ? ANSWER_NONE : status == 0 ? ANSWER_AUTHENTICATED : ANSWER_REFUSED;
-	} else if (f[0] == 0x10 && length >= 30) {	/* association response: capabilities, status, our number, elements */
+	} else if (f[0] == 0x10 && length >= 30 && (waited || radio->reached == IEEE80211_STA_AUTH)) {
+		/* association response: capabilities, status, our number, elements */
 		status = f[26] | f[27] << 8;
 		answer = status == 0 ? ANSWER_ASSOCIATED : ANSWER_REFUSED;
 		lx_os_lock();
-		radio->aid = (uint16_t)((f[28] | f[29] << 8) & 0x3fff);
-		radio->answer_length = length - 30 < ELEMENTS_MOST ? length - 30 : ELEMENTS_MOST;
-		memcpy(radio->answer_elements, f + 30, radio->answer_length);
+		if (waited || radio->answer == ANSWER_NONE) {
+			radio->aid = (uint16_t)((f[28] | f[29] << 8) & 0x3fff);
+			radio->answer_length = length - 30 < ELEMENTS_MOST ? length - 30 : ELEMENTS_MOST;
+			memcpy(radio->answer_elements, f + 30, radio->answer_length);
+		} else {
+			answer = ANSWER_NONE;           /* (not the first: left alone) */
+		}
 		lx_os_unlock();
+	} else if (!waited && (f[0] == 0xb0 || f[0] == 0x10)) {
+		/* (wifi_wpa_strict 8: an answer nothing waits for) */
 	} else if (f[0] == 0xd0 && length >= 28 && f[24] == 3 && radio->reached >= IEEE80211_STA_ASSOC && lx_os_option("wifi_ba")) {
 		/* an action frame, block ack's: ADDBA request (0) or DELBA (2); done on the driver's terms in ba_handle() */
 		unsigned tid;
@@ -1165,7 +1236,7 @@ linuxkpi_ieee80211_rx(struct ieee80211_hw *hw, struct sk_buff *skb, struct ieee8
 	if (status->flag & RX_FLAG_8023) {
 		radio->group_as_ethernet += skb->len >= 14 && (skb->data[0] & 1);
 		rx_rate_count(status);
-		ethernet_received(radio, skb);
+		ethernet_received(radio, skb, (unsigned)status->flag);
 	} else if (skb->len >= 36 && (skb->data[0] == 0x80 || skb->data[0] == 0x50)) {	/* a beacon, an answer to a probe */
 		heard(radio, skb->data, skb->len, status->freq, status->signal);
 	} else if (skb->len >= 24 && (skb->data[0] & 0x0c) == 0x00) {
@@ -1174,7 +1245,7 @@ linuxkpi_ieee80211_rx(struct ieee80211_hw *hw, struct sk_buff *skb, struct ieee8
 	} else if (to_ethernet(skb, (status->flag & RX_FLAG_IV_STRIPPED) != 0)) {
 		radio->group_as_80211 += skb->data[0] & 1;
 		rx_rate_count(status);
-		ethernet_received(radio, skb);
+		ethernet_received(radio, skb, (unsigned)status->flag);
 	} else {
 		radio->others++;
 		/* (TODO 2n: a broadcast to port 19132 reached no socket -- what data frames go no further, the first few) */
@@ -1239,9 +1310,21 @@ station_up(struct lx_radio *radio)
 		    IEEE80211_OFFLOAD_DECAP_ENABLED ? "from" : "NOT from");
 		if (ret == 0) {
 			radio->vif = vif;
+		} else if (lx_os_option("wifi_wpa_strict") & LX_WPA_STRICT_ERRORS) {
+			/*
+			 * (2026-12-06, W8; wifi_wpa_strict 32) as mac80211's ieee80211_do_open() does: started again later, the driver
+			 * would refuse, being on already. from oosexgang/hakios-xnu-kernel common 027b5563: lx_80211: ... the radio is
+			 * stopped and the interface memory freed when the interface cannot be added
+			 */
+			radio->ops->stop(hw, false);
+			radio->started = false;
 		}
 	}
 	mutex_unlock(&hw->wiphy->mtx);
+	if (ret != 0 && radio->vif == NULL && (lx_os_option("wifi_wpa_strict") & LX_WPA_STRICT_ERRORS)) {
+		kfree(radio->vif_memory);
+		radio->vif_memory = NULL;
+	}
 	return (-ret);
 }
 
@@ -1834,11 +1917,33 @@ group_rekey(struct work_struct *work)
 {
 	struct lx_radio *radio = __containerof(work, struct lx_radio, group_work);
 	struct ieee80211_key_conf *old = radio->group_key, *fresh;
+	uint8_t key[32];
+	unsigned index = radio->wpa.group_index;
+	const uint8_t *give = radio->wpa.group;
 	int error = 0;
 
 	radio->rekeys++;
-	fresh = key_set(radio, radio->wpa.group, radio->wpa.group_index, false, &error);
-	lx_tell("lx: the group's new key (number %u) is given to the driver: %d\n", radio->wpa.group_index, error);
+	if (radio->strict & LX_WPA_STRICT_REKEY) {
+		/* (wifi_wpa_strict 16) the key as handshake_message() copied it, under the lock (6f242b55) */
+		lx_os_lock();
+		memcpy(key, radio->group_next, sizeof(key));
+		index = radio->group_next_index;
+		lx_os_unlock();
+		give = key;
+		if (old != NULL && old->keyidx == index) {
+			/*
+			 * (the new key under the old one's number: the driver disables a key by its number, so the old one goes first --
+			 * as mac80211's ieee80211_hw_key_replace() does -- or the disabling below would take the new one away)
+			 * from oosexgang/hakios-xnu-kernel common 0e04210d: lx: a group key renewed under the same number replaces the
+			 * old one instead of being disabled with it
+			 */
+			key_drop(radio, &old, false);
+			radio->group_key = NULL;
+		}
+	}
+	fresh = key_set(radio, give, index, false, &error);
+	explicit_bzero(key, sizeof(key));
+	lx_tell("lx: the group's new key (number %u) is given to the driver: %d\n", index, error);
 	if (error != 0) {
 		/*
 		 * (11-16, oosexgang b8a901b) The firmware did not take the new key: the old one stays (not dropped for a key
@@ -1851,7 +1956,9 @@ group_rekey(struct work_struct *work)
 		return;
 	}
 	radio->group_key = fresh;
-	key_drop(radio, &old, false);
+	if (old != NULL) {
+		key_drop(radio, &old, false);
+	}
 }
 
 /* One step of the station's state as the driver is told of it (mac80211: drv_sta_state()). */
@@ -1904,6 +2011,7 @@ station_leave(struct lx_radio *radio)
 		}
 	}
 	cancel_work_sync(&radio->group_work);
+	explicit_bzero(radio->group_next, sizeof(radio->group_next));	/* (wifi_wpa_strict 16's copy; the work is not running) */
 	cancel_work_sync(&radio->ba_work);
 	radio->ba_asked = 0;
 	bzero(radio->ba, sizeof(radio->ba));		/* (the driver forgets the classes' queues with the station) */
@@ -2103,6 +2211,27 @@ station_join_once(struct lx_radio *radio, const struct hakios_sta_join *what)
 
 	/* The passphrase and handshake state exist only for protected networks. */
 	bzero(&radio->wpa, sizeof(radio->wpa));
+	/*
+	 * (2026-12-06, W8) boot-arg wifi_wpa_strict=MASK (lx_wpa.h says each bit; default 0, as before), read at every join;
+	 * and the access point's RSN element as its beacons (or its probe answer) had it, for message 3 to repeat (bit 2)
+	 */
+	radio->strict = lx_os_option("wifi_wpa_strict") & 0x3fu;
+	radio->wpa.strict = radio->strict;
+	{
+		const uint8_t *rsn = element(target->elements, target->elements_length, 48);
+
+		if (rsn != NULL && 2u + rsn[1] <= sizeof(radio->wpa.target_rsn)) {
+			memcpy(radio->wpa.target_rsn, rsn, 2u + rsn[1]);
+			radio->wpa.target_rsn_length = 2u + rsn[1];
+		}
+	}
+	if (radio->strict != 0) {
+		lx_tell("lx: wifi_wpa_strict=%#x: the handshake %s, the RSN element of message 3 %s, frames %s, answers %s, group "
+		    "keys %s, error paths %s\n", radio->strict, radio->strict & LX_WPA_STRICT_HANDSHAKE ? "strict" : "as before",
+		    radio->strict & LX_WPA_STRICT_RSN ? "checked" : "not checked", radio->strict & LX_WPA_STRICT_FRAMES ? "checked" :
+		    "as before", radio->strict & LX_WPA_STRICT_ANSWERS ? "while waited for" : "as before", radio->strict &
+		    LX_WPA_STRICT_REKEY ? "copied, replaced" : "as before", radio->strict & LX_WPA_STRICT_ERRORS ? "fixed" : "as before");
+	}
 	if (what->security == HAKIOS_STA_WPA2_PSK || radio->eap) {
 		began = lx_os_nanoseconds();
 		if (radio->eap) {
@@ -2143,6 +2272,11 @@ station_join_once(struct lx_radio *radio, const struct hakios_sta_join *what)
 	radio->channel = kzalloc(sizeof(*radio->channel) + hw->chanctx_data_size + 64, GFP_KERNEL);
 	radio->sta_memory = kzalloc(64 + sizeof(*radio->sta) + hw->sta_data_size, GFP_KERNEL);
 	if (radio->channel == NULL || radio->sta_memory == NULL) {
+		if (radio->strict & LX_WPA_STRICT_ERRORS) {
+			/* (wifi_wpa_strict 32, 027b5563: not given to the driver -- station_leave() is not to take it back from it) */
+			kfree(radio->channel);
+			radio->channel = NULL;
+		}
 		error = ENOMEM;
 		goto out;
 	}
@@ -2155,10 +2289,20 @@ station_join_once(struct lx_radio *radio, const struct hakios_sta_join *what)
 	if (ret == 0) {
 		vif->bss_conf.chanctx_conf = radio->channel;
 		ret = radio->ops->assign_vif_chanctx(hw, vif, &vif->bss_conf, radio->channel);
+		if (ret != 0 && (radio->strict & LX_WPA_STRICT_ERRORS)) {
+			/* (wifi_wpa_strict 32, 027b5563: as mac80211 undoes it -- the context removed; the interface, never given it,
+			 * is not taken off it) */
+			vif->bss_conf.chanctx_conf = NULL;
+			radio->ops->remove_chanctx(hw, radio->channel);
+		}
 	}
 	mutex_unlock(&hw->wiphy->mtx);
 	lx_tell("lx: the channel is taken, %u MHz wide around %u MHz: %d\n", radio->width, radio->channel->def.center_freq1, ret);
 	if (ret != 0) {
+		if (radio->strict & LX_WPA_STRICT_ERRORS) {
+			kfree(radio->channel);  /* (never the driver's, or taken back above: station_leave() leaves it alone) */
+			radio->channel = NULL;
+		}
 		error = -ret;
 		goto out;
 	}
@@ -2375,7 +2519,7 @@ station_join_once(struct lx_radio *radio, const struct hakios_sta_join *what)
 	 * that fails its check is discarded (IEEE 802.11i 8.5.3) while the genuine messages can still come. Its reason is
 	 * still said below if the time runs out.
 	 */
-	while (radio->handshake != LX_WPA_KEYS && radio->answer != ANSWER_GONE &&
+	while (radio->handshake != LX_WPA_KEYS && radio->handshake != LX_WPA_REFUSED && radio->answer != ANSWER_GONE &&
 	    lx_os_nanoseconds() - began < 8000000000ull) {
 		lx_os_sleep(&radio->handshake, 20 * 1000000ull);
 	}
@@ -2383,9 +2527,10 @@ station_join_once(struct lx_radio *radio, const struct hakios_sta_join *what)
 	if (radio->handshake != LX_WPA_KEYS) {
 		lx_tell("lx: THE HANDSHAKE DID NOT COME THROUGH in %llu ms: %s%s (%u of its messages came)\n", (lx_os_nanoseconds() - began) /
 		    1000000ull, radio->answer == ANSWER_GONE ? "the access point has shown us the door (a wrong passphrase gives this)" :
+		    radio->handshake == LX_WPA_REFUSED ? "its message 3 was refused (wifi_wpa_strict 2): " :
 		    radio->handshake == LX_WPA_BAD ? "a message was not good: " : radio->handshake == LX_WPA_ANSWER ? "our message 2 was "
-		    "not answered (a wrong passphrase gives this)" : "the access point did not begin it", radio->handshake == LX_WPA_BAD ?
-		    radio->handshake_why : "", radio->eapol);
+		    "not answered (a wrong passphrase gives this)" : "the access point did not begin it", radio->handshake == LX_WPA_BAD ||
+		    radio->handshake == LX_WPA_REFUSED ? radio->handshake_why : "", radio->eapol);
 		error = EAUTH;
 		goto out;
 	}
@@ -2419,6 +2564,10 @@ station_join_once(struct lx_radio *radio, const struct hakios_sta_join *what)
 		goto out;
 	}
 	radio->pairwise_key = key_set(radio, radio->wpa.pairwise, 0, true, &ret);
+	if (radio->strict & LX_WPA_STRICT_HANDSHAKE) {
+		/* (wifi_wpa_strict 1: the driver's now, and no handshake comes after this one: 90ba7305's "keys wiped") */
+		explicit_bzero(radio->wpa.pairwise, sizeof(radio->wpa.pairwise));
+	}
 	if (ret == 0) {
 		radio->group_key = key_set(radio, radio->wpa.group, radio->wpa.group_index, false, &ret);
 	}
@@ -2430,6 +2579,7 @@ station_join_once(struct lx_radio *radio, const struct hakios_sta_join *what)
 		goto out;
 	}
 	radio->reached = IEEE80211_STA_AUTHORIZED;
+	radio->unciphered = radio->fcs_failed = radio->mmic_failed = 0;
 	radio->sent = radio->sent_lost = radio->received = radio->received_group = radio->rekeys = 0;
 	radio->received_broadcast = radio->data_not_taken = radio->group_as_ethernet = radio->group_as_80211 = 0;
 	radio->joined_at = lx_os_nanoseconds();
@@ -2571,6 +2721,12 @@ lx_station_say(void)
 		    (lx_os_nanoseconds() - radio->joined_at) / 1000000000ull : 0, radio->sent, radio->sent_lost, radio->received,
 		    radio->received_group, radio->received_broadcast, radio->group_as_ethernet, radio->group_as_80211,
 		    radio->data_not_taken, radio->eapol, radio->rekeys, radio->ba_sessions, radio->ba_refused);
+		/* (2026-12-06, W8) counted with wifi_wpa_strict 4 or without: what bit 4 drops, or would (said when any is not 0) */
+		if (radio->unciphered + radio->fcs_failed + radio->mmic_failed != 0 || radio->strict != 0) {
+			lx_tell("lx: since the keys: %u data frames came not deciphered by the driver, %u failed the radio's checksum, "
+			    "%u Michael's check (%s; wifi_wpa_strict=%#x)\n", radio->unciphered, radio->fcs_failed, radio->mmic_failed,
+			    radio->strict & LX_WPA_STRICT_FRAMES ? "dropped" : "passed on, as before", radio->strict);
+		}
 		rx_rates_say();
 		lx_rx_errors();
 	}

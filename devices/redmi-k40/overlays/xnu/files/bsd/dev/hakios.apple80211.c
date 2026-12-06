@@ -50,9 +50,11 @@
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include <sys/kauth.h>
 #include <sys/kern_event.h>
 #include <sys/kernel.h>
 #include <sys/proc.h>
+#include <sys/vnode.h>
 #include <sys/hakios.input.h>
 #include <sys/hakios.net.h>
 #include <sys/hakios.sta.h>
@@ -200,6 +202,43 @@ static bool
 enterprise(uint32_t upper)
 {
 	return upper == 0x1 || upper == 0x4 || upper == 0x80 || upper == 0x800 || upper == 0x4000 || upper == 0x8000;
+}
+
+/*
+ * (2026-12-06, W8) Boot-arg wifi_wpa3_refuse=1 (default 0): a join that asks only for a kind of authentication the
+ * station does not do is refused at once, said by name -- rather than handed to the station as WPA2 with a passphrase,
+ * which scans, finds the network cannot be joined that way, gives back only "failed", and has left the network joined
+ * before. 2 and 8 are WPA and WPA2 with a passphrase (apple80211_var.h); the two below were read out of IO80211 and
+ * eapolclient of iOS 16.7 by the OnePlus Nord 2 port (upstream's note). Unlike upstream, 802.1X stays: this station does
+ * it (eapolclient's key, set_key()). A request that also offers WPA2 with a passphrase (a WPA2/WPA3 network) joins as
+ * WPA2, as before. CARD_CAPABILITIES (get 12) claims neither MFP (52) nor SAE (75) here already.
+ * from oosexgang/hakios-xnu-kernel common d02a3a4c: apple80211: a join asking for WPA3 (SAE), PSK-SHA256 or an
+ * enterprise network alone is refused at once and said by name
+ */
+#define AUTH_UPPER_PASSPHRASE   (0x2u | 0x8u)
+
+static const struct {
+	uint16_t bits;
+	const char *name, *why;
+} auth_unbuilt[] = {
+	{ 0x1000, "WPA3 Personal (SAE)", "the radio's firmware leaves SAE's exchange to the host, and the station has none" },
+	{ 0x0400, "WPA2 with a passphrase and SHA-256 (PSK-SHA256)", "the station's handshake is HMAC-SHA1's alone, and the "
+	  "protected management frames this kind comes with are not done" },
+};
+
+/* Which of auth_unbuilt[] a join asks for when it asks for nothing the station does (-1: none, or WPA2 as well). */
+static int
+auth_refused(uint32_t upper)
+{
+	if ((upper & AUTH_UPPER_PASSPHRASE) != 0 || enterprise(upper)) {
+		return -1;
+	}
+	for (unsigned i = 0; i < sizeof(auth_unbuilt) / sizeof(auth_unbuilt[0]); i++) {
+		if (upper & auth_unbuilt[i].bits) {
+			return (int)i;
+		}
+	}
+	return -1;
 }
 
 /* the link event's data (at least 32 bytes, or the framework drops the event) */
@@ -386,6 +425,34 @@ get(struct apple80211req *request)
 	case 15:                                /* the mode: a station (APPLE80211_M_STA) */
 		request->req_val = 1;
 		return 0;
+	case 106: {
+		/*
+		 * (2026-12-06, W8) Boot-arg wifi_rssi_bounds=1 (default 0: refused, as before): the bounds wifid's auto-join
+		 * weighs a known network's strength by (RSSI_BOUNDS, asked once as wifid starts -- "get 106 (RSSI_BOUNDS) 1
+		 * times, answered 0 times" in this port's runs): version 1, the least and the most RSSI it counts with (its own
+		 * defaults, -19 and 65, unchanged), and the threshold in dBm. Upstream found wifid then keeps a threshold of 7,
+		 * above every network ever heard, and turns each known network down ("Below minimum RSSI threshold"): only a
+		 * tap joins one. wifi_rssi_threshold=DBM: the weakest network auto-join takes, -127 to -1 (default -80). The
+		 * layout is upstream's (found by the OnePlus Nord 2 port of iOS, frxncyyy/ios-denniz); 16.5's is not checked.
+		 * from oosexgang/hakios-xnu-kernel common 876a7887: apple80211: RSSI_BOUNDS answered, so that auto-join takes
+		 * known networks
+		 */
+		uint32_t on = 0;
+		struct {
+			uint32_t version;
+			int32_t least, most, threshold;
+		} answer = { .version = 1, .least = -19, .most = 65, .threshold = -80 };
+		int32_t threshold = 0;
+
+		if (!PE_parse_boot_argn("wifi_rssi_bounds", &on, sizeof(on)) || on == 0) {
+			return EOPNOTSUPP;
+		}
+		if (PE_parse_boot_argn("wifi_rssi_threshold", &threshold, sizeof(threshold)) && threshold >= -127 &&
+		    threshold <= -1) {
+			answer.threshold = threshold;
+		}
+		return give(request, &answer, sizeof(answer));
+	}
 	case 27:
 	case 254: {                             /* the channels the radio may tune to */
 		struct apple80211_channels *answer;
@@ -613,6 +680,24 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	    asked->bssid[5] ? "a given" : "any", asked->auth_lower, asked->auth_upper, asked->key_length, asked->key_cipher);
 	printf("apple80211: join request: SSID length %u, authentication %#x/%#x, key cipher %u, key length %u\n",
 	    asked->ssid_length, asked->auth_lower, asked->auth_upper, asked->key_cipher, asked->key_length);
+	{
+		static int refuse = -1;         /* wifi_wpa3_refuse (see auth_refused()) */
+		int refused;
+
+		if (refuse < 0) {
+			uint32_t on = 0;
+
+			PE_parse_boot_argn("wifi_wpa3_refuse", &on, sizeof(on));
+			refuse = on != 0;
+		}
+		if (refuse && (refused = auth_refused(asked->auth_upper)) >= 0) {
+			printf("apple80211: A JOIN OF %s IS REFUSED (authentication %#x, wifi_wpa3_refuse=1): %s\n",
+			    auth_unbuilt[refused].name, asked->auth_upper, auth_unbuilt[refused].why);
+			strlcat(said, " (refused by name: wifi_wpa3_refuse=1)", said_size);
+			error = EINVAL;
+			goto out;
+		}
+	}
 	if (asked->ssid_length == 0 || asked->ssid_length > sizeof(what->ssid)) {
 		error = EINVAL;
 		goto out;
@@ -988,6 +1073,119 @@ hakios_apple80211_summary(void)
 	}
 }
 
+/*
+ * (2026-12-06, W8) Boot-arg wifi_set_root=1 (default 0): a set request is root's, as Apple's driver has it -- a set
+ * changes the radio for everybody: its power, the network joined (and with a join the network the kernel was given),
+ * a scan; any process could switch the radio off, leave the network or join one of its choosing. Gets stay anybody's.
+ * Who sets here (16.5; the 802.1X runs of 12-06 counted by their "apple80211: NAME sets" lines, and the jobs' plists):
+ *   wifid          root (its job has no UserName): SET_PROPERTY, SCAN_REQ, DISASSOCIATE, ASSOCIATE, COUNTRY_CODE, 422
+ *   eapolclient    CIPHER_KEY (its 802.1X key) and PMK_CACHE_CLEAR (89); it logs "START uid 501 gid 501" -- configd's
+ *                  EAPOLController starts it for the user, so it may not be root: its two requests are let through
+ *                  for the system's eapolclient alone (its own file, its parent configd, wifid or launchd), whatever
+ *                  its user ID, so that 802.1X joins go on
+ *   net_test       root (the run's jobs)
+ * Each process's user IDs are said once with its first set request, switch or not ("apple80211: set requests from
+ * ..."), so a run shows who would be refused.
+ * from oosexgang/hakios-xnu-kernel common b26b7041: apple80211: a set request (join, power, disassociate, scan) is
+ * root's, as Apple's driver has it (any process could switch the radio off or join a network of its choosing, and
+ * the join wiped the kernel's standing network). (Its other parts are here already -- a scan does not restart the
+ * list being read, only a join wifid asked for gets its result (join_pending) -- or in hakios.sta.c, not changed here.)
+ */
+#define EAPOLCLIENT_PATH        "/System/Library/SystemConfiguration/EAPOLController.bundle/eapolclient"
+
+extern struct proc *current_proc(void);        /* (sys/vm.h's) */
+
+static bool
+exec_path(proc_t p, char *path, int size)
+{
+	vnode_t vp = proc_getexecutablevnode(p);
+	int len = size;
+	bool ok;
+
+	path[0] = 0;
+	if (vp == NULLVP) {
+		return false;
+	}
+	ok = vn_getpath(vp, path, &len) == 0;
+	vnode_put(vp);
+	if (!ok) {
+		path[0] = 0;
+	}
+	return ok;
+}
+
+/* The system's eapolclient, as configd (or wifid, or launchd) started it. */
+static bool
+system_eapolclient(void)
+{
+	proc_t self = current_proc(), parent;
+	char path[96];
+	bool ok = false;
+
+	if (!exec_path(self, path, sizeof(path)) || strcmp(path, EAPOLCLIENT_PATH) != 0) {
+		return false;
+	}
+	if (proc_ppid(self) == 1) {
+		return true;
+	}
+	parent = proc_find(proc_ppid(self));
+	if (parent != PROC_NULL) {
+		ok = exec_path(parent, path, sizeof(path)) && (strcmp(path, "/usr/libexec/configd") == 0 ||
+		    strcmp(path, "/usr/sbin/wifid") == 0);
+		proc_rele(parent);
+	}
+	return ok;
+}
+
+/* EPERM if this set request may not be made by the process running now (wifi_set_root=1). */
+static int
+set_allowed(const struct apple80211req *request, const char *who)
+{
+	static int root_only = -1;
+	static struct {
+		int pid;
+	} told[24];
+	static unsigned told_count, refused;
+	kauth_cred_t cred = kauth_cred_get();
+	int pid = proc_selfpid();
+	bool first = true;
+
+	if (root_only < 0) {
+		uint32_t on = 0;
+
+		PE_parse_boot_argn("wifi_set_root", &on, sizeof(on));
+		root_only = on != 0;
+		if (root_only) {
+			printf("apple80211: set requests are root's (wifi_set_root=1; the system's eapolclient keeps its keys)\n");
+		}
+	}
+	lck_mtx_lock(&apple80211_lock);
+	for (unsigned i = 0; i < told_count && first; i++) {
+		first = told[i].pid != pid;
+	}
+	if (first && told_count < sizeof(told) / sizeof(told[0])) {
+		told[told_count++].pid = pid;
+	} else {
+		first = false;
+	}
+	lck_mtx_unlock(&apple80211_lock);
+	if (first) {
+		printf("apple80211: set requests from %s[%d]: uid %d, real uid %d%s\n", who, pid, kauth_cred_getuid(cred),
+		    kauth_cred_getruid(cred), root_only && !kauth_cred_issuser(cred) ? " (not root: wifi_set_root=1 applies)" : "");
+	}
+	if (!root_only || kauth_cred_issuser(cred)) {
+		return 0;
+	}
+	if ((request->req_type == 3 || request->req_type == 89) && system_eapolclient()) {
+		return 0;
+	}
+	if (refused++ < 32) {
+		printf("apple80211: %s[%d] (uid %d) may not set %d (%s): root's (wifi_set_root=1)\n", who, pid,
+		    kauth_cred_getuid(cred), request->req_type, type_name(request->req_type));
+	}
+	return EPERM;
+}
+
 /* An Apple80211 request for the radio's interface, from the process that is running now. */
 errno_t
 hakios_apple80211_ioctl(u_long command, void *data)
@@ -1009,7 +1207,11 @@ hakios_apple80211_ioctl(u_long command, void *data)
 		return EFAULT;
 	}
 	proc_selfname(who, sizeof(who));
-	error = is_set ? set(request, what, sizeof(what)) : get(request);
+	if (is_set && (error = set_allowed(request, who)) != 0) {
+		snprintf(what, sizeof(what), " (wifi_set_root=1: not root's)");
+	} else {
+		error = is_set ? set(request, what, sizeof(what)) : get(request);
+	}
 	note(request, is_set, error);
 	/* (a request that is repeated for ever is said a few hundred times) */
 	if (said < 800) {

@@ -63,8 +63,9 @@ void * hakios_gpu_space_new(void);
 void hakios_gpu_space_free(void * space);
 bool hakios_gpu_map_in(void * space, uint64_t address, uint64_t phys, bool read_only);
 void hakios_gpu_mapped_in(void * space);
-void hakios_gpu_unmap_in(void * space, uint64_t address, uint64_t size);
+bool hakios_gpu_unmap_in(void * space, uint64_t address, uint64_t size);       /* (false: gpu_fixes 0x10's TLB not synced) */
 uint32_t hakios_gpu_submit_in(void * space, const uint64_t * addresses, const uint32_t * words, uint32_t count);
+uint32_t hakios_gpu_fixes(void);                /* (12-06, W8) boot-arg gpu_fixes=MASK: hakios.adreno.c says each bit */
 extern uint32_t gpu_log;
 bool hakios_gpu_done(uint32_t fence);
 /* (11-19) the 3D core's interrupt, boot-arg gpu_irq=1: whether the waits may sleep until it, on what, and its counts */
@@ -194,7 +195,48 @@ struct hakios_show {
 #define GPU_BUFFERS             8192            /* a client's, at most */
 #define GPU_BUFFER_MAX          (256u << 20)
 #define GPU_SUBMIT_CMDS         128
+#define GPU_IB_WORDS_MOST       0xfffffu        /* CP_INDIRECT_BUFFER's size field: 20 bits (gpu_fixes 0x04) */
 #define GPU_SUBMIT_BOS          8192
+
+/*
+ * (2026-12-06, W8) Boot-arg gpu_fixes=MASK: upstream's review fixes of 11-17..19, one bit each, off by default; the list
+ * with their commits is at hakios_gpu_fixes() in bsd/dev/hakios.adreno.c.
+ */
+#define GPU_FIX_PUSH_ONCE       0x001u          /* d502c6c7 */
+#define GPU_FIX_CLOSE_OWN       0x002u          /* d502c6c7 */
+#define GPU_FIX_IB_WORDS        0x004u          /* 0afd3499 */
+#define GPU_FIX_CLOSED          0x008u          /* 51fc677c, b12ed454 */
+#define GPU_FIX_TLB_KEEP        0x010u          /* fc83e188 */
+#define GPU_FIX_BUSY_KEEP       0x020u          /* 4b013877 */
+#define GPU_FIX_LOG_LIMIT       0x040u          /* 7a9ecefe */
+#define GPU_FIX_SHOW_ROOT       0x100u          /* b12ed454 */
+
+static inline bool
+gpuFix(uint32_t bit)
+{
+	return (hakios_gpu_fixes() & bit) != 0;
+}
+
+/*
+ * (gpu_fixes 0x40) Whether a refusal of a client's request is still said in the log: the first 64 of a boot. Any program
+ * may open the GPU and ask what it likes as often as it likes, and every refusal was a line -- the kernel's log filled
+ * by one loop. Without the bit, every one as before.
+ * from oosexgang/hakios-xnu-kernel common 7a9ecefe: gpu: a refused request of a client's is said in the log for the
+ * first 64 of a boot (any program could fill the kernel's log with one loop of bad submissions)
+ */
+static bool
+gpuRefusalSaid(void)
+{
+	static volatile uint32_t said;
+
+	if (!gpuFix(GPU_FIX_LOG_LIMIT)) {
+		return true;
+	}
+	if (said >= 64) {
+		return false;
+	}
+	return OSIncrementAtomic((volatile SInt32 *) &said) < 64;
+}
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
 #define GPU_ASK_AGAIN_US        50              /* while waiting for the core: how long between two looks at how far it is
 	                                                 * (200 put idle frames on two peaks 220 us apart: 0.1 ms on average
@@ -724,6 +766,7 @@ struct gpu_buffer {
 	uint64_t                        pushed;         /* ... and when that was */
 	bool                            seen;           /* by the program: mapped, and from then on written by it */
 	uint32_t                        fence;          /* the last submission that names it (0: none has) */
+	uint32_t                        flushed;        /* (gpu_fixes 0x01) the submission (fFlushes) that last pushed it out of the cache */
 };
 
 /*
@@ -785,10 +828,15 @@ class HakiosGPUUserClient : public IOUserClient
 	struct gpu_kept         fKept[GPU_KEPT];
 	uint64_t                fKeptBytes;
 	void *                  fSpace;                 /* its own GPU address space; NULL (gpu_spaces=0): the shared one */
+	uint32_t                fFlushes;               /* (gpu_fixes 0x01) submissions that pushed buffers out of the cache (never 0) */
+	uint32_t                fLastFence;             /* (gpu_fixes 0x02) this client's last submission (0: none yet) */
+	bool                    fClosed;                /* (gpu_fixes 0x08) clientClose() gives everything back: nothing more is made
+	                                                 * (set under gGPULock) */
 
 	struct gpu_buffer * buffer(uint32_t handle);
 	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle);
 	void freeBuffer(struct gpu_buffer * b);
+	void giveBack(void);
 	bool keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags);
 	void dropKept(struct gpu_kept * k);
 	void reap(void);
@@ -870,7 +918,26 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 		left->fence = b->fence;
 		left->flags = b->flags;
 	} else {
-		if (busy) {
+		if (busy && gpuFix(GPU_FIX_BUSY_KEEP)) {
+			static uint32_t said;
+
+			/*
+			 * (gpu_fixes 0x20) The GPU may still write it, its SMMU mapping is left: the pages under it are kept for good --
+			 * the buffer's own memory (for a surface: its pixels, the program's memory or the display's, not the surface's
+			 * state page alone) and the surface itself, whose going would free its memory or let the program's pages go
+			 * (MiniIOSurfaceDrop() below lets go of the hold; this reference stays).
+			 * from oosexgang/hakios-xnu-kernel common 4b013877: gpu: a buffer the GPU may still write keeps its own memory
+			 * and its surface, not the surface's state page
+			 */
+			b->memory->retain();
+			if (b->surface != NULL) {
+				b->surface->retain();
+			}
+			if (said++ < 8) {
+				IOLog("HakiosGPU: the GPU is not done with what it was given: a buffer of %llu bytes and its memory stay "
+				    "its own (gpu_fixes 0x20)\n", b->size);
+			}
+		} else if (busy) {
 			static uint32_t said;
 
 			if (b->surface == NULL) {
@@ -888,8 +955,15 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 		} else if (b->surface == NULL && hakios_gpu_ready() && keep(b->memory, b->kernel, b->address, b->size, b->flags)) {
 			b->memory = NULL;               /* (now the kept one's) */
 		} else if (hakios_gpu_ready()) {
-			hakios_gpu_unmap_in(fSpace, b->address, b->size);
-			hakios_gpu_address_free(b->address, b->size);
+			if (hakios_gpu_unmap_in(fSpace, b->address, b->size)) {
+				hakios_gpu_address_free(b->address, b->size);
+			} else {
+				/* (gpu_fixes 0x10: the TLB may still hold them: the pages, and the addresses, stay the GPU's) */
+				b->memory->retain();
+				if (b->surface != NULL) {
+					b->surface->retain();
+				}
+			}
 		}
 		if (b->memory != NULL) {
 			releaseLater(b->memory);                /* (11-19: let go of after gGPULock) */
@@ -917,8 +991,17 @@ HakiosGPUUserClient::reap(void)
 		    keep(left->memory, NULL, left->address, left->size, left->flags)) {
 			left->memory = NULL;
 		} else if (hakios_gpu_ready()) {
-			hakios_gpu_unmap_in(fSpace, left->address, left->size);
-			hakios_gpu_address_free(left->address, left->size);
+			if (hakios_gpu_unmap_in(fSpace, left->address, left->size)) {
+				hakios_gpu_address_free(left->address, left->size);
+			} else {
+				/* (gpu_fixes 0x10: the TLB may still hold them: the pages, and the addresses, stay the GPU's) */
+				if (left->memory != NULL) {
+					left->memory->retain();
+				}
+				if (left->surface != NULL) {
+					left->surface->retain();
+				}
+			}
 		}
 		if (left->memory != NULL) {
 			releaseLater(left->memory);             /* (11-19: let go of after gGPULock) */
@@ -930,24 +1013,55 @@ HakiosGPUUserClient::reap(void)
 	}
 }
 
+/*
+ * Everything of the client's given back, with the lock held (which freeBuffer() may let go of for a while): its buffers,
+ * those given back early that the GPU is done with now, and those kept for it.
+ */
+void
+HakiosGPUUserClient::giveBack(void)
+{
+	for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
+		if (fBuffers[i].memory != NULL) {
+			freeBuffer(&fBuffers[i]);
+		}
+	}
+	reap();
+	for (uint32_t i = 0; i < GPU_KEPT; i++) {
+		dropKept(&fKept[i]);
+	}
+}
+
 IOReturn
 HakiosGPUUserClient::clientClose(void)
 {
 	if (fBuffers != NULL) {
 		IOLockLock(gGPULock);
-		/* what the client had the GPU do last may still be going on, in these buffers */
-		if (hakios_gpu_ready()) {
+		/*
+		 * (gpu_fixes 0x08) Closed before anything is given back, not after: the waits here and in freeBuffer() let go of the
+		 * lock, and a call on its way that took it then would put its buffer into a place already passed, which nobody gave
+		 * back -- wired pages, GPU addresses and a surface held for good (and with gpu_spaces=1 into the shared space, this
+		 * client's being freed below). Nothing is put into the table once this is set (newBuffer, gemNew), nothing more
+		 * is kept (keep), and its calls are refused (externalMethod, clientMemoryForType).
+		 * from oosexgang/hakios-xnu-kernel common 51fc677c: gpu: a client closed makes nothing more; and b12ed454
+		 */
+		if (gpuFix(GPU_FIX_CLOSED)) {
+			fClosed = true;
+		}
+		/*
+		 * what the client had the GPU do last may still be going on, in these buffers. (gpu_fixes 0x02: its own last
+		 * submission -- every fence of its buffers is one of its own -- not all the GPU had been given: another program's
+		 * second of work queued behind it was waited for here, with the lock every GPU wait of the system needs.
+		 * from oosexgang/hakios-xnu-kernel common d502c6c7: ... a closing client waits for its own last submission and
+		 * not everyone's)
+		 */
+		if (hakios_gpu_ready() && gpuFix(GPU_FIX_CLOSE_OWN)) {
+			if (fLastFence != 0) {
+				gpuWait(fLastFence, 1000);
+			}
+		} else if (hakios_gpu_ready()) {
 			gpuWait(hakios_gpu_last(), 1000);
 		}
-		for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
-			if (fBuffers[i].memory != NULL) {
-				freeBuffer(&fBuffers[i]);
-			}
-		}
-		reap();
-		for (uint32_t i = 0; i < GPU_KEPT; i++) {
-			dropKept(&fKept[i]);
-		}
+		giveBack();
 		if (fLeftCount != 0) {
 			IOLog("HakiosGPU: the GPU is not done with %u buffers of a program that is gone: they stay its own\n", fLeftCount);
 		} else if (fSpace != NULL) {
@@ -966,6 +1080,17 @@ void
 HakiosGPUUserClient::free(void)
 {
 	if (fBuffers != NULL) {
+		/*
+		 * (gpu_fixes 0x08) What is still here -- a buffer given back by a call that was waiting for the GPU while the client
+		 * closed (early, to be freed once the GPU is done), or everything, for a client that never was closed -- given back
+		 * as at close. After a clientClose() with the bit on the table is empty: nothing is put into it once it has closed.
+		 */
+		if (gGPULock != NULL && gpuFix(GPU_FIX_CLOSED)) {
+			IOLockLock(gGPULock);
+			fClosed = true;
+			giveBack();
+			IOLockUnlock(gGPULock);
+		}
 		IODelete(fBuffers, struct gpu_buffer, GPU_BUFFERS);
 		fBuffers = NULL;
 	}
@@ -977,7 +1102,7 @@ HakiosGPUUserClient::buffer(uint32_t handle)
 {
 	if (handle == 0 || handle > GPU_BUFFERS || fBuffers[handle - 1].memory == NULL) {
 		/* (a program that names a buffer it has given back draws into somebody else's next: worth knowing) */
-		if (handle != 0 && fStrangers++ < 16) {
+		if (handle != 0 && fStrangers++ < 16 && gpuRefusalSaid()) {
 			IOLog("HakiosGPU: buffer %u is asked for and is not there\n", handle);
 		}
 		return NULL;
@@ -995,6 +1120,14 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 	struct gpu_buffer * b = NULL;
 	bool mapped = true;
 
+	/*
+	 * (gpu_fixes 0x08: the client has closed -- clientClose() is giving its buffers back, or has -- and one put in now,
+	 * the memory of a call that was on its way, would be nobody's to give back. The caller undoes what it made, as for
+	 * no room.)
+	 */
+	if (fClosed) {
+		return NULL;
+	}
 	for (uint32_t n = 0; n < GPU_BUFFERS; n++) {
 		uint32_t i = (fNextBuffer + n) % GPU_BUFFERS;
 
@@ -1006,7 +1139,9 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 		}
 	}
 	if (b == NULL || (b->address = hakios_gpu_address(size)) == 0) {
-		hakios_tl("HakiosGPU: no %s left for a buffer of %llu bytes\n", b ? "addresses" : "handles", size);
+		if (gpuRefusalSaid()) {
+			hakios_tl("HakiosGPU: no %s left for a buffer of %llu bytes\n", b ? "addresses" : "handles", size);
+		}
 		return NULL;
 	}
 	/*
@@ -1027,7 +1162,7 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 	}
 	hakios_gpu_mapped_in(fSpace);
 	if (!mapped) {
-		hakios_gpu_unmap_in(fSpace, b->address, size);
+		(void) hakios_gpu_unmap_in(fSpace, b->address, size);   /* (never given to the GPU: its addresses go back) */
 		hakios_gpu_address_free(b->address, size);
 		hakios_tl("HakiosGPU: a buffer of %llu bytes cannot be entered into the GPU's address space\n", size);
 		return NULL;
@@ -1038,6 +1173,7 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 	b->pushed = 0;
 	b->seen = false;
 	b->fence = 0;
+	b->flushed = 0;
 	b->surface = NULL;
 	fBufferCount++;
 	fBufferBytes += size;
@@ -1052,8 +1188,11 @@ HakiosGPUUserClient::dropKept(struct gpu_kept * k)
 		return;
 	}
 	if (hakios_gpu_ready()) {
-		hakios_gpu_unmap_in(fSpace, k->address, k->size);
-		hakios_gpu_address_free(k->address, k->size);
+		if (hakios_gpu_unmap_in(fSpace, k->address, k->size)) {
+			hakios_gpu_address_free(k->address, k->size);
+		} else {
+			k->memory->retain();    /* (gpu_fixes 0x10: the TLB may still hold them: the pages, and the addresses, stay the GPU's) */
+		}
 	}
 	releaseLater(k->memory);                        /* (11-19: let go of after gGPULock) */
 	k->memory = NULL;
@@ -1066,6 +1205,9 @@ HakiosGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_
 {
 	struct gpu_kept * place = NULL;
 
+	if (fClosed) {
+		return false;                   /* (gpu_fixes 0x08: the kept ones are given back as the client closes: none after) */
+	}
 	if (gGPUKeep == 0 || size < GPU_KEEP_FROM || size > GPU_KEPT_BYTES / 4 || memory == NULL ||
 	    (kernel == NULL && OSDynamicCast(IOBufferMemoryDescriptor, memory) == NULL)) {
 		return false;
@@ -1108,6 +1250,10 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 	}
 	/* one kept of this size and kind, if there is one (the one kept last: likeliest still in the caches' way) */
 	IOLockLock(gGPULock);
+	if (fClosed) {
+		IOLockUnlock(gGPULock);
+		return kIOReturnNotOpen;        /* (gpu_fixes 0x08: nothing is put in the table once the client has closed) */
+	}
 	struct gpu_kept * found = NULL;
 	uint64_t old;
 
@@ -1392,7 +1538,9 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	IOReturn ret = kIOReturnBadArgument;
 
 	if (request->nr_cmds == 0 || request->nr_cmds > GPU_SUBMIT_CMDS || request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS) {
-		IOLog("HakiosGPU: a submission of %u command buffers in %u buffers: not taken\n", request->nr_cmds, request->nr_bos);
+		if (gpuRefusalSaid()) {
+			IOLog("HakiosGPU: a submission of %u command buffers in %u buffers: not taken\n", request->nr_cmds, request->nr_bos);
+		}
 		return kIOReturnBadArgument;
 	}
 	bos = IONew(struct msm_gem_submit_bo, request->nr_bos);
@@ -1468,10 +1616,24 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	if (gWrapAgainMs != 0) {
 		nanoseconds_to_absolutetime((uint64_t) gWrapAgainMs * NSEC_PER_MSEC, &wrapAgain);
 	}
+	/*
+	 * (gpu_fixes 0x01) A buffer named again in the same submission is not pushed out again: one buffer the program has
+	 * mapped (pushed every time) named 8192 times would be 8192 pushes of up to 256 MB, with the lock every program's GPU
+	 * work waits for held all along. Marked when it is pushed, so a later naming of it that would push it on its own
+	 * (gpu_push_write=1 and named for writing) still finds it pushed.
+	 * from oosexgang/hakios-xnu-kernel common d502c6c7: gpu: a buffer named more than once in a submission is pushed out
+	 * of the cache once (one named 8192 times held every program's GPU work for terabytes of cache pushes)
+	 */
+	bool pushOnce;
+
+	pushOnce = gpuFix(GPU_FIX_PUSH_ONCE);
+	if (pushOnce && ++fFlushes == 0) {
+		fFlushes = 1;
+	}
 	for (uint32_t i = 0; i < request->nr_bos; i++) {
 		struct gpu_buffer * b = buffer(bos[i].handle);
 
-		if (b == NULL) {
+		if (b == NULL || (pushOnce && b->flushed == fFlushes)) {
 			continue;
 		}
 		if (b->surface != NULL && b->surface->scanPhys != 0) {
@@ -1521,6 +1683,9 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		} else if (!b->seen || !gGPUCached) {
 			continue;
 		}
+		if (pushOnce) {
+			b->flushed = fFlushes;
+		}
 		hakios_gpu_to_memory(b->kernel, b->size);
 		gGPUStat.flushed += b->size;
 	}
@@ -1533,10 +1698,19 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		if (cmds[i].type != MSM_SUBMIT_CMD_BUF) {
 			continue;                               /* the other kinds are for a GPU shared between address spaces */
 		}
+		/*
+		 * (gpu_fixes 0x04: and no more words than an indirect buffer's size field holds, 20 bits -- the ring takes the count
+		 * as it is, and the GPU would run it modulo 2^20: draws dropped, or a packet cut in two and the rest read as
+		 * commands. from oosexgang/hakios-xnu-kernel common 0afd3499: gpu: a command buffer of more words than an indirect
+		 * buffer's size field holds (2^20) is refused)
+		 */
 		if (b == NULL || cmds[i].nr_relocs != 0 || (cmds[i].size & 3) || (cmds[i].submit_offset & 3) ||
-		    (uint64_t) cmds[i].submit_offset + cmds[i].size > b->size) {
-			IOLog("HakiosGPU: command buffer %u of a submission: buffer %u, offset %u, %u bytes, %u relocations: not taken\n",
-			    i, cmds[i].submit_idx, cmds[i].submit_offset, cmds[i].size, cmds[i].nr_relocs);
+		    (uint64_t) cmds[i].submit_offset + cmds[i].size > b->size ||
+		    (gpuFix(GPU_FIX_IB_WORDS) && cmds[i].size / 4 > GPU_IB_WORDS_MOST)) {
+			if (gpuRefusalSaid()) {
+				IOLog("HakiosGPU: command buffer %u of a submission: buffer %u, offset %u, %u bytes, %u relocations: not "
+				    "taken\n", i, cmds[i].submit_idx, cmds[i].submit_offset, cmds[i].size, cmds[i].nr_relocs);
+			}
 			IOLockUnlock(gGPULock);
 			goto out;
 		}
@@ -1544,6 +1718,8 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		words[count++] = cmds[i].size / 4;
 	}
 	request->fence = hakios_gpu_submit_in(fSpace, addresses, words, count);
+	/* (gpu_fixes 0x02: clientClose() waits for this one) */
+	fLastFence = request->fence != 0 ? request->fence : fLastFence;
 	if (gpu_log && request->fence != 0) {
 		/* "tl: Q FENCE at US: N buffers, B of 4 MB or more, W words of commands": what was given (tl: q: what it took) */
 		uint32_t big = 0, all_words = 0;
@@ -1712,6 +1888,23 @@ HakiosGPUUserClient::show(const struct hakios_show * request)
 	if (size > GPU_BUFFER_MAX) {
 		return kIOReturnBadArgument;
 	}
+	/*
+	 * (gpu_fixes 0x100) Only for root: gl_test (the run's jobs, root) is the one that asks; any other program could paint
+	 * what it liked over every other's on the panel -- a password prompt, say. (Upstream also bounds the copy by the
+	 * panel's size; here the 4096 x 4096 and GPU_BUFFER_MAX bounds above stay.)
+	 * from oosexgang/hakios-xnu-kernel common b12ed454: iokit: ... kHakiosShow is root's and bounded by the panel
+	 */
+	if (gpuFix(GPU_FIX_SHOW_ROOT) && clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
+		static uint32_t said;
+
+		if (said++ < 4) {
+			char name[32] = "?";
+
+			proc_selfname(name, sizeof(name));
+			IOLog("HakiosGPU: %s asks to put pixels on the panel and is not root: refused (gpu_fixes 0x100)\n", name);
+		}
+		return kIOReturnNotPrivileged;
+	}
 	pixels = (uint8_t *) IOMallocData(size);
 	if (pixels == NULL) {
 		return kIOReturnNoMemory;
@@ -1732,7 +1925,7 @@ HakiosGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
 	IOReturn ret = kIOReturnBadArgument;
 
 	IOLockLock(gGPULock);
-	b = buffer(type);
+	b = fClosed ? NULL : buffer(type);      /* (gpu_fixes 0x08: a closed client maps nothing) */
 	if (b != NULL) {
 		b->memory->retain();
 		b->seen = true;
@@ -1769,6 +1962,14 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 
 	if (args->structureInput == NULL || size > sizeof(r) || fBuffers == NULL) {
 		return kIOReturnBadArgument;
+	}
+	if (fClosed) {
+		/*
+		 * (gpu_fixes 0x08: its buffers were all given back. Read without the lock, this is only the quick answer: a call
+		 * that passed it as the client closed is refused under the lock, where a buffer would go into the table: newBuffer,
+		 * gemNew)
+		 */
+		return kIOReturnNotOpen;
 	}
 	if (!hakios_gpu_ready() && selector != kHakiosShow) {
 		static uint32_t unready;
@@ -1861,7 +2062,9 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		ret = show(&r.show);
 		break;
 	default:
-		IOLog("HakiosGPU: request %#x (%zu bytes) is not known here\n", selector, size);
+		if (gpuRefusalSaid()) {
+			IOLog("HakiosGPU: request %#x (%zu bytes) is not known here\n", selector, size);
+		}
 		ret = kIOReturnUnsupported;
 		break;
 	}

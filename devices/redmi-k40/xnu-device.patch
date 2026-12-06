@@ -207,7 +207,7 @@
  	@$(LOG_SUPPORTED_KPI) "$(CURRENT_ARCH_CONFIG_LC)"
 --- a/iokit/conf/files
 +++ b/iokit/conf/files
-@@ -87,6 +87,11 @@
+@@ -87,6 +87,12 @@
  iokit/Kernel/hakios.battery.cpp			optional iokitcpp
  iokit/Kernel/MiniAppleKeyStore.cpp			optional iokitcpp
  iokit/Kernel/MiniIONetworkStack.cpp			optional iokitcpp
@@ -216,6 +216,7 @@
 +iokit/Kernel/hakios.sensors.cpp			optional iokitcpp
 +iokit/Kernel/hakios.media.cpp			optional iokitcpp
 +iokit/Kernel/hakios.alioth_baseband.cpp		optional iokitcpp
++iokit/Kernel/MiniIOReport.cpp			optional iokitcpp
  iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp
  
  iokit/Kernel/IOCPU.cpp					optional iokitcpp
@@ -351,6 +352,39 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	}
  
  	/* Save space for envv[] NULL terminator */
+@@ -6888,7 +6909,31 @@
+ 		 * com.apple.runningboard.assertions.webkit"). Boot-arg xpcproxy_idversion=1: a new version, as XNU.
+ 		 */
+ 		static TUNABLE(uint32_t, xpcproxy_idversion, "xpcproxy_idversion", 0);
++		/*
++		 * (redmi-k40, 2026-12-06, W8) Boot-arg xpcproxy_strict=1 (default 0): and only for xpcproxy as launchd
++		 * starts it -- a name alone is anybody's: a program copied to a file called xpcproxy that execs a setuid or
++		 * entitled one would keep its audit token through the exec. Every job of launchd's has parent 1, the
++		 * applications too, so the program leaving (the caller of the exec, still xpcproxy here: the text vnode is
++		 * set again only after the image is activated) must also run from the root file system, the system's,
++		 * where no one but root puts a file (upstream asks for a read-only volume; this port's root may be mounted
++		 * writable, so the mount itself is compared).
++		 * from oosexgang/hakios-xnu-kernel common 65bfefa4: exec: the identity version kept only for xpcproxy that
++		 * launchd spawned, not any program by that name; and d11736c3: ... only for an xpcproxy run from the
++		 * read-only system volume (any launchd job named so kept it)
++		 */
++		static TUNABLE(uint32_t, xpcproxy_strict, "xpcproxy_strict", 0);
++		proc_t xp_self = current_proc();
++		bool xp_launchd = !xpcproxy_strict || (proc_ppid(xp_self) == 1 && xp_self->p_textvp != NULLVP &&
++		    rootvnode != NULLVP && vnode_mount(xp_self->p_textvp) == vnode_mount(rootvnode));
+ 
+-		if (xpcproxy_idversion || strncmp(p->p_comm, "xpcproxy", sizeof(p->p_comm)) != 0) {
++		if (!xp_launchd && strncmp(p->p_comm, "xpcproxy", sizeof(p->p_comm)) == 0) {
++			static uint32_t xp_said;
++
++			if (xp_said++ < 16) {
++				printf("exec: an xpcproxy not launchd's from the system's volume (parent %d): a new identity "
++				    "version (xpcproxy_strict=1)\n", proc_ppid(xp_self));
++			}
++		}
++		if (xpcproxy_idversion || strncmp(p->p_comm, "xpcproxy", sizeof(p->p_comm)) != 0 || !xp_launchd) {
+ 			proc_setpidversion(p, OSIncrementAtomic(&nextpidversion));
+ 		}
 diff --git a/bsd/netinet/tcp_usrreq.c b/bsd/netinet/tcp_usrreq.c
 --- a/bsd/netinet/tcp_usrreq.c
 +++ b/bsd/netinet/tcp_usrreq.c
@@ -603,6 +637,33 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	}
  	} /* end switch stmt */
  
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -565,6 +565,14 @@
+  * Boot-arg syssleep=1 gives the old behaviour back.
+  */
+ static uint32_t         gSleepDisabledFlag = 1;
++/*
++ * hakios (W8, 12-06): with syssleep=1 the system sleeps for real (osfmk/arm64/psci_smp.c psci_smp_sleep_boot_cpu()),
++ * once every processor runs (hakios_cpus_ready) and while nothing refuses it -- USB power, the modem, cpu_suspend, no
++ * power key (hakios_sleep_refused()); both in iokit/Kernel/GenericARMPE.cpp. From oosexgang/hakios-xnu-kernel common
++ * 8637bd1a: sleep: the system sleeps (syssleep=1).
++ */
++extern "C" bool         hakios_cpus_ready;
++extern "C" bool         hakios_sleep_refused(void);
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+ static uint32_t         gSwdWakeTimeout = 0;
+@@ -7396,7 +7404,7 @@
+ 	// Conditions that prevent idle and demand system sleep.
+ 
+ 	do {
+-		if (gSleepDisabledFlag) {
++		if (gSleepDisabledFlag || !hakios_cpus_ready || hakios_sleep_refused()) {
+ 			err = kPMConfigPreventSystemSleep;
+ 			break;
+ 		}
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp

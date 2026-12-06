@@ -59,9 +59,15 @@ umi_bt=1 cam=5 torch=3 usb=3`；日常行里其余的都成了代码自己的默
 | `gov_idle_pct=N` | %，10–90（30） | gov_idle 的门槛：每组核最忙的那个都低于 N% 时调速才小睡（和以前一样是 30）。80 = 只要没有哪组要升档就小睡（1.25 倍还低于最低档）；负载变大要到小睡结束才看到，手指一按马上叫醒 | 2026-12-06 写好，还没在手机上跑过（12-05 的功耗测试一次也没小睡；12-04 以前 66–85% 的查看都在小睡后） |
 | `usb_idle_ms=N` | 毫秒，5–200（关） | 设备模式的 USB 线程不管插没插线都每 1 毫秒看一次控制器（每秒约 1000 次唤醒，静止时内核里最多的）；PMIC 看到外面没有 VBUS（没插电脑的线，每 250 毫秒看一次）时改成每 N 毫秒；VBUS 回来又是每 1 毫秒 | 2026-12-06 写好，还没在手机上跑过 |
 | `keys_dark_ms=N` | 毫秒，20–100（关） | 侧边键和音量键每 20 毫秒读一次（每次两次 PMIC 读）；面板睡眠时改成每 N 毫秒——按一下比这长，唤醒最多晚 N 毫秒 | 2026-12-06 写好，还没在手机上跑过 |
+| `keys_let_go=1` | 1 | PMIC 不回应时被按住的侧边键或音量键，1 秒后算作松开；PMIC 恢复回应时如果还按着，就算重新按下（来自上游 acaa7f1b、7d80dc23） | 还没在手机上跑过 |
+| `clock_floor=1` | 1 | 加载器没给时间，或给的时间早于内核编译时间时，时钟从编译日期开始，而不是 1970 年（来自上游 5cfba6b0） | 还没在手机上跑过；加载器平常会给时间，所以很少起作用 |
 | `logsave_dark_ms=N` | 毫秒，200–2000（关） | logsave 每 100 毫秒看一次控制台；SpringBoard 熄屏后改成每 N 毫秒（超过内核能留的一阵日志照常记为丢失）。另外 2026-12-06 起总是这样：没有新内容就不 fsync | 2026-12-06 写好，还没在手机上跑过 |
 | `wifi_ps_dark=1` | 1（关） | 面板睡眠时打开 Wi-Fi 的省电（ath11k 的 WMI sta power-save），唤醒时关掉——之前一直关着，每个信标帧都会到处理器。没有连上网络时什么都不变 | 2026-12-06 写好，还没在手机上跑过 |
 | `wifi_leave_quiet=1` | 1（关） | 没有连着网络时收到断开请求，不再告诉 wifid「连接断了」。wifid 每次连接前都会先发一两次断开；「忽略此网络」之后什么都没连着，这些假的「断了」在下一次连 802.1X 网络时才到，wifid 就放弃了（-3905），连接请求根本没到驱动：忽略后重新加入在约 40 ms 内失败。0：照旧 | 原因从一次 802.1X 测试的日志里读出；12-06 在手机上验证过（run 150659）：「忽略此网络」后重新加入同一个 802.1X 网络——先弹证书确认，关联后 2.4 秒拿到密钥 |
+| `wifi_set_root=1` | 1（默认 0：和以前一样） | Apple80211 的设置类请求（加入、密钥、开关、断开、扫描）只有 root 能发，和 Apple 自己的驱动一样；查询类谁都能发。wifid 是 root。系统的 eapolclient（由 configd、wifid 或 launchd 启动）不管是哪个 uid，都还能设置 CIPHER_KEY 和 PMK_CACHE_CLEAR，所以 802.1X 照样能连。不管开没开，每个进程第一次发设置请求时都会把它的 uid 记进日志。来自上游 b26b7041 | 还没在手机上跑（12-06：能编译） |
+| `wifi_rssi_bounds=1` | 1（默认 0：和以前一样拒绝） | 回答 wifid 启动时问的 RSSI_BOUNDS（106）：版本 1、-19、65、门限 -80 dBm（`wifi_rssi_threshold=DBM` 可改，-127 到 -1）。上游发现不回答时自动加入会拒绝已知网络。格式用的是上游的，16.5 的没核对过。来自上游 876a7887 | 还没跑 |
+| `wifi_wpa3_refuse=1` | 1（默认 0：和以前一样） | 只要求 WPA3 个人版（SAE）或 PSK-SHA256 的加入请求立刻拒绝，并在日志里说明原因，原来连着的网络不断。WPA2/WPA3 混合网络按 WPA2 加入；802.1X 不拒绝。来自上游 d02a3a4c | 还没跑 |
+| `wifi_wpa_strict=MASK` | 0–0x3f（默认 0：和以前一样） | 加强 WPA2 握手和收包检查。1：只有每项检查都通过的第 3 条消息才拿来定密钥；重发的组密钥只回应，不再装一次。2：第 3 条消息里的 RSN 元素必须和信标里的一样。4：丢掉校验失败或 Michael 校验失败的帧，以及装好密钥以后驱动没解密的帧（不开也会计数）。8：认证和关联的回应只在正在等的时候才算。16：组密钥更新在锁里复制，同一编号的新密钥替换旧的。32：出错路径的清理。来自上游 90ba7305、0e04210d、6f242b55、027b5563 | 电脑上测试：tools/wpa-test 的 195 项照样全过，另加 276 项 strict 测试（伪造的第 1 条消息不再让加入失败；RSN 不一致会被拒绝） |
 | `sensor_dark=1` | 1（关） | backboardd 里我们的库每 100 毫秒看一次方向、每 250 毫秒看一次光线；SpringBoard 熄屏后改成各每秒一次——亮屏后一秒内恢复原来的频率 | 2026-12-06 写好，还没在手机上跑过 |
 | `blk_wfe=1` | 1（关；引导程序那一行的参数） | 有 `ufs=2` 时引导程序的核每轮看 64 次内核的块设备信箱、中间空转，整轮运行都不空闲；加上它就看一次然后 WFE 等事件流的下一拍（约 53 微秒）——一个请求最多多等一拍。需要带它编译的引导程序镜像（开发目录的 work/out/alioth-xnu-wfe.img） | 2026-12-06 写好，还没在手机上跑过 |
 | `gpugov_idle=1` | 1 | GPU 调速（`gpugov`）每 50 毫秒看一次 GPU 的负载；GPU 已经在最低频率、100 毫秒没有新的提交、最近 500 毫秒没有触摸时，改成等下一次提交或手指按下（最多等 1 秒）；每次看做的事不变 | 静止时（run 171404，晚一些的普查）：`adreno:gpu_gov_thread` 每秒唤醒 19.6 → 1.2 次（大约一秒看一次，每分钟 1–2 次提交把小睡提前结束）；在主屏幕上滑 12 次：GPU 的频率和投票都和不开时一样（那几分钟 670 MHz 占 9–11%），7 次小睡被触摸叫醒，7 次被提交叫醒（run 163326） |
@@ -85,6 +91,8 @@ umi_bt=1 cam=5 torch=3 usb=3`；日常行里其余的都成了代码自己的默
 | `touch_report_len=N` | 字节数，8–63（默认 62；每次读都失败时自己试别的长度） | 从一开始就按 N 字节读 FocalTech 的报点。不加这个参数时：开机后头 16 次读全部失败，内核先记下固件版本和厂商 ID，再试 63 字节（10 个触点后面多一个字节，CRC 也盖住它：[issue #3](https://github.com/xiongnemo/hakios-alioth/issues/3) 那块换过的屏，[jiesenx](https://github.com/jiesenx) 查出来的），然后试 32、26、20、14、8（触点更少），哪个能读就一直用哪个；一轮都不行，只要还没读到过报点，就每 500 毫秒再试一轮（[issue #3](https://github.com/xiongnemo/hakios-alioth/issues/3) 那颗芯片开机后约 49 秒内只回全 0 的帧）。内核日志里 `focaltech:` 开头的行会写明 | 本机的芯片：62 字节，不会走到回退。[issue #3](https://github.com/xiongnemo/hakios-alioth/issues/3) 的芯片：63 字节，触摸正常（[jiesenx](https://github.com/jiesenx) 用自己按 63 读的版本测的） |
 | `touch_wake=N` | 0–3（3，2026-12-05 起） | 熄屏时触摸怎么处理。3：和 iPhone 一样由 iOS 决定，看设置 › 辅助功能 › 触控 › "轻点唤醒"，这里默认关闭（`tap_to_wake=1`：用 iOS 自己的默认值，开）：关着什么都不做，开着轻点一下就唤醒（还没有距离传感器，放在口袋里也一样）。0：不管设置，什么都不做；1：所有触摸都交给 iOS 并点亮屏幕（以前的行为）；2：双击唤醒，其他触摸都不交给 iOS。熄屏前已经按着的手指照常 | 12-05 的续航测试：用 1 时，大多数熄屏后约 4 秒屏幕又亮了 |
 | `touch_crc0=N` | 1–2（关） | 带 FocalTech 触摸芯片的换屏（runtime ID 0x5652，[issue #4](https://github.com/xiongnemo/hakios-alioth/issues/4)）发出的真实触摸报告在 CRC 的位置是 00 00：1 在报告本身完整时（没有手势、数量合理、每个触点都在屏内、最后一个触点后都是 0xff）接受它——由 [@areltiyan](https://github.com/areltiyan) 发现并写了补丁；2 另外接受晚一个字节的报告和尾部变成 01 的报告。原装芯片总是发 CRC。换过的屏幕只能尽力支持 | [@areltiyan](https://github.com/areltiyan)（1）：之前 7068 次读 0 次有效，之后 3816 次读 2599 次；2：用他的帧在电脑上测过 |
+| `touch_lift=1` | 1（默认 0：和以前一样） | 250 ms 内没有一份可信的报告，按着的手指就当作抬起（`touch_lift_ms=N` 可改，50–5000）。同时，FocalTech 某个槽位的事件不是按下也不是接触时当作抬起；报告里手指数是 0、某个槽位却是按下的，这份报告不信。来自上游 5a0f8bff、fb456cc7 | 还没跑；要测按住不动的长按 |
+| `touch_guard=1` | 1（默认 0：和以前一样） | /dev/hakios-touch 只让一个程序读（第一个打开的，也就是 backboardd；root 除外，其他程序再打开会得到 EBUSY）。写只允许 root，以及 backboardd（USB 键盘的指示灯）、bluetoothd（`bt_hid`）、assistivetouchd（`at_home`）；这三个都按可执行文件路径和父进程是 launchd 来认。其他程序得到 EPERM。来自上游 cc73dc8c | 还没跑 |
 | `touch_dark_stop=1` | 1（关） | 熄屏时触摸屏每 50 毫秒看一次；加上它，在 iOS 不要任何触摸时（backboardd 的 TouchDetectionMode 为 0xff：熄屏且轻点唤醒关闭）完全不看，直到亮屏。轻点唤醒打开时照旧每 50 毫秒 | 2026-12-06 写好，还没在手机上跑过 |
 
 ## 声音
@@ -107,6 +115,7 @@ umi_bt=1 cam=5 torch=3 usb=3`；日常行里其余的都成了代码自己的默
 | `metal_out_once=1` | 1 | 只在部分路径上、或不止一次写输出的着色器，改成在最后统一写一次输出（`nir_lower_io_to_temporaries`），这是 ir3 要的 | 电脑上的调试版 ir3：照片的网格渲染能编译了（之前让寄存器分配崩溃）；3,501 个里改到 11 个，全部能编译；还没在手机上跑 |
 | `metal_wait_qos=1` | 1（关） | Metal 的命令缓冲在用户交互级的队列上完成（上游 common 529d602e 的思路）。完成队列原来没有自己的级别：通常沿用运行队列的，但缓冲在较低级别提交、或 metal_run_thread=0 时就不是，这时一个完成——等它的应用的下一个画面——可能排在更忙的线程后面 | 2026-12-06 写好，能编译；还没跑过（用 metal_stats 的完成延迟做 A/B） |
 | `metal_usage_relax=1` | 1（关） | 纹理的 usage 当作提示，和苹果 GPU 上一样（上游 common 6ed22de7，以及 22e6af71 的思路）：MTLTextureUsage 公开位以外的位当作提示，不再拒绝这个纹理；ShaderAtomic 算作写；没带 ShaderRead 创建的颜色纹理，在 GPU 允许时照样做成可采样的，采样它的绘制会被执行而不是拒绝 | 2026-12-06 写好，能编译；还没跑过 |
+| `gpu_fixes=MASK` | 0–0x1ff（默认 0：和以前一样） | 上游对 GPU 驱动的审查修复，每项一位。0x1：一次提交里重复出现的缓冲区只刷一次缓存。0x2：客户端关闭时只等它自己的最后一次提交。0x4：超过 2^20 个字的命令缓冲区拒收。0x8：已关闭的客户端不再创建任何东西。0x10：SMMU TLB 可能还缓存着的页留给 GPU；GPU 交回以后不再碰它的寄存器。0x20：GPU 可能还在写的缓冲区保留它自己的内存和它的 surface。0x40：拒绝请求的日志每次开机只记 64 条。0x80：adreno 的边界检查（大小为 0 的地址、zap 文件的打印、GMU 队列、运行结束时把 SMMU 流设成 fault）。0x100：kHakiosShow 只给 root。来自上游 d502c6c7、0afd3499、51fc677c、fc83e188、4b013877、7a9ecefe、840bad88、16254b65、b12ed454 | 还没跑（12-06：能编译） |
 | `gpu_ring_switch=1` | 1 | GPU 的命令环自己在各个 App 的页表之间切换（CP_SMMU_TABLE_UPDATE），处理器不用再等 GPU 做完一个 App 的工作才送下一个 App 的 | 还没在手机上跑过，不要用（第一次开机要有人在手机旁边） |
 
 ## 相机
@@ -209,6 +218,8 @@ BTLEServer；`BTLE=0` 不放进去，见 `devices/redmi-k40/overlays/userland/bu
 | `thermal_hold=N` | 秒，最多 60（2026-11-26 起默认 5；0：和以前一样） | 温度档位在正常以上时，要所有温区连续 N 秒都低于「中等」的线 3 °C 才回到正常；升档跟以前一样马上升 | 4 分钟的轮次：档位变化 5–13 次 → 4 次，间隔不到 1 秒的变化 1–9 次 → 0 次 |
 | `cpu_suspend=MASK` | 核心（和 `cpu_suspend_min`，微秒） | 空闲的核心通过 PSCI CPU_SUSPEND 断电，由 QTimer 叫醒 | 还没在手机上跑过，不要用。核心回不来的话手机会卡死 |
 | `psci_probe=1` | 1 | 只读：PSCI 版本和空闲功能，放在 `sysctl kern.hakios.psci` | PSCI 1.1；CPU_SUSPEND 支持 OS 发起模式和扩展的状态 ID；没有 SYSTEM_SUSPEND |
+| `syssleep=1` | 1 | powerd 要求时系统真正睡眠（来自上游 8637bd1a）：另外 6 个核心通过 PSCI CPU_OFF 关掉，启动核心在 WFI 里等，只放行自己的定时器，每秒看 10 次侧边键、USB 供电和时钟；侧边键、插线、powerd 定的唤醒（闹钟、维护）或 `sleep_wake_after` 到时会叫醒它。插着线、调制解调器驱动在跑、开了 `cpu_suspend`，或者 7 个核心还没全部跑起来（开机约 29 秒内）时拒绝睡眠。这时一天中的时间改按硬件计数器走，睡着的时间也算进时钟。头几次要有人在手机旁边（卡住时需要长按，或者插上线，插线会把它叫醒） | 还没在手机上跑过 |
+| `sleep_wake_after=S` | 秒（配合 `syssleep=1`） | 每次睡眠 S 秒后自己醒：测试用的保险 | 还没在手机上跑过 |
 
 ## 定位
 
@@ -245,6 +256,8 @@ BTLEServer；`BTLE=0` 不放进去，见 `devices/redmi-k40/overlays/userland/bu
 | `lsd_hrn=0` | 0（12-03 起默认开，owner 定的） | 剪贴板和「供应商标识符」不再永远卡死。应用一拿到键盘就去问 pasted，pasted 向 lsd 要供应商标识符，lsd 先要向 MobileActivation 读激活记录（`+[LSHRNSupport deviceConfiguredForHRN]`）——而 mobileactivationd 在本移植上每十秒崩一次，从不回答，于是 lsd 发标识符的队列、pasted 和后面所有的应用都一直等下去（输入框里键盘打不了字、剪贴板坏掉、启动时读 `identifierForVendor` 的应用和游戏卡住）。lsd 里的 `libhakios.lsd.dylib` 像普通设备一样回答这个 HRN 检查（否），不去读激活记录；激活本身完全不碰 | 12-03（run 010908）：用调试器一路查到 IPA Installer -> pasted -> lsd -> mobileactivationd；加上之后（run 013512）网址输入框能打字，Terraria 能打开，剪贴板能粘贴 |
 | `mad_fast=0` | 0（12-03 起默认开，owner 定的） | apsd（推送服务）启动时不再永远等下去：它向 mobileactivationd 要 MobileActivation 的设备身份和激活记录，而 mobileactivationd 在本移植上从不回答，所有要和 apsd 说话的程序也跟着等——fileproviderd 的提供者（「我的 iPhone」）就在其中。apsd 里的 `libhakios.mad.dylib` 立刻回答两者都「没有」，就像一台没有它们的设备；激活本身完全不碰 | 12-03（run 033902）：用调试器查到 fileproviderd -> APSConnection -> apsd 主线程卡在 copyLegacyDeviceIdentity；加上之后（run 042629）apsd 能回答，fileproviderd 空闲 |
 | `mad_eap=1` | 1（关） | 在 eapolclient（iOS 的 802.1X 程序）里：MobileInBoxUpdate 问的激活状态（-[MadGate getActivationState:]）立刻回答「没有答复」，不再等 mobileactivationd——/private/var 是从之前的启动留下来的（保留的数据卷）时，它每 10 秒在启动时崩一次，于是一个 802.1X 包都发不出去，WPA2 企业网连接都超时。和新的 /private/var 走同一条「未激活」分支；不声称任何东西 | 2026-12-06 根据一次测试的日志写的（eapolclient 不出声、mobileactivationd 的 data ark）；还没跑过 |
+| `ioreport=1` | 1（默认 0：没有 hub，和以前一样） | 在 IOResources 下提供 IOReportHub 和它的 user client（打开、关闭、配置订阅、更新、按差值更新），libIOReport 的订阅不会再因为"Could not open IOReportHub"失败。我们的驱动还没有发布任何报告通道。来自上游 aae6e8b9 | 还没跑；"Could not open IOReportHub"和 analyticsd 崩溃次数的统计待做 |
+| `xpcproxy_strict=1` | 1（默认 0：和以前一样） | exec 时保留身份版本（`xpcproxy_idversion`）只限 launchd（父进程 1）从根文件系统启动的 xpcproxy，不再是任何叫这个名字的程序都行。来自上游 65bfefa4、d11736c3 | 还没跑；要测 Safari 的网页进程 |
 | `fpd_hfs=0` | 0（12-03 起默认开，owner 定的） | 「文件」里有「我的 iPhone」。fileproviderd 把各提供者的域记在主卷上的一个库里，而它只接受 APFS 卷（`-[FPDVolume isEligibleForFPFS:]`）；本移植保留的数据卷是 HFS+，于是没有一个提供者有域。fileproviderd 里的 `libhakios.fpd.dylib` 让它也接受挂在 `/private/var` 的本地、可写 HFS+ 卷；其他卷照苹果原来的判断 | 12-03（run 124024）：「位置」里出现「我的 iPhone」（和 iCloud 云盘），能打开（之前只有「最近删除」） |
 | `hfs_fpfs=0` | 0（12-03 起默认开，owner 定的） | 「我的 iPhone」能列出内容、能写：它的同步引擎（FPFS）会向卷要 APFS 私有的同步根 fsctl（`'J'` 72、74），HFS+ 一律回 ENOTTY，每一项都失败。现在内核的 HFS+ 自己记同步根标记（目录上的一个扩展属性），并能找到一个文件最近的同步根；其他 APFS 才有的请求回 ENOTSUP（「这个卷不支持」） | 12-03（run 131057）：文件夹列了出来，在「文件」里新建文件夹写到了存储上（之前：「文件夹为空」，「can't obtain VFSItem ... [25]」） |
 | `logsave=0` | 0（12-03 起默认开，owner 定的） | 完整的控制台日志——内核的和系统程序的——存在手机上的 `/private/var/log/hakios/console-年月日-时分秒.log`，每次启动一个文件（最多 256 MB；全部合计 1 GB，超过就删最旧的），因为加载器带回来的日志只保留一轮的前 256 KB 和最后 1 MB。需要 HFS+ 数据卷（`var_hfs=`）和带 `kern.hakios.conslog` 的内核；电脑用 `work/tools/phonelogs.py`（开发目录）取回，之前几次启动的文件下次启动时都能取。内核只写进消息缓冲区的行（`systrace=`）还不在里面 | 12-03（run 124102）：一轮 16 分钟完整保留，从内核第一行开始，没有缺口 |

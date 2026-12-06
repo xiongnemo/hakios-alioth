@@ -957,11 +957,32 @@ static struct {
 } contact[GOODIX_MAX_TOUCHES];
 static uint32_t flip;           /* boot-arg touch_flip: 1 = mirror left-right, 2 = mirror top-bottom */
 
+/*
+ * (2026-12-06, W8) Boot-arg touch_lift=1 (default 0): the fingers that are down are lifted once no report has been
+ * believed for 250 ms (touch_lift_ms=N: N ms instead, 50..5000). The chip reports at its rate for as long as a finger
+ * is on the glass; one that falls silent with a finger down -- reads that keep failing, a bus that floats, a line that
+ * stays high and is looked at every 80 ms only -- held the finger down until it spoke again: a press where there was
+ * none, and with five such fingers the run's end (hakios.input.c). With it also, as the vendor driver's EVENT_DOWN()
+ * has it: a FocalTech slot whose event is neither down nor contact is a lift (3, "none", was taken for a contact),
+ * and a report that counts no finger but has one down or in contact in a slot is not believed (the fingers left as
+ * the last report had them).
+ * from oosexgang/hakios-xnu-kernel common fb456cc7: goodix: a finger is lifted once no report has been believed for
+ * 250 ms (a bus floating high or low held it down for good), ...; FocalTech: an event other than down or contact is
+ * a lift, and a slot down with a count of 0 is not believed
+ * from oosexgang/hakios-xnu-kernel common 5a0f8bff: goodix: the FocalTech FT3680's fingers are lifted after 250 ms
+ * with nothing believable, as the Goodix chip's are
+ */
+static uint64_t micros_now(void);
+static uint32_t touch_lift_us;          /* 0: off (the default) */
+static uint64_t believed_at;            /* (micros_now()) when the last report that was believed was read */
+static uint32_t silent_lifts;           /* fingers lifted that way so far */
+
 static void
 goodix_report(const uint8_t *touches, uint32_t count)
 {
 	static unsigned shown;
 
+	believed_at = micros_now();
 	for (int i = 0; i < GOODIX_MAX_TOUCHES; i++) {
 		contact[i].seen = false;
 	}
@@ -1605,7 +1626,9 @@ focaltech_contact_update(uint32_t id, uint32_t event, uint32_t x, uint32_t y,
 	if (id >= FOCALTECH_MAX_TOUCHES || max_report_x == 0 || max_report_y == 0) {
 		return;
 	}
-	if (event == FOCALTECH_EVENT_UP) {
+	/* (touch_lift=1: only down and contact are a finger on the glass, as the vendor's EVENT_DOWN(); 3 is "none") */
+	if (event == FOCALTECH_EVENT_UP ||
+	    (touch_lift_us != 0 && event != FOCALTECH_EVENT_DOWN && event != FOCALTECH_EVENT_CONTACT)) {
 		focaltech_contact[id].seen = true;
 		if (focaltech_contact[id].down) {
 			focaltech_contact[id].down = false;
@@ -1647,6 +1670,28 @@ focaltech_report(const uint8_t *report)
 {
 	uint32_t count = report[1] & 0x0f;
 
+	/*
+	 * (touch_lift=1) A report that says no finger is on the glass and has one down or in contact in a slot says two
+	 * things: not believed, and the fingers left as the last report had them
+	 */
+	for (uint32_t i = 0; touch_lift_us != 0 && count == 0 && i < FOCALTECH_MAX_TOUCHES; i++) {
+		const uint8_t *touch = report + 2 + 6 * i;
+		uint32_t event = (touch[0] >> 6) & 0x3;
+		static unsigned said;
+
+		if (((touch[2] >> 4) & 0x0f) >= FOCALTECH_MAX_TOUCHES) {
+			break;
+		}
+		if (event == FOCALTECH_EVENT_DOWN || event == FOCALTECH_EVENT_CONTACT) {
+			seen.bad++;
+			if (said++ < 8) {
+				printf("focaltech: a report counts no finger but slot %u has finger %u %s: not believed (touch_lift=1)\n",
+				    i, (touch[2] >> 4) & 0x0f, event == FOCALTECH_EVENT_DOWN ? "down" : "in contact");
+			}
+			return;
+		}
+	}
+	believed_at = micros_now();
 	for (uint32_t i = 0; i < FOCALTECH_MAX_TOUCHES; i++) {
 		focaltech_contact[i].seen = false;
 	}
@@ -1821,6 +1866,39 @@ chip_probe(bool verbose)
 	return goodix_probe(verbose);
 }
 
+/* (touch_lift=1) every finger still down lifted once no report has been believed for touch_lift_us */
+static void
+touch_lift_check(void)
+{
+	static unsigned said;
+	unsigned lifted = 0;
+
+	if (micros_now() - believed_at < touch_lift_us) {
+		return;
+	}
+	for (uint32_t id = 0; id < GOODIX_MAX_TOUCHES; id++) {
+		if (contact[id].down) {
+			contact[id].down = false;
+			count_up();
+			hakios_touch_post(HAKIOS_TOUCH_UP, id, contact[id].x, contact[id].y);
+			lifted++;
+		}
+	}
+	for (uint32_t id = 0; id < FOCALTECH_MAX_TOUCHES; id++) {
+		if (focaltech_contact[id].down) {
+			focaltech_contact[id].down = false;
+			count_up();
+			hakios_touch_post(HAKIOS_TOUCH_UP, id, focaltech_contact[id].x, focaltech_contact[id].y);
+			lifted++;
+		}
+	}
+	silent_lifts += lifted;
+	if (lifted != 0 && said++ < 8) {
+		printf("%s: no report believed for %u ms with %u finger(s) down: taken as lifted (touch_lift=1; %u so far)\n",
+		    touch_chip == TOUCH_FOCALTECH ? "focaltech" : "goodix", touch_lift_us / 1000, lifted, silent_lifts);
+	}
+}
+
 static void
 chip_poll(void)
 {
@@ -1828,6 +1906,10 @@ chip_poll(void)
 		focaltech_poll();
 	} else {
 		goodix_poll();
+	}
+	/* (after a failed read as after a good one: a chip that keeps failing believes nothing either) */
+	if (touch_lift_us != 0) {
+		touch_lift_check();
 	}
 }
 
@@ -1965,6 +2047,20 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 	/* touch_stat=N: the summary below every N seconds, 60 by default (short, to see a touch quickly) */
 	if (PE_parse_boot_argn("touch_stat", &stat_seconds, sizeof(stat_seconds)) && stat_seconds < 1) {
 		stat_seconds = 1;
+	}
+	{
+		/* (2026-12-06, W8) touch_lift=1 [touch_lift_ms=N]: fingers lifted after a silence (see touch_lift_check()) */
+		uint32_t lift = 0, lift_ms = 250;
+
+		if (PE_parse_boot_argn("touch_lift", &lift, sizeof(lift)) && lift != 0) {
+			PE_parse_boot_argn("touch_lift_ms", &lift_ms, sizeof(lift_ms));
+			if (lift_ms < 50 || lift_ms > 5000) {
+				lift_ms = 250;
+			}
+			touch_lift_us = lift_ms * 1000;
+			printf("%s: touch_lift=1: fingers down are lifted after %u ms with no report believed\n", chip_name(),
+			    lift_ms);
+		}
 	}
 	if (poll_us < 250 || poll_us > 100000) {
 		poll_us = 8000;

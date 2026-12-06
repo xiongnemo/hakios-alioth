@@ -161,6 +161,60 @@ sleep_ms(uint32_t ms)
 	delay_for_interval(ms, NSEC_PER_MSEC);
 }
 
+/*
+ * (2026-12-06, W8) Boot-arg gpu_fixes=MASK (default 0: none, as before): upstream's review fixes of the GPU driver
+ * (their 11-17..19 round, compared by hand with this tree, which diverged from theirs both ways), a bit each so that
+ * one can be told from another; 0x1ff all of them:
+ *   0x001  a buffer named more than once in a submission is pushed out of the cache once (hakios.gpu.cpp)
+ *          -- from oosexgang/hakios-xnu-kernel common d502c6c7: gpu: a buffer named more than once in a submission is
+ *          pushed out of the cache once
+ *   0x002  a closing client waits for its own last submission, not for all the GPU was given (hakios.gpu.cpp) -- d502c6c7
+ *   0x004  a command buffer of more words than CP_INDIRECT_BUFFER's 20-bit size field is refused (hakios.gpu.cpp)
+ *          -- from oosexgang/hakios-xnu-kernel common 0afd3499: gpu: a command buffer of more words than an indirect
+ *          buffer's size field holds (2^20) is refused
+ *   0x008  a closed client makes nothing more: closed before anything is given back, its calls refused, nothing mapped,
+ *          nothing kept, and what a call on its way made given back (hakios.gpu.cpp)
+ *          -- from oosexgang/hakios-xnu-kernel common 51fc677c: gpu: a client closed makes nothing more; and b12ed454:
+ *          iokit: the user clients ... refuse calls once closed; ... a GPU buffer made while its client closes is given back
+ *   0x010  pages the SMMU's TLB may still hold stay the GPU's: the unmap's TLB sync waited for by the clock (10 ms) and
+ *          said when it does not end, the pages and addresses then kept (here and hakios.gpu.cpp); and nothing of a GPU
+ *          given back touched -- no unmap's, submission's or report's register access once gpu_kept is gone (a submission
+ *          that looked at hakios_gpu_ready() before taking gGPULock, as HakiosGPUStop() gave the GPU back)
+ *          -- from oosexgang/hakios-xnu-kernel common fc83e188: adreno, BoardGPU: pages the SMMU's TLB may still hold
+ *          stay the GPU's, not given back; and 16254b65: adreno: no register of a GPU given back; ...
+ *   0x020  a buffer the GPU may still write and nowhere to keep keeps its own memory and its surface, not the surface's
+ *          state page (hakios.gpu.cpp) -- from oosexgang/hakios-xnu-kernel common 4b013877: gpu: a buffer the GPU may
+ *          still write keeps its own memory and its surface, not the surface's state page
+ *   0x040  a client's refused requests said for the first 64 of a boot only (hakios.gpu.cpp)
+ *          -- from oosexgang/hakios-xnu-kernel common 7a9ecefe: gpu: a refused request of a client's is said in the log
+ *          for the first 64 of a boot
+ *   0x080  bounds here: a GPU address of no size (or one within a granule of 2^64) refused, the zap file's first bytes not
+ *          read past its end, the GMU's queue read for as many messages as it holds at most, and at a run's end the 3D
+ *          core's and the GMU's SMMU streams sent to fault, not only their translation skipped
+ *          -- from oosexgang/hakios-xnu-kernel common 840bad88: adreno: a GPU address of no size, a submission past the
+ *          ring and a short zap file not taken as they came; and 16254b65: adreno: ... bounded waits; quiesce faults the
+ *          SMMU's streams
+ *   0x100  kHakiosShow (pixels onto the panel) is root's: only gl_test (root) asks it (hakios.gpu.cpp) -- b12ed454
+ * Read once (no line here: hakios_adreno_init() says it, never with interrupts off).
+ */
+#define GPU_FIX_BOUNDS          0x080u
+#define GPU_FIX_TLB_KEEP        0x010u
+static int gpu_fixes_value = -1;
+
+uint32_t hakios_gpu_fixes(void);
+
+uint32_t
+hakios_gpu_fixes(void)
+{
+	if (gpu_fixes_value < 0) {
+		uint32_t value = 0;
+
+		PE_parse_boot_argn("gpu_fixes", &value, sizeof(value));
+		gpu_fixes_value = (int)(value & 0x1ff);
+	}
+	return (uint32_t)gpu_fixes_value;
+}
+
 /* ---- register access ------------------------------------------------------------------------------- */
 
 /*
@@ -2336,9 +2390,19 @@ hfi_receive(unsigned which, uint32_t number, uint32_t *verdict)
 	volatile uint32_t *data = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(which));
 	bool answered = false;
 
-	while (queue->read != queue->write) {
+	for (unsigned taken = 0; queue->read != queue->write; taken++) {
 		uint32_t message[8] = { 0 }, at = queue->read % HFI_QUEUE_WORDS, words = data[at] >> 8 & 0xff;
 
+		/*
+		 * (gpu_fixes 0x80: at most as many messages as the queue holds -- the write index is the GMU's, in memory it
+		 * writes, and one that is not where a message ends, of firmware that does not round to four words or of a GMU
+		 * gone wrong, would never be reached)
+		 */
+		if ((hakios_gpu_fixes() & GPU_FIX_BOUNDS) && taken >= HFI_QUEUE_WORDS / 4) {
+			printf("adreno: %u: the GMU's queue %u does not end where it says (read %u, written %u): no more read of it\n",
+			    step, which, queue->read, queue->write);
+			break;
+		}
 		for (uint32_t i = 0; i < words; i++) {
 			if (i < 8) {
 				message[i] = data[at];
@@ -2987,8 +3051,15 @@ step_zap_load(void)
 	}
 	/* (the memory is looked at only now: TrustZone has just said that it is not its own) */
 	memory = (volatile uint8_t *)ml_io_map_wcomb(zap_phys, zap_size);
-	printf("adreno: %u: the reserved memory begins %02x %02x %02x %02x, the zap shader %02x %02x %02x %02x\n", step,
-	    memory[0], memory[1], memory[2], memory[3], segment[0], segment[1], segment[2], segment[3]);
+	if (hakios_gpu_fixes() & GPU_FIX_BOUNDS) {
+		/* (gpu_fixes 0x80: a file of fewer than four bytes is not read past) */
+		printf("adreno: %u: the reserved memory begins %02x %02x %02x %02x, the zap shader %02x %02x %02x %02x\n", step,
+		    memory[0], memory[1], memory[2], memory[3], size > 0 ? segment[0] : 0, size > 1 ? segment[1] : 0,
+		    size > 2 ? segment[2] : 0, size > 3 ? segment[3] : 0);
+	} else {
+		printf("adreno: %u: the reserved memory begins %02x %02x %02x %02x, the zap shader %02x %02x %02x %02x\n", step,
+		    memory[0], memory[1], memory[2], memory[3], segment[0], segment[1], segment[2], segment[3]);
+	}
 	printf("adreno: %u: about to write %llu bytes at %#llx\n", step, size, zap_phys);
 	snprintf(last_write, sizeof(last_write), "step %u wrote the zap shader into memory at %#llx", step, zap_phys);
 	hold(true);
@@ -3746,13 +3817,33 @@ hakios_adreno_quiesce(void)
 		core_bus_halt(true);
 		core_runs = false;
 	}
+	/*
+	 * (gpu_fixes 0x80) Each stream's match taken away and the stream sent to fault first, as stale_stop() does: a context
+	 * with its SCTLR alone cleared is one whose translation is skipped, not one whose traffic stops, and what the core or
+	 * the GMU still writes would go to the physical memory its addresses name -- somebody else's after the run.
+	 * (gpu_fixes_value: read already, never here first -- interrupts are off)
+	 */
+	bool fault = gpu_fixes_value > 0 && (gpu_fixes_value & GPU_FIX_BOUNDS) != 0;
+
+	if (fault && gmu_space_is_on) {
+		wr(smmu.base + SMMU_SMR(GMU_MATCH), 0);
+		wr(smmu.base + SMMU_S2CR(GMU_MATCH), SMMU_S2CR_FAULT);
+	}
 	if (gmu_space_is_on) {
 		wr(smmu.base + smmu_context(&gmu_space) + SMMU_CB_SCTLR, 0);
 		gmu_space_is_on = false;
 	}
+	if (fault && core_space_is_on) {
+		wr(smmu.base + SMMU_SMR(CORE_MATCH), 0);
+		wr(smmu.base + SMMU_S2CR(CORE_MATCH), SMMU_S2CR_FAULT);
+	}
 	if (core_space_is_on) {
 		wr(smmu.base + smmu_context(&core_space) + SMMU_CB_SCTLR, 0);
 		core_space_is_on = false;
+	}
+	if (fault && second_space_is_on) {
+		wr(smmu.base + SMMU_SMR(SECOND_MATCH), 0);
+		wr(smmu.base + SMMU_S2CR(SECOND_MATCH), SMMU_S2CR_FAULT);
 	}
 	if (second_space_is_on) {
 		wr(smmu.base + smmu_context(&second_space) + SMMU_CB_SCTLR, 0);
@@ -4075,6 +4166,14 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
 uint64_t
 hakios_gpu_address(uint64_t size)
 {
+	/*
+	 * (gpu_fixes 0x80: a size of 0, or one within a granule of 2^64, made a span of 0: an address given and not taken from
+	 * the free list, given again to the next buffer, and its free later a hole of nothing that made the real one's look
+	 * freed twice. hakios.gpu.cpp bounds its sizes too; this side no longer counts on it.)
+	 */
+	if ((hakios_gpu_fixes() & GPU_FIX_BOUNDS) && (size == 0 || size > UINT64_MAX - 0x20000ull)) {
+		return 0;
+	}
 	size = (size + 0xffff) & ~0xffffull;
 	for (unsigned i = 0; i < gpu_free_count; i++) {
 		if (gpu_free[i].size >= size) {
@@ -4135,6 +4234,31 @@ hakios_gpu_mapped(void)
 	space_commit(&core_space);
 }
 
+/*
+ * (gpu_fixes 0x10) The TLB's sync after an unmap waited for by the clock, 10 ms, and said when it does not end: false
+ * then, and the caller keeps the pages and the addresses (they may yet be reached). Without the bit: 1000 looks, true.
+ * from oosexgang/hakios-xnu-kernel common fc83e188: adreno, BoardGPU: pages the SMMU's TLB may still hold stay the
+ * GPU's, not given back
+ */
+static bool
+tlb_synced(uint32_t context, uint64_t address, uint64_t size)
+{
+	bool timed = (hakios_gpu_fixes() & GPU_FIX_TLB_KEEP) != 0;
+
+	for (int i = 0; i < 1000 && (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1); i++) {
+		if (timed) {
+			sleep_us(10);
+		}
+	}
+	if (timed && (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1)) {
+		printf("adreno: gpu: the SMMU's TLB did not say it had forgotten %#llx..%#llx: the 3D core may yet reach them, and "
+		    "they stay its own (gpu_fixes 0x10)\n", address, address + size);
+		return false;
+	}
+	return true;
+}
+
+/* (sys/hakios.input.h has it void, so it stays so: hakios.gpu.cpp gives its buffers back by hakios_gpu_unmap_in()) */
 void
 hakios_gpu_unmap(uint64_t address, uint64_t size)
 {
@@ -4144,10 +4268,12 @@ hakios_gpu_unmap(uint64_t address, uint64_t size)
 		space_map(&core_space, address + offset, 0, 0);
 	}
 	space_commit(&core_space);
+	if ((hakios_gpu_fixes() & GPU_FIX_TLB_KEEP) && !gpu_kept) {
+		return;                 /* (gpu_fixes 0x10: the GPU given back: its SMMU context is off, its registers not touched) */
+	}
 	wr(smmu.base + context + SMMU_CB_TLBIASID, core_space.context);
 	wr(smmu.base + context + SMMU_CB_TLBSYNC, 1);
-	for (int i = 0; i < 1000 && (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1); i++) {
-	}
+	(void)tlb_synced(context, address, size);
 }
 
 /*
@@ -4359,7 +4485,10 @@ hakios_gpu_mapped_in(void *space)
 	space_commit(space != NULL ? space : &core_space);
 }
 
-void
+bool hakios_gpu_unmap_in(void *space, uint64_t address, uint64_t size);
+
+/* (true: the TLB let go of them; false only with gpu_fixes 0x10, see tlb_synced()) */
+bool
 hakios_gpu_unmap_in(void *space, uint64_t address, uint64_t size)
 {
 	struct gpu_space *s = space != NULL ? space : &core_space;
@@ -4369,6 +4498,9 @@ hakios_gpu_unmap_in(void *space, uint64_t address, uint64_t size)
 		space_map(s, address + offset, 0, 0);
 	}
 	space_commit(s);
+	if ((hakios_gpu_fixes() & GPU_FIX_TLB_KEEP) && !gpu_kept) {
+		return true;            /* (gpu_fixes 0x10: the GPU given back: its SMMU context is off, its registers not touched) */
+	}
 	/*
 	 * (2026-11-14) The TLB entries of THIS space's ASID: it said core_space.context, so a client's own space kept the
 	 * translations of what it unmapped -- the render server makes and closes a buffer for an application's surface at
@@ -4378,8 +4510,7 @@ hakios_gpu_unmap_in(void *space, uint64_t address, uint64_t size)
 	 */
 	wr(smmu.base + context + SMMU_CB_TLBIASID, s->context);
 	wr(smmu.base + context + SMMU_CB_TLBSYNC, 1);
-	for (int i = 0; i < 1000 && (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1); i++) {
-	}
+	return tlb_synced(context, address, size);
 }
 
 static uint32_t gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_t *words, uint32_t count);
@@ -4390,6 +4521,9 @@ hakios_gpu_submit_in(void *space, const uint64_t *addresses, const uint32_t *wor
 {
 	struct gpu_space *to = space != NULL ? space : &core_space;
 
+	if ((hakios_gpu_fixes() & GPU_FIX_TLB_KEEP) && !gpu_kept) {
+		return 0;               /* (gpu_fixes 0x10: the GPU given back: no switch of its SMMU context either; gpu_submit()) */
+	}
 	if (!gpu_spaces_on()) {
 		return hakios_gpu_submit(addresses, words, count);
 	}
@@ -4722,6 +4856,15 @@ gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_
 	uint32_t wanted, room = 0;
 	struct gpu_space *in;
 
+	/*
+	 * (gpu_fixes 0x10: the run is ending, or has given the GPU back: its core has no power, and a register of it would
+	 * hang the bus. The caller holds the lock hakios_gpu_stop() is called under (HakiosGPUStop), so what it sees here stays
+	 * so until it lets go; a submission that looked before taking the lock -- hakios.gpu.cpp's externalMethod -- is turned
+	 * away here. from oosexgang/hakios-xnu-kernel common 16254b65: adreno: no register of a GPU given back)
+	 */
+	if ((hakios_gpu_fixes() & GPU_FIX_TLB_KEEP) && !gpu_kept) {
+		return 0;
+	}
 	if (gpu_asleep) {
 		if (!hakios_gpu_wake()) {
 			return 0;               /* (asleep with the screen off, and it did not wake: see the lines above) */
@@ -4987,6 +5130,10 @@ hakios_gpu_report(const char *why)
 {
 	uint32_t context = smmu_context(&core_space);
 
+	if ((hakios_gpu_fixes() & GPU_FIX_TLB_KEEP) && !gpu_kept) {
+		printf("adreno: gpu: %s: the GPU has been given back: nothing of it is read (gpu_fixes 0x10)\n", why);
+		return;
+	}
 	if (gpu_asleep) {
 		/* (the core's registers without power: reading them would hang the bus) */
 		printf("adreno: gpu: %s: submission %u is the last, the core has done %u; THE GPU SLEEPS\n", why, gpu_fence,
@@ -5324,6 +5471,11 @@ hakios_adreno_init(void)
 	}
 	PE_parse_boot_argn("adreno_pause", &pause_ms, sizeof(pause_ms));
 	PE_parse_boot_argn("adreno_fine", &fine, sizeof(fine));
+	if (hakios_gpu_fixes() != 0) {
+		/* (read here, with interrupts on: hakios_adreno_quiesce() only looks at the value) */
+		printf("adreno: gpu_fixes=%#x: upstream's review fixes of the GPU driver on (see hakios_gpu_fixes())\n",
+		    hakios_gpu_fixes());
+	}
 	if (last_step == 0) {
 		return;                                 /* (adreno=0: the GPU is left alone) */
 	}

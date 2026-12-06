@@ -74,8 +74,14 @@ extern void hakios_usb_quiesce(void);          /* bsd/dev/hakios.usb.c (Redmi K4
 extern void hakios_var_save_on_return(void);   /* bsd/dev/hakios.ufs.c: the data volume into the flash */
 void loader_checkpoint(uint64_t n);
 
-/* Also referenced from the early exception vector in start.s. */
-char     loader_log[LOADER_LOG_SIZE];
+/*
+ * Also referenced from the early exception vector in start.s, which writes it back to RAM 64 bytes (a cache line) at a
+ * time from its first byte, not from the start of that byte's line. Hence the alignment: otherwise, whenever the log's
+ * last characters lay at the start of a line, that line was not written back, and they were lost with the MMU switched
+ * off. (From oosexgang/hakios-xnu-kernel common 299eb9c9: ... the log aligned to a cache line for the early-exception
+ * flush.)
+ */
+char     loader_log[LOADER_LOG_SIZE] __attribute__((aligned(64)));
 uint32_t loader_log_len;
 static bool     loader_return_entered;
 
@@ -104,25 +110,59 @@ static char     loader_log_scratch[LOADER_LOG_RING];
  * writing one. The lock is of the simplest kind, good from the first line of C code to the
  * last of a panic; whoever cannot have it for a long while (its holder is gone: a panic
  * inside this very function) goes ahead without it.
+ *
+ * It holds its holder's MPIDR affinity, plus one (0: free), read from the processor itself and so there from the first
+ * instruction: a processor that finds it holds the lock already (a panic while it was writing) goes ahead at once. And
+ * once somebody has waited the long while in vain, nobody waits for it again: the processor that holds it is not coming
+ * back, and without that every later character, of every processor, would wait as long -- upstream saw hours for the
+ * rest of a log. (From oosexgang/hakios-xnu-kernel common 299eb9c9: loader_return: the log's lock knows its holder and,
+ * once timed out, is not waited for again.)
  */
 static uint32_t loader_log_lock;
+static bool     loader_log_lock_broken;
 
 static void loader_log_put_locked(char c);
+
+/* With interrupts off. true: taken, to be let go of; false: the log is written without it. */
+static bool
+loader_log_lock_take(void)
+{
+	uint32_t me = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff) + 1, holder;
+	uint32_t tries = os_atomic_load(&loader_log_lock_broken, relaxed) ? 1 : 10000000;
+
+	if (os_atomic_load(&loader_log_lock, relaxed) == me) {
+		return false;
+	}
+	for (uint32_t i = 0; i < tries; i++) {
+		if (os_atomic_cmpxchg(&loader_log_lock, 0, me, acquire)) {
+			return true;
+		}
+	}
+	holder = os_atomic_load(&loader_log_lock, relaxed);
+	if (!os_atomic_xchg(&loader_log_lock_broken, true, relaxed)) {
+		char note[128];
+
+		snprintf(note, sizeof(note), "\n[the log's lock was not let go of by MPIDR 0x%x: written without it from now on]\n",
+		    holder != 0 ? holder - 1 : 0);
+		for (const char *c = note; *c != 0; c++) {
+			loader_log_put_locked(*c);
+		}
+	}
+	return false;
+}
 
 void
 loader_log_putc(char c)
 {
 	uint64_t daif;
-	bool locked = false;
+	bool locked;
 
 	if (c == '\r') {
 		return;
 	}
 	daif = __builtin_arm_rsr64("DAIF");
 	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
-	for (uint32_t tries = 0; !locked && tries < 10000000; tries++) {
-		locked = os_atomic_cmpxchg(&loader_log_lock, 0, 1, acquire);
-	}
+	locked = loader_log_lock_take();
 	loader_log_put_locked(c);
 	if (locked) {
 		os_atomic_store(&loader_log_lock, 0, release);
@@ -140,13 +180,11 @@ void
 loader_log_line(const char *line)
 {
 	uint64_t daif;
-	bool locked = false;
+	bool locked;
 
 	daif = __builtin_arm_rsr64("DAIF");
 	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
-	for (uint32_t tries = 0; !locked && tries < 10000000; tries++) {
-		locked = os_atomic_cmpxchg(&loader_log_lock, 0, 1, acquire);
-	}
+	locked = loader_log_lock_take();
 	for (; *line != 0; line++) {
 		if (*line != '\r') {
 			loader_log_put_locked(*line);
@@ -734,12 +772,9 @@ hakios_file_page_free(void *page)
 	vm_object_unlock(hakios_file_object);
 }
 
-/* Every HV_WDT_PET_SECONDS: feed the watchdog if there is one, and show any watching loader a sign of life. */
 static void
-hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+hv_wdt_feed(void)
 {
-	uint64_t deadline;
-
 	if (hv_wdt_enabled) {
 		register uint64_t x0 __asm__("x0") = VIRT_WDT_PET;
 		register uint64_t x1 __asm__("x1") = 0;
@@ -749,6 +784,34 @@ hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
 		    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
 	}
+}
+
+/*
+ * For the boot processor while the system sleeps (psci_smp.c psci_smp_sleep_boot_cpu(), syssleep=1), when no thread call
+ * runs: the watchdog fed and the heartbeat raised (FEED), as hv_wdt_pet() does, so that neither the hypervisor nor a
+ * watching loader takes a sleeping kernel for a hung one. Says whether the host has asked for the run to end: the system
+ * wakes for that, and loader_stop_poll() ends the run as usual a second later. Interrupts off, nothing else running.
+ * (W8, from oosexgang/hakios-xnu-kernel common 8637bd1a: sleep: the system sleeps (syssleep=1).)
+ */
+bool hakios_sleep_alive(bool feed);
+
+bool
+hakios_sleep_alive(bool feed)
+{
+	if (feed) {
+		hv_wdt_feed();
+		loader_live.heartbeat++;
+	}
+	return loader_live.stop != 0;
+}
+
+/* Every HV_WDT_PET_SECONDS: feed the watchdog if there is one, and show any watching loader a sign of life. */
+static void
+hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	uint64_t deadline;
+
+	hv_wdt_feed();
 	if (++loader_live.heartbeat % MEMORY_REPORT_BEATS == 0) {
 		memory_report();
 	}

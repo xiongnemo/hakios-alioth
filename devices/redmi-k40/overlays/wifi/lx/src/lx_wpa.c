@@ -19,6 +19,23 @@
 
 #include "lx_wpa.h"
 
+/*
+ * (2026-12-06, W8) Zeros over what held a key or a step of making one, through a volatile pointer: a memset() of a buffer
+ * that is not read again before it goes out of scope is a store the compiler may leave out. Used by the strict paths
+ * (wifi_wpa_strict, lx_wpa.h) only; what was there before is left as it was.
+ * from oosexgang/hakios-xnu-kernel common 90ba7305: wifi: the WPA2 handshake keeps keys only from a message 3 that
+ * passed every check ... keys wiped
+ */
+static void
+wipe(void *buffer, unsigned length)
+{
+	volatile uint8_t *at = buffer;
+
+	while (length-- != 0) {
+		*at++ = 0;
+	}
+}
+
 /* ---- SHA-1 ------------------------------------------------------------------------------------ */
 
 struct sha1 {
@@ -473,35 +490,50 @@ aes_unwrap(const uint8_t kek[16], const uint8_t *wrapped, unsigned length, uint8
 #define INFO_SECURE	0x0200
 #define INFO_ENCRYPTED	0x1000
 
+/* A message's MIC with `kck`: the handshake's own (wpa->kck), or (strict) keys not yet the handshake's. */
 static void
-mic_of(const struct lx_wpa *wpa, const uint8_t *message, unsigned length, uint8_t mic[16])
+mic_with(const struct lx_wpa *wpa, const uint8_t kck[16], const uint8_t *message, unsigned length, uint8_t mic[16])
 {
 	const uint8_t zeros[16] = { 0 };
 	const uint8_t *pieces[3] = { message, zeros, message + AT_MIC + 16 };
 	const unsigned lengths[3] = { AT_MIC, 16, length - AT_MIC - 16 };
 	if (wpa->descriptor_version == 1) {
-		hmac_md5(wpa->kck, 16, pieces, lengths, 3, mic);
+		hmac_md5(kck, 16, pieces, lengths, 3, mic);
 	} else {
 		uint8_t digest[20];
-		hmac_sha1(wpa->kck, 16, pieces, lengths, 3, digest);
+		hmac_sha1(kck, 16, pieces, lengths, 3, digest);
 		memcpy(mic, digest, 16);
 		memset(digest, 0, sizeof(digest));
 	}
+}
+
+/*
+ * The keys of the handshake and the pairwise key, from the PMK, both addresses, our nonce and the access point's
+ * `peer_nonce`, into `keys`: the KCK (0-15), the KEK (16-31) and the TK (32-47, or 32-63 for TKIP); its length to `*tk`.
+ */
+static void
+derive_keys(const struct lx_wpa *wpa, const uint8_t peer_nonce[32], uint8_t keys[64], unsigned *tk)
+{
+	uint8_t data[76];
+	unsigned key_length = wpa->pairwise_length == 32 ? 32 : 16;
+	int own_first = memcmp(wpa->own, wpa->peer, 6) < 0, own_nonce_first = memcmp(wpa->own_nonce, peer_nonce, 32) < 0;
+
+	memcpy(data, own_first ? wpa->own : wpa->peer, 6);
+	memcpy(data + 6, own_first ? wpa->peer : wpa->own, 6);
+	memcpy(data + 12, own_nonce_first ? wpa->own_nonce : peer_nonce, 32);
+	memcpy(data + 44, own_nonce_first ? peer_nonce : wpa->own_nonce, 32);
+	prf(wpa->pmk, 32, "Pairwise key expansion", data, sizeof(data), keys, 32 + key_length);
+	*tk = key_length;
 }
 
 /* The keys of the handshake and the pairwise key, from the PMK, both addresses and both nonces. */
 static void
 derive(struct lx_wpa *wpa)
 {
-	uint8_t data[76], keys[64];
-	unsigned key_length = wpa->pairwise_length == 32 ? 32 : 16;
-	int own_first = memcmp(wpa->own, wpa->peer, 6) < 0, own_nonce_first = memcmp(wpa->own_nonce, wpa->peer_nonce, 32) < 0;
+	uint8_t keys[64];
+	unsigned key_length;
 
-	memcpy(data, own_first ? wpa->own : wpa->peer, 6);
-	memcpy(data + 6, own_first ? wpa->peer : wpa->own, 6);
-	memcpy(data + 12, own_nonce_first ? wpa->own_nonce : wpa->peer_nonce, 32);
-	memcpy(data + 44, own_nonce_first ? wpa->peer_nonce : wpa->own_nonce, 32);
-	prf(wpa->pmk, 32, "Pairwise key expansion", data, sizeof(data), keys, 32 + key_length);
+	derive_keys(wpa, wpa->peer_nonce, keys, &key_length);
 	memcpy(wpa->kck, keys, 16);
 	memcpy(wpa->kek, keys + 16, 16);
 	memcpy(wpa->pairwise, keys + 32, key_length);
@@ -510,10 +542,22 @@ derive(struct lx_wpa *wpa)
 	wpa->have_keys = 1;
 }
 
+/* Our message in answer to `message`: the same counter, our bits, our nonce and key data if any, signed with `kck`. */
+static void
+answer_with(const struct lx_wpa *wpa, const uint8_t kck[16], const uint8_t *message, unsigned info, const uint8_t *nonce,
+    const uint8_t *data, unsigned data_length, uint8_t *reply, unsigned *reply_length);
+
 /* Our message in answer to `message`: the same counter, our bits, our nonce and key data if any, signed. */
 static void
 answer(const struct lx_wpa *wpa, const uint8_t *message, unsigned info, const uint8_t *nonce, const uint8_t *data,
     unsigned data_length, uint8_t *reply, unsigned *reply_length)
+{
+	answer_with(wpa, wpa->kck, message, info, nonce, data, data_length, reply, reply_length);
+}
+
+static void
+answer_with(const struct lx_wpa *wpa, const uint8_t kck[16], const uint8_t *message, unsigned info, const uint8_t *nonce,
+    const uint8_t *data, unsigned data_length, uint8_t *reply, unsigned *reply_length)
 {
 	unsigned length = AT_DATA + data_length;
 
@@ -535,13 +579,13 @@ answer(const struct lx_wpa *wpa, const uint8_t *message, unsigned info, const ui
 	if (data_length != 0) {
 		memcpy(reply + AT_DATA, data, data_length);
 	}
-	mic_of(wpa, reply, length, reply + AT_MIC);
+	mic_with(wpa, kck, reply, length, reply + AT_MIC);
 	*reply_length = length;
 }
 
 /* The group key among what message 3 (or a group message) carries: an element 0xdd of the suite 00-0f-ac, kind 1. */
-static int
-group_key(struct lx_wpa *wpa, const uint8_t *data, unsigned length, const uint8_t *counter)
+static const uint8_t *
+group_kde(const struct lx_wpa *wpa, const uint8_t *data, unsigned length)
 {
 	for (unsigned at = 0; at + 2 <= length && at + 2 + data[at + 1] <= length; at += 2 + data[at + 1]) {
 		const uint8_t *e = data + at;
@@ -556,23 +600,64 @@ group_key(struct lx_wpa *wpa, const uint8_t *data, unsigned length, const uint8_
 		 */
 		if (e[0] == 0xdd && e[1] >= 6 + 5 && e[2] == 0x00 && e[3] == 0x0f && e[4] == 0xac && e[5] == 1 &&
 		    (e[1] - 6u == 16 || e[1] - 6u == 32) && e[1] - 6u <= sizeof(wpa->group) && (e[6] & 3) != 0) {
-			wpa->group_index = e[6] & 3;
-			wpa->group_length = e[1] - 6u;
-			memcpy(wpa->group, e + 8, wpa->group_length);
-			memcpy(wpa->group_counter, counter, 8);
-			return (0);
+			return (e);
 		}
 	}
-	return (-1);
+	return (NULL);
+}
+
+static int
+group_key(struct lx_wpa *wpa, const uint8_t *data, unsigned length, const uint8_t *counter)
+{
+	const uint8_t *e = group_kde(wpa, data, length);
+
+	if (e == NULL) {
+		return (-1);
+	}
+	wpa->group_index = e[6] & 3;
+	wpa->group_length = e[1] - 6u;
+	memcpy(wpa->group, e + 8, wpa->group_length);
+	memcpy(wpa->group_counter, counter, 8);
+	return (0);
+}
+
+/* (strict 2) The first element `number` of the key data -- the RSN element is 48 -- or NULL; padding (0xdd 0) ends it. */
+static const uint8_t *
+key_data_element(const uint8_t *data, unsigned length, unsigned number)
+{
+	for (unsigned at = 0; at + 2 <= length && at + 2 + data[at + 1] <= length; at += 2 + data[at + 1]) {
+		if (data[at] == 0xdd && data[at + 1] == 0) {
+			break;
+		}
+		if (data[at] == number) {
+			return (data + at);
+		}
+	}
+	return (NULL);
 }
 
 int
 lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length, unsigned char *reply, unsigned *reply_length,
     const char **why)
 {
-	uint8_t mic[16], data[MESSAGE_MOST];
-	unsigned info, body, data_length, difference = 0;
+	uint8_t mic[16], data[MESSAGE_MOST], made[64];
+	unsigned info, body, data_length, difference = 0, made_length = 0;
 	const char *nothing;
+	/*
+	 * (2026-12-06, W8; wifi_wpa_strict 1, lx_wpa.h) The keys of a message 1 sign our message 2 and are then forgotten: they
+	 * are not the keys until a message 3 signed with them has passed every check (the standard's temporary PTK, "TPTK").
+	 * Message 3 is checked with keys made from the nonce it carries itself -- the access point's, the same in its messages
+	 * 1 and 3 -- and from ours, the same in every message 2 we send. One unsigned message 1 forged between the access
+	 * point's and its message 3 then neither replaces keys in use nor has the genuine message 3 refused, as it would if
+	 * only the last message 1's keys were kept to check it with.
+	 * from oosexgang/hakios-xnu-kernel common 90ba7305: wifi: the WPA2 handshake keeps keys only from a message 3 that
+	 * passed every check (a forged message 1 between the access point's no longer breaks the join), a group key sent
+	 * again is answered and not installed again (its replay counter not set back), message 3's RSN element must be the
+	 * beacon's, keys wiped
+	 */
+	const int strict = (wpa->strict & LX_WPA_STRICT_HANDSHAKE) != 0;
+	const uint8_t *kck = wpa->kck, *kek = wpa->kek, *e;
+	int first = 0, said = LX_WPA_BAD, fresh = 1;
 
 	why = why != NULL ? why : &nothing;
 	*why = "";
@@ -612,6 +697,15 @@ lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length
 			*why = "it is a message 1 after the keys were proven (an unsigned frame does not change them)";
 			return (LX_WPA_NOTHING);
 		}
+		if (strict) {
+			/* (strict) keys made, our message 2 signed with them, and forgotten: message 3 makes them again */
+			derive_keys(wpa, message + AT_NONCE, made, &made_length);
+			answer_with(wpa, made, message, 2 | INFO_PAIRWISE | INFO_MIC, wpa->own_nonce, wpa->rsn, wpa->rsn_length, reply,
+			    reply_length);
+			wipe(made, sizeof(made));
+			wpa->answered = 1;
+			return (LX_WPA_ANSWER);
+		}
 		memcpy(wpa->peer_nonce, message + AT_NONCE, 32);
 		derive(wpa);
 		answer(wpa, message, 2 | INFO_PAIRWISE | INFO_MIC, wpa->own_nonce, wpa->rsn, wpa->rsn_length, reply, reply_length);
@@ -622,66 +716,140 @@ lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length
 	if (!(info & INFO_MIC) || !(info & INFO_ACK)) {
 		return (LX_WPA_NOTHING);
 	}
-	if (!wpa->have_keys) {
+	if (strict) {
+		first = (info & INFO_PAIRWISE) && !wpa->have_keys;
+		if (first && !wpa->answered) {
+			*why = "it is signed, and there has been no message 1 to make the keys from";
+			return (LX_WPA_BAD);
+		}
+		if (!first && !wpa->have_keys) {
+			*why = "it is a group message, and the four-way handshake has not come through";
+			return (LX_WPA_BAD);
+		}
+		if (first) {
+			derive_keys(wpa, message + AT_NONCE, made, &made_length);
+			kck = made;
+			kek = made + 16;
+		}
+	} else if (!wpa->have_keys) {
 		*why = "it is signed, and there has been no message 1 to make the keys from";
 		return (LX_WPA_BAD);
 	}
-	mic_of(wpa, message, length, mic);
+	mic_with(wpa, kck, message, length, mic);
 	for (unsigned i = 0; i < 16; i++) {
 		difference |= mic[i] ^ message[AT_MIC + i];
 	}
 	if (difference != 0) {
 		*why = "its signature is not right (a wrong passphrase gives this)";
-		return (LX_WPA_BAD);
+		goto done;
 	}
 	if (wpa->replay_known && memcmp(message + AT_REPLAY, wpa->replay, 8) <= 0) {
 		*why = "its counter is not beyond the last one's (a message played again)";
-		return (LX_WPA_BAD);
+		goto done;
 	}
-	if ((info & INFO_PAIRWISE) && memcmp(message + AT_NONCE, wpa->peer_nonce, 32) != 0) {
-		*why = "its nonce is not message 1's";
-		return (LX_WPA_BAD);
+	if ((info & INFO_PAIRWISE) && !first && memcmp(message + AT_NONCE, wpa->peer_nonce, 32) != 0) {
+		*why = strict ? "its nonce is not that of the message 3 the keys were made with" : "its nonce is not message 1's";
+		goto done;
 	}
 	if (!(info & INFO_ENCRYPTED) || data_length > sizeof(data)) {
 		*why = "its key data does not unwrap";
-		return (LX_WPA_BAD);
+		goto done;
 	}
 	unsigned plain_length;
 	if (wpa->descriptor_version == 1) {
 		uint8_t rc4_key[32];
 		memcpy(rc4_key, message + AT_IV, 16);
-		memcpy(rc4_key + 16, wpa->kek, 16);
+		memcpy(rc4_key + 16, kek, 16);
 		memcpy(data, message + AT_DATA, data_length);
 		rc4_crypt(rc4_key, sizeof(rc4_key), data, data_length);
 		memset(rc4_key, 0, sizeof(rc4_key));
 		plain_length = data_length;
 	} else {
-		if (aes_unwrap(wpa->kek, message + AT_DATA, data_length, data) != 0) {
-			memset(data, 0, sizeof(data));	/* (a failed unwrap leaves part of the key data in it) */
-			*why = "its AES-wrapped key data does not unwrap";
-			return (LX_WPA_BAD);
+		if (aes_unwrap(kek, message + AT_DATA, data_length, data) != 0) {
+			*why = "its AES-wrapped key data does not unwrap";	/* (`done` wipes what it left of the key data) */
+			goto done;
 		}
 		if (data_length < 8) {
-			memset(data, 0, sizeof(data));
 			*why = "its AES-wrapped key data is too short";
-			return (LX_WPA_BAD);
+			goto done;
 		}
 		plain_length = data_length - 8;
 	}
-	if (group_key(wpa, data, plain_length, message + AT_RSC) != 0) {
-		memset(data, 0, sizeof(data));
-		*why = "there is no group key in it";
-		return (LX_WPA_BAD);
+	/*
+	 * (wifi_wpa_strict 2) Message 3 repeats the access point's RSN element, now signed: one that is not, byte for byte,
+	 * the element of its beacons we joined on says those beacons were not its own -- somebody else's, offering less --
+	 * and the network is left (IEEE 802.11-2020, 12.7.6.4; wpa_supplicant's wpa_compare_rsn_ie() is as strict).
+	 */
+	if ((wpa->strict & LX_WPA_STRICT_RSN) && (info & INFO_PAIRWISE)) {
+		const uint8_t *rsn = key_data_element(data, plain_length, 48);
+
+		if (wpa->target_rsn_length == 0 || rsn == NULL || 2u + rsn[1] != wpa->target_rsn_length ||
+		    memcmp(rsn, wpa->target_rsn, wpa->target_rsn_length) != 0) {
+			*why = "the RSN element in it is not the one of the access point's beacons (a beacon not its own?)";
+			said = LX_WPA_REFUSED;
+			goto done;
+		}
 	}
-	memset(data, 0, sizeof(data));
+	if (!strict) {
+		if (group_key(wpa, data, plain_length, message + AT_RSC) != 0) {
+			*why = "there is no group key in it";
+			goto done;
+		}
+	} else {
+		unsigned group_length, group_index, changed = 0;
+
+		if ((e = group_kde(wpa, data, plain_length)) == NULL) {
+			*why = "there is no group key in it";
+			goto done;
+		}
+		group_length = e[1] - 6u;
+		group_index = e[6] & 3;
+		/* every check passed: what the message brings is taken */
+		if (first) {
+			memcpy(wpa->kck, made, 16);
+			memcpy(wpa->kek, made + 16, 16);
+			memcpy(wpa->pairwise, made + 32, made_length);
+			wpa->pairwise_length = made_length;
+			memcpy(wpa->peer_nonce, message + AT_NONCE, 32);
+			wpa->have_keys = 1;
+		}
+		/*
+		 * The group key the access point sends again -- its group message repeated because our answer was lost, or
+		 * played again by somebody else with a newer counter -- is answered, and is not a new key: installing it again
+		 * would let the driver take its frames' packet numbers from the start once more, and the counter it has got to
+		 * is kept.
+		 */
+		for (unsigned i = 0; i < group_length; i++) {
+			changed |= e[8 + i] ^ wpa->group[i];
+		}
+		fresh = changed != 0 || group_length != wpa->group_length || group_index != wpa->group_index;
+		if (fresh) {
+			wpa->group_index = group_index;
+			wpa->group_length = group_length;
+			memcpy(wpa->group, e + 8, group_length);
+			memcpy(wpa->group_counter, message + AT_RSC, 8);
+		}
+	}
 	memcpy(wpa->replay, message + AT_REPLAY, 8);
 	wpa->replay_known = 1;
 
-	/* message 3 of the four, or message 1 of a new group key */
+	/*
+	 * message 3 of the four, or message 1 of a new group key. (A message 3 sent again stays LX_WPA_KEYS, strict or not:
+	 * lx_80211.c follows its message 4 -- answered again -- by that.)
+	 */
 	if (info & INFO_PAIRWISE) {
 		answer(wpa, message, 2 | INFO_PAIRWISE | INFO_MIC | INFO_SECURE, NULL, NULL, 0, reply, reply_length);
-		return (LX_WPA_KEYS);
+		said = LX_WPA_KEYS;
+	} else {
+		answer(wpa, message, 2 | INFO_MIC | INFO_SECURE, NULL, NULL, 0, reply, reply_length);
+		said = strict && !fresh ? LX_WPA_AGAIN : LX_WPA_GROUP;
 	}
-	answer(wpa, message, 2 | INFO_MIC | INFO_SECURE, NULL, NULL, 0, reply, reply_length);
-	return (LX_WPA_GROUP);
+done:
+	if (strict) {
+		wipe(data, sizeof(data));
+		wipe(made, sizeof(made));
+	} else {
+		memset(data, 0, sizeof(data));	/* (as before; a failed unwrap leaves part of the key data in it) */
+	}
+	return (said);
 }

@@ -8,7 +8,10 @@
 #include <miscfs/devfs/devfs.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
+#include <sys/fcntl.h>
+#include <sys/kauth.h>
 #include <sys/proc.h>
+#include <sys/vnode.h>
 #include <sys/hakios.input.h>
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -384,15 +387,155 @@ hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 	}
 }
 
-static int
-touch_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+/*
+ * (2026-12-06, W8) Boot-arg touch_guard=1 (default 0): who may use /dev/hakios-touch. The node is 0666 because the
+ * window server reading it is not root -- yet what goes through it is every touch on the screen, a passcode's among
+ * them, and what is written to it is taken for touches. Who opens it in this port (2026-12-06):
+ *   reads    backboardd (mobile; libhakios.dylib, userland inject.c input_thread), from its start; rwtouch read (root)
+ *   writes   rwtouch (root: run jobs, usbsh, netsh); backboardd (mobile; inject.c: the USB keyboards' lock lights,
+ *            HAKIOS_OUTPUT); bluetoothd (mobile; bt_hid=1, inject_bthid.c: Bluetooth keyboards and mice);
+ *            assistivetouchd (mobile; at_home=1, inject_at.c: AssistiveTouch's Home)
+ * With the switch:
+ *   - one program reads, the first to open the node for reading (backboardd, at its start): a second gets EBUSY while
+ *     the first lives. Two readers share the queue, each taking samples from the other (touches lost to the screen),
+ *     and a second could be any application watching the passcode typed. Root is let through (rwtouch read, knowing
+ *     that it takes them).
+ *   - writes are root's, and those of the three daemons above -- each only as launchd's job (parent 1) run from its
+ *     own file on the system volume, the path checked (they are mobile, as every application is: the user ID alone
+ *     cannot tell them apart; upstream let root alone write, which here would end Bluetooth keyboards, AssistiveTouch's
+ *     Home and the lock lights). Any other program's samples would be taps on whatever the screen shows -- an "Allow",
+ *     a purchase: EPERM, at the open and at each write (a descriptor handed on).
+ * from oosexgang/hakios-xnu-kernel common cc73dc8c: input: only root writes to /dev/hakios-touch, and one program
+ * reads it (the first to open it for reading, while it lives; root aside)
+ */
+extern struct proc *current_proc(void);        /* (sys/vm.h's) */
+static uint32_t touch_guard;            /* boot-arg touch_guard */
+static int touch_reader;                /* the program reading the queue (its process ID), 0: none; touch_lock */
+static uint64_t touch_reader_id;        /* ... and its proc_uniqueid() (a process ID may be used again) */
+#define TOUCH_WRITERS   8
+static uint64_t touch_writers[TOUCH_WRITERS];   /* proc_uniqueid() of daemons found allowed to write; touch_lock */
+static unsigned touch_writers_next;
+
+static const char *const touch_daemon_paths[] = {
+	"/usr/libexec/backboardd",                                              /* the lock lights (inject.c) */
+	"/usr/sbin/bluetoothd",                                                 /* bt_hid=1 (inject_bthid.c) */
+	"/System/Library/CoreServices/AssistiveTouch.app/assistivetouchd",      /* at_home=1 (inject_at.c) */
+};
+
+static bool
+touch_root(void)
 {
-	return 0;
+	return kauth_cred_issuser(kauth_cred_get()) != 0;
+}
+
+/* One of the daemons above, as launchd started it: parent 1 and its own file. path: what it runs, for the log. */
+static bool
+touch_daemon(proc_t p, char *path, int size)
+{
+	vnode_t vp;
+	int len = size;
+	bool ok = false;
+
+	path[0] = 0;
+	vp = proc_getexecutablevnode(p);
+	if (vp == NULLVP) {
+		return false;
+	}
+	if (vn_getpath(vp, path, &len) != 0) {
+		path[0] = 0;
+	}
+	vnode_put(vp);
+	if (proc_ppid(p) != 1) {
+		return false;
+	}
+	for (size_t i = 0; i < sizeof(touch_daemon_paths) / sizeof(touch_daemon_paths[0]) && !ok; i++) {
+		ok = strcmp(path, touch_daemon_paths[i]) == 0;
+	}
+	return ok;
+}
+
+/* May this process write samples (root's credential aside)? Remembered by its unique ID once the path was checked. */
+static bool
+touch_writer(proc_t p)
+{
+	static unsigned said;
+	uint64_t id = proc_uniqueid(p);
+	char path[128];
+
+	lck_mtx_lock(&touch_lock);
+	for (unsigned i = 0; i < TOUCH_WRITERS; i++) {
+		if (touch_writers[i] == id && id != 0) {
+			lck_mtx_unlock(&touch_lock);
+			return true;
+		}
+	}
+	lck_mtx_unlock(&touch_lock);
+	if (touch_daemon(p, path, sizeof(path))) {
+		lck_mtx_lock(&touch_lock);
+		touch_writers[touch_writers_next++ % TOUCH_WRITERS] = id;
+		lck_mtx_unlock(&touch_lock);
+		printf("hakios-touch: pid %d (%s) may write samples (touch_guard=1)\n", proc_pid(p), path);
+		return true;
+	}
+	if (said++ < 16) {
+		printf("hakios-touch: pid %d (%s, parent %d) may not write samples: root's and three daemons' only "
+		    "(touch_guard=1)\n", proc_pid(p), path[0] != 0 ? path : "?", proc_ppid(p));
+	}
+	return false;
 }
 
 static int
+touch_open(__unused dev_t dev, int flags, __unused int devtype, struct proc *p)
+{
+	int me = proc_pid(p), held = 0, error = 0;
+	uint64_t my_id = proc_uniqueid(p);
+
+	if (!touch_guard || touch_root()) {
+		return 0;
+	}
+	if ((flags & FWRITE) != 0 && !touch_writer(p)) {
+		return EPERM;
+	}
+	if ((flags & FREAD) == 0) {
+		return 0;
+	}
+	lck_mtx_lock(&touch_lock);
+	if (touch_reader != 0 && touch_reader_id != my_id) {
+		proc_t reader = proc_find(touch_reader);
+
+		if (reader != PROC_NULL) {
+			if (proc_uniqueid(reader) == touch_reader_id) {
+				held = touch_reader;
+				error = EBUSY;
+			}
+			proc_rele(reader);
+		}
+	}
+	if (error == 0) {
+		/* (the one before gone: its process ended without the node's last close -- a writer may hold it open) */
+		touch_reader = me;
+		touch_reader_id = my_id;
+	}
+	lck_mtx_unlock(&touch_lock);
+	if (error != 0) {
+		printf("hakios-touch: pid %d may not read the touches: pid %d does (touch_guard=1)\n", me, held);
+	} else {
+		char name[32];
+
+		proc_name(me, name, sizeof(name));
+		printf("hakios-touch: pid %d (%s) reads the touches (touch_guard=1)\n", me, name);
+	}
+	return error;
+}
+
+/* (the node's last close: nobody has it open any more) */
+static int
 touch_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 {
+	lck_mtx_lock(&touch_lock);
+	touch_reader = 0;
+	touch_reader_id = 0;
+	lck_mtx_unlock(&touch_lock);
 	return 0;
 }
 
@@ -430,6 +573,9 @@ touch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	struct hakios_touch t;
 	int error = 0;
 
+	if (touch_guard && !touch_root() && !touch_writer(current_proc())) {
+		return EPERM;           /* (touch_guard=1; also for a descriptor root or a daemon opened and handed on) */
+	}
 	while (uio_resid(uio) >= (user_ssize_t)sizeof(t)) {
 		error = uiomove((caddr_t)&t, sizeof(t), uio);
 		if (error) {
@@ -634,6 +780,11 @@ hakios_input_init(void)
 		printf("hakios-touch: cannot create the device\n");
 	}
 	PE_parse_boot_argn("touch_exit", &touch_exit, sizeof(touch_exit));
+	PE_parse_boot_argn("touch_guard", &touch_guard, sizeof(touch_guard));
+	if (touch_guard) {
+		printf("hakios-touch: touch_guard=1: one reader; writes root's, backboardd's, bluetoothd's and "
+		    "assistivetouchd's only\n");
+	}
 	PE_parse_boot_argn("touch_wake", &touch_wake, sizeof(touch_wake));
 	if (touch_wake > 3) {
 		touch_wake = 3;
