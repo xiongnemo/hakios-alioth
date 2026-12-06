@@ -124,7 +124,12 @@ family_code(int usb_type)
  */
 static int battery_time = -1;
 static uint64_t time_began_ns, time_last_ns;
-static long long time_avg_ma;   /* |current|, averaged */
+/*
+ * |current|, averaged, in uA (12-07: it was whole mA, and an integer step of (new - avg) * dt / 60 s then rounds to 0
+ * within 60000 / dt_ms mA of the truth -- 6 mA at the 10 s readings: 25 then 15 mA stuck at 20 and showed 9000 minutes
+ * under 20 mA; found by devices/redmi-k40/hosttests/battery_time_test.cpp's companion check). In uA the dead band is 6 uA.
+ */
+static long long time_avg_ua;
 static bool time_external;
 
 static void
@@ -132,7 +137,7 @@ battery_times(IOService * s, const struct hakios_battery_state * b)
 {
 	const char * keys[] = { "TimeRemaining", "AvgTimeToEmpty", "AvgTimeToFull" };
 	uint64_t now_ns;
-	long long ma = b->current_ua / 1000;
+	long long ua = b->current_ua, time_avg_ma;
 
 	if (battery_time < 0) {
 		uint32_t on = 0;
@@ -147,11 +152,11 @@ battery_times(IOService * s, const struct hakios_battery_state * b)
 		return;
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
-	ma = ma < 0 ? -ma : ma;
+	ua = ua < 0 ? -ua : ua;
 	if (time_began_ns == 0 || (b->external != 0) != time_external || now_ns < time_last_ns) {
 		/* a new average: the first reading, a charger in or out, or a clock that stepped back */
 		time_began_ns = time_last_ns = now_ns;
-		time_avg_ma = ma;
+		time_avg_ua = ua;
 		time_external = b->external != 0;
 	} else {
 		uint64_t dt = now_ns - time_last_ns;
@@ -160,9 +165,10 @@ battery_times(IOService * s, const struct hakios_battery_state * b)
 			dt = 60ull * NSEC_PER_SEC;
 		}
 		/* an average over about a minute: each reading weighs by the time it stood for */
-		time_avg_ma += (ma - time_avg_ma) * (long long) (dt / NSEC_PER_MSEC) / 60000;
+		time_avg_ua += (ua - time_avg_ua) * (long long) (dt / NSEC_PER_MSEC) / 60000;
 		time_last_ns = now_ns;
 	}
+	time_avg_ma = time_avg_ua / 1000;
 	bool charging = b->external && b->status == 1;
 	long long minutes = -1;
 
