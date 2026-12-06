@@ -14,5 +14,8 @@ for a in "$@"; do
     *) args+=("$a");;
   esac
 done
+# (12-06, W8: the idea of oosexgang/hakios-xnu-kernel common 17101b57) XNU_KERNEL_CPU_FLAGS, set only by the ARMv8.2
+# test kernel's build (e.g. -march=armv8.2-a -mtune=cortex-a77 -D__ARM_ARCH_8_2__=1): appended; unset = as before
+[ -n "${XNU_KERNEL_CPU_FLAGS:-}" ] && args+=($XNU_KERNEL_CPU_FLAGS)
 exec /usr/bin/$drv -include "$HB/../../hostinc/xnu_clang_compat.h" -target arm64-apple-ios${XNU_SDK_VERSION:-16.5} --ld-path="$HB/ld64" \
   -w "${extra[@]}" "${args[@]}"
