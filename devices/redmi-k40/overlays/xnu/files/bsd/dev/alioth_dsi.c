@@ -1577,9 +1577,9 @@ sd_log(const char *line)
 	loader_log_line(line);
 }
 
-/* ---- sleep_disp: begin (work/wsl/sleeppwr-hosttest builds what lies between begin and end on the PC) ---- */
+/* ---- sleep_disp: begin (a host test builds what lies between begin and end on the PC) ---- */
 /*
- * (2026-12-07; work/notes/display-off-power-1206.md R-6 steps S1 and S2; tests: work/notes/w8-tests-sleeppwr.md)
+ * (2026-12-07; steps S1 and S2 of the display-off power plan)
  * Boot-arg sleep_disp=1|2, with syssleep=1 and usbfree=1: while the system sleeps with the panel asleep, the display
  * engine's clocks are off. The steps are the sleeping boot processor's own (osfmk/arm64/psci_smp.c's sleep notifiers):
  * right before its first WFI and right after its last, interrupts off, every other processor off. So nothing else

@@ -680,7 +680,7 @@ hakios_sta_address(uint8_t *address)
 /* ---- the system's sleep --------------------------------------------------------------------------------- */
 
 /*
- * (2026-12-07; work/notes/w8-tests-sleeppwr.md) Boot-arg sleep_wifi=1|2, with syssleep=1: the station set for the
+ * (2026-12-07) Boot-arg sleep_wifi=1|2, with syssleep=1: the station set for the
  * system's sleep, in a thread before the system goes to sleep (the root domain's kIOMessageSystemWillSleep, which
  * iokit/Kernel/MiniIOMobileFramebuffer.cpp passes on), and back as it was on the next full wake (WillPowerOn,
  * HasPoweredOn; a dark wake keeps it). The Wi-Fi layer does it (lx_80211.c lx_station_sleep(): the radio's lock and

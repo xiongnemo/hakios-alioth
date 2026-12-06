@@ -2729,7 +2729,7 @@ lx_station_ps(int on)
 }
 
 /*
- * (2026-12-07; work/notes/w8-tests-sleeppwr.md) The system's sleep: the kernel's sleep_wifi= (bsd/dev/hakios.sta.c),
+ * (2026-12-07) The system's sleep: the kernel's sleep_wifi= (bsd/dev/hakios.sta.c),
  * from the root domain's sleep notice in a thread -- `sleeping` 1 before the system sleeps, 0 on the next full wake.
  * level 1: the station's power save on for the sleep (as for the panel above), back as the panel wants it.
  * level 2: also, as Qualcomm's own driver does for a suspend (qcacld-3.0 wma_set_vdev_suspend_dtim / _resume_dtim;
@@ -2742,7 +2742,7 @@ lx_station_ps(int on)
 int lx_station_sleep(int sleeping, int level, unsigned dtims);
 int lx_bus_station_sleep(struct ieee80211_hw *hw, struct ieee80211_vif *vif, unsigned listen);	/* (lx_bus.c) */
 
-/* ---- sleep_listen: begin (work/wsl/sleeppwr-hosttest checks it on the PC) ---- */
+/* ---- sleep_listen: begin (a host test checks it on the PC) ---- */
 /* `dtims` DTIMs of `dtim` beacons each, a whole number of them within the 10 beacons promised; 0: nothing to stretch */
 static unsigned
 sleep_listen(unsigned dtims, unsigned dtim)
