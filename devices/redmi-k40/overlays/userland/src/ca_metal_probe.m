@@ -5,7 +5,7 @@
  * run in an ordinary process, into a 512x512 BGRA8 IOSurface, then read back and checked.
  *
  *   ca_metal_probe [FRAMES] [--png] [--queue] [--plain] [--no-filters] [--no-text] [--no-caps] [--precompiled]
- *                  [--dump-air] [--timeout=S]
+ *                  [--dump-air] [--ycbcr] [--timeout=S]
  *
  *   FRAMES         frames rendered (default 120): frame 1 is timed apart (pipelines made on first use), 2..FRAMES timed
  *   --png          the first frame written to /private/var/tmp/ca_metal_probe.png (ImageIO), for the PC to fetch
@@ -18,6 +18,8 @@
  *   --no-caps      the device's capability answers not printed (CA's new_metal_context asks them anyway)
  *   --precompiled  CA_DISABLE_PRECOMPILED_PIPELINES left unset (CA then parses default.pipelinelib)
  *   --dump-air     HAKIOS_AIR_DUMP=/private/var/tmp/ca_metal_probe-air/: CA's specialised stage modules, for the PC (G8)
+ *   --ycbcr        (12-07) cell (3, 2) is a '420f' IOSurface of pure red instead of the colour inversion: format 500's
+ *                  road, the wallpaper's (boot with metal_ycbcr=1; ca_metal=1 turns it on in backboardd only)
  *   --timeout=S    a step that has not returned in S s (default 60; the first frame's render 2xS) ends the program (exit 3)
  *
  * The device: Metal's own discovery first (MTLAddDevice asserts the array it makes), then libhakios.metal.dylib's
@@ -388,6 +390,49 @@ plain(CGRect frame, CGColorRef colour)
 	return l;
 }
 
+/*
+ * (12-07, --ycbcr) A '420f' IOSurface (8-bit 4:2:0, full range, no matrix attached: BT.601) filled with pure red -- Y 76,
+ * Cb 85, Cr 255 -- as a layer's contents: what CoreAnimation asks of the device as MTLPixelFormatYCBCR8_420_2P (500),
+ * the wallpaper's road (alioth_metal.m metal_ycbcr=1). Rows at 64 bytes, as the GPU wants. NULL if it cannot be made.
+ */
+static IOSurfaceRef
+ycbcr_red_surface(int w, int h)
+{
+	size_t luma_row = ((size_t)w + 63) & ~(size_t)63, chroma_row = ((size_t)w + 63) & ~(size_t)63;
+	size_t luma_size = luma_row * (size_t)h, chroma_size = chroma_row * (size_t)(h / 2);
+	NSDictionary *luma = @{ (id)kIOSurfacePlaneWidth: @(w), (id)kIOSurfacePlaneHeight: @(h),
+		(id)kIOSurfacePlaneBytesPerElement: @1, (id)kIOSurfacePlaneBytesPerRow: @(luma_row),
+		(id)kIOSurfacePlaneOffset: @0, (id)kIOSurfacePlaneSize: @(luma_size) };
+	NSDictionary *chroma = @{ (id)kIOSurfacePlaneWidth: @(w / 2), (id)kIOSurfacePlaneHeight: @(h / 2),
+		(id)kIOSurfacePlaneBytesPerElement: @2, (id)kIOSurfacePlaneBytesPerRow: @(chroma_row),
+		(id)kIOSurfacePlaneOffset: @(luma_size), (id)kIOSurfacePlaneSize: @(chroma_size) };
+	NSDictionary *props = @{ (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h),
+		(id)kIOSurfacePixelFormat: @(0x34323066u /* '420f' */), (id)kIOSurfacePlaneInfo: @[ luma, chroma ],
+		(id)kIOSurfaceAllocSize: @(luma_size + chroma_size) };
+	IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+
+	if (s == NULL) {
+		printf("probe: tree: --ycbcr: IOSurfaceCreate ('420f' %dx%d) gave NULL\n", w, h);
+		return NULL;
+	}
+	IOSurfaceLock(s, 0, NULL);
+	uint8_t *y = IOSurfaceGetBaseAddressOfPlane(s, 0), *c = IOSurfaceGetBaseAddressOfPlane(s, 1);
+
+	memset(y, 76, IOSurfaceGetBytesPerRowOfPlane(s, 0) * IOSurfaceGetHeightOfPlane(s, 0));
+	for (size_t row = 0; row < IOSurfaceGetHeightOfPlane(s, 1); row++) {
+		uint8_t *p = c + row * IOSurfaceGetBytesPerRowOfPlane(s, 1);
+
+		for (size_t i = 0; i < IOSurfaceGetWidthOfPlane(s, 1); i++) {
+			p[2 * i] = 85;          /* Cb */
+			p[2 * i + 1] = 255;     /* Cr */
+		}
+	}
+	IOSurfaceUnlock(s, 0, NULL);
+	return s;
+}
+
+static BOOL g_ycbcr;    /* --ycbcr */
+
 static CALayer *
 build_tree(BOOL filters, BOOL text)
 {
@@ -473,7 +518,21 @@ build_tree(BOOL filters, BOOL text)
 	[group addSublayer:plain(CGRectMake(40, 40, 64, 64), red)];
 	[root addSublayer:group];
 
-	if (filters) {
+	if (g_ycbcr) {
+		/* (--ycbcr) cell (3, 2) is the '420f' surface instead of the colour inversion */
+		IOSurfaceRef s = ycbcr_red_surface(112, 112);
+
+		if (s != NULL) {
+			CALayer *video = [CALayer layer];
+
+			video.frame = cell(3, 2);
+			video.contents = (__bridge id)s;
+			video.contentsGravity = kCAGravityResize;
+			[root addSublayer:video];
+			CFRelease(s);
+			printf("probe: tree: a '420f' IOSurface layer (Y 76, Cb 85, Cr 255: full-range BT.601 red) in cell (3, 2)\n");
+		}
+	} else if (filters) {
 		id invert = make_filter("kCAFilterColorInvert", @"colorInvert");
 		CALayer *inverted = plain(cell(3, 2), rgb(255, 255, 0));
 
@@ -579,7 +638,13 @@ make_checks(BOOL filters, BOOL text)
 		want_luma("blur", 70, 318, 0, 60, "centre of the black square");
 		want_luma("blur", 44, 318, 12, 200, "2.5 px inside the edge: lighter than black");
 		want_luma("blur", 39, 318, 55, 243, "2.5 px outside the edge: darker than white");
-		want("colorInvert", 442, 318, 0, 0, 255, 20, "yellow inverted to blue");
+		if (!g_ycbcr) {
+			want("colorInvert", 442, 318, 0, 0, 255, 20, "yellow inverted to blue");
+		}
+	}
+	if (g_ycbcr) {
+		want("ycbcr 420f", 442, 318, 255, 0, 0, 24, "full-range BT.601 red through format 500 (metal_ycbcr=1)");
+		want("ycbcr 420f", 400, 276, 255, 0, 0, 24, "near its corner");
 	}
 	want("shadow", 194, 318, 0, 160, 0, 16, "the layer");
 	want("shadow", 231, 318, 0, 0, 0, 30, "its shadow, 10 px right");
@@ -820,7 +885,7 @@ static void
 usage(void)
 {
 	printf("usage: ca_metal_probe [FRAMES] [--png] [--queue] [--plain] [--no-filters] [--no-text] [--no-caps]\n"
-	       "                      [--precompiled] [--dump-air] [--timeout=S]\n");
+	       "                      [--precompiled] [--dump-air] [--ycbcr] [--timeout=S]\n");
 }
 
 static void
@@ -883,6 +948,8 @@ main(int argc, char **argv)
 			precompiled = YES;
 		} else if (strcmp(a, "--dump-air") == 0) {
 			dump_air = YES;
+		} else if (strcmp(a, "--ycbcr") == 0) {
+			g_ycbcr = YES;
 		} else if (strncmp(a, "--timeout=", 10) == 0 && atoi(a + 10) > 0) {
 			g_timeout = (unsigned)atoi(a + 10);
 		} else if (a[0] >= '0' && a[0] <= '9') {
