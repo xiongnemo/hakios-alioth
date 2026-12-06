@@ -7,6 +7,11 @@
 name: dev
 on:
   workflow_dispatch:
+    inputs:
+      variants:
+        description: 'test kernels as well, space-separated: v82 amp (empty: none)'
+        required: false
+        default: ''
   push:
     branches: [alioth]
     paths-ignore: ['**.md', 'docs/**']
@@ -97,6 +102,36 @@ jobs:
           ls -l "$z"
           unzip -l "$z" | grep -E 'kernel-k40.bin|libhakios.metal.dylib|libhakios.air.dylib' || { echo "no Metal driver in it"; exit 1; }
           echo "DEV_ZIP=$z" >> "$GITHUB_ENV"
+      # (12-07) Test kernels from the same staged tree, each in an object tree of its own (make does not notice a
+      # changed -D: never reuse one): v82 = ARMv8.2 code generation (LSE atomics, UAO, FP16); amp = that + HAKIOS_AMP
+      # (the Edge scheduler on asymmetric cores, with the loader key dt_amp=1). Only when started by hand with them.
+      - name: Test kernels (inputs.variants)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.variants != '' }}
+        run: |
+          X=$PWD/out/redmi-k40/xnu
+          mkdir -p "$RUNNER_TEMP/variants"
+          for v in ${{ inputs.variants }}; do
+            case "$v" in
+              v82) F="-march=armv8.2-a -mtune=cortex-a77 -D__ARM_ARCH_8_2__=1" ;;
+              amp) F="-march=armv8.2-a -mtune=cortex-a77 -D__ARM_ARCH_8_2__=1 -DHAKIOS_AMP=1" ;;
+              *) echo "unknown variant $v"; exit 1 ;;
+            esac
+            XNU_KERNEL_CPU_FLAGS="$F" BT_EMBED=0 bash devices/redmi-k40/build-kernel.sh -j"$(nproc)" -k \
+              OBJROOT=$X/BUILD-$v/obj SYMROOT=$X/BUILD-$v/sym DSTROOT=$X/BUILD-$v/dst > "$RUNNER_TEMP/dev-$v.kernel.log" 2>&1 || true
+            K=$X/BUILD-$v/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837
+            [ -f "$K" ] || { tail -40 "$RUNNER_TEMP/dev-$v.kernel.log"; echo "variant $v did not build"; exit 1; }
+            cp "$K" "$RUNNER_TEMP/variants/kernel-k40-$v.bin"
+            printf '%s: LSE atomics %s, sched_edge_dispatch %s, HKIOSAMP %s\n' "$v" \
+              "$(llvm-objdump -d --no-show-raw-insn "$K" | grep -c -E '\s(cas|casal|ldadd|ldaddal|swpal)\s' || true)" \
+              "$(llvm-nm "$K" 2>/dev/null | grep -c ' _sched_edge_dispatch$' || true)" "$(grep -c -a HKIOSAMP "$K" || true)"
+          done
+          ls -l "$RUNNER_TEMP/variants"
+      - uses: actions/upload-artifact@v4
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.variants != '' }}
+        with:
+          name: alioth-dev-variants
+          path: ${{ runner.temp }}/variants
+          retention-days: 14
       - name: Logs
         if: always()
         uses: actions/upload-artifact@v4
