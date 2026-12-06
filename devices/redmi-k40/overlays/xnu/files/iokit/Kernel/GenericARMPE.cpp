@@ -880,6 +880,19 @@ scheduledWake(void)
 	uint64_t interval;
 
 	for (int i = 0; i < kWakeKinds; i++) {
+		/*
+		 * (12-07, found by devices/redmi-k40/hosttests' review) A calendar wake more than a few seconds in the past has
+		 * fired already and was left in place: taken as "now" it made every later sleep end at its first look (0.1 s).
+		 * It is skipped; one just past still wakes at once.
+		 */
+		if (gWakeUTC[i] != 0 && gWakeUTC[i] < now - 5) {
+			static unsigned said;
+
+			if (said++ < 8) {
+				IOLog("GenericARMPE: a wake asked for %ld s ago is past: not kept for this sleep\n", now - gWakeUTC[i]);
+			}
+			continue;
+		}
 		if (gWakeUTC[i] != 0 && (earliest == 0 || gWakeUTC[i] < earliest)) {
 			earliest = gWakeUTC[i];
 		}

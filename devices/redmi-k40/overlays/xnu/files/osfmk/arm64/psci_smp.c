@@ -604,7 +604,12 @@ psci_smp_sleep_boot_cpu(void)
 		psci_sleep_clock_hook(true);
 	}
 	gic_v3_irq_sleep_enter();
-	began = last_alive = now;
+	began = now;
+	/*
+	 * (12-07) Fed at the first look too, not 10 s in: the waits for the other cores and the last regular pet came before,
+	 * and the worst gap reached ~32 s of the watchdog's ~65 (devices/redmi-k40/hosttests' review).
+	 */
+	last_alive = now - alive;
 	next = now + tick;
 	while (reason == NULL) {
 		bool feed;
