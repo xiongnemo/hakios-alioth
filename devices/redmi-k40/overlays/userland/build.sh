@@ -170,7 +170,7 @@ INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd conta
 /redwood/lib/libhakios.pb.dylib PosterBoard
 /redwood/lib/libhakios.search.dylib searchd
 /redwood/lib/libhakios.lsd.dylib lsd
-/redwood/lib/libhakios.mad.dylib apsd
+/redwood/lib/libhakios.mad.dylib apsd eapolclient
 /redwood/lib/libhakios.fpd.dylib fileproviderd
 /redwood/lib/libhakios.uvfs.dylib UVFSService"}
 [ "${BLUETOOTH-0}" != 1 ] || INJECT="$INJECT
