@@ -613,9 +613,11 @@ tick_and_watchdog_cadence(void)
 	}
 	CHECK(eoi_timer == nlooks, "the timer ended %u times for %u looks", eoi_timer, nlooks);
 	CHECK(fake_write_count("CNTV_CTL_EL0") >= 2 * nlooks, "the timer enabled and masked each look");
-	CHECK(nfeeds >= 5 && nfeeds <= 6, "fed %u times in a minute", nfeeds);
-	CHECK(nfeeds > 0 && feed_t[0] - (first_cval - TICK - t0) >= MS(10000) && feed_t[0] - (first_cval - TICK - t0) <= MS(10101),
-	    "the first feed %llu ms after the loop began", nfeeds ? (unsigned long long)((feed_t[0] - (first_cval - TICK - t0)) * 1000 / FREQ) : 0ull);
+	/* (12-07) fed at the first look (100 ms in), then every 10 s: 6 or 7 feeds in a minute */
+	CHECK(nfeeds >= 6 && nfeeds <= 7, "fed %u times in a minute", nfeeds);
+	CHECK(nfeeds > 0 && feed_t[0] - (first_cval - TICK - t0) >= MS(100) && feed_t[0] - (first_cval - TICK - t0) <= MS(201),
+	    "the first feed %llu ms after the loop began (at the first look)",
+	    nfeeds ? (unsigned long long)((feed_t[0] - (first_cval - TICK - t0)) * 1000 / FREQ) : 0ull);
 	for (unsigned i = 1; i < nfeeds; i++) {
 		uint64_t gap = feed_t[i] - feed_t[i - 1];
 
