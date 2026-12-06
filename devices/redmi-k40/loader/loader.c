@@ -3768,6 +3768,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	int baseband_cc = 0;
 	/* "dt_buttons=0" there too: no /buttons and /arm-io/multi-touch in the tree (see below; before 12-05) */
 	int buttons_off = 0;
+#if defined(LOADER_AMP)
+	/* "dt_amp=1" there too (12-07; the AMP test loader only, built with LOADER_AMP): each cpu node says its cluster,
+	 * "cluster-type" E or P -- if the kernel is one that has two (see below) */
+	int amp_requested = 0, amp_tree = 0;
+#endif
 	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
 	gamut_p3 = 0;
 	/* a run that does not ask for writes does not get them, whatever an earlier run of this
@@ -3793,6 +3798,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		    (c[13] == 0 || c[13] == ' ');
 		buttons_off |= starts_with(c, "dt_buttons=0") && (c == pi.cmdline || c[-1] == ' ') &&
 		    (c[12] == 0 || c[12] == ' ');
+#if defined(LOADER_AMP)
+		amp_requested |= starts_with(c, "dt_amp=1") && (c == pi.cmdline || c[-1] == ' ') && (c[8] == 0 || c[8] == ' ');
+#endif
 		{
 			int cc = (starts_with(c, "mdm_cc=1") && (c == pi.cmdline || c[-1] == ' ') && (c[8] == 0 || c[8] == ' ')) ||
 			         (starts_with(c, "pcie2_mhi=2") && (c == pi.cmdline || c[-1] == ' ') && (c[11] == 0 || c[11] == ' '));
@@ -3835,6 +3843,32 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			break;
 		}
 	}
+#if defined(LOADER_AMP)
+	/*
+	 * (12-07) dt_amp=1: cluster-type only for a kernel that says it has two clusters -- the AMP test kernel's
+	 * hakios_amp_mark, "HKIOSAMP" then MAX_CPU_CLUSTERS (HAKIOS_AMP=1, osfmk/arm64/machine_routines.c through
+	 * xnu-device.patch). Any other kernel has one: the first 'P' would stop it at ml_parse_cpu_topology()'s assertion,
+	 * before the screen shows anything. Then the tree is as without the key.
+	 */
+	if (amp_requested) {
+		uint64_t mark_at = 0;
+
+		for (uint64_t *q = (uint64_t *)kern_lo; q + 1 < (uint64_t *)kern_hi; q++) {
+			if (q[0] == 0x504d41534f494b48ULL /* "HKIOSAMP" */ && q[1] == 2) {
+				mark_at = (uint64_t)(uintptr_t)q;
+				break;
+			}
+		}
+		amp_tree = mark_at != 0;
+		if (amp_tree) {
+			SAY("run: dt_amp=1 -- A TEST: the cpu nodes say cluster-type E (the small cores) or P (the others), for this kernel's "
+			    "two clusters (its AMP mark at %x): a pset each, the Edge scheduler\n", mark_at);
+		} else {
+			SAY("run: dt_amp=1 IGNORED: this kernel has no AMP mark (kernel-k40-w8-amp.bin has one): no cluster-type, one "
+			    "cluster as without the key\n");
+		}
+	}
+#endif
 	for (const char *c = pi.cmdline; *c; c++) {
 		if (starts_with(c, "loader_return_after=")) {
 			for (c += 20; *c >= '0' && *c <= '9'; c++) {
@@ -4318,6 +4352,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		print("\n");
 	}
 
+#if defined(LOADER_AMP)
+	char amp_types[9] = { 0 };              /* (dt_amp=1: each node's cluster-type, said once the nodes are written) */
+#endif
 	dt_begin(&w, "cpus");
 	for (int i = 0; i < cpu_count; i++) {
 		char name[5] = { 'c', 'p', 'u', (char)('0' + i), 0 };
@@ -4336,9 +4373,23 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		if (plat->small_cores & (1u << ((cpu_mpidr[i] >> plat->core_shift) & 31))) {
 			dt_prop_u32(&w, "small-core", 1);
 		}
+#if defined(LOADER_AMP)
+		/* (dt_amp=1 and a kernel with the AMP mark: a number, 'E' or 'P', as XNU's ml_parse_cpu_topology() reads it and as
+		 * upstream's loader writes it; E for the small cores. "small-core" stays: the AMP kernel pairs nothing, but still
+		 * starts those cores late) */
+		if (amp_tree && i < 8) {
+			amp_types[i] = (plat->small_cores & (1u << ((cpu_mpidr[i] >> plat->core_shift) & 31))) ? 'E' : 'P';
+			dt_prop_u32(&w, "cluster-type", (uint32_t)amp_types[i]);
+		}
+#endif
 		dt_end(&w);
 	}
 	dt_end(&w);
+#if defined(LOADER_AMP)
+	if (amp_tree) {
+		print("dt_amp=1: cluster-type of cpu0 (the boot core) to cpu%d: %s\n", (uint64_t)(cpu_count - 1), amp_types);
+	}
+#endif
 
 	dt_begin(&w, "arm-io");
 	dt_prop_str(&w, "device_type", plat->name);

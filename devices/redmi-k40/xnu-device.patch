@@ -771,3 +771,177 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  	} else {
  		kr = kIOReturnBadArgument;
  	}
+diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -78,21 +78,21 @@
+ #define XNU_MONITOR                    1 /* Secure pmap runtime */
+ #endif  /* ARM64_BOARD_CONFIG_T8103 */
+
+-
+-
+-
+-
+-
+-
+-
+-
+-
++/* (redmi-k40, 2026-12-07) HAKIOS_AMP=1, from the AMP test kernel's compiler flags only: the Cortex-A55s and the A77s
++ * as two clusters (the loader key dt_amp=1: "cluster-type" E/P), __ARM_AMP__, the Edge scheduler (arm64/proc_reg.h).
++ * Without it one cluster, as before. (In lines that were blank: nothing below moves, a build without it is the same.) */
++#if HAKIOS_AMP && defined(ARM64_BOARD_CONFIG_BCM2837)
++#define HAKIOS_BCM2837_CPU_CLUSTERS    2
++#define __ARM_AMP__                    1
++#else
++#define HAKIOS_BCM2837_CPU_CLUSTERS    1
++#endif
+ #ifdef ARM64_BOARD_CONFIG_BCM2837
+ #include <pexpert/arm64/BCM2837.h>
+
+ #define MAX_L2_CLINE                   6
+ #define MAX_CPUS                       8 /* the Raspberry Pi has four; the boards this runs on now have up to eight */
+-#define MAX_CPU_CLUSTERS               1
++#define MAX_CPU_CLUSTERS               HAKIOS_BCM2837_CPU_CLUSTERS
+
+ #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
+ #endif  /* ARM64_BOARD_CONFIG_BCM2837 */
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -86,11 +86,11 @@
+
+ #if __ARM_AMP__
+
+-/* Enable the Edge scheduler for all AS Mac platforms */
+-#if XNU_TARGET_OS_OSX
++/* Enable the Edge scheduler for all AS Mac platforms (redmi-k40: and the AMP test kernel, HAKIOS_AMP=1, board_config.h) */
++#if XNU_TARGET_OS_OSX || HAKIOS_AMP
+ #define CONFIG_SCHED_CLUTCH 1
+ #define CONFIG_SCHED_EDGE   1
+-#endif /* XNU_TARGET_OS_OSX */
++#endif /* XNU_TARGET_OS_OSX || HAKIOS_AMP */
+
+ #else /* __ARM_AMP__ */
+ #define CONFIG_SCHED_CLUTCH 1
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -952,6 +952,84 @@
+  */
+ static uint32_t small_cores_apart = 2;          /* boot-arg small_cores, read in ml_parse_cpu_topology() (before tunables are) */
+ static int ml_slow_core_partner[MAX_CPUS];      /* by cpu_id: the faster core it is paired with, -1 if none */
++#if HAKIOS_AMP
++/*
++ * (redmi-k40, 2026-12-07) HAKIOS_AMP=1, set only by the AMP test kernel's compiler flags (pexpert/arm64/board_config.h:
++ * two clusters and __ARM_AMP__; arm64/proc_reg.h: the Edge scheduler). With the loader key dt_amp=1 every cpu node says
++ * its cluster, "cluster-type" E for the Cortex-A55s and P for the A77s, and XNU makes a pset of each and schedules them as
++ * an Apple silicon Mac without its performance controller: threads on the P cores first, spilled to the E cores when those
++ * are busy. What the port adds for it here:
++ *   - hakios_amp_mark, which the loader looks for before it writes cluster-type: a kernel of one cluster stops at
++ *     ml_parse_cpu_topology()'s assertion on the first 'P', before anything is on the screen;
++ *   - no slow-core pairs: a core made the SMT sibling of one in the other pset is nothing XNU knows. "small-core" (the
++ *     A55s) still has them started late (GenericARMPE.cpp, small_cores_after);
++ *   - ml_cpu_init_completed() once every processor is registered, where AppleARMSMP calls it: it is what sets Edge's edges
++ *     (P to E: migration and stealing allowed; E to P: neither), and this port's platform expert does not call it;
++ *   - lines in the loader's log that say the clusters, the psets, the scheduler and the edges.
++ * Each block of HAKIOS_AMP in this file ends with #line, so that the lines after it keep their numbers: assert() and
++ * panic() put line numbers into the code, and a kernel built without HAKIOS_AMP is to be the same, byte for byte. (Lines
++ * added above one of them: its number grows by as many.)
++ */
++#if !__ARM_AMP__ || !CONFIG_SCHED_EDGE || MAX_CPU_CLUSTERS != 2
++#error "HAKIOS_AMP: two clusters, __ARM_AMP__ and CONFIG_SCHED_EDGE did not all come (board_config.h, proc_reg.h)"
++#endif
++extern void loader_log_line(const char *line);
++
++__attribute__((used)) static const uint64_t hakios_amp_mark[2] = { 0x504d41534f494b48ULL /* "HKIOSAMP" */, MAX_CPU_CLUSTERS };
++
++/* At the end of ml_parse_cpu_topology(). */
++static void
++hakios_amp_topology_said(void)
++{
++	unsigned int e = topology_info.cluster_type_num_cpus[CLUSTER_TYPE_E], p = topology_info.cluster_type_num_cpus[CLUSTER_TYPE_P];
++	char line[256];
++
++	if (e + p == 0) {
++		snprintf(line, sizeof(line), "hakios amp: THE DEVICE TREE NAMES NO CLUSTERS (no dt_amp=1, or a loader without it): "
++		    "all %u cores in one, Edge with one pset, no slow-core pairs\n", topology_info.num_cpus);
++	} else {
++		snprintf(line, sizeof(line), "hakios amp: %u cores in %u clusters, %u P and %u E (the boot core's: %c); the slower cores "
++		    "are not paired (small_cores=%u)\n", topology_info.num_cpus, topology_info.num_clusters, p, e,
++		    topology_info.boot_cluster->cluster_type == CLUSTER_TYPE_E ? 'E' : 'P', small_cores_apart);
++	}
++	loader_log_line(line);
++}
++
++/* At the end of each processor's registration (ml_processor_register()): its pset; after the last, the edges. */
++static void
++hakios_amp_processor_registered(cpu_data_t *cdp, processor_set_t pset)
++{
++	static uint32_t registered;
++	char line[256];
++
++	snprintf(line, sizeof(line), "hakios amp: cpu %u (phys id 0x%x): cluster %u, type %c; pset %d, %s\n",
++	    (unsigned)cdp->cpu_number, (unsigned)cdp->cpu_phys_id, (unsigned)cdp->cpu_cluster_id,
++	    cdp->cpu_cluster_type == CLUSTER_TYPE_E ? 'E' : cdp->cpu_cluster_type == CLUSTER_TYPE_P ? 'P' : '-', pset->pset_id,
++	    pset->pset_cluster_type == PSET_AMP_E ? "E" : pset->pset_cluster_type == PSET_AMP_P ? "P" : "SMP");
++	loader_log_line(line);
++	if (os_atomic_inc(&registered, acq_rel) != topology_info.num_cpus) {
++		return;
++	}
++	ml_cpu_init_completed();
++	snprintf(line, sizeof(line), "hakios amp: all %u processors registered: scheduler \"%s\", %u clusters; "
++	    "ml_cpu_init_completed() done\n", topology_info.num_cpus, SCHED(sched_name), ml_get_cluster_count());
++	loader_log_line(line);
++	for (unsigned int s = 0; s < ml_get_cluster_count(); s++) {
++		for (unsigned int d = 0; d < ml_get_cluster_count(); d++) {
++			if (s == d || pset_array[s] == PROCESSOR_SET_NULL || pset_array[d] == PROCESSOR_SET_NULL) {
++				continue;
++			}
++			sched_clutch_edge edge = pset_array[s]->sched_edges[d];
++			snprintf(line, sizeof(line), "hakios amp: edge pset %u (%s) -> pset %u (%s): migration %s (weight %u), steal %s\n",
++			    s, pset_array[s]->pset_cluster_type == PSET_AMP_E ? "E" : "P", d,
++			    pset_array[d]->pset_cluster_type == PSET_AMP_E ? "E" : "P", edge.sce_migration_allowed ? "allowed" : "not allowed",
++			    (unsigned)edge.sce_migration_weight, edge.sce_steal_allowed ? "allowed" : "not allowed");
++			loader_log_line(line);
++		}
++	}
++}
++#endif /* HAKIOS_AMP */
++#line 955
+
+ static void
+ ml_choose_slow_core_partners(void)
+@@ -961,6 +1039,10 @@
+ 	for (int i = 0; i < MAX_CPUS; i++) {
+ 		ml_slow_core_partner[i] = -1;
+ 	}
++#if HAKIOS_AMP
++	return;         /* (HAKIOS_AMP: no pairs; Edge and its two psets instead -- hakios_amp_mark above) */
++#endif
++#line 964
+ 	for (int i = 0; i < (int)topology_info.num_cpus; i++) {
+ 		int partner = -1;
+
+@@ -1222,6 +1304,10 @@
+ #endif
+ 	assert(topology_info.boot_cpu != NULL);
+ 	ml_choose_slow_core_partners();
++#if HAKIOS_AMP
++	hakios_amp_topology_said();
++#endif
++#line 1225
+ 	ml_read_chip_revision(&topology_info.chip_revision);
+
+ 	/*
+@@ -1551,6 +1637,10 @@
+ 	 * processor: see ml_choose_slow_core_partners().)
+ 	 */
+ 	ml_pair_slow_processors(this_cpu_datap->cpu_number);
++#if HAKIOS_AMP
++	hakios_amp_processor_registered(this_cpu_datap, pset);
++#endif
++#line 1554
+
+ 	*processor_out = processor;
+ 	*ipi_handler_out = cpu_signal_handler;
