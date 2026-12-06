@@ -493,13 +493,17 @@ rwd_format_of_metal(unsigned metal_pixel_format, uint32_t *fourcc, unsigned *byt
 	if (metal_pixel_format >= 500 && metal_pixel_format <= 629) {
 		/* Kept short enough to fit a 512-byte buffer whole: a refusal that is cut off
 		 * mid-reason is a refusal nobody can act on, which is the failure this file
-		 * exists to avoid. The three things it needs are in docs/metal.md 10.46. */
+		 * exists to avoid. (2026-12-07, R-9 G3) The road that exists now is named: 500
+		 * over a '420v'/'420f' surface is an RGBA8 copy converted from both planes when
+		 * boot-arg metal_ycbcr=1 is given, or ca_metal=1 registered the device in
+		 * backboardd (alioth_metal.m, -aliothYCbCrTextureFor:...); this import itself
+		 * still serves one plane. */
 		rwd_say(why, why_size, "pixel format %u is %s: YCbCr in TWO PLANES, and this "
-		    "import serves one. Missing: per-plane offset and row length from the kernel "
-		    "(kHakiosSurface reports only the count, HakiosGPU.cpp:849), a Gallium "
-		    "format for a biplanar Metal texture, and a YCbCr-to-RGB conversion. Refused "
-		    "whole rather than served as its luma plane, which would composite grey and "
-		    "look like a bug elsewhere", metal_pixel_format,
+		    "import serves one. Refused whole rather than served as its luma plane, which "
+		    "would composite grey and look like a bug elsewhere. 500 over a '420v'/'420f' "
+		    "surface is served as an RGBA8 copy converted from both planes with boot-arg "
+		    "metal_ycbcr=1, or with ca_metal=1 in backboardd (alioth_metal.m)",
+		    metal_pixel_format,
 		    metal_pixel_format == 500 ? "MTLPixelFormatYCBCR8_420_2P"
 					      : "one of Metal's private YCbCr formats (500-629)");
 		return -1;
