@@ -293,6 +293,26 @@ IMEI、Wi-Fi 名称和密码、蓝牙和 MAC 地址。
 
 生成的包请只留给自己用：里面有苹果的文件、厂商的固件和你的 Wi-Fi 密码。
 
+### 不用发布版，直接从仓库启动
+
+发布版的 kit 对应的是一个固定的提交。别的提交——还没进发布版的修复，或者你自己的改动——有三种办法启动，从省事到费事：
+
+1. **用这个提交的开发版构建。** [dev 工作流](.github/workflows/dev.yml)每次构建都会给它的提交留一个 kit：在
+   [Actions](https://github.com/xiongnemo/hakios-alioth/actions/workflows/dev.yml) 里打开这个提交的那次运行，下载产物
+   `alioth-dev`（要登录 GitHub；保留 14 天）。里面是 `alioth-kit-dev-<提交>.zip`，和发布版一样的 kit（带 Metal 驱动）：解压后
+   照上面运行 `assemble`。修复进发布版之前就是这样试的。
+2. **在自己电脑上构建 kit。** 在按 [devices/redmi-k40/README.md](devices/redmi-k40/README.md) 配好的 Linux 或 WSL 上（theos 加
+   iOS 16.5 SDK、XNU 的依赖、clang 和 lld、Python 3）：
+   ```sh
+   git clone https://github.com/xiongnemo/hakios-alioth.git && cd hakios-alioth   # （alioth 分支）
+   bash devices/redmi-k40/kit/build-kit.sh ../kit-out    # -> ../kit-out/alioth-kit-<版本>.zip，和 GitHub 上做的一样
+   ```
+   （它会先从苹果的服务器取 IPSW 里的文件，只用来让我们的程序链接），然后解压，照上面运行 `assemble`。在 `build-kit.sh`
+   前加 `METAL=1` 就会带上 Metal 驱动。
+3. **每个部分自己构建**，适合改这个移植的人：[devices/redmi-k40/README.md](devices/redmi-k40/README.md) 里的
+   「Building」（内核、引导程序、根盘和系统镜像分别构建；固件提取到 `fw-*/`）和「Running」（`fastboot boot` 引导程序，
+   再 `oem ramdisk`、`stage`、`oem run`）。这样也不往手机里写任何东西。
+
 ## 这个仓库里没有的
 
 除了上面的截图，没有任何 iOS 文件：系统镜像用你自己的 iOS 16.5 IPSW 构建。也没有厂商固件（从你自己的手机上提取），

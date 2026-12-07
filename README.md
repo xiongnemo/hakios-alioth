@@ -323,6 +323,29 @@ connection. Your phone may differ from the one this is developed on: see
 
 Keep the package to yourself: it holds Apple's files, the vendor's firmware and your Wi-Fi password.
 
+### From the repository, without a release
+
+A release kit is a fixed commit. Any other commit -- a fix that is not in a release yet, or your own change -- can be
+booted in one of three ways, from the least work to the most:
+
+1. **The dev build of that commit.** Every build of the [dev workflow](.github/workflows/dev.yml) leaves a kit for its
+   commit: in [Actions](https://github.com/xiongnemo/hakios-alioth/actions/workflows/dev.yml), open the run of the
+   commit and download the artifact `alioth-dev` (signed in to GitHub; kept 14 days). It holds
+   `alioth-kit-dev-<commit>.zip`, a kit like a release's (with the Metal driver in it): unpack it and run `assemble`
+   as above. This is how a fix gets tried before it is in a release.
+2. **A kit built on your computer.** On Linux or WSL set up as [devices/redmi-k40/README.md](devices/redmi-k40/README.md)
+   says (theos with the iOS 16.5 SDK, XNU's dependencies, clang and lld, Python 3):
+   ```sh
+   git clone https://github.com/xiongnemo/hakios-alioth.git && cd hakios-alioth   # (the alioth branch)
+   bash devices/redmi-k40/kit/build-kit.sh ../kit-out    # -> ../kit-out/alioth-kit-<version>.zip, as GitHub's
+   ```
+   (it fetches the IPSW's files from Apple's servers first, only for our programs to link against), then unpack the
+   zip and run `assemble` as above. `METAL=1` before `build-kit.sh` puts the Metal driver in.
+3. **Every part by hand**, for working on the port: [devices/redmi-k40/README.md](devices/redmi-k40/README.md),
+   "Building" (the kernel, the loader, the root disk and the system image, each on its own; the firmware pulled into
+   `fw-*/`) and "Running" (`fastboot boot` of the loader, then `oem ramdisk`, `stage`, `oem run`). Nothing is written to
+   the phone this way either.
+
 ## Not in this repository
 
 Apart from the screenshots above, no file of iOS: you build the system image from your own copy of the iOS 16.5
