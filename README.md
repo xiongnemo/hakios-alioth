@@ -328,7 +328,7 @@ like: the DSPs' firmware, the Bluetooth firmware and the sensors' calibration ar
 written to the phone); a PC with Windows 10 or 11 and WSL, or Linux, or a Mac with Homebrew (the macOS / Linux scripts by
 [@quanliew28](https://github.com/quanliew28), [issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5), from kit 1.11 on); about 15 GB of free disk space; an Internet
 connection. The port is developed on Windows 10 (IoT Enterprise LTSC 2021, version 21H2, build 19044.7807)
-with WSL 1 (Debian); Windows 11, WSL 2 and Linux are meant to work too but are tried less. Your phone may differ
+with WSL 1 (Debian), and only there: Windows 11, WSL 2, Linux and macOS have not been tried by the developer. Your phone may differ
 from the one this is developed on: see [The phone it is developed on](#the-phone-it-is-developed-on) above.
 
 1. Download the kit from the Releases page and unpack it.

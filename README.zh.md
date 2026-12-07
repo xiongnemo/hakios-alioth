@@ -297,7 +297,7 @@ IMEI、Wi-Fi 名称和密码、蓝牙和 MAC 地址。
 
 你需要：已解锁 Bootloader、打开了 USB 调试、Android 里有 root（Magisk 之类：DSP 固件、蓝牙固件和传感器校准数据只有 root 能读；不会往手机写任何东西）的 Redmi K40 / POCO F3；一台装有 WSL 的 Windows 10 或 11 电脑，或者 Linux，或者装了 Homebrew 的 Mac（macOS / Linux 脚本由 [@quanliew28](https://github.com/quanliew28) 编写，[issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)，kit 1.11 起）；
 约 15 GB 可用磁盘空间；能上网。开发用的电脑是 Windows 10（IoT 企业版 LTSC 2021，版本 21H2，内部版本 19044.7807）加 WSL 1（Debian）；
-Windows 11、WSL 2 和 Linux 应该也能用，只是试得少。你的手机可能和开发用的这台不一样：见上面的[开发用的这台手机](#开发用的这台手机)。
+只在这上面开发和测试过：Windows 11、WSL 2、Linux 和 macOS 开发者都没试过。你的手机可能和开发用的这台不一样：见上面的[开发用的这台手机](#开发用的这台手机)。
 
 1. 从 Releases 页面下载套件并解压。
 2. 手机开机进 Android 并连上电脑，运行 `assemble.bat`（Linux 上运行 `assemble/assemble.sh`）。它会：

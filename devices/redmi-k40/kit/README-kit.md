@@ -18,7 +18,8 @@ of a bootable package; `assemble.bat` (Windows) or `assemble.sh` (Linux) makes t
   root only. Nothing on the phone is written.
 - Windows 10 or 11 with WSL (`wsl --install` in an administrator PowerShell), or Linux -- or macOS with Homebrew
   (`brew install coreutils sevenzip lld lzfse dtc android-platform-tools`; the kit unpacked on a case-sensitive
-  volume, assemble.sh tells you how). The macOS / Linux scripts are by [@quanliew28](https://github.com/quanliew28) ([issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)); not tried on a Mac here.
+  volume, assemble.sh tells you how). Only Windows 10 with WSL 1 has been tried by the developer: Windows 11, WSL 2,
+  Linux and macOS have not. The macOS / Linux scripts are by [@quanliew28](https://github.com/quanliew28) ([issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)); not tried on a Mac here.
 - About 15 GB of free space and an Internet connection.
 
 ## Making the package
