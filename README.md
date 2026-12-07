@@ -132,15 +132,15 @@ One file name is hidden.
 Cellular through the K40's external SDX55 modem -- a SIM, 4G and mobile data -- on a contributor's own K40, with
 their port built on kit-v1.7.2 (port and screenshots by `Otávio Henrique` ([@otaviomoraiis](https://t.me/otaviomoraiis) on Telegram),
 2026-12-03). Merged into this repository on 2026-12-05, off by default. On our phone, which has no SIM, the kernel
-brings the modem up (one modem restart on the way), but iOS's baseband manager in CommCenter then fails to boot it:
-its updater stops with `BBUpdater error 2 - Assertion failure ( fPhases.size() )` three times, the baseband is
-declared dead and nothing opens the driver (2026-12-07) -- the same as on the two phones with a SIM below. Calls, SMS and mobile data with a SIM are not tried here yet. The device
+brings the modem up, and since 2026-12-07 iOS's baseband manager in CommCenter boots it too (`Baseband is ready`,
+the radio `Online`; before that its updater found no images: the system image had only the `.bbfw` zip). Calls, SMS and mobile data with a SIM are not tried here yet. The device
 identifiers in About are blacked out.
 
 To try it: assemble the kit with `MODEM=1` (it then pulls the modem's firmware from your phone and fetches iOS's
 baseband firmware from the IPSW) and boot with `dt_baseband=1 mdm_step=6 mdm_msi=1 mdm_irq=1 mdm_cc=1 sbx=2` (in `boot\settings.txt`).
-So far, on two phones with a SIM ([#5](https://github.com/xiongnemo/hakios-alioth/issues/5), [#6](https://github.com/xiongnemo/hakios-alioth/issues/6)), the kernel brings the modem up and reads the SIM, but iOS never opens
-the baseband driver: Settings says "An update is required to use cellular data". Being looked into.
+So far, on two phones with a SIM ([#5](https://github.com/xiongnemo/hakios-alioth/issues/5), [#6](https://github.com/xiongnemo/hakios-alioth/issues/6)), the kernel brought the modem up and read the SIM, but iOS never opened
+the baseband driver (Settings: "An update is required to use cellular data"): the same missing images, fixed on 2026-12-07; not
+tried with a SIM yet.
 
 **I cannot test anything cellular here, for real-life reasons.** Cellular stays the community port's: how far it
 works is what its author and the people who run it report. Reports with logs are very welcome ([issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)
