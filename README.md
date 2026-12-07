@@ -87,6 +87,19 @@ works for Metal now).
 Settings; About (iOS 16.5 as an iPhone X); Battery, from the phone's fuel gauge; Display & Brightness; Wi-Fi;
 Bluetooth pairing with another phone, then connected.
 
+### Chinese
+
+<p>
+  <img src="docs/alioth/screenshots/system/language-list.png" width="260" alt="Settings, Add Language: 简体中文, 繁體中文 and 繁體中文（香港） among iPhone's languages">
+  <img src="docs/alioth/screenshots/system/language-confirm.png" width="260" alt="Use Chinese, Simplified as the primary language?">
+  <img src="docs/alioth/screenshots/system/language-chinese.png" width="260" alt="Language and Region in Chinese: 简体中文 the iPhone's language">
+</p>
+
+iOS in Chinese, simplified or traditional (kit 1.10): Settings > General > Language & Region > Add Language, 简体中文,
+"Use Chinese, Simplified" -- SpringBoard restarts and the system is in Chinese. A boot from RAM starts in English
+again; with `lang=zh-Hans` (or `lang=zh-Hant`) on the kernel's line it starts in Chinese, and the kit asks for the
+language when it assembles the package (`boot\settings.txt`).
+
 ### Bluetooth keyboard and mouse
 
 <p>
@@ -312,7 +325,8 @@ phone's firmware (the vendor's), the loader's iPhone identity (taken from Apple'
 
 What you need: a Redmi K40 / POCO F3 with its bootloader unlocked, USB debugging on and root in Android (Magisk or the
 like: the DSPs' firmware, the Bluetooth firmware and the sensors' calibration are readable by root only; nothing is
-written to the phone); a PC with Windows 10 or 11 and WSL, or Linux; about 15 GB of free disk space; an Internet
+written to the phone); a PC with Windows 10 or 11 and WSL, or Linux, or a Mac with Homebrew (the macOS / Linux scripts by
+[@quanliew28](https://github.com/quanliew28), [issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5), from kit 1.11 on); about 15 GB of free disk space; an Internet
 connection. The port is developed on Windows 10 (IoT Enterprise LTSC 2021, version 21H2, build 19044.7807)
 with WSL 1 (Debian); Windows 11, WSL 2 and Linux are meant to work too but are tried less. Your phone may differ
 from the one this is developed on: see [The phone it is developed on](#the-phone-it-is-developed-on) above.
@@ -376,4 +390,5 @@ Wi-Fi networks chosen and switched in Settings: [SunStarJ](https://github.com/Su
 
 Reports that moved this port forward: [@Potato4096](https://github.com/Potato4096) ([issue #1](https://github.com/xiongnemo/hakios-alioth/issues/1): USB host mode, for a phone whose touch panel had died), [@Sucharek233](https://github.com/Sucharek233) ([issue #2](https://github.com/xiongnemo/hakios-alioth/issues/2): a mainline Linux port with a working modem, pointers for cellular) and [@jiesenx](https://github.com/jiesenx) ([issue #3](https://github.com/xiongnemo/hakios-alioth/issues/3): the first replacement FocalTech screen, whose logs got its touch working).
 
-Kit assembly and vibration on another phone: [@quanliew28](https://github.com/quanliew28) ([issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)): assemble.sh stopping on `MODEM=0` and the missing `dtc` check, with the patch; the AW8697's resonance trim found by comparing every register with Android's (`haptic_trim`); the quiet speakers of a phone without its factory calibration.
+Kit assembly and vibration on another phone: [@quanliew28](https://github.com/quanliew28) ([issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)): assemble.sh stopping on `MODEM=0` and the missing `dtc` check, with the patch; the AW8697's resonance trim found by comparing every register with Android's (`haptic_trim`); the quiet speakers of a phone without its factory calibration; the kit's macOS / Linux scripts (`start.sh`, `dsu.sh`,
+`fetch-log.sh`, `assemble.sh` on a Mac); the first try of cellular with a SIM through the kit.

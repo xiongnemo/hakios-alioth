@@ -19,6 +19,12 @@ With start.bat nothing on the phone is flashed, erased or written; Android and i
 own data in RAM, so every boot starts fresh. apps\: IPAs installed at every boot (see apps\说明.txt). To keep iOS's
 data between boots instead, see "Keeping iOS's data (optional)" below.
 
+macOS and Linux
+---------------
+./start.sh does what start.bat does (options at its top: --keep-data, --back ultra|macro, --args "k=v ..."),
+./dsu.sh status|install|remove|reset-data what dsu.bat does (no update yet), ./fetch-log.sh what fetch-log.bat does.
+Needs adb and fastboot (macOS: brew install android-platform-tools) and python3. Written by quanliew28 (issue #5).
+
 Settings (language, replacement screens, ...)
 ---------------------------------------------
 settings.bat (设置.bat) opens boot\settings.txt in Notepad: boot-args added to the kernel's line at every start,

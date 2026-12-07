@@ -23,6 +23,26 @@ set -euo pipefail
 # (2026-11-20, issue #1) what is made here is read by the phone's iOS, whose daemons refuse group-writable files: the
 # same modes whatever the computer's umask (an umask of 002 made every job plist 0664 -- launchd then skipped them)
 umask 022
+# macOS (2026-12-07, issue #5 by @quanliew28): the scripts below are written for GNU tools (stat -c, realpath -m):
+# Homebrew's coreutils first on PATH. What Linux gets from apt, a Mac gets from Homebrew: brew install coreutils
+# sevenzip lld lzfse dtc. The kit's directory must be on a case-sensitive volume (iOS's file names differ in case
+# only), e.g. a disk image:
+#   hdiutil create -size 80g -type SPARSE -fs "Case-sensitive APFS" -volname alioth-build alioth-build.sparseimage
+if [ "$(uname)" = Darwin ]; then
+	BREW=$(brew --prefix 2> /dev/null || echo /opt/homebrew)
+	[ -d "$BREW/opt/coreutils/libexec/gnubin" ] || { echo "assemble: on macOS, first: brew install coreutils sevenzip lld lzfse dtc" >&2; exit 1; }
+	export PATH=$BREW/opt/coreutils/libexec/gnubin:$PATH
+	probe=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/.case-probe
+	rm -f "$probe" "${probe}X"; : > "$probe"
+	if [ -e "$(dirname "$probe")/.CASE-PROBE" ]; then
+		rm -f "$probe"
+		echo "assemble: this kit is on a case-insensitive volume; iOS's file names need a case-sensitive one:" >&2
+		echo "  hdiutil create -size 80g -type SPARSE -fs \"Case-sensitive APFS\" -volname alioth-build alioth-build.sparseimage" >&2
+		echo "  then unpack the kit in /Volumes/alioth-build" >&2
+		exit 1
+	fi
+	rm -f "$probe"
+fi
 WIFI_SETUP=${WIFI_SETUP:-preconfigured}
 case "$WIFI_SETUP" in
 	settings) INCLUDE_WIFI_NETWORK=0 ;;
@@ -65,6 +85,8 @@ if [ -n "$missing" ]; then
 		sudo apt-get update -qq
 		pkgs=$(echo "$missing" | sed 's/\bcc\b/build-essential/; s/\bmake\b/build-essential/; s/\blld\b/lld/; s/\bdtc\b/device-tree-compiler/')
 		sudo apt-get install -y -qq $pkgs python3-venv > /dev/null
+	elif [ "$(uname)" = Darwin ]; then
+		die "install:$missing (Xcode's command line tools: xcode-select --install; lld, dtc: brew install lld dtc)"
 	else
 		die "install:$missing"
 	fi
@@ -75,7 +97,14 @@ if ! command -v lld-link > /dev/null; then
 fi
 command -v lld-link > /dev/null || die "no lld-link (install lld)"
 # 7-Zip 23 or newer reads APFS; distributions often have older ones: the official build then, beside the kit
-if ! { command -v 7z > /dev/null && [ "$(7z 2>&1 | grep -o '7-Zip [0-9]*' | head -1 | awk '{print $2}')" -ge 23 ] 2> /dev/null; }; then
+# (the banner is "7-Zip 23.01 ..." or "7-Zip (z) 26.06 ...": the first number after 7-Zip)
+v7z() { [ "$("$1" 2>&1 | grep -o '7-Zip[^0-9]*[0-9]*' | head -1 | grep -o '[0-9]*$')" -ge 23 ] 2> /dev/null; }
+# (Homebrew's sevenzip and the official builds are called 7zz)
+if ! { command -v 7z > /dev/null && v7z 7z; } && command -v 7zz > /dev/null && v7z 7zz; then
+	ln -sf "$(command -v 7zz)" "$TOOLS/7z"
+fi
+if ! { command -v 7z > /dev/null && v7z 7z; }; then
+	[ "$(uname)" = Darwin ] && die "7-Zip 23 or newer: brew install sevenzip"
 	echo "7-Zip 23 or newer: fetching the official Linux build"
 	curl -fsSL https://github.com/ip7z/7zip/releases/download/25.01/7z2501-linux-x64.tar.xz | tar -xJ -C "$TOOLS" 7zz
 	ln -sf "$TOOLS/7zz" "$TOOLS/7z"
@@ -94,7 +123,7 @@ fetch_platform_tools() {
 	curl -fsSL -o "$TOOLS/pt.zip" https://dl.google.com/android/repository/platform-tools-latest-windows.zip
 	rm -rf "$PT" && mkdir -p "$PT" && unzip -q -o "$TOOLS/pt.zip" -d "$TOOLS/pt" && cp "$TOOLS"/pt/platform-tools/* "$PT/" && rm -rf "$TOOLS/pt" "$TOOLS/pt.zip"
 }
-fetch_platform_tools
+[ "$(uname)" = Darwin ] || fetch_platform_tools     # (macOS: Homebrew's adb, brew install android-platform-tools)
 if [ -z "${ADB:-}" ]; then
 	if grep -qi microsoft /proc/version 2> /dev/null; then ADB=$PT/adb.exe; chmod +x "$ADB"
 	elif command -v adb > /dev/null; then ADB=adb
@@ -319,6 +348,8 @@ print('system.apfs: CRC-32 %08x, %d bytes (boot/system.apfs.crc32)' % (crc & 0xf
 EOF
 P=$ROOT/devices/redmi-k40/kit/package
 cp "$P"/*.ps1 "$P"/*.bat "$P"/说明.txt "$P"/README.txt "$OUT/"
+# (macOS and Linux: start.sh, dsu.sh, fetch-log.sh -- issue #5, @quanliew28)
+cp "$P"/*.sh "$OUT/" && chmod +x "$OUT"/*.sh
 cp "$P"/apps-说明.txt "$OUT/apps/说明.txt"
 cp "$PT"/adb.exe "$PT"/fastboot.exe "$PT"/AdbWinApi.dll "$PT"/AdbWinUsbApi.dll "$OUT/bin/" 2> /dev/null || true
 # the apps written for this port, from their releases on GitHub (installed at every boot from apps/)
@@ -329,6 +360,6 @@ for app in ios-gpu-check:GPUCheck ios-sensor-check:SensorCheck ios-motion-test:M
 done
 echo
 echo "assemble: the package is $OUT"
-echo "  With the phone in Android and connected, run start.bat (启动.bat) there. Nothing is flashed; a reboot brings Android back."
+echo "  With the phone in Android and connected, run start.bat (启动.bat) there -- on macOS or Linux, ./start.sh. Nothing is flashed; a reboot brings Android back."
 echo "  It holds Apple's files, the vendor's firmware and your Wi-Fi password: keep it to yourself."
 echo "  Optional: keep iOS's data between boots (Android's DSU, needs root; unencrypted on the phone): dsu.bat, README.txt."

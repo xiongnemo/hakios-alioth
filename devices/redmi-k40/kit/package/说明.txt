@@ -17,6 +17,12 @@ Redmi K40 / POCO F3 (alioth) 上的 iOS 16 —— 一键内存启动包
 「启动.bat」全程只在内存里运行：不刷写、不擦除、不往手机上写任何东西，Android 系统和数据不受影响。
 iOS 这边的数据盘也在内存里，每次启动都是全新的（设置、照片等不会保留）。想保留，见下一节（可选）。
 
+macOS 和 Linux
+--------------
+./start.sh 相当于 start.bat（选项写在脚本开头：--keep-data、--back ultra|macro、--args "k=v ..."），
+./dsu.sh status|install|remove|reset-data 相当于 dsu.bat（还没有 update），./fetch-log.sh 相当于 fetch-log.bat。
+需要 adb、fastboot（macOS：brew install android-platform-tools）和 python3。这些脚本由 quanliew28 编写（issue #5）。
+
 设置（语言、换过的屏等）
 ----------------------
 「设置.bat」（settings.bat）用记事本打开 boot\settings.txt：每次启动时加进内核参数的设置，组装时问过一次，

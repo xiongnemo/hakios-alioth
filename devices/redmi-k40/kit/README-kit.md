@@ -16,7 +16,9 @@ of a bootable package; `assemble.bat` (Windows) or `assemble.sh` (Linux) makes t
 - A Redmi K40 / POCO F3 (`alioth`) with its bootloader unlocked, USB debugging on, and **root** in Android (Magisk or
   the like): the audio and sensor DSPs' firmware, the Bluetooth firmware and the sensors' calibration are readable by
   root only. Nothing on the phone is written.
-- Windows 10 or 11 with WSL (`wsl --install` in an administrator PowerShell), or Linux.
+- Windows 10 or 11 with WSL (`wsl --install` in an administrator PowerShell), or Linux -- or macOS with Homebrew
+  (`brew install coreutils sevenzip lld lzfse dtc android-platform-tools`; the kit unpacked on a case-sensitive
+  volume, assemble.sh tells you how). The macOS / Linux scripts are by [@quanliew28](https://github.com/quanliew28) ([issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)); not tried on a Mac here.
 - About 15 GB of free space and an Internet connection.
 
 ## Making the package
@@ -31,7 +33,9 @@ Connect the phone in Android, then run `assemble.bat` (or `./assemble.sh`). It
 5. builds the loader with the iPhone identity from the IPSW, the boot image and the payload;
 6. writes `ios-alioth-k40/` beside the kit, with `start.bat`, Google's adb and fastboot, and the port's apps.
 
-Then run `start.bat` in `ios-alioth-k40/` with the phone in Android. A reboot brings Android back.
+Then run `start.bat` in `ios-alioth-k40/` with the phone in Android -- on macOS or Linux `./start.sh` (`--help`-free:
+its options are at its top: `--keep-data`, `--back`, `--args "k=v ..."`; `./dsu.sh` and `./fetch-log.sh` likewise).
+A reboot brings Android back.
 
 **Wi-Fi.** By default the network given in step 3 is built into the package and joined at every boot
 (`wifi_file=1`), and Settings > Wi-Fi shows it joined. To build no network in,

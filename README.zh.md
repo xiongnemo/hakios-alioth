@@ -80,6 +80,18 @@ The Sims 3 Ambitions（模拟人生 3 梦想大道，OpenGL ES 1，PVRTC 纹理�
 设置；关于本机（iOS 16.5，iPhone X）；电池（来自手机的电量计）；显示与亮度；Wi-Fi；
 和另一台手机蓝牙配对，然后连接成功。
 
+### 中文
+
+<p>
+  <img src="docs/alioth/screenshots/system/language-list.png" width="260" alt="设置 › 添加语言：iPhone 语言里有简体中文、繁體中文和繁體中文（香港）">
+  <img src="docs/alioth/screenshots/system/language-confirm.png" width="260" alt="要将简体中文用作主要语言吗？">
+  <img src="docs/alioth/screenshots/system/language-chinese.png" width="260" alt="中文的语言与地区：iPhone 语言为简体中文">
+</p>
+
+iOS 可以用中文了，简体或繁体（kit 1.10 起）：设置 › 通用 › 语言与地区 › 添加语言 › 简体中文 › 「使用简体中文」，SpringBoard 重启后
+系统就是中文。从内存启动时每次重启都会回到英文；内核参数里加上 `lang=zh-Hans`（或 `lang=zh-Hant`）就一开机就是中文，kit 组装时会问你要什么语言
+（写进 `boot\settings.txt`）。
+
 ### 蓝牙键盘和鼠标
 
 <p>
@@ -283,7 +295,7 @@ IMEI、Wi-Fi 名称和密码、蓝牙和 MAC 地址。
 **在你电脑上生成的部分**，因为不能再分发：系统镜像（苹果的 iOS 文件）、手机固件（厂商的）、引导程序里的 iPhone 身份信息
 （取自苹果的设备树），以及你的 Wi-Fi 密码。
 
-你需要：已解锁 Bootloader、打开了 USB 调试、Android 里有 root（Magisk 之类：DSP 固件、蓝牙固件和传感器校准数据只有 root 能读；不会往手机写任何东西）的 Redmi K40 / POCO F3；一台装有 WSL 的 Windows 10 或 11 电脑，或者 Linux；
+你需要：已解锁 Bootloader、打开了 USB 调试、Android 里有 root（Magisk 之类：DSP 固件、蓝牙固件和传感器校准数据只有 root 能读；不会往手机写任何东西）的 Redmi K40 / POCO F3；一台装有 WSL 的 Windows 10 或 11 电脑，或者 Linux，或者装了 Homebrew 的 Mac（macOS / Linux 脚本由 [@quanliew28](https://github.com/quanliew28) 编写，[issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)，kit 1.11 起）；
 约 15 GB 可用磁盘空间；能上网。开发用的电脑是 Windows 10（IoT 企业版 LTSC 2021，版本 21H2，内部版本 19044.7807）加 WSL 1（Debian）；
 Windows 11、WSL 2 和 Linux 应该也能用，只是试得少。你的手机可能和开发用的这台不一样：见上面的[开发用的这台手机](#开发用的这台手机)。
 
@@ -340,4 +352,4 @@ FFT-infra 的 QcomXnuUsbDebug（USB 设备驱动）和 [Mesa](https://mesa3d.org
 
 推动了这个移植的报告：[@Potato4096](https://github.com/Potato4096)（[issue #1](https://github.com/xiongnemo/hakios-alioth/issues/1)：USB 主机模式，起因是一台触摸屏坏了的手机）、[@Sucharek233](https://github.com/Sucharek233)（[issue #2](https://github.com/xiongnemo/hakios-alioth/issues/2)：一个基带能用的主线 Linux 移植，蜂窝网络的线索）、[@jiesenx](https://github.com/jiesenx)（[issue #3](https://github.com/xiongnemo/hakios-alioth/issues/3)：第一块换过的 FocalTech 屏，靠他的日志让触摸能用了）。
 
-kit 组装和另一台手机上的振动：[@quanliew28](https://github.com/quanliew28)（[issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)）：assemble.sh 被 `MODEM=0` 卡住、没检查 `dtc`，附了补丁；逐个对比寄存器找出 AW8697 的谐振微调（`haptic_trim`）；没有出厂校准的手机喇叭很小声。
+kit 组装和另一台手机上的振动：[@quanliew28](https://github.com/quanliew28)（[issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)）：assemble.sh 被 `MODEM=0` 卡住、没检查 `dtc`，附了补丁；逐个对比寄存器找出 AW8697 的谐振微调（`haptic_trim`）；没有出厂校准的手机喇叭很小声；kit 的 macOS / Linux 脚本（`start.sh`、`dsu.sh`、`fetch-log.sh`、Mac 上的 `assemble.sh`）；第一次通过 kit 插 SIM 卡试蜂窝网络。
