@@ -1160,6 +1160,10 @@ elif [ -f $IOS/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 			[ -f "$bbfw" ] || continue
 			python3 -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); z.extractall(sys.argv[2]); print("  %s: %d images unpacked" % (sys.argv[1].rsplit("/", 1)[-1], len(z.namelist())))' \
 				"$bbfw" sysroot/usr/local/standalone/firmware/Baseband/Mav17
+			# (2026-12-08) the zip itself left out once unpacked: nothing wants it (no-SIM run: the radio Online
+			# without it), and the image compresses the loose files as well as the zip did -- +0.9 MB against the
+			# image without the images, instead of +69 MB. MAV17_BBFW=1 keeps it.
+			[ "${MAV17_BBFW:-0}" = 1 ] || { rm -f "$bbfw"; echo "  the .bbfw itself left out (MAV17_BBFW=1 keeps it)"; }
 		done
 		chmod -R u+rw,go+r sysroot/usr/local/standalone/firmware/Baseband/Mav17
 		find sysroot/usr/local/standalone/firmware/Baseband/Mav17 -maxdepth 1 -type f -exec ln -f {} \
