@@ -19,6 +19,17 @@ With start.bat nothing on the phone is flashed, erased or written; Android and i
 own data in RAM, so every boot starts fresh. apps\: IPAs installed at every boot (see apps\说明.txt). To keep iOS's
 data between boots instead, see "Keeping iOS's data (optional)" below.
 
+Settings (language, replacement screens, ...)
+---------------------------------------------
+settings.bat (设置.bat) opens boot\settings.txt in Notepad: boot-args added to the kernel's line at every start,
+asked once by assemble and changed whenever you like -- save, and the next start uses them; no new assembly.
+KEY=VALUE, one per line; # starts a comment; a key here wins over the same key in the package's own line:
+  lang=zh-Hans     Chinese, simplified (lang=zh-Hant: traditional; no lang=: English) -- every boot from RAM
+                   starts in it; with kept data, a language chosen in Settings comes first
+  touch_crc0=1     a replacement screen whose touch does not respond (issue #4; the original screen does not
+                   need it and is not changed by it)
+  every boot-arg: https://github.com/xiongnemo/hakios-alioth/blob/alioth/docs/alioth/boot-args.md
+
 Keeping iOS's data (optional)
 -----------------------------
 dsu.bat install puts the system image and a data area for iOS on the phone as Android's own "Dynamic System" (DSU)

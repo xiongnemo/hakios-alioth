@@ -40,6 +40,12 @@ press Enter alone at the network's name, or run `WIFI_SETUP=settings ./assemble.
 chosen there lasts until the phone restarts (iOS runs from RAM). How choosing and switching works, and what was
 checked: [Wi-Fi in Settings](../../../docs/alioth/wifi-settings.md).
 
+**Settings.** Step 3b asks for the system language (English, 简体中文 or 繁體中文) and whether the screen is a
+replacement whose touch does not respond, and takes other boot-args if you have any. The answers go into
+`ios-alioth-k40/boot/settings.txt`, which `start.bat` adds to the kernel's line at every start: change them there
+whenever you like (`settings.bat` / `设置.bat` opens it), no new assembly needed. `KIT_LANG=zh-Hans KIT_TOUCH=0
+KIT_ARGS="..."` answer without asking; a package made again keeps its file.
+
 **Keep `ios-alioth-k40/` to yourself**: it holds Apple's files, the vendor's firmware and, unless built with
 `WIFI_SETUP=settings`, your Wi-Fi password.
 

@@ -36,6 +36,32 @@ function Resolve-Input([string]$Name) {
     return (Join-Path $BootDir $Name)
 }
 
+# boot\settings.txt（2026-12-07，assemble 时问过、之后随时可改）：每次启动加进内核参数的设置，KEY=VALUE，空格或换行分开，
+# # 后面是注释。同名的参数以这里的为准。epoch / apps_url / apps_token 由这个脚本自己管，写了也不用。
+function Read-BootSettings {
+    $file = Join-Path $BootDir "settings.txt"
+    if (-not (Test-Path -LiteralPath $file)) { return ,@() }
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($raw in [IO.File]::ReadAllLines($file, [Text.Encoding]::UTF8)) {
+        $text = ($raw -replace '#.*$', '').Trim()
+        foreach ($w in ($text -split '\s+' | Where-Object { $_ })) {
+            if ($w -notmatch '^[A-Za-z0-9_.]+=[\x21-\x7e]*$') {
+                Write-Host "boot\settings.txt：「$w」不是 KEY=VALUE（只能是英文字母、数字和符号，不能有空格），没用上" -ForegroundColor Yellow
+                continue
+            }
+            $key = ($w -split '=', 2)[0]
+            if (@('epoch', 'apps_url', 'apps_token') -contains $key) {
+                Write-Host "boot\settings.txt：$key 由启动脚本自己设，没用上" -ForegroundColor Yellow
+                continue
+            }
+            # (the same key twice in the file: the last one counts)
+            for ($i = $out.Count - 1; $i -ge 0; $i--) { if (($out[$i] -split '=', 2)[0] -eq $key) { $out.RemoveAt($i) } }
+            $out.Add($w)
+        }
+    }
+    return ,$out.ToArray()
+}
+
 function Find-Tool([string]$Name) {
     $local = Join-Path $Root ("bin\" + $Name + ".exe")
     if ((Test-Path -LiteralPath $local) -or $DryRun) { return $local }
@@ -454,7 +480,9 @@ function Update-XnuPayloadTime {
         # -Persist: "strip" = the data volume's arguments taken out (a RAM boot); "data" = taken out, then
         # ufs=2 ufs_write=1 dsu_newfs=1 (the DSU's image read and checked); "none" = the line as it is (start.bat)
         [ValidateSet("none", "strip", "data")][string]$Volume = "none",
-        [switch]$LogSaveOff
+        [switch]$LogSaveOff,
+        # boot\settings.txt (2026-12-07): KEY=VALUE each, put on the line in place of the same key's value
+        [string[]]$Settings = @()
     )
     if ($Epoch -lt 1577836800 -or $Epoch -gt 4102444800) { throw "Clock is outside 2020-2100: $Epoch" }
     if ([IO.Path]::GetFullPath($InputPath) -eq [IO.Path]::GetFullPath($OutputPath)) {
@@ -492,6 +520,12 @@ function Update-XnuPayloadTime {
                     # (drop the baseband driver's arguments: iOS boots without the modem, to isolate a boot fault)
                     $line = ([regex]::Replace($line, '(?<!\S)(dt_baseband|mdm_step|mdm_cc|mdm_msi|mdm_irq|mdm_pon_type|mdm_gen|mdm_idle|mdm_keep)=\S+', '')).Trim()
                 }
+                foreach ($s in $Settings) {
+                    # (the kernel takes a key's FIRST value: the line's own one goes, the setting's comes at the end)
+                    $key = ($s -split '=', 2)[0]
+                    $line = ([regex]::Replace($line, '(?<!\S)' + [regex]::Escape($key) + '=\S*', '') -replace '\s+', ' ').Trim()
+                    $line = "$line $s"
+                }
                 $line = "$line epoch=$Epoch".Trim()
                 if ($CamBack -ne "wide") { $line = "$line cam_back=$CamBack" }
                 if ($AppsToken) { $line = "$line apps_token=$AppsToken" }
@@ -511,6 +545,10 @@ function Update-XnuPayloadTime {
                 }
                 $newLine = $line
                 $replacement = [Text.Encoding]::UTF8.GetBytes($line + [char]0)
+                # (the loader's /chosen line takes 1023 bytes, our programs read 1022 of it)
+                if ($replacement.Length - 1 -gt 1022) {
+                    throw "内核参数一共 $($replacement.Length - 1) 字节，超过 1022：删掉 boot\settings.txt 里的一些设置"
+                }
                 $writer.Write($data, [int]$offset, 16)
                 $writer.Write([uint32]$replacement.Length)
                 $writer.Write([uint32]$reserved)
@@ -542,8 +580,10 @@ function Update-XnuPayloadTime {
     $Volume = "none"
     if ($Persist) { $Volume = "strip" }
     if ($UseDsu -and $DsuData) { $Volume = "data" }
-    $KernelLine = Update-XnuPayloadTime -InputPath $PayloadPath -OutputPath $StagePayloadPath -Epoch $BootEpoch -CamBack $Back -AppsToken $AppsToken -TouchExit:$TouchExit -NoBaseband:$NoBaseband -Volume $Volume -LogSaveOff:($Volume -eq "data" -and -not $KeepLogs)
+    $BootSettings = Read-BootSettings
+    $KernelLine = Update-XnuPayloadTime -InputPath $PayloadPath -OutputPath $StagePayloadPath -Epoch $BootEpoch -CamBack $Back -AppsToken $AppsToken -TouchExit:$TouchExit -NoBaseband:$NoBaseband -Volume $Volume -LogSaveOff:($Volume -eq "data" -and -not $KeepLogs) -Settings $BootSettings
     Write-Host "时间已与电脑同步"
+    if ($BootSettings.Count -gt 0) { Write-Host "设置（boot\settings.txt）：$($BootSettings -join ' ')" }
     if ($Back -ne "wide") { Write-Host "相机 App 的后置摄像头：$(@{ ultra = '超广角（IMX355）'; macro = '微距（S5K5E9）' }[$Back])" }
     if ($Volume -eq "data") {
         Write-Host "保留数据：内核参数加上 ufs=2 ufs_write=1 dsu_newfs=1（/private/var 在 DSU 的数据区上；数据区是新的时 iOS 先在上面建一个空卷）"

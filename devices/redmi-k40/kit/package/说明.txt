@@ -17,6 +17,15 @@ Redmi K40 / POCO F3 (alioth) 上的 iOS 16 —— 一键内存启动包
 「启动.bat」全程只在内存里运行：不刷写、不擦除、不往手机上写任何东西，Android 系统和数据不受影响。
 iOS 这边的数据盘也在内存里，每次启动都是全新的（设置、照片等不会保留）。想保留，见下一节（可选）。
 
+设置（语言、换过的屏等）
+----------------------
+「设置.bat」（settings.bat）用记事本打开 boot\settings.txt：每次启动时加进内核参数的设置，组装时问过一次，
+之后随时改，保存后下次启动就用上，不用重新组装。一行一个 KEY=VALUE，# 后面是注释，同名的参数以这里为准：
+  lang=zh-Hans     简体中文界面（lang=zh-Hant：繁體中文；没有 lang=：英文）。从内存启动时每次都用它；
+                   保留数据的启动里，在「设置」里选过的语言优先
+  touch_crc0=1     换过的屏触摸没反应时（issue #4；原装屏不需要，加了也没影响）
+  全部参数：https://github.com/xiongnemo/hakios-alioth/blob/alioth/docs/alioth/boot-args.zh.md
+
 保留 iOS 的数据（可选）
 ----------------------
 「安装DSU.bat」把系统镜像和一块 iOS 的数据区，装成 Android 自己的「动态系统」(DSU) 文件，放在 /data 里：

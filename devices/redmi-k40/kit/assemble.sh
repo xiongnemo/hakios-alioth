@@ -17,6 +17,8 @@
 #                             password embedded; what is typed there lasts until the phone restarts)
 #   FW_FROM=DIR    take the fw-* directories from DIR instead of the phone (a second assembly)
 #   SYSIMAGE_FROM=DIR  use an IPSW extraction already made (another kit's source/sysimage)
+#   KIT_LANG=en|zh-Hans|zh-Hant  KIT_TOUCH=0|1  KIT_ARGS="KEY=VALUE ..."   the package's settings (boot/settings.txt)
+#                  without the questions of step 3b
 set -euo pipefail
 # (2026-11-20, issue #1) what is made here is read by the phone's iOS, whose daemons refuse group-writable files: the
 # same modes whatever the computer's umask (an umask of 002 made every job plist 0664 -- launchd then skipped them)
@@ -144,6 +146,55 @@ if [ "$WIFI_SETUP" = settings ]; then
 	echo "until the phone restarts (iOS runs from RAM)."
 fi
 
+# (2026-12-07) the package's settings, boot/settings.txt: boot-args start.ps1 puts on the kernel's line at every start, in
+# place of the same keys' values -- asked here once (before the hour of packing), changed later in the file itself
+# (settings.bat / 设置.bat opens it). A package made again keeps its file. KIT_LANG=en|zh-Hans|zh-Hant, KIT_TOUCH=0|1,
+# KIT_ARGS="k=v ..." answer without asking; without a terminal nothing is asked (English, no extras).
+log "3b/5 the package's settings (boot/settings.txt; change them later in that file: settings.bat / 设置.bat)"
+SETTINGS_KEEP=0
+if [ -f "$OUT/boot/settings.txt" ] && [ -z "${KIT_LANG:-}${KIT_TOUCH:-}${KIT_ARGS:-}" ]; then
+	SETTINGS_KEEP=1
+	echo "keeping $OUT/boot/settings.txt (delete it to be asked again):"
+	grep -v '^[[:space:]]*#' "$OUT/boot/settings.txt" | grep . | sed 's/^/  /' || echo "  (no settings)"
+else
+	ask() { if [ -t 0 ]; then read -r -p "$1" REPLY || REPLY=; else REPLY=; fi; }
+	if [ -z "${KIT_LANG:-}" ]; then
+		echo "System language / 系统语言:  1) English   2) 简体中文 (lang=zh-Hans)   3) 繁體中文 (lang=zh-Hant)"
+		ask "[1]: "
+		case "$REPLY" in 2) KIT_LANG=zh-Hans ;; 3) KIT_LANG=zh-Hant ;; *) KIT_LANG=en ;; esac
+	fi
+	if [ -z "${KIT_TOUCH:-}" ]; then
+		echo "A replacement screen whose touch does not respond? / 换过屏、触摸没反应？ (touch_crc0=1; the original screen"
+		echo "does not need it and is not changed by it)"
+		ask "[y/N]: "
+		case "$REPLY" in [yY]*) KIT_TOUCH=1 ;; *) KIT_TOUCH=0 ;; esac
+	fi
+	if [ -z "${KIT_ARGS+x}" ]; then
+		echo "Other boot-args, KEY=VALUE separated by spaces (advanced; Enter: none) / 其他内核参数（高级，回车跳过）:"
+		echo "  (the list: https://github.com/xiongnemo/hakios-alioth/blob/alioth/docs/alioth/boot-args.md)"
+		ask "> "
+		KIT_ARGS=$REPLY
+	fi
+	SETTINGS_WORDS=()
+	case "$KIT_LANG" in
+		en|'') ;;
+		zh-Hans|zh-Hant|zh-Hant-HK) SETTINGS_WORDS+=("lang=$KIT_LANG") ;;
+		*) die "KIT_LANG must be en, zh-Hans or zh-Hant (the languages the system image has)" ;;
+	esac
+	if [ "$KIT_TOUCH" = 1 ]; then SETTINGS_WORDS+=("touch_crc0=1"); fi
+	# (an array, never a plain $KIT_ARGS: metal_apps=* would be a file-name pattern)
+	read -r -a EXTRA_WORDS <<< "$KIT_ARGS" || true
+	# (printable ASCII only, whatever the computer's locale: a range like [!-~] follows the locale's collation)
+	boot_word() { local LC_ALL=C; [[ "$1" =~ ^[A-Za-z0-9_.]+=[[:graph:]]*$ ]]; }
+	for w in "${EXTRA_WORDS[@]}"; do
+		boot_word "$w" || die "\"$w\" is not KEY=VALUE (letters, digits and signs, no spaces)"
+		case "${w%%=*}" in epoch|apps_url|apps_token) die "${w%%=*} is set by start.bat itself" ;; esac
+		SETTINGS_WORDS+=("$w")
+	done
+	# (no apostrophe inside ${...:-...}: bash then looks for its pair)
+	echo "settings: ${SETTINGS_WORDS[*]:-(none: English, the line as the package has it)}"
+fi
+
 log "4/5 the system image and the root disk, with the kit's programs (about an hour, mostly packing 2.3 GB)"
 INCLUDE_WIFI_NETWORK=$INCLUDE_WIFI_NETWORK PREBUILT=${PREBUILT:-1} PREBUILT_DIR="${PREBUILT_DIR:-$KIT/prebuilt/userland}" PREBUILT_GL=${PREBUILT_GL:-0} PREBUILT_GL_DIR="${PREBUILT_GL_DIR:-$KIT/prebuilt/userland}" MODEM=${MODEM:-0} bash "$ROOT/devices/redmi-k40/build-userland.sh" > "$KIT/userland.log" 2>&1 ||
 	{ tail -30 "$KIT/userland.log"; die "the images were not made (log: $KIT/userland.log)"; }
@@ -200,6 +251,21 @@ if len(payload) > 63 << 20:
 open(out, 'wb').write(payload)
 print('payload %d bytes; kernel arguments: %s' % (len(payload), cmdline.replace(mac, '<this phone>') if mac else cmdline))
 EOF
+if [ "$SETTINGS_KEEP" = 0 ]; then
+	{
+		echo "# 每次启动时加进内核参数的设置（start.bat / 启动.bat 读这个文件）。改完保存，下次启动就用上；同名的参数以这里为准。"
+		echo "# Settings added to the kernel's arguments at every start (start.bat reads this file): save, and the next start"
+		echo "# uses them; a key here wins over the same key in the package's own line."
+		echo "# KEY=VALUE，一行一个或用空格分开；# 后面是注释 / one per line or separated by spaces; # starts a comment."
+		echo "#"
+		echo "#   lang=zh-Hans    简体中文界面 / Simplified Chinese (lang=zh-Hant: 繁體中文; no lang=: English)"
+		echo "#   touch_crc0=1    换过的屏触摸没反应时 / a replacement screen whose touch does not respond (issue #4)"
+		echo "#   more / 更多: https://github.com/xiongnemo/hakios-alioth/blob/alioth/docs/alioth/boot-args.md"
+		echo "#"
+		for w in "${SETTINGS_WORDS[@]}"; do echo "$w"; done
+	} > "$OUT/boot/settings.txt"
+	echo "boot/settings.txt: ${SETTINGS_WORDS[*]:-(none)}"
+fi
 cp "$O/alioth-xnu.img" "$OUT/boot/alioth-boot.img"
 echo "copying the system image ($(( $(stat -c %s "$U/system.apfs") >> 20 )) MB)"
 cp "$U/system.apfs" "$OUT/boot/system.apfs"
