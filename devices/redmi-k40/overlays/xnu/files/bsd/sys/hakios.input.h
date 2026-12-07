@@ -109,6 +109,8 @@ void hakios_wifi_quiesce(void);        /* on the way back to the loader: the Wi-
 /* ath11k's object and the kernel's side of it (bsd/dev/hakios.lx.c), and what that asks of the phone's radio */
 int hakios_lx_start(void);             /* the driver brought up on the radio as far as it is built: 0 or an errno */
 void hakios_lx_stop(void);             /* ... and down again, if it stayed up (a network joined) */
+/* (2026-12-08) the Wi-Fi driver's last told line and when it was told (absolute ns); its length */
+size_t hakios_wifi_last_tell(char *out, size_t size, uint64_t *at_ns);
 int hakios_lx_prepare(void);           /* before all that: the memory the radio will be shown, taken; 0 or an errno */
 void hakios_lx_net_early(void);        /* ... and en0 made on the radio now, if the kernel was given its address */
 bool hakios_wifi_dsp_is_up(void);      /* the DSP that runs the radio's firmware has been started and has a link */

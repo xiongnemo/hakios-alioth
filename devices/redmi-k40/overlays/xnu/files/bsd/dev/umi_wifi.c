@@ -4,6 +4,7 @@
  * umi_wifi_step=2 explicitly powers and enumerates PCIe0, without enabling DMA.
  */
 #include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <kern/locks.h>
 #include <kern/sched_prim.h>             /* (wifi_idle's wait: assert_wait_timeout, clear_wait) */
 #include <os/atomic_private.h>
@@ -94,6 +95,43 @@ static bool umi_mhi_irq_on;
 static volatile uint32_t umi_mhi_irqs;
 static struct umi_pcie *umi_active_pcie;
 static bool umi_normal_session, umi_service_wanted, umi_service_finished = true;
+
+/*
+ * (2026-12-08, TODO 11) The radio stayed down this boot -- 12-07, 1 in ~20 cold boots: the cold-boot calibration
+ * ("the firmware is asked for mode 7") never ended, and ath11k's own warning came at ~96 s, inside the loader log's
+ * dropped middle. Said once a minute (at most 120 times) with the driver's error and its last told line, so it lands
+ * in the kept tail. A diagnostic: on by default; only after a failed start of a normal session.
+ */
+static thread_call_t umi_down_call;
+static int umi_down_error;
+static uint64_t umi_down_at_ns;
+static unsigned umi_down_said;
+
+static void
+umi_down_again(void)
+{
+	uint64_t deadline;
+
+	clock_interval_to_deadline(60, NSEC_PER_SEC, &deadline);
+	thread_call_enter_delayed(umi_down_call, deadline);
+}
+
+static void
+umi_down_say(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+{
+	char last[200];
+	uint64_t at = 0;
+	size_t n = hakios_wifi_last_tell(last, sizeof(last), &at);
+
+	while (n > 0 && last[n - 1] == '\n') {
+		last[--n] = 0;
+	}
+	hakios_tl("UMI Wi-Fi: DOWN this boot (%u): the driver's start returned %d at %llu s; its last word, at %llu s: %s\n",
+	    ++umi_down_said, umi_down_error, umi_down_at_ns / NSEC_PER_SEC, at / NSEC_PER_SEC, n > 0 ? last : "(none)");
+	if (umi_down_said < 120) {
+		umi_down_again();
+	}
+}
 static struct {
 	unsigned type;
 	unsigned long size;
@@ -873,6 +911,12 @@ umi_wifi_firmware_diagnostic(void *context)
 				}
 			}
 			hakios_tl("UMI Wi-Fi: ath11k diagnostic returned %d\n", error);
+			if (error != 0 && umi_normal_session && umi_down_call == NULL &&
+			    (umi_down_call = thread_call_allocate(umi_down_say, NULL)) != NULL) {
+				umi_down_error = error;
+				absolutetime_to_nanoseconds(mach_absolute_time(), &umi_down_at_ns);
+				umi_down_again();
+			}
 		} else {
 			bool queried = hakios_wlfw_query(test->step);
 			hakios_tl("UMI Wi-Fi: QCA6390 WLFW step %u %s\n", test->step,

@@ -305,6 +305,10 @@ hakios_wifi_say(const char *format, ...)
 	return 0;
 }
 
+/* (2026-12-08, TODO 11) the last told line and when: for umi_wifi.c's reminder when the radio stays down */
+static char wifi_last_tell[200];
+static uint64_t wifi_last_tell_ns;
+
 /* A line for whoever runs the phone, not only for whoever looks for a fault: said also when the rest is kept. */
 int
 hakios_wifi_tell(const char *format, ...)
@@ -316,7 +320,19 @@ hakios_wifi_tell(const char *format, ...)
 	vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
 	say_line(line, true);
+	strlcpy(wifi_last_tell, line, sizeof(wifi_last_tell));   /* (a torn copy is harmless: a diagnostic) */
+	absolutetime_to_nanoseconds(mach_absolute_time(), &wifi_last_tell_ns);
 	return 0;
+}
+
+size_t
+hakios_wifi_last_tell(char *out, size_t size, uint64_t *at_ns)
+{
+	strlcpy(out, wifi_last_tell, size);
+	if (at_ns != NULL) {
+		*at_ns = wifi_last_tell_ns;
+	}
+	return strlen(out);
 }
 #define tell hakios_wifi_tell
 
