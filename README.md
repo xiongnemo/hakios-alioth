@@ -131,9 +131,10 @@ One file name is hidden.
 
 Cellular through the K40's external SDX55 modem -- a SIM, 4G and mobile data -- on a contributor's own K40, with
 their port built on kit-v1.7.2 (port and screenshots by `Otávio Henrique` ([@otaviomoraiis](https://t.me/otaviomoraiis) on Telegram),
-2026-12-03). Merged into this repository on 2026-12-05, off by default. On our phone, which has no SIM, its first
-run brought the modem up and connected iOS's CommCenter to it; a modem fault on the first data channel was
-recovered by restarting the modem. Calls, SMS and mobile data with a SIM are not tried here yet. The device
+2026-12-03). Merged into this repository on 2026-12-05, off by default. On our phone, which has no SIM, the kernel
+brings the modem up (one modem restart on the way), but iOS's baseband manager in CommCenter then fails to boot it:
+its updater stops with `BBUpdater error 2 - Assertion failure ( fPhases.size() )` three times, the baseband is
+declared dead and nothing opens the driver (2026-12-07) -- the same as on the two phones with a SIM below. Calls, SMS and mobile data with a SIM are not tried here yet. The device
 identifiers in About are blacked out.
 
 To try it: assemble the kit with `MODEM=1` (it then pulls the modem's firmware from your phone and fetches iOS's
