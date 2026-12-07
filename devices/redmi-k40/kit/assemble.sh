@@ -155,10 +155,13 @@ fi
 # (2026-12-07, issue #5 by @quanliew28) MODEM=1: iOS's own baseband firmware for its updater, Mav17, from the same IPSW
 # (Apple's file, fetched here as the system image is): without it iOS says "An update is required to use cellular data
 # on this iPhone". build.sh puts fw-baseband/Mav17 into the system image.
-if [ "${MODEM:-0}" = 1 ] && [ ! -s "$ROOT/fw-baseband/Mav17/Mav17-8.50.04.Release.bbfw" ]; then
-	echo "the baseband firmware iOS checks (Mav17, 34 MB) from the IPSW"
+# (12-07) each file when it is missing: a folder from before f203ac22 had the .bbfw only, and the .bbfw alone was
+# taken for "fetched" -- the .plist (its images' digests) never came
+if [ "${MODEM:-0}" = 1 ]; then
 	mkdir -p "$ROOT/fw-baseband/Mav17"
 	for m in Mav17-8.50.04.Release.bbfw Mav17-8.50.04.Release.plist; do
+		[ -s "$ROOT/fw-baseband/Mav17/$m" ] && continue
+		echo "the baseband firmware iOS checks (Mav17): $m from the IPSW"
 		(cd "$ROOT/sysimage" && python3 fetch-from-ipsw.py "Firmware/$m" "$ROOT/fw-baseband/Mav17/$m") ||
 			die "Firmware/$m was not fetched from the IPSW"
 	done
