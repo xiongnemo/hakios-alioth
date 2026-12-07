@@ -1152,6 +1152,15 @@ elif [ -f $IOS/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 		mkdir -p sysroot/usr/local/standalone/firmware/Baseband/Mav17 \
 			sysroot/private/preboot/$BB_HASH/usr/local/standalone/firmware/Baseband/Mav17
 		cp -R "$BB_SRC"/. sysroot/usr/local/standalone/firmware/Baseband/Mav17/
+		# (2026-12-07, issues #5/#6) BBUpdater takes the images as loose files from this folder -- sbl1.mbn,
+		# apps.mbn, qdsp6sw.mbn, ... ("File not present: sbl1.mbn", then "kBBUReturnFirmwareDataError reason: Miss
+		# images for bootupInternal", which BBUConsoleFeedback's fPhases assertion hid) -- and the .bbfw is a zip
+		# of them: unpacked beside it (the kernel's Sahara end takes them; the X55 runs its own firmware)
+		for bbfw in sysroot/usr/local/standalone/firmware/Baseband/Mav17/*.bbfw; do
+			[ -f "$bbfw" ] || continue
+			python3 -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); z.extractall(sys.argv[2]); print("  %s: %d images unpacked" % (sys.argv[1].rsplit("/", 1)[-1], len(z.namelist())))' \
+				"$bbfw" sysroot/usr/local/standalone/firmware/Baseband/Mav17
+		done
 		chmod -R u+rw,go+r sysroot/usr/local/standalone/firmware/Baseband/Mav17
 		find sysroot/usr/local/standalone/firmware/Baseband/Mav17 -maxdepth 1 -type f -exec ln -f {} \
 			sysroot/private/preboot/$BB_HASH/usr/local/standalone/firmware/Baseband/Mav17/ \;
