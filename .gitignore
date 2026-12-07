@@ -95,9 +95,6 @@ __pycache__/
 /xnuloader/identity.h
 !/xnuloader/im4p.py
 !/xnuloader/mkidentity.sh
-!/README.hakios.md
-!/README.hakios.zh.md
-!/README.hakios.uk.md
 !/.github/
 # this phone's own device tree, dumped from its Android: its serial is in it
 /devices/redmi-k40/prebuilt/android-live.dtb
