@@ -447,6 +447,15 @@ static uint32_t umi_bst_vo = 0x0c;
 static uint32_t umi_trim = 0x05;
 static uint32_t umi_cap = UMI_HAPTIC_MAX_GAIN;
 static bool faulted;                    /* (given up on because the chip reported a fault: serve() may set it up again) */
+/*
+ * (2026-12-07, issue #5) haptic_bst_ignore=1: a BOOST SHORT CIRCUIT flag alone (0x80, no other fault) is said and played
+ * through instead of putting the chip into reset. On a POCO F3 the chip raises it in Android too, with Android's own
+ * driver: SYSINT read 0x81 after the first vibration after set-up, 0x01 after every later one, and the motor runs --
+ * Android masks it (SYSINTM 0xb9) and never looks. Here every reset made the next tap a first one again, so the flag
+ * came back at each and recover() gave up after three. Any other fault still stops the chip.
+ */
+static uint32_t haptic_bst_ignore;
+static unsigned bst_ignored;
 
 static void
 give_up(const char *why)
@@ -503,6 +512,13 @@ healthy(const char *when)
 	if (!get(AW_SYSINT, &flags)) {
 		give_up("the flags could not be read");
 		return false;
+	}
+	if ((flags & SYSINT_FAULTS) == 0x80 && haptic_bst_ignore) {
+		if (bst_ignored++ < 8) {
+			say("haptic: %s: the chip reports %#04x: BOOST SHORT CIRCUIT alone -- played through (haptic_bst_ignore, %u)\n",
+			    when, flags, bst_ignored);
+		}
+		return true;
 	}
 	if (flags & SYSINT_FAULTS) {
 		int mv, ma, c, status, soc;
@@ -1616,6 +1632,9 @@ hakios_haptic_init(void)
 	}
 	(void)PE_parse_boot_argn("haptic_warm", &haptic_warm, sizeof(haptic_warm));
 	(void)PE_parse_boot_argn("haptic_recover", &haptic_recover, sizeof(haptic_recover));   /* (recover(): 0 = the old way) */
+	if (PE_parse_boot_argn("haptic_bst_ignore", &haptic_bst_ignore, sizeof(haptic_bst_ignore)) && haptic_bst_ignore) {
+		say("haptic: haptic_bst_ignore=1: a boost short circuit flag alone is played through, as Android does\n");
+	}
 	uint32_t v = 0;
 	if (PE_parse_boot_argn("haptic_bst_vo", &v, sizeof(v)) && v >= 0x0c && v <= 0x11) {
 		umi_bst_vo = v;
