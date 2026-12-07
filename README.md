@@ -313,8 +313,9 @@ phone's firmware (the vendor's), the loader's iPhone identity (taken from Apple'
 What you need: a Redmi K40 / POCO F3 with its bootloader unlocked, USB debugging on and root in Android (Magisk or the
 like: the DSPs' firmware, the Bluetooth firmware and the sensors' calibration are readable by root only; nothing is
 written to the phone); a PC with Windows 10 or 11 and WSL, or Linux; about 15 GB of free disk space; an Internet
-connection. Your phone may differ from the one this is developed on: see
-[The phone it is developed on](#the-phone-it-is-developed-on) above.
+connection. The port is developed on Windows 10 (IoT Enterprise LTSC 2021, version 21H2, build 19044.7807)
+with WSL 1 (Debian); Windows 11, WSL 2 and Linux are meant to work too but are tried less. Your phone may differ
+from the one this is developed on: see [The phone it is developed on](#the-phone-it-is-developed-on) above.
 
 1. Download the kit from the Releases page and unpack it.
 2. With the phone in Android and connected, run `assemble.bat` (or `assemble/assemble.sh` on Linux). It
