@@ -123,6 +123,11 @@ run brought the modem up and connected iOS's CommCenter to it; a modem fault on 
 recovered by restarting the modem. Calls, SMS and mobile data with a SIM are not tried here yet. The device
 identifiers in About are blacked out.
 
+**I cannot test anything cellular here, for real-life reasons.** Cellular stays the community port's: how far it
+works is what its author and the people who run it report. Reports with logs are very welcome ([issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)
+has the first try with a SIM through the kit), and fixes come from those who can test them -- applied by hand and
+credited as the opening of this README says.
+
 ### NFC: reading cards
 
 <p>
