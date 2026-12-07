@@ -438,6 +438,13 @@ regs_write(uint8_t reg, const uint8_t *values, unsigned count)
  * warm-up; the values below are the old ones, put back by haptic_bst_vo=0x0c haptic_cap=0x40.
  */
 static uint32_t umi_bst_vo = 0x0c;
+/*
+ * (2026-12-07, issue #5 by @quanliew28) The AW8697's 0x5b is TRIM_LRA, the motor's resonance trim from its own f0
+ * calibration -- each phone's differs (Android: /mnt/vendor/persist/haptics/vib_cal_f0, the value in the chip's
+ * 0x5b as Android leaves it). 0x05 is UMI's (the Mi 10's) and works on the owner's K40; a POCO F3 with 0x0a tripped
+ * BOOST SHORT CIRCUIT on every tap. haptic_trim=N (0..0x3f) writes N instead; the kit puts the phone's own there.
+ */
+static uint32_t umi_trim = 0x05;
 static uint32_t umi_cap = UMI_HAPTIC_MAX_GAIN;
 static bool faulted;                    /* (given up on because the chip reported a fault: serve() may set it up again) */
 
@@ -807,7 +814,7 @@ umi_configure(void)
 	    !umi_update_bits(0x47, 0xfb, 0x00) ||                     /* BST_AUTO: stock manual boost */
 	    !umi_offset_calibrate() ||
 	    !umi_update_bits(0x3a, 0xc1, (uint8_t)(umi_bst_vo << 1)) ||  /* BSTDBG4.BST_VO: 0x0c (UMI), haptic_bst_vo */
-	    !put(0x5b, 0x05) ||                                       /* UMI stock resonance trim from its AW8697 calibration */
+	    !put(0x5b, (uint8_t)umi_trim) ||                          /* TRIM_LRA: UMI's 0x05, or haptic_trim (the phone's own) */
 	    !put(0x74, 0x00) || !put(0x75, 0x08) || !put(0x76, 0x03) || !put(0x77, 0xf8)) { /* BEMF thresholds */
 		return false;
 	}
@@ -1613,6 +1620,11 @@ hakios_haptic_init(void)
 	if (PE_parse_boot_argn("haptic_bst_vo", &v, sizeof(v)) && v >= 0x0c && v <= 0x11) {
 		umi_bst_vo = v;
 		say("haptic: haptic_bst_vo=%#x: the boost's output setting %#x (0x11 the K40's Android's, the default; 0x0c UMI's)\n",
+		    v, v);
+	}
+	if (PE_parse_boot_argn("haptic_trim", &v, sizeof(v)) && v <= 0x3f) {
+		umi_trim = v;
+		say("haptic: haptic_trim=%#x: the AW8697's resonance trim (TRIM_LRA, 0x5b) %#x -- this motor's own, instead of UMI's 0x05\n",
 		    v, v);
 	}
 	if (PE_parse_boot_argn("haptic_cap", &v, sizeof(v)) && v >= 1 && v <= 0x80) {

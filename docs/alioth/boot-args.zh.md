@@ -287,6 +287,7 @@ BTLEServer；`BTLE=0` 不放进去，见 `devices/redmi-k40/overlays/userland/bu
 | `haptic_tap_floor=P` | 百分比，0–100（100） | 最轻的触感也给到上限的 P %；0 = 八分之五，以前的做法 | 键盘这种 iOS 给得很轻的触感，也用上限的力度 |
 | `haptic_cap=G` | 1–0x80（0x80） | 力度上限；0x40 是以前的上限 | 0x80 就是 K40 的 Android 自己的力度，不会超过它 |
 | `haptic_bst_vo=N` | 0x0c–0x11（0x11） | 升压档位；0x0c 是小米 10 的，以前用的 | 0x11 是 K40 的 Android 留在芯片里的值 |
+| `haptic_trim=N` | 0–0x3f（0x05） | AW8697 的谐振微调（TRIM_LRA，寄存器 0x5b）：马达自己的值，来自它在 Android 下的校准（`/mnt/vendor/persist/haptics/vib_cal_f0`；Android 下芯片 0x5b 的值）。不设时内核写小米 10 的 0x05；kit（2026-12-07 起）从手机的 `/sys/bus/i2c/devices/*-005a/reg` 读出这个值，不是 0x05 时把 `haptic_trim=` 写进参数 | [@quanliew28](https://github.com/quanliew28)（[issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)）：一台马达是 0x0a 的 POCO F3，用 0x05 时每次点击都触发 BOOST SHORT CIRCUIT；移植写的其他寄存器都和 Android 一致 |
 | `haptic_warm=1` | 0/1（1） | 把马达交给 iOS 之前，先用 0x08 的力度放一个摸不到的波形 | 没有它时，芯片第一次启动就来一下大力度，会报升压短路（11-29 两次），这一轮就没有振动了；有它以后，7 轮、最高 0x80，0 次故障。12-01：当天 8 轮里仍有 7 轮在第一下就报了升压短路，于是有了 `haptic_recover` |
 | `haptic_recover=0` | 0/1（1） | 报升压短路以后，把芯片重新设置一遍（放开复位、重新配置、重新加载波形、热身），力度上限降一档（0x80 → 0x60 → 0x40），一轮最多 3 次；0 = 老办法，这一轮剩下的时间都没有振动。别的故障或 I2C 出错，照样放弃马达 | 12-01（205550 轮）：第一下就报了短路，芯片按 0x60 重新设置好，后面的振动都放出来了 |
 

@@ -1099,7 +1099,8 @@ elif [ -f $IOS/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	# MPSS firmware is much too large for the small boot image. Keep it in the system APFS,
 	# only when explicitly requested, after checking every loadable segment against this DTB.
 	# This stages the files; a separate XNU MPSS driver is still required to start the modem.
-	if [ -n "$MODEM" ] && [ -f ../fw-modem/sdx55m/sbl1.mbn ]; then
+	# (2026-12-07, issue #5 by @quanliew28: "MODEM=0" from assemble.sh counted as on with [ -n ]: only 1 is on)
+	if [ "${MODEM:-0}" = 1 ] && [ -f ../fw-modem/sdx55m/sbl1.mbn ]; then
 		# the Redmi K40's modem is an SDX55 outside the SoC (bsd/dev/alioth_mdm.c, mdm_step=4..5): its images, pulled
 		# from the phone's /vendor/firmware_mnt/image/sdx55m, copies of the partitions its SBL asks for (file systems,
 		# DDR training, debug policy: work/tools/pull-modem.ps1), and which Sahara id is which file
@@ -1120,7 +1121,7 @@ elif [ -f $IOS/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 			chmod -R u+rw,go+r sysroot/fw/mdm
 			echo "  the SDX55's /readonly/ files: $(find sysroot/fw/mdm -type f | wc -l) files, $(du -sh sysroot/fw/mdm | cut -f1) in /fw/mdm"
 		fi
-	elif [ -n "$MODEM" ]; then
+	elif [ "${MODEM:-0}" = 1 ]; then
 		[ -f ../fw-modem/modem.mdt ] || { echo "build.sh: MODEM=1 needs ../fw-modem/modem.mdt" >&2; exit 1; }
 		../devices/poco-x5-pro/tools/modem_firmware.py --dtb ../devices/poco-x5-pro/prebuilt/device-tree.dtb --firmware-dir ../fw-modem \
 			--node /soc/qcom,mss@4080000 >/dev/null

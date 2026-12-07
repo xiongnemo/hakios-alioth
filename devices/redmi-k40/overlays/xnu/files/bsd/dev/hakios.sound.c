@@ -1848,6 +1848,12 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 			if (umi_speaker_calibrated() && !PE_parse_boot_argn("sound_below", &requested_below, sizeof(requested_below))) {
 				below = 12 * 8;
 				say("sound: both per-unit calibrations loaded: playback ceiling -12 dB (18 dB above bring-up)\n");
+			} else if (!umi_speaker_calibrated()) {
+				/* (2026-12-07, issue #5 by @quanliew28: a phone whose persist lost its factory files is very quiet, unsaid) */
+				say("sound: the speakers' per-unit calibration is missing or out of range (fw/cs35l41/cs35l41_cal.bin, "
+				    "cs35l41_cal_right.bin, from the phone's /mnt/vendor/persist): playback stays at the bring-up level, "
+				    "about -30 dB, to protect them -- quiet. Restore the phone's persist (its factory calibration), then pull "
+				    "the firmware again\n");
 			}
 		} else {
 			if (!hakios_speaker_prepare(acf, acf_size)) goto out;

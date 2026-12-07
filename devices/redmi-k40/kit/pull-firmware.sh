@@ -78,6 +78,14 @@ EOF
 
 echo "pull-firmware: vibration"
 grab "$OUT/fw-haptic" "ls /vendor/firmware/aw8697_haptic.bin" || echo "  (none: no vibration patterns)"
+# (2026-12-07, issue #5 by @quanliew28) the AW8697's registers as Android leaves them: its 0x5b is this motor's
+# resonance trim from its own calibration (assemble.sh puts haptic_trim= on the line when it is not UMI's 0x05)
+reg=$(run "cat /sys/bus/i2c/devices/*-005a/reg 2>/dev/null")
+if [ -n "$reg" ]; then
+	mkdir -p "$OUT/fw-haptic"
+	printf '%s\n' "$reg" > "$OUT/fw-haptic/aw8697-reg.txt"
+	echo "  the AW8697's registers -> fw-haptic/aw8697-reg.txt"
+fi
 
 echo "pull-firmware: Wi-Fi"
 # (in the modem partition's image/ on this phone; /vendor/firmware on others)

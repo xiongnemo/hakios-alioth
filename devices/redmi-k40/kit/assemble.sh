@@ -56,12 +56,14 @@ log "what this computer needs"
 missing=
 for t in python3 cc make clang curl unzip git; do command -v $t > /dev/null || missing="$missing $t"; done
 command -v lld-link > /dev/null || command -v ld.lld > /dev/null || missing="$missing lld"
+# (issue #5, @quanliew28) devices/redmi-k40/tools/mkimage.py runs the device-tree compiler
+command -v dtc > /dev/null || missing="$missing dtc"
 if [ -n "$missing" ]; then
 	echo "missing:$missing"
 	if command -v apt-get > /dev/null; then
 		echo "installing them with apt (sudo may ask for your password)"
 		sudo apt-get update -qq
-		pkgs=$(echo "$missing" | sed 's/\bcc\b/build-essential/; s/\bmake\b/build-essential/; s/\blld\b/lld/')
+		pkgs=$(echo "$missing" | sed 's/\bcc\b/build-essential/; s/\bmake\b/build-essential/; s/\blld\b/lld/; s/\bdtc\b/device-tree-compiler/')
 		sudo apt-get install -y -qq $pkgs python3-venv > /dev/null
 	else
 		die "install:$missing"
@@ -222,9 +224,9 @@ mkdir -p "$OUT/boot" "$OUT/bin" "$OUT/apps"
 # the payload as the one-click script expects it (start.ps1 adds the clock, the camera and the apps' token at boot):
 # "XNUP", the kernel, the root disk, the kernel's arguments -- this phone's verified set, usb=3 (the PC sees an iPhone),
 # touch_exit=0 (five fingers held on the screen do not end iOS: that is the test runs' way out)
-python3 - "$KERNEL_BIN" "$U/root.apfs" "$ROOT/devices/redmi-k40/boot.args" "$mac" "$OUT/boot/run-payload.bin" "$regions" "$WIFI_SETUP" <<'EOF'
+python3 - "$KERNEL_BIN" "$U/root.apfs" "$ROOT/devices/redmi-k40/boot.args" "$mac" "$OUT/boot/run-payload.bin" "$regions" "$WIFI_SETUP" "$ROOT/fw-haptic/aw8697-reg.txt" <<'EOF'
 import struct, sys
-kernel, root, args, mac, out, regions, wifi_setup = sys.argv[1:]
+kernel, root, args, mac, out, regions, wifi_setup, haptic_regs = sys.argv[1:]
 words = open(args).read().split()
 words = [w for w in words if not w.startswith('wifi_file=')]
 words.append('wifi_file=' + ('0' if wifi_setup == 'settings' else '1'))
@@ -232,6 +234,16 @@ words.append('wifi_file=' + ('0' if wifi_setup == 'settings' else '1'))
 for w in regions.split():
     if not any(x.startswith(w.split('=')[0] + '=') for x in words):
         words.append(w)
+# (issue #5, @quanliew28) this motor's own resonance trim -- the AW8697's 0x5b as Android left it -- where it is
+# not UMI's 0x05, the kernel's built-in one
+try:
+    import re
+    m = re.search(r'reg:\s*0x5b\s*=\s*0x([0-9a-f]{1,2})', open(haptic_regs).read(), re.I)
+    if m and int(m.group(1), 16) != 0x05 and int(m.group(1), 16) <= 0x3f and not any(w.startswith('haptic_trim=') for w in words):
+        words.append('haptic_trim=%#04x' % int(m.group(1), 16))
+        print('the vibration motor: its own resonance trim %#04x (haptic_trim)' % int(m.group(1), 16))
+except OSError:
+    pass
 if not any(w.startswith('usb=') for w in words):
     words.append('usb=3')
 if not any(w.startswith('touch_exit=') for w in words):
