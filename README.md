@@ -136,6 +136,11 @@ run brought the modem up and connected iOS's CommCenter to it; a modem fault on 
 recovered by restarting the modem. Calls, SMS and mobile data with a SIM are not tried here yet. The device
 identifiers in About are blacked out.
 
+To try it: assemble the kit with `MODEM=1` (it then pulls the modem's firmware from your phone and fetches iOS's
+baseband firmware from the IPSW) and boot with `dt_baseband=1 mdm_step=6 mdm_msi=1 mdm_irq=1 mdm_cc=1 sbx=2` (in `boot\settings.txt`).
+So far, on two phones with a SIM ([#5](https://github.com/xiongnemo/hakios-alioth/issues/5), [#6](https://github.com/xiongnemo/hakios-alioth/issues/6)), the kernel brings the modem up and reads the SIM, but iOS never opens
+the baseband driver: Settings says "An update is required to use cellular data". Being looked into.
+
 **I cannot test anything cellular here, for real-life reasons.** Cellular stays the community port's: how far it
 works is what its author and the people who run it report. Reports with logs are very welcome ([issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)
 has the first try with a SIM through the kit), and fixes come from those who can test them -- applied by hand and

@@ -288,6 +288,18 @@ a card.
 Test roots only (their `loc_enable --all`): `loc_poll=N` (seconds between its app scans, default 10) and
 `loc_photos_v2=0` (leaves the Photos rows at version 1 and does not restart tccd; no measured gain).
 
+## Cellular (the community port; the kit assembled with `MODEM=1`)
+
+Not tried here (no SIM); the test line is `dt_baseband=1 mdm_step=6 mdm_msi=1 mdm_irq=1 mdm_cc=1 sbx=2`. With a SIM, iOS has not opened the baseband yet ([#5](https://github.com/xiongnemo/hakios-alioth/issues/5), [#6](https://github.com/xiongnemo/hakios-alioth/issues/6)).
+
+| boot-arg | values (default: off) | what it does | measured |
+|---|---|---|---|
+| `dt_baseband=1` | 1 (off) | the loader's device tree says the phone has a modem (the SDX55 behind PCIe 2): iOS sees a baseband, and Settings has Cellular | reporters' runs: Settings > Cellular shown |
+| `mdm_cc=1` | 1 (off) | the kernel's CommCenter bridge (the community port by Otávio Henrique): QMI over the modem's link, the SIM slots, the data channel; implies the whole bring-up (`mdm_step=6`) | reporters' runs: "CommCenter bridge live", the SIM read |
+| `mdm_step=N` | 1–6 (off) | how far the kernel takes the modem without `mdm_cc`: power, link, firmware, ... (6: all of it; GPS uses it) | 11-14: GNSS fix through it |
+| `mdm_msi=1`, `mdm_irq=1` | 1 (off) | the modem link's interrupts: MSI on the PCIe link, and the SPI line for them | in the port's test line |
+| `sbx=N` | 0–2 (0) | the kernel's sandbox state tracking (`kern_minimac`): 0 nobody sandboxed, as before; 1 daemons get their seatbelt profiles at exec; 2 daemons and apps (container profile). The cellular port's own build had it always on; BlastDoor, which parses SMS, refuses to run unsandboxed | not run here |
+
 ## Haptics
 
 Since 2026-11-29 the first five are **on by default** on this phone (the owner picked them by feel); each boot-arg puts

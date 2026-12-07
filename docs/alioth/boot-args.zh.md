@@ -275,6 +275,18 @@ BTLEServer；`BTLE=0` 不放进去，见 `devices/redmi-k40/overlays/userland/bu
 只给测试 root 用（它们的 `loc_enable --all`）：`loc_poll=N`（隔几秒把 App 扫一遍，默认 10）和
 `loc_photos_v2=0`（照片的记录留在第 1 版，不重启 tccd；量不出提升）。
 
+## 蜂窝网络（社区移植；组装 kit 时加 `MODEM=1`）
+
+我们这边没测过（没有 SIM 卡）；测试参数是 `dt_baseband=1 mdm_step=6 mdm_msi=1 mdm_irq=1 mdm_cc=1 sbx=2`。插了 SIM 卡时，iOS 目前还没打开过基带（[#5](https://github.com/xiongnemo/hakios-alioth/issues/5)、[#6](https://github.com/xiongnemo/hakios-alioth/issues/6)）。
+
+| 参数 | 取值（默认关） | 作用 | 实测 |
+|---|---|---|---|
+| `dt_baseband=1` | 1（关） | 启动程序的设备树写上「这台手机有调制解调器」（PCIe 2 上的 SDX55）：iOS 认为有基带，设置里出现「蜂窝网络」 | 报告人的运行：设置里有「蜂窝网络」 |
+| `mdm_cc=1` | 1（关） | 内核里通往 CommCenter 的桥接（Otávio Henrique 的社区移植）：经调制解调器链路走 QMI、SIM 卡槽、数据通道；包含整个启动流程（`mdm_step=6`） | 报告人的运行："CommCenter bridge live"，读到了 SIM 卡 |
+| `mdm_step=N` | 1–6（关） | 不带 `mdm_cc` 时内核把调制解调器启动到哪一步：上电、链路、固件……（6：全部；GPS 用的就是它） | 11-14：经它定位成功 |
+| `mdm_msi=1`、`mdm_irq=1` | 1（关） | 调制解调器链路的中断方式：PCIe 链路上的 MSI，以及接收它们的 SPI 中断线 | 在移植的测试参数里 |
+| `sbx=N` | 0–2（0） | 内核的沙盒状态跟踪（`kern_minimac`）：0 谁都不进沙盒，和以前一样；1 守护进程启动时套上各自的 seatbelt 配置；2 守护进程和应用（容器配置）。蜂窝移植自己的版本里它一直是开的；解析短信的 BlastDoor 没有沙盒就拒绝运行 | 我们这边没跑过 |
+
 ## 振动
 
 从 2026-11-29 起，前五个在这台手机上**默认就是开的**（主人用手指一个个比出来的）；写对应的参数可以把某一项改回以前的样子。

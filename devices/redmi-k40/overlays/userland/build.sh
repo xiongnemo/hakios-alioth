@@ -737,7 +737,14 @@ PLIST
 	VOLUME=""
 	[ -n "$FLASHBOOT" ] && [ -f $IOS/rootfs.slt ] && VOLUME="--root-volume $IOS/rootfs.slt"
 	# (baseband-wip2, the community cellular port: CommCenter's os_log on the console too)
-	[ -n "$IOS_JOBS" ] && OSLOG=${OSLOG-"com.apple.backboardd com.apple.CommCenter"} python3 mkjobs.py ${REST:+--rest} $VOLUME $IOS/rootfs root/LaunchDaemons $IOS_JOBS
+	OSLOG_DEFAULT="com.apple.backboardd com.apple.CommCenter"
+	# (2026-12-07, issues #5 / #6) MODEM=1: the baseband manager's helpers too -- with a SIM, nothing in iOS ever opened
+	# AppleBaseband and abm-helper exited after 16 s with nothing on the console: its os_log, CommCenter's root helper's
+	# and the radio manager's, so the next log says why (a diagnostic: OSLOG= given replaces the whole list)
+	if [ "${MODEM:-0}" = 1 ]; then
+		OSLOG_DEFAULT="$OSLOG_DEFAULT com.apple.abm-helper com.apple.CommCenterRootHelper com.apple.WirelessRadioManager"
+	fi
+	[ -n "$IOS_JOBS" ] && OSLOG=${OSLOG-"$OSLOG_DEFAULT"} python3 mkjobs.py ${REST:+--rest} $VOLUME $IOS/rootfs root/LaunchDaemons $IOS_JOBS
 	# (12-04) LIVEFS=1 (test images): the Files app's external-drive Locations -- our stand-in for livefileproviderd
 	# (src/livefs_mounter.m) under the stock job's label and Mach service, in place of the stock one, which needs
 	# lifs.kext and exits at once (userfsd waits for it at its start)

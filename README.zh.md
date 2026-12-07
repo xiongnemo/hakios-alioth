@@ -124,6 +124,11 @@ kit-v1.7.2 做的移植跑出来的（移植和截图都来自 `Otávio Henrique
 第一次运行时基带正常启动，iOS 的 CommCenter 接上了它；第一次打开数据通道时基带出过一次错，重启基带后恢复。插 SIM 卡的
 通话、短信和蜂窝数据在我们这边还没测。关于本机里的设备标识已涂黑。
 
+想试的话：组装 kit 时加 `MODEM=1`（会从你的手机提取调制解调器固件，并从 IPSW 取 iOS 的基带固件），启动参数用
+`dt_baseband=1 mdm_step=6 mdm_msi=1 mdm_irq=1 mdm_cc=1 sbx=2`（写进 `boot\settings.txt`）。
+目前两台插了 SIM 卡的手机（[#5](https://github.com/xiongnemo/hakios-alioth/issues/5)、[#6](https://github.com/xiongnemo/hakios-alioth/issues/6)）上，内核都能把调制解调器启动起来、读到 SIM 卡，但 iOS 始终不去打开基带驱动：设置里提示
+「需要更新才能使用蜂窝数据」。正在查。
+
 **因为现实原因，我这边没法测试任何和蜂窝网络有关的东西。** 蜂窝网络仍是社区移植：它能用到什么程度，以移植作者和实际跑过
 的人的反馈为准。非常欢迎带日志的报告（[issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5) 里有第一次通过 kit 插 SIM 卡的尝试），修复也要靠能测的人——照本 README
 开头说的方式手工合并并致谢。
