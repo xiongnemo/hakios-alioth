@@ -123,6 +123,17 @@ else
 	bash "$ROOT/devices/redmi-k40/kit/pull-firmware.sh" "$ROOT"
 	[ "${MODEM:-0}" = 1 ] && bash "$ROOT/devices/redmi-k40/kit/pull-modem-fw.sh" "$ROOT"
 fi
+# (2026-12-07, issue #5 by @quanliew28) MODEM=1: iOS's own baseband firmware for its updater, Mav17, from the same IPSW
+# (Apple's file, fetched here as the system image is): without it iOS says "An update is required to use cellular data
+# on this iPhone". build.sh puts fw-baseband/Mav17 into the system image.
+if [ "${MODEM:-0}" = 1 ] && [ ! -s "$ROOT/fw-baseband/Mav17/Mav17-8.50.04.Release.bbfw" ]; then
+	echo "the baseband firmware iOS checks (Mav17, 34 MB) from the IPSW"
+	mkdir -p "$ROOT/fw-baseband/Mav17"
+	for m in Mav17-8.50.04.Release.bbfw Mav17-8.50.04.Release.plist; do
+		(cd "$ROOT/sysimage" && python3 fetch-from-ipsw.py "Firmware/$m" "$ROOT/fw-baseband/Mav17/$m") ||
+			die "Firmware/$m was not fetched from the IPSW"
+	done
+fi
 # the loader shows the phone's own serial over USB, so one "fastboot -s" reaches both bootloaders (start.bat takes
 # "xnuloader" as well)
 s=${SERIAL:-$("$ADB" get-serialno 2> /dev/null | tr -d '\r' || true)}
@@ -198,10 +209,20 @@ else
 fi
 
 log "4/5 the system image and the root disk, with the kit's programs (about an hour, mostly packing 2.3 GB)"
+# (2026-12-07, issue #5 by @quanliew28) build.sh remakes system.apfs only when its inputs are newer: a second assembly
+# with MODEM changed (the modem's files and Mav17 in, or out again) would keep the old image. The choice the image was
+# made with is kept beside it; when it differs, SYSTEM=1.
+MODEM_STAMP=$ROOT/out/redmi-k40/userland-build/modem-in-system
+MODEM_WANT=$([ "${MODEM:-0}" = 1 ] && echo 1 || echo 0)
+if [ -f "$ROOT/out/redmi-k40/userland-build/userland/system.apfs" ] && [ "$(cat "$MODEM_STAMP" 2> /dev/null || echo 0)" != "$MODEM_WANT" ]; then
+	echo "MODEM=$MODEM_WANT, the system image was made with the other choice: made again"
+	export SYSTEM=1
+fi
 INCLUDE_WIFI_NETWORK=$INCLUDE_WIFI_NETWORK PREBUILT=${PREBUILT:-1} PREBUILT_DIR="${PREBUILT_DIR:-$KIT/prebuilt/userland}" PREBUILT_GL=${PREBUILT_GL:-0} PREBUILT_GL_DIR="${PREBUILT_GL_DIR:-$KIT/prebuilt/userland}" MODEM=${MODEM:-0} bash "$ROOT/devices/redmi-k40/build-userland.sh" > "$KIT/userland.log" 2>&1 ||
 	{ tail -30 "$KIT/userland.log"; die "the images were not made (log: $KIT/userland.log)"; }
 U=$ROOT/out/redmi-k40/userland-build/userland
 [ -f "$U/root.apfs" ] && [ -f "$U/system.apfs" ] || die "no root.apfs / system.apfs (log: $KIT/userland.log)"
+echo "$MODEM_WANT" > "$MODEM_STAMP"        # (what this system image was made with: MODEM=1 or not)
 
 log "5/5 the loader (with the identity from the IPSW), the boot image and the payload"
 (cd "$ROOT" && bash devices/redmi-k40/build-loader.sh > "$KIT/loader.log" 2>&1) || { tail -20 "$KIT/loader.log"; die "the loader did not build"; }
