@@ -21,7 +21,7 @@ The whole root is 7.9 GB and the kernel on the phone has about 4 GB of RAM for e
     Weather, ...) are put straight into /Applications, where they are system applications like
     the rest: system.files names them where they are in the image, system.manifest where they go
     (userland/build.sh moves the extracted files);
-  - machine-learning models, other languages' localizations, media and GPU shader libraries
+  - machine-learning models, the localizations of languages other than English and Chinese, media and GPU shader libraries
     are left out, and so are a few very big daemons that have nothing to do with the display;
   - /Library (the wallpapers, regional tables) without its sounds;
   - of pictures, what the user interface itself is drawn with: small images, asset catalogs of
@@ -127,7 +127,13 @@ BIG_WANTED = ('usr/libexec/locationd',
 AUDIO = ('Library/Audio/Plug-Ins/', 'Library/Audio/Tunings/D22/', 'Library/Audio/Tunings/Generic/',
          'System/Library/Audio/UISounds/', 'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/')
 SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
-KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB')
+# Languages of the user interface: English, and since 2026-12-07 Chinese, simplified and traditional (users asked: the
+# system could not be switched to Chinese). Most of iOS 16's strings are in .loctable files that hold every language
+# and are in the image anyway; what Chinese needs is mostly the empty zh_CN.lproj / zh-Hans.lproj directories that tell
+# CoreFoundation a bundle has it, plus the few bundles with .strings: +11 MB of 3.1 GB (simplified alone +5 MB). A boot
+# from memory starts in English unless boot-arg lang=zh-Hans / lang=zh-Hant (src/init.c).
+KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB',
+             'zh_CN', 'zh-Hans', 'zh_Hans', 'zh_TW', 'zh-Hant', 'zh_Hant', 'zh_HK', 'zh-HK')
 # ... of LinguisticData (1 GB, every language's), since 2026-11-23, what the Chinese keyboard runs on: without zh-Hans'
 # language model and dictionaries kbd died on the first pinyin candidates, in TextInputCore's
 # FavoniusStrokeBuildManager::extended_latham_conversions (its model, this+0x10, never loaded: a NULL read). 113 MB:

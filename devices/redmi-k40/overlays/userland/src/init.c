@@ -1693,6 +1693,112 @@ fresh_gestalt_cache(void)
 	}
 }
 
+/*
+ * (2026-12-07) lang=LANG[-REGION] (off by default): the language iOS starts in, for a boot whose /private/var has no
+ * .GlobalPreferences.plist yet -- every boot from memory starts without one, so a language chosen in Settings is gone
+ * after a restart. The file is made here, before launchd, with AppleLanguages (LANG-REGION, then English) and
+ * AppleLocale only; everything else in it (keyboards, ...) cfprefsd adds when it is set. An existing file -- the kept
+ * data volume, a restored var -- holds the user's own choice and is never touched (O_EXCL; no merge: a replaced
+ * preferences file lost the keyboards on 11-28). The system image has English and Chinese only
+ * (sysimage/select-system.py KEEP_LANG): lang=zh-Hans (China) or lang=zh-Hant (Taiwan), lang=zh-Hant-HK, ...
+ */
+#define GLOBAL_PREFS "/private/var/mobile/Library/Preferences/.GlobalPreferences.plist"
+
+static void
+system_language(void)
+{
+	static const char head[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+		"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+		"<plist version=\"1.0\">\n<dict>\n\t<key>AppleLanguages</key>\n\t<array>\n\t\t<string>";
+	static char text[1024];
+	const char *lang = boot_arg("lang");
+	char tag[40], locale[40];
+	const char *region = "";
+	size_t n, cut;
+	int fd, ok;
+
+	if (lang == NULL || lang[0] == 0 || strcmp(lang, "0") == 0) {
+		return;
+	}
+	n = strlen(lang);
+	ok = n >= 2 && n < 24;
+	for (size_t i = 0; ok && i < n; i++) {
+		char c = lang[i];
+
+		ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+	}
+	if (!ok) {
+		printf("  lang=%s: not a language tag (letters, digits, '-'): ignored\n", lang);
+		return;
+	}
+	strcpy(tag, lang);
+	for (char *p = tag; *p; p++) {
+		if (*p == '_') {
+			*p = '-';
+		}
+	}
+	/* the region: a last part of two capitals or three digits, else the script's own (Hans: China, Hant: Taiwan) */
+	cut = n;
+	{
+		size_t last = n, ln;
+		int hans = 0, hant = 0;
+		const char *l;
+
+		for (size_t i = 0; i < n; i++) {
+			if (tag[i] == '-') {
+				last = i;
+				hans = hans || strncmp(tag + i, "-Hans", 5) == 0;
+				hant = hant || strncmp(tag + i, "-Hant", 5) == 0;
+			}
+		}
+		ln = last < n ? n - last - 1 : 0;
+		l = tag + last + 1;
+		if (last < n && ((ln == 2 && l[0] >= 'A' && l[0] <= 'Z' && l[1] >= 'A' && l[1] <= 'Z') ||
+		                 (ln == 3 && l[0] >= '0' && l[0] <= '9'))) {
+			region = l;
+			cut = last;
+		} else if (hans) {
+			region = "CN";
+		} else if (hant) {
+			region = "TW";
+		}
+	}
+	/* AppleLocale: LANG_REGION (zh-Hans_CN), as Settings writes a language with a region */
+	memcpy(locale, tag, cut);
+	locale[cut] = 0;
+	if (region[0]) {
+		strcpy(locale + cut, "_");
+		strcpy(locale + cut + 1, region);
+		if (cut == n) {             /* the region was not in lang=: LANG-REGION for AppleLanguages too */
+			strcpy(tag + n, "-");
+			strcpy(tag + n + 1, region);
+		}
+	}
+	strcpy(text, head);
+	strcpy(text + strlen(text), tag);
+	/* English after it (what an app without that language falls back to), unless it is English itself */
+	strcpy(text + strlen(text), strncmp(tag, "en", 2) == 0 && (tag[2] == 0 || tag[2] == '-') ?
+	       "</string>\n\t</array>\n\t<key>AppleLocale</key>\n\t<string>" :
+	       "</string>\n\t\t<string>en</string>\n\t</array>\n\t<key>AppleLocale</key>\n\t<string>");
+	strcpy(text + strlen(text), locale);
+	strcpy(text + strlen(text), "</string>\n</dict>\n</plist>\n");
+
+	fd = open(GLOBAL_PREFS, O_WRONLY | O_CREAT | O_EXCL, 0600);
+	if (fd < 0) {
+		printf("  lang=%s: %s (%s) -- left as it is: change the language in Settings\n", lang, GLOBAL_PREFS,
+		       errno == 17 /* EEXIST */ ? "already there" : strerror(errno));
+		return;
+	}
+	n = strlen(text);
+	ok = write(fd, text, n) == (ssize_t)n;
+	close(fd);
+	ok = ok && chown(GLOBAL_PREFS, 501, 501) == 0 && chmod(GLOBAL_PREFS, 0600) == 0;
+	if (!ok) {
+		unlink(GLOBAL_PREFS);
+	}
+	printf("  lang=%s: iOS starts in %s (locale %s)%s\n", lang, tag, locale, ok ? "" : " -- FAILED to write, nothing kept");
+}
+
 int
 main(int argc, char **argv, char **envp)
 {
@@ -1730,6 +1836,7 @@ main(int argc, char **argv, char **envp)
 	mount_writable();
 	restore_var();
 	fresh_gestalt_cache();
+	system_language();
 	test_files();
 	test_writable();
 	test_memory();
