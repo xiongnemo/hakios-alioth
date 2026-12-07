@@ -159,7 +159,8 @@ function New-AppsPush {
     $dir = Join-Path $Root "apps"
     # 从小到大装：地图、工具这些小应用先装上，几百 MB 的游戏最后装（数据盘在内存里，满了也不会挤掉小应用）
     $ipas = @(Get-ChildItem -LiteralPath $dir -Filter "*.ipa" -File -ErrorAction SilentlyContinue | Sort-Object Length)
-    if ($ipas.Count -eq 0) { return $null }
+    # (2026-12-07) a token for every boot, IPAs or not: fetch-phone-log.ps1 asks the phone for its console logs with it
+    # (boot\session-token.txt); without IPAs nothing is pushed
     # 本机在默认路由那块网卡上的 IPv4 地址和网段（手机连的应该就是这个网络）
     $route = Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue |
         Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1
@@ -168,7 +169,10 @@ function New-AppsPush {
         $addr = Get-NetIPAddress -InterfaceIndex $route.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
             Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' } | Select-Object -First 1
     }
-    if (-not $addr) { Write-Host "apps\ 里有 IPA，但找不到这台电脑的局域网地址，这次不装。" -ForegroundColor Yellow; return $null }
+    if (-not $addr) {
+        if ($ipas.Count -gt 0) { Write-Host "apps\ 里有 IPA，但找不到这台电脑的局域网地址，这次不装。" -ForegroundColor Yellow }
+        return $null
+    }
     # 要找的地址：本机所在的 /24（网段更大时也只找这一段，免得太慢）
     $octets = $addr.IPAddress.Split('.')
     $prefix = "$($octets[0]).$($octets[1]).$($octets[2])."
@@ -176,7 +180,9 @@ function New-AppsPush {
     $bytes = New-Object byte[] 16
     [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
     $token = -join ($bytes | ForEach-Object { $_.ToString("x2") })
-    Write-Host "apps\ 里的 $($ipas.Count) 个 IPA：$(($ipas | ForEach-Object Name) -join ', ')（iOS 启动后从 $($addr.IPAddress) 推到手机上）"
+    if ($ipas.Count -gt 0) {
+        Write-Host "apps\ 里的 $($ipas.Count) 个 IPA：$(($ipas | ForEach-Object Name) -join ', ')（iOS 启动后从 $($addr.IPAddress) 推到手机上）"
+    }
     return @{ Files = $ipas; Token = $token; Hosts = $hosts }
 }
 
@@ -607,8 +613,12 @@ if ($Persist) {
     else { Write-Host "这次是照常的内存启动：iOS 的数据重启后不保留。" -ForegroundColor Yellow }
 }
 if (Test-Path -LiteralPath $OutDir) { Remove-Item -LiteralPath $OutDir -Force }
-if ($AppsPush -and $DryRun) { Write-Host "  [dry run] apps\ 的 $($AppsPush.Files.Count) 个 IPA 不推送" -ForegroundColor DarkGray }
-elseif ($AppsPush) {
+if ($AppsToken -and -not $DryRun) {
+    # (2026-12-07) this boot's token, for fetch-phone-log.ps1 (the console logs the phone kept); the next start replaces it
+    Set-Content -LiteralPath (Join-Path $BootDir "session-token.txt") -Value $AppsToken -Encoding ascii
+}
+if ($AppsPush -and $AppsPush.Files.Count -gt 0 -and $DryRun) { Write-Host "  [dry run] apps\ 的 $($AppsPush.Files.Count) 个 IPA 不推送" -ForegroundColor DarkGray }
+elseif ($AppsPush -and $AppsPush.Files.Count -gt 0) {
     Say "安装 apps\ 里的应用（窗口先别关）"
     Send-Apps $AppsPush
 }

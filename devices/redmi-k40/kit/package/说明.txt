@@ -17,6 +17,14 @@ Redmi K40 / POCO F3 (alioth) 上的 iOS 16 —— 一键内存启动包
 「启动.bat」全程只在内存里运行：不刷写、不擦除、不往手机上写任何东西，Android 系统和数据不受影响。
 iOS 这边的数据盘也在内存里，每次启动都是全新的（设置、照片等不会保留）。想保留，见下一节（可选）。
 
+手机上的完整控制台日志
+----------------------
+fetch-log.bat 取回的是启动程序带回的日志：一次运行的开头 256 KB 和最后 1 MB。用「启动-保留数据.bat -KeepLogs」
+（./start.sh --keep-data --keep-logs）启动时，手机会把完整的控制台日志（内核和各个程序的）存在数据区里；iOS 开着的时候，
+运行「取手机日志.bat」（fetch-phone-log.bat、./fetch-phone-log.sh）就能通过局域网取回最近几次启动的，存成
+logs\phone-console-<时间>.zip（-Boots N 指定几次；找不到手机时用 -Phone IP 直接给地址）。里面有你的 Wi-Fi 名字等信息，
+发给别人之前先看一眼。
+
 macOS 和 Linux
 --------------
 ./start.sh 相当于 start.bat（选项写在脚本开头：--keep-data、--back ultra|macro、--args "k=v ..."），

@@ -54,6 +54,14 @@ KIT_ARGS="..."` answer without asking; a package made again keeps its file.
 **Keep `ios-alioth-k40/` to yourself**: it holds Apple's files, the vendor's firmware and, unless built with
 `WIFI_SETUP=settings`, your Wi-Fi password.
 
+## The phone's whole console log
+
+`fetch-log.bat` brings back the loader's log of a run, which keeps its first 256 KB and last 1 MB. A keep-data boot
+with `-KeepLogs` (`start-keep-data.bat -KeepLogs`, `./start.sh --keep-data --keep-logs`) keeps the whole console on
+the phone's data area; while iOS runs, **`fetch-phone-log.bat`** (`取手机日志.bat`, `./fetch-phone-log.sh`) fetches
+the newest boots' over your network into `logs\phone-console-<time>.zip`. It holds your Wi-Fi's name and the like:
+look before you post it.
+
 ## Keeping iOS's data (optional)
 
 `start.bat` boots iOS from RAM: nothing is written to the phone and every boot starts fresh. That stays the default.

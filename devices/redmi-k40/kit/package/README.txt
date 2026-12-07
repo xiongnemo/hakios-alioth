@@ -19,6 +19,15 @@ With start.bat nothing on the phone is flashed, erased or written; Android and i
 own data in RAM, so every boot starts fresh. apps\: IPAs installed at every boot (see apps\说明.txt). To keep iOS's
 data between boots instead, see "Keeping iOS's data (optional)" below.
 
+The phone's whole console log
+-----------------------------
+fetch-log.bat brings back the loader's log of a run: its first 256 KB and last 1 MB only. On a keep-data boot with
+-KeepLogs (start-keep-data.bat -KeepLogs, ./start.sh --keep-data --keep-logs) the phone keeps the whole console --
+the kernel's lines and every program's -- on its data area; while iOS runs, fetch-phone-log.bat (取手机日志.bat,
+./fetch-phone-log.sh) fetches the newest boots' over your network into logs\phone-console-<time>.zip (-Boots N /
+--boots N; -Phone IP / --phone IP when the search does not find the phone). It holds your Wi-Fi's name and the
+like: look before you send it to anyone.
+
 macOS and Linux
 ---------------
 ./start.sh does what start.bat does (options at its top: --keep-data, --back ultra|macro, --args "k=v ..."),

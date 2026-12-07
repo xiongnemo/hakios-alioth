@@ -184,8 +184,8 @@ fi
 say "the kernel"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-TOKEN=
-ls "$ROOT"/apps/*.ipa > /dev/null 2>&1 && TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+# (2026-12-07) a token for every boot, IPAs or not: fetch-phone-log.sh asks the phone for its console logs with it
+TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
 VOLNEW=0
 if [ "$VOLUME" = data ]; then
 	if [ $NEW_VOLUME = 1 ] || { [ -f "$BOOT/dsu.json" ] && python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("new_volume_pending") else 1)' "$BOOT/dsu.json"; }; then VOLNEW=1; fi
@@ -267,13 +267,14 @@ FB 300 stage "$TMP/payload.bin" > /dev/null
 
 say "starting iOS"
 FB 30 oem run > /dev/null
+printf '%s\n' "$TOKEN" > "$BOOT/session-token.txt"     # (this boot's, for fetch-phone-log.sh; the next start replaces it)
 echo "sent: wait for the home screen. A reboot of the phone brings Android back."
 if [ "${VOLNEW:-0}" = 1 ] && [ -f "$BOOT/dsu.json" ]; then
 	python3 -c 'import json,sys; p=sys.argv[1]; r=json.load(open(p)); r["new_volume_pending"]=False; open(p,"w").write(json.dumps(r, indent=2)+"\n")' "$BOOT/dsu.json"
 	echo "(the next keep-data boots use this volume as it is; if this boot ends up without it -- iOS's data in RAM -- run with --new-volume once)"
 fi
 
-[ -n "$TOKEN" ] || exit 0
+ls "$ROOT"/apps/*.ipa > /dev/null 2>&1 || exit 0
 say "installing the apps of apps/ (leave this open)"
 # start.ps1's Send-Apps: the phone's ipainstall -d on port 48620, found on this computer's /24, takes apps_token
 python3 - "$ROOT/apps" "$TOKEN" <<'EOF'
