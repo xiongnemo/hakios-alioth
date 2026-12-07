@@ -117,6 +117,8 @@ static bool bb_link_ok;
 // BBUpdater pushes SBL with sendImage on pbl, then opens sahara and waits 40 s for the loaded SBL's HELLO. Here the HELLO
 // also waits for the X55's QRTR services: a booted baseband is one whose QMI answers.
 static bool bb_boot_image_sent, bb_hello_wanted, bb_modem_ready;
+static void bb_set_bootstage(int32_t stage, bool notify);
+static void bb_announce_ready(void);
 // The X55's transport died (umi_bb_modem_lost) and has not come back (umi_bb_modem_ready): ABM's QMUX
 // requests are dropped without a reply so its own ATCS timer fires and CommCenter resets the baseband
 // (v29t: 25 s to "Reset requested"; with a synthetic error answer it never does). Never derived from
@@ -1476,6 +1478,19 @@ OSDefineMetaClassAndStructors(AppleBasebandPCIControlUserClient, IOUserClient)
 class AppleBasebandPCIControl : public IOService {
   OSDeclareDefaultStructors(AppleBasebandPCIControl)
 public:
+  /* abpMAVDeviceExecEnv, which AppleBasebandPCIControl publishes as a 32-bit SInt32 "bootstage":
+   * 0 PBL, 1 SBL, 2 AMSS. libTelephonyBasebandDynamic reads it twice (TelephonyBasebandController
+   * IsBootStageDown -> IsBootStageDownABP opens this driver and treats < 2 as down), and ABM's boot
+   * module listens for 0xE3FF8100 to learn the stage changed (nx789j's m0_commcenter_re.md, Q3). */
+  void setBootstage(int32_t stage, bool notify)
+  {
+    setProperty("bootstage", (unsigned long long)(uint32_t)stage, 32);
+    if (!notify) return;
+    struct bb_abp_event { uint32_t error_type; uint32_t pad; uint64_t arg1; uint64_t arg2; } ev = {};
+    ev.arg1 = (uint64_t)(uint32_t)stage;
+    BB_LOG("bootstage %d broadcast as 0xE3FF8100\n", stage);
+    (void)messageClients(0xE3FF8100u, &ev, sizeof ev);
+  }
   IOReturn newUserClient(task_t t, void *s, UInt32 type, OSDictionary *p, IOUserClient **out) override
   {
     static uint32_t seen;
@@ -1592,7 +1607,9 @@ public:
   {
     static uint32_t seen;
     if (!__atomic_exchange_n(&seen, 1, __ATOMIC_RELAXED)) BB_LOG("first user client on AppleBaseband\n");
-    return bb_open<AppleBasebandUserClient>(this, t, s, type, p, out);
+    IOReturn res = bb_open<AppleBasebandUserClient>(this, t, s, type, p, out);
+    if (res == kIOReturnSuccess && bb_modem_ready) bb_announce_ready();
+    return res;
   }
   IOReturn newUserClient(task_t t, void *s, UInt32 type, IOUserClient **out) override { return newUserClient(t, s, type, nullptr, out); }
 };
@@ -1905,6 +1922,35 @@ class AppleBasebandPCIMAVPDPManager : public AppleBasebandPCIPDPManager {
 };
 OSDefineMetaClassAndStructors(AppleBasebandPCIMAVPDPManager, AppleBasebandPCIPDPManager)
 
+// bootstage/BasebandState: what iOS 16.5's libTelephonyBasebandDynamic asks the IOKit side. The state enum is
+// VAYU's (0 Not Booted, 1 Resetting, 2 Booting, 3 Booted, 4 IsReady, 5 Boot Error, 6 Dead).
+static AppleBasebandPCIControl *bb_ctl_service;
+static AppleBaseband *bb_nub_service;
+// bb_state=1 (off by default; 2026-12-08, from @edi194 in issue #6): all of the above published and announced;
+// with it off nothing here runs and the services look as before
+static bool bb_state_on;
+
+static void bb_set_bootstage(int32_t stage, bool notify)
+{
+  if (bb_state_on && bb_ctl_service) bb_ctl_service->setBootstage(stage, notify);
+}
+
+static void bb_set_baseband_state(uint32_t state)
+{
+  if (bb_state_on && bb_nub_service) bb_nub_service->setProperty("BasebandState", (unsigned long long)state, 64);
+}
+
+static void bb_announce_ready(void)
+{
+  if (!bb_state_on) return;
+  bb_set_bootstage(2, true);             /* AMSS: the only "baseband is running" criterion ABM has */
+  bb_set_baseband_state(3);              /* Booted */
+  if (bb_nub_service) { uint32_t s = 3; (void)bb_nub_service->messageClients(0xE3FF8001u, &s, sizeof s); }
+  bb_set_baseband_state(4);              /* IsReady */
+  if (bb_nub_service) { uint32_t s = 4; (void)bb_nub_service->messageClients(0xE3FF8004u, &s, sizeof s); }
+  BB_LOG("AppleBaseband: state 3 (Booted) as 0xE3FF8001, then 4 (IsReady) as 0xE3FF8004\n");
+}
+
 // ------------------------------------------------------------------ publication and the modem thread's entry points
 // `node`: a device-tree node whose name and properties the service takes, as a DT-backed nub would. libTelephonyBaseband
 // finds the board by IOServiceNameMatching("baseband") and reads its "config" (_TelephonyBasebandControllerLoadConfigOnce).
@@ -1972,10 +2018,16 @@ extern "C" void umi_bb_publish(void)
   cbs_init(&bb_sahara, bb_sahara_images, sizeof bb_sahara_images / sizeof bb_sahara_images[0], 0x10000);
   bb_pdp_init();
   imsrtp_dev_init();
+  int bbstate = 0;
+  bb_state_on = PE_parse_boot_argn("bb_state", &bbstate, sizeof bbstate) && bbstate == 1;
+  if (bb_state_on) BB_LOG("bb_state=1: bootstage and BasebandState published for libTelephonyBasebandDynamic\n");
   IOService *provider = IOService::getResourceService();
   int made = 0;
-  made += provider && bb_publish<AppleBaseband>(provider, ~0u, "/baseband");
-  made += provider && bb_publish<AppleBasebandPCIControl>(provider);
+  bb_nub_service = provider ? bb_publish<AppleBaseband>(provider, ~0u, "/baseband") : nullptr;
+  made += bb_nub_service != nullptr;
+  bb_ctl_service = provider ? bb_publish<AppleBasebandPCIControl>(provider) : nullptr;
+  made += bb_ctl_service != nullptr;
+  if (bb_state_on && bb_ctl_service) bb_ctl_service->setBootstage(0, false);   /* PBL: the X55 is not up yet */
   for (uint32_t c = 0; c < CBH_PUBLISHED; c++) made += provider && bb_publish<AppleBasebandPCIInterface>(provider, c);
   made += provider && bb_publish<AppleBasebandPCIMAVPDPManager>(provider);
   made += provider && bb_publish<AppleIPAppender>(provider);
@@ -1996,6 +2048,7 @@ extern "C" void umi_bb_modem_ready(void)
   bb_hello_wanted = false;
   if (hello) bb_sahara_restart();
   IOLockUnlock(bb_lock);
+  bb_announce_ready();
   BB_LOG("X55 QMI is up (%u services known)%s\n", servers, hello ? ": the held sahara hello is sent" : "");
 }
 
@@ -2042,6 +2095,8 @@ extern "C" void umi_bb_modem_lost(void)
   cellinfo_finish(3); cellinfo.pending = false; cellinfo.port = 0; cellinfo.sampled = false; cellinfo.release = false;
   voice.node = voice.port = 0; voice.pending = 0;
   IOLockUnlock(bb_lock);
+  bb_set_bootstage(0, true);   /* PBL: to ABM the baseband is down again */
+  bb_set_baseband_state(0);
   BB_LOG("X55 transport lost: %u QMI services and %u clients dropped, %u requests answered here, %u queued frames dropped\n",
          servers, freed, answered, queued);
   // The modem thread may end right after this (umi_mdm_restart=0): take pdp_ip0..3's IFF_RUNNING down now
