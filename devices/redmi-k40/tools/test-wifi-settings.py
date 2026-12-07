@@ -90,6 +90,27 @@ static int copyout(const void *v,user_addr_t p,size_t n) {if(!p)return EFAULT;me
 #define memset_s mock_memset_s
 static int mock_memset_s(void *p,size_t n,int v,size_t count) {assert(count<=n);memset(p,v,count);return 0;}
 static void proc_selfname(char *s,size_t n) {snprintf(s,n,"wifi-test");}
+/* (12-07) wifi_set_root (the W8 review fixes): who is asking -- the test runs as root, its parent launchd */
+struct proc {int pid;};
+typedef struct proc *proc_t;
+#define PROC_NULL ((proc_t)0)
+typedef struct vnode *vnode_t;
+#define NULLVP ((vnode_t)0)
+typedef struct test_cred {int uid;} *kauth_cred_t;
+static struct proc test_self = {1234};
+static struct test_cred test_root = {0};
+struct proc *current_proc(void) {return &test_self;}
+static int proc_selfpid(void) {return test_self.pid;}
+static int proc_ppid(proc_t p) {(void)p;return 1;}
+static proc_t proc_find(int pid) {(void)pid;return PROC_NULL;}
+static int proc_rele(proc_t p) {(void)p;return 0;}
+static vnode_t proc_getexecutablevnode(proc_t p) {(void)p;return NULLVP;}
+static int vn_getpath(vnode_t v,char *path,int *len) {(void)v;(void)path;(void)len;return EINVAL;}
+static int vnode_put(vnode_t v) {(void)v;return 0;}
+static kauth_cred_t kauth_cred_get(void) {return &test_root;}
+static int kauth_cred_getuid(kauth_cred_t c) {return c->uid;}
+static int kauth_cred_getruid(kauth_cred_t c) {return c->uid;}
+static int kauth_cred_issuser(kauth_cred_t c) {return c->uid==0;}
 #define strlcat mock_strlcat
 static size_t mock_strlcat(char *d,const char *s,size_t n) {
  size_t a=strnlen(d,n),b=strlen(s);if(a<n){size_t k=b<n-a-1?b:n-a-1;memcpy(d+a,s,k);d[a+k]=0;}return a+b;
@@ -227,14 +248,15 @@ with tempfile.TemporaryDirectory(prefix='alioth-wifi-') as tmp:
     # Execute the assembly script's actual payload builder, with tiny synthetic images.
     assembly = (DEVICE / 'kit/assemble.sh').read_text()
     blocks = re.findall(r"<<'EOF'\n(.*?)\nEOF", assembly, flags=re.S)
-    builder, = [block for block in blocks if 'wifi_setup = sys.argv[1:]' in block]
+    # (12-07: the builder takes more arguments now -- issue #5's AW8697 register dump last; a missing one is no trim)
+    builder, = [block for block in blocks if 'wifi_setup' in block and 'sys.argv[1:]' in block]
     kernel, root, args, payload = [Path(tmp) / name for name in ('kernel', 'root', 'args', 'payload')]
     kernel.write_bytes(b'test-kernel')
     root.write_bytes(b'test-root')
     args.write_text('wifi=1 wifi_file=1 wifi_file=0')
     for mode, expected in (('settings', b'wifi_file=0'), ('preconfigured', b'wifi_file=1')):
         subprocess.run([os.sys.executable, '-c', builder, str(kernel), str(root), str(args), '',
-                        str(payload), '', mode], check=True, capture_output=True)
+                        str(payload), '', mode, str(Path(tmp) / 'no-aw8697-reg.txt')], check=True, capture_output=True)
         data = payload.read_bytes()
         assert data.count(b'wifi_file=') == 1 and expected in data
     invalid = subprocess.run(['bash', str(DEVICE / 'kit/assemble.sh')],
