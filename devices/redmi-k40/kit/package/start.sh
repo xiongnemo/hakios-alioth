@@ -3,12 +3,17 @@
 # Nothing is flashed or erased; a reboot brings Android back.
 #
 # usage: start.sh [--serial S] [--back wide|ultra|macro] [--touch-exit] [--no-baseband] [--args "k=v ..."]
-#                 [--keep-data [--keep-logs] [--new-volume]]
+#                 [--keep-data [--keep-logs] [--new-volume]]   |   --update-dsu   |   --push-apps
 #   --keep-data: the system image read from the phone's DSU (dsu.sh install) and /private/var on its data area
 #     (start.ps1 -Persist). Checked in Android, then by the loader (CRC-32 against boot/system.apfs.crc32); if
 #     anything does not match, a RAM boot as without it -- the kept data untouched. logsave=0 unless --keep-logs
 #     (kept logs would be stored unencrypted). The HFS Plus volume is made (var_hfs_new=1) on the first keep-data
 #     boot after an install or reset-data only (boot/dsu.json), or with --new-volume.
+#   --update-dsu: no iOS boot -- this package's system.apfs written into the phone's DSU by the loader (oem dsu write:
+#     system_gsi's own place only; iOS's data area is not touched), read back and CRC-checked, then back to Android
+#     (start.ps1 -UpdateDsu). For a new package with the data kept; a loader without oem dsu write says so
+#   --push-apps: no boot -- apps/ sent again to the iOS that is running, with the last start's token
+#     (boot/session-token.txt): for a phone that joined Wi-Fi after start.sh stopped waiting
 #   --args: boot-args for this boot only, added to the payload's line (one given there with the same key is replaced)
 #   boot/settings.txt: the package's settings (assemble asked for them; settings.bat / 设置.bat opens the file on
 #     Windows), KEY=VALUE each, put on the line at every start the same way; --args comes after them.
@@ -17,7 +22,7 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 BOOT=$ROOT/boot
-SERIAL= BACK=wide TOUCH_EXIT=0 NO_BASEBAND=0 EXTRA= KEEP=0 KEEP_LOGS=0 NEW_VOLUME=0
+SERIAL= BACK=wide TOUCH_EXIT=0 NO_BASEBAND=0 EXTRA= KEEP=0 KEEP_LOGS=0 NEW_VOLUME=0 UPDATE_DSU=0 PUSH_ONLY=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--serial) SERIAL=$2; shift ;;
@@ -28,6 +33,8 @@ while [ $# -gt 0 ]; do
 	--keep-data) KEEP=1 ;;
 	--keep-logs) KEEP_LOGS=1 ;;
 	--new-volume) NEW_VOLUME=1 ;;
+	--update-dsu) UPDATE_DSU=1; KEEP=1 ;;
+	--push-apps) PUSH_ONLY=1 ;;
 	*) echo "start.sh: unknown argument $1" >&2; exit 2 ;;
 	esac
 	shift
@@ -42,6 +49,78 @@ try: sys.exit(subprocess.run(sys.argv[2:], timeout=int(sys.argv[1])).returncode)
 except subprocess.TimeoutExpired: sys.exit(124)' "$s" "$@"; }
 FB() { tmo "$1" fastboot -s "$FBSERIAL" "${@:2}"; }
 
+push_apps() {
+say "installing the apps of apps/ (leave this open)"
+# start.ps1's Send-Apps: the phone's ipainstall -d on port 48620, found on this computer's /24, takes apps_token
+python3 - "$ROOT/apps" "$TOKEN" <<'EOF'
+import ipaddress, os, socket, sys, time
+from concurrent.futures import ThreadPoolExecutor
+apps, token = sys.argv[1:]
+PORT = 48620
+ipas = sorted((os.path.join(apps, f) for f in os.listdir(apps) if f.endswith('.ipa')), key=os.path.getsize)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    s.connect(('192.0.2.1', 9)); me = s.getsockname()[0]
+except OSError:
+    sys.exit('no local network address: apps/ not installed this time')
+finally:
+    s.close()
+net = ipaddress.ip_network(me + '/24', strict=False)
+hosts = [str(h) for h in net.hosts() if str(h) != me]
+print('%d IPA: %s (pushed from %s once iOS is up)' % (len(ipas), ', '.join(map(os.path.basename, ipas)), me))
+def probe(h):
+    try:
+        c = socket.create_connection((h, PORT), timeout=1.5)
+        c.settimeout(3)
+        f = c.makefile('rb')
+        if f.readline().decode(errors='replace').strip() == 'hakios-apps 1':
+            return c, f
+        c.close()
+    except OSError:
+        pass
+    return None
+print('waiting for the phone to start and join Wi-Fi...')
+phone, deadline = None, time.time() + 1800
+while not phone and time.time() < deadline:
+    with ThreadPoolExecutor(64) as ex:
+        for r in ex.map(probe, hosts):
+            if r and not phone: phone = r
+            elif r: r[0].close()
+    if not phone: time.sleep(10)
+if not phone:
+    sys.exit('the phone was not found on this network in 30 minutes: apps/ not installed (once it is on Wi-Fi: ./start.sh --push-apps)')
+c, f = phone
+print('the phone: %s' % c.getpeername()[0])
+c.settimeout(300)
+send = lambda t: c.sendall((t + '\n').encode())
+done = 0
+send('TOKEN ' + token)
+if f.readline().decode().strip() != 'OK':
+    sys.exit('the phone refused this boot\'s token')
+for p in ipas:
+    n = os.path.getsize(p)
+    print('  %s (%.1f MB)...' % (os.path.basename(p), n / 1048576))
+    send('FILE %d %s' % (n, os.path.basename(p)))
+    with open(p, 'rb') as src:
+        c.sendfile(src)
+    while True:
+        line = f.readline().decode(errors='replace').rstrip('\n')
+        if not line or line.startswith('DONE '): break
+        print('    ' + line.lstrip('| '))
+    if line == 'DONE 1': done += 1; print('    installed')
+    else: print('    not installed (see the phone\'s reason above)')
+send('END')
+c.close()
+print('%d of %d IPA installed (on the home screen\'s last page)' % (done, len(ipas)))
+EOF
+}
+if [ $PUSH_ONLY = 1 ]; then
+	TOKEN=$(cat "$BOOT/session-token.txt" 2> /dev/null || true)
+	[ -n "$TOKEN" ] || die "no boot/session-token.txt: --push-apps is for an iOS started by this start.sh"
+	ls "$ROOT"/apps/*.ipa > /dev/null 2>&1 || die "no .ipa in apps/"
+	push_apps
+	exit
+fi
 IMAGE=$BOOT/alioth-boot.img PAYLOAD=$BOOT/run-payload.bin SYSTEM=$BOOT/system.apfs
 say "the boot files"
 for f in "$IMAGE" "$PAYLOAD" "$SYSTEM"; do [ -f "$f" ] || die "missing: $f"; done
@@ -138,6 +217,36 @@ for i in $(seq 40); do
 done
 [ $up = 1 ] || die "the loader did not come up (still in the bootloader?)"
 echo "the loader is up"
+
+if [ $UPDATE_DSU = 1 ]; then
+	[ $USE_DSU = 1 ] || { FB 30 reboot > /dev/null 2>&1 || true; die "no DSU to update (the reason above): nothing written; the phone goes back to Android"; }
+	say "this package's system image into the phone's DSU (iOS's data area is not touched)"
+	FB 30 oem ramdisk > /dev/null
+	t0=$(date +%s)
+	FB 1800 stage "$SYSTEM" > /dev/null
+	echo "the system image is in the phone's memory ($(( $(date +%s) - t0 )) s); writing it into system_gsi"
+	if ! r=$(FB 900 oem dsu write 2>&1); then
+		printf '%s\n' "$r" | tail -3
+		die "oem dsu write failed (a loader without it is too old; a write cut off leaves the DSU's system image incomplete: run --update-dsu again). iOS's data area was not touched"
+	fi
+	FB 120 oem dsu load "$(printf '%x' "$SYSLEN")" > /dev/null
+	v=$(FB 300 oem verify 2>&1 || true)
+	got=$(printf '%s\n' "$v" | sed -n 's/.*crc32 \([0-9a-fA-F]*\), *\([0-9]*\) bytes.*/\1 \2/p' | head -1)
+	[ "$(echo "$got" | awk '{print tolower($1)}')" = "$EXPECT_CRC" ] && [ "$(echo "$got" | awk '{print $2}')" = "$SYSLEN" ] ||
+	    die "read back from the DSU it does not match (${got:-no CRC}; expected $EXPECT_CRC $SYSLEN): run --update-dsu again"
+	python3 - "$BOOT/dsu.json" "$EXPECT_CRC" "$SYSLEN" <<'PY'
+import json, sys, time
+p, crc, n = sys.argv[1:]
+try: r = json.load(open(p))
+except Exception: r = {}
+r.update({"system_apfs_crc32": crc, "system_apfs_bytes": int(n), "system_apfs_sha256": None,
+          "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+open(p, "w").write(json.dumps(r, indent=2) + "\n")
+PY
+	echo "the DSU's system image is updated and checked (CRC-32 $EXPECT_CRC, $(( $(date +%s) - t0 )) s). Back to Android; from now on ./start.sh --keep-data"
+	FB 30 reboot > /dev/null 2>&1 || true
+	exit 0
+fi
 
 if [ $USE_DSU = 1 ]; then
 	# the loader reads system.apfs's length from the DSU's system_gsi (oem dsu load, hex), oem verify gives its CRC-32;
@@ -275,66 +384,4 @@ if [ "${VOLNEW:-0}" = 1 ] && [ -f "$BOOT/dsu.json" ]; then
 fi
 
 ls "$ROOT"/apps/*.ipa > /dev/null 2>&1 || exit 0
-say "installing the apps of apps/ (leave this open)"
-# start.ps1's Send-Apps: the phone's ipainstall -d on port 48620, found on this computer's /24, takes apps_token
-python3 - "$ROOT/apps" "$TOKEN" <<'EOF'
-import ipaddress, os, socket, sys, time
-from concurrent.futures import ThreadPoolExecutor
-apps, token = sys.argv[1:]
-PORT = 48620
-ipas = sorted((os.path.join(apps, f) for f in os.listdir(apps) if f.endswith('.ipa')), key=os.path.getsize)
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-try:
-    s.connect(('192.0.2.1', 9)); me = s.getsockname()[0]
-except OSError:
-    sys.exit('no local network address: apps/ not installed this time')
-finally:
-    s.close()
-net = ipaddress.ip_network(me + '/24', strict=False)
-hosts = [str(h) for h in net.hosts() if str(h) != me]
-print('%d IPA: %s (pushed from %s once iOS is up)' % (len(ipas), ', '.join(map(os.path.basename, ipas)), me))
-def probe(h):
-    try:
-        c = socket.create_connection((h, PORT), timeout=1.5)
-        c.settimeout(3)
-        f = c.makefile('rb')
-        if f.readline().decode(errors='replace').strip() == 'hakios-apps 1':
-            return c, f
-        c.close()
-    except OSError:
-        pass
-    return None
-print('waiting for the phone to start and join Wi-Fi...')
-phone, deadline = None, time.time() + 600
-while not phone and time.time() < deadline:
-    with ThreadPoolExecutor(64) as ex:
-        for r in ex.map(probe, hosts):
-            if r and not phone: phone = r
-            elif r: r[0].close()
-    if not phone: time.sleep(10)
-if not phone:
-    sys.exit('the phone was not found on this network in 10 minutes: apps/ not installed (the IPA installer app on the phone works too)')
-c, f = phone
-print('the phone: %s' % c.getpeername()[0])
-c.settimeout(300)
-send = lambda t: c.sendall((t + '\n').encode())
-done = 0
-send('TOKEN ' + token)
-if f.readline().decode().strip() != 'OK':
-    sys.exit('the phone refused this boot\'s token')
-for p in ipas:
-    n = os.path.getsize(p)
-    print('  %s (%.1f MB)...' % (os.path.basename(p), n / 1048576))
-    send('FILE %d %s' % (n, os.path.basename(p)))
-    with open(p, 'rb') as src:
-        c.sendfile(src)
-    while True:
-        line = f.readline().decode(errors='replace').rstrip('\n')
-        if not line or line.startswith('DONE '): break
-        print('    ' + line.lstrip('| '))
-    if line == 'DONE 1': done += 1; print('    installed')
-    else: print('    not installed (see the phone\'s reason above)')
-send('END')
-c.close()
-print('%d of %d IPA installed (on the home screen\'s last page)' % (done, len(ipas)))
-EOF
+push_apps
