@@ -8,10 +8,12 @@
 # know, softpipe itself -- is named, with the phase it died in. The gate is "0 died".
 #
 #   tools/air/softpipesweep.sh LIBRARY.metallib|MANIFEST.tsv [NAME]
-#     MANIFEST.tsv: FILE.bc <tab> vertex|fragment|kernel <tab> ENTRY [<tab> MTLPixelFormat,...]
+#     MANIFEST.tsv: FILE.bc <tab> vertex|fragment|kernel <tab> ENTRY [<tab> MTLPixelFormat,... [<tab> RENDERER]]
+#     RENDERER: softpipe or llvmpipe (12-09: subgroup code, which TGSI has no instructions for; tools/air/ci/
+#     manifest.py), the GALLIUM_DRIVER that function runs on -- default $GALLIUM_DRIVER, else softpipe
 #   env: SPBUILD (the host build, work/wsl/mk-host-metal-sp.sh: ~/alioth/build/mesa-host-metal-sp/build),
 #        JOBS (2), TIMEOUT (120 s a function), MAKE_ONLY=1 (upstream's sweep: make, do not run),
-#        DETAIL=FILE (one line per function: outcome, stage, entry, why)
+#        DETAIL=FILE (one line per function: outcome, stage, entry, why, renderer)
 set -e
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
 SPBUILD=${SPBUILD:-$HOME/alioth/build/mesa-host-metal-sp/build}
@@ -39,7 +41,7 @@ else
 fi
 # one function: "OUTCOME<tab>STAGE<tab>ENTRY<tab>WHY"
 one() {
-	local file=$1 stage=$2 entry=$3 formats=$4 args out rc
+	local file=$1 stage=$2 entry=$3 formats=$4 drv=${5:-${GALLIUM_DRIVER:-softpipe}} args out rc
 	case "$stage" in
 	fragment) args=(fragment "$file" "$entry") ;;
 	vertex) args=(vertex "$file" "$entry" "$WORK/rf.bc" rf) ;;
@@ -47,13 +49,13 @@ one() {
 	*) return 0 ;;
 	esac
 	local err=$WORK/err.$$
-	out=$(RWA_SOFTWARE=1 timeout "${TIMEOUT:-120}" "$WORK/softpipesweep" ${MAKE_ONLY:+-m} ${formats:+-c "$formats"} \
+	out=$(RWA_SOFTWARE=1 GALLIUM_DRIVER=$drv timeout "${TIMEOUT:-120}" "$WORK/softpipesweep" ${MAKE_ONLY:+-m} ${formats:+-c "$formats"} \
 		"${args[@]}" 2> "$err")
 	rc=$?
 	local last=${out##*$'\n'} phase=making
 	case "$out" in made*|*$'\n'made*) phase=running ;; esac
 	if [ $rc = 124 ]; then
-		printf 'TIMEOUT\t%s\t%s\t%s\n' "$stage" "$entry" "$phase"
+		printf 'TIMEOUT\t%s\t%s\t%s\t%s\n' "$stage" "$entry" "$phase" "$drv"
 	elif [ $rc != 0 ]; then
 		local sig= msg
 		[ $rc -ge 128 ] && sig=$((rc - 128))
@@ -61,22 +63,22 @@ one() {
 		msg=$(grep -m1 -E 'Unknown NIR opcode:|Unhandled|unsupported|not supported' "$err" | cut -c1-200)
 		[ -n "$msg" ] || msg=$(grep -m1 -E 'Assertion|assert|error|Error|abort' "$err" | cut -c1-200)
 		[ -n "$msg" ] || msg=$(tail -1 "$err" | cut -c1-200)
-		printf 'DIED\t%s\t%s\t%s\n' "$stage" "$entry" "$phase, rc $rc${sig:+ (signal $sig)}: $msg"
+		printf 'DIED\t%s\t%s\t%s\t%s\n' "$stage" "$entry" "$phase, rc $rc${sig:+ (signal $sig)}: $msg" "$drv"
 	else
 		case "$last" in
-		ran*) printf 'ran\t%s\t%s\t\n' "$stage" "$entry" ;;
-		made*) printf 'made\t%s\t%s\t\n' "$stage" "$entry" ;;
-		notrun*) printf 'notrun\t%s\t%s\t%s\n' "$stage" "$entry" "${last#*: }" ;;
-		refused*) printf 'refused\t%s\t%s\t%s\n' "$stage" "$entry" "${last#*: }" ;;
-		*) printf 'DIED\t%s\t%s\t%s\n' "$stage" "$entry" "no verdict: ${last:0:200}" ;;
+		ran*) printf 'ran\t%s\t%s\t\t%s\n' "$stage" "$entry" "$drv" ;;
+		made*) printf 'made\t%s\t%s\t\t%s\n' "$stage" "$entry" "$drv" ;;
+		notrun*) printf 'notrun\t%s\t%s\t%s\t%s\n' "$stage" "$entry" "${last#*: }" "$drv" ;;
+		refused*) printf 'refused\t%s\t%s\t%s\t%s\n' "$stage" "$entry" "${last#*: }" "$drv" ;;
+		*) printf 'DIED\t%s\t%s\t%s\t%s\n' "$stage" "$entry" "no verdict: ${last:0:200}" "$drv" ;;
 		esac
 	fi
 	rm -f "$err"
 }
 export -f one
-export WORK MAKE_ONLY TIMEOUT
+export WORK MAKE_ONLY TIMEOUT GALLIUM_DRIVER
 tr '\t' '\037' < "$WORK/manifest" |
-	xargs -d '\n' -P "${JOBS:-2}" -I{} bash -c 'IFS=$'"'"'\037'"'"' read -r f s e c <<< "$1"; one "$f" "$s" "$e" "$c"' _ {} \
+	xargs -d '\n' -P "${JOBS:-2}" -I{} bash -c 'IFS=$'"'"'\037'"'"' read -r f s e c r <<< "$1"; one "$f" "$s" "$e" "$c" "$r"' _ {} \
 	> "$WORK/result"
 [ -n "$DETAIL" ] && sort -t$'\t' -k3 "$WORK/result" > "$DETAIL"
 awk -F'\t' '$1 == "DIED" || $1 == "TIMEOUT" { print $1 "\t" $2 "\t" $3 "\t" $4 }' "$WORK/result"

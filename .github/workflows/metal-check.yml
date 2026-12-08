@@ -1,0 +1,148 @@
+# The Metal front-end checked on every push to gpu-next, on GitHub's machines (tools/air/ci): the corpus -- every
+# .metallib of the iOS 16.5 root filesystem image, Flutter's three, alioth-tests -- through this tree's air2nir and the
+# base revision's, the NIR of every function compared, the debug ir3_compiler over what was gained (and over
+# everything, for the report), upstream's reader check, and EVERY function made into a pipeline and run once on
+# softpipe (llvmpipe for subgroup code) with every kernel compared with LLVM on the processor (kernelref).
+# Apple's files are fetched from Apple's CDN during the job and deleted in it; nothing of them is uploaded or cached:
+# the artifacts are text reports. Started by hand too (Actions > metal-check > Run workflow), with a base revision.
+name: metal-check
+on:
+  push:
+    branches: [gpu-next]
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+    inputs:
+      base:
+        description: 'Base revision (a commit or a branch) the translation and the NIR are compared with; empty = the parent of the tip'
+        required: false
+        default: ''
+concurrency:
+  group: metal-check-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  MC_WORK: ${{ github.workspace }}/build/metal-check
+jobs:
+  check:
+    name: translation (corpus report, NIR, debug ir3, reader)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          L=18; apt-cache show llvm-19 > /dev/null 2>&1 && L=19
+          sudo apt-get install -y -qq build-essential meson ninja-build pkg-config bison flex python3-mako python3-yaml \
+            python3-packaging libdrm-dev zlib1g-dev llvm-$L > /dev/null
+          echo "LLVM_BIN=/usr/lib/llvm-$L/bin" >> "$GITHUB_ENV"
+          curl -fsSL --retry 5 --retry-delay 15 --retry-all-errors -o /tmp/7z.tar.xz \
+            https://github.com/ip7z/7zip/releases/download/25.01/7z2501-linux-x64.tar.xz
+          sudo tar -xJf /tmp/7z.tar.xz -C /usr/local/bin 7zz
+          meson --version; /usr/lib/llvm-$L/bin/llvm-as --version | head -2; nproc; df -h / | tail -1
+      - name: Base revision
+        id: base
+        env:
+          INPUT_BASE: ${{ github.event.inputs.base }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          b=${INPUT_BASE:-$BEFORE}
+          case "$b" in ''|0000000000000000000000000000000000000000) b=HEAD~1 ;; esac
+          if ! sha=$(git rev-parse -q --verify "$b^{commit}"); then
+            git fetch -q --depth=1 origin "$b"
+            sha=$(git rev-parse --verify "FETCH_HEAD^{commit}")
+          fi
+          echo "base $b = $(git log -1 --format='%h %s' "$sha")"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Corpus (fetched for this job, deleted at its end)
+        run: bash tools/air/ci/fetch-corpus.sh
+      - name: Mesa -- air2nir of the tree
+        run: bash tools/air/ci/mk-mesa.sh rel
+      - name: Mesa -- air2nir of the base
+        run: bash tools/air/ci/mk-mesa.sh base ${{ steps.base.outputs.sha }}
+      - name: Mesa -- debug ir3_compiler
+        run: bash tools/air/ci/mk-mesa.sh debug
+      - name: Checks
+        run: bash tools/air/ci/check.sh ${{ steps.base.outputs.sha }}
+      - name: The corpus deleted, the build logs kept
+        if: always()
+        run: |
+          rm -rf "$MC_WORK/corpus" "$MC_WORK/nirdiff" "$MC_WORK/sweep"
+          mkdir -p "$MC_WORK/out/logs"
+          cp "$MC_WORK"/mesa/*.log "$MC_WORK/out/logs/" 2> /dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: metal-check-part-check
+          path: build/metal-check/out
+          retention-days: 30
+  sweep:
+    name: execution (every function on softpipe / llvmpipe, kernelref)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          L=18; apt-cache show llvm-19-dev > /dev/null 2>&1 && L=19
+          sudo apt-get install -y -qq build-essential meson ninja-build pkg-config bison flex python3-mako python3-yaml \
+            python3-packaging libdrm-dev zlib1g-dev llvm-$L llvm-$L-dev > /dev/null
+          echo "LLVM_BIN=/usr/lib/llvm-$L/bin" >> "$GITHUB_ENV"
+          curl -fsSL --retry 5 --retry-delay 15 --retry-all-errors -o /tmp/7z.tar.xz \
+            https://github.com/ip7z/7zip/releases/download/25.01/7z2501-linux-x64.tar.xz
+          sudo tar -xJf /tmp/7z.tar.xz -C /usr/local/bin 7zz
+          meson --version; /usr/lib/llvm-$L/bin/llc --version | head -2; nproc; df -h / | tail -1
+      - name: Corpus (fetched for this job, deleted at its end)
+        run: bash tools/air/ci/fetch-corpus.sh
+      - name: Mesa -- libhakios.air on softpipe + llvmpipe
+        run: bash tools/air/ci/mk-mesa.sh sp
+      - name: Sweep and kernelref
+        run: bash tools/air/ci/sweep.sh
+      - name: The corpus deleted, the build logs kept
+        if: always()
+        run: |
+          rm -rf "$MC_WORK/corpus" "$MC_WORK/sweep"
+          mkdir -p "$MC_WORK/out/logs"
+          cp "$MC_WORK"/mesa/*.log "$MC_WORK/out/logs/" 2> /dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: metal-check-part-sweep
+          path: build/metal-check/out
+          retention-days: 30
+  report:
+    name: report and gate
+    needs: [check, sweep]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: metal-check-part-check
+          path: parts/check
+        continue-on-error: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: metal-check-part-sweep
+          path: parts/sweep
+        continue-on-error: true
+      - name: Report
+        run: |
+          rc=0
+          python3 tools/air/ci/report.py --check parts/check --sweep parts/sweep --require check,sweep --gate \
+            --out report > /dev/null || rc=$?
+          cat report/summary.md >> "$GITHUB_STEP_SUMMARY"
+          cat report/gate.txt
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: metal-check-report
+          path: report
+          retention-days: 90
