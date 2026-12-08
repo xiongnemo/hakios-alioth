@@ -1702,6 +1702,65 @@ fresh_gestalt_cache(void)
  * preferences file lost the keyboards on 11-28). The system image has English and Chinese only
  * (sysimage/select-system.py KEEP_LANG): lang=zh-Hans (China) or lang=zh-Hant (Taiwan), lang=zh-Hant-HK, ...
  */
+/*
+ * (2026-12-08) airplane=1 (off by default): iOS starts in airplane mode with Wi-Fi kept on -- the cellular radio off
+ * until the user turns airplane mode off in Control Center, which then is the radio's switch (the owner's wish for
+ * cellular kits). The three settings iOS 16.5 itself writes for "airplane mode on, Wi-Fi on again" (12-08 run
+ * airplane-134045: work/ios-tools/radios through RadiosPreferences and the Wi-Fi manager, the preference folders
+ * before/after): SystemConfiguration's com.apple.radios.plist AirplaneMode (CommCenter: "requesting radio operating
+ * mode kAirplaneMode", the radio Online -> Offline; off again: Offline -> Online), com.apple.wifi.plist
+ * KeepWiFiPoweredAirplaneMode, and root's com.apple.preferences.network.plist (AirplaneModeEnabled,
+ * original-network-state). None of them exists at this point of a boot from memory; each is made only when absent
+ * (O_EXCL, as lang=), so a kept data volume keeps the user's own choice. Bluetooth: not part of it (not measured).
+ */
+static int
+airplane_file(const char *path, const char *body, int uid, int gid, int mode)
+{
+	static const char head[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+		"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+		"<plist version=\"1.0\">\n<dict>\n";
+	static const char tail[] = "</dict>\n</plist>\n";
+	int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, mode), ok;
+
+	if (fd < 0) {
+		printf("  airplane=1: %s (%s): left as it is\n", path, errno == 17 /* EEXIST */ ? "already there" : strerror(errno));
+		return 0;
+	}
+	ok = write(fd, head, sizeof(head) - 1) == (ssize_t)(sizeof(head) - 1) &&
+	     write(fd, body, strlen(body)) == (ssize_t)strlen(body) && write(fd, tail, sizeof(tail) - 1) == (ssize_t)(sizeof(tail) - 1);
+	close(fd);
+	ok = ok && chown(path, uid, gid) == 0 && chmod(path, mode) == 0;
+	if (!ok) {
+		unlink(path);
+		printf("  airplane=1: %s: FAILED to write, nothing kept\n", path);
+	}
+	return ok;
+}
+
+static void
+system_airplane(void)
+{
+	const char *on = boot_arg("airplane");
+	int made = 0;
+
+	if (on == NULL || strcmp(on, "1") != 0) {
+		return;
+	}
+	(void)mkdir("/private/var/preferences", 0755);
+	(void)mkdir("/private/var/preferences/SystemConfiguration", 0755);
+	(void)mkdir("/private/var/root/Library", 0755);
+	(void)mkdir("/private/var/root/Library/Preferences", 0755);
+	made += airplane_file("/private/var/preferences/SystemConfiguration/com.apple.radios.plist",
+	                      "\t<key>AirplaneMode</key>\n\t<true/>\n", 0, 0, 0644);
+	made += airplane_file("/private/var/preferences/SystemConfiguration/com.apple.wifi.plist",
+	                      "\t<key>KeepWiFiPoweredAirplaneMode</key>\n\t<true/>\n", 0, 0, 0644);
+	made += airplane_file("/private/var/root/Library/Preferences/com.apple.preferences.network.plist",
+	                      "\t<key>AirplaneModeEnabled</key>\n\t<true/>\n\t<key>original-network-state</key>\n\t<dict>\n"
+	                      "\t\t<key>wifi-network</key>\n\t\t<integer>1</integer>\n\t</dict>\n", 0, 0, 0600);
+	printf("  airplane=1: iOS starts in airplane mode with Wi-Fi kept on (%d of 3 settings made; Control Center's "
+	       "airplane button switches the cellular radio)\n", made);
+}
+
 #define GLOBAL_PREFS "/private/var/mobile/Library/Preferences/.GlobalPreferences.plist"
 
 static void
@@ -1837,6 +1896,7 @@ main(int argc, char **argv, char **envp)
 	restore_var();
 	fresh_gestalt_cache();
 	system_language();
+	system_airplane();
 	test_files();
 	test_writable();
 	test_memory();
