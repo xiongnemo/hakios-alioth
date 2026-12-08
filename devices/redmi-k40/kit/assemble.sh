@@ -1,5 +1,5 @@
 #!/bin/bash
-# Make the bootable package for a Redmi K40 / POCO F3 out of the kit (build-kit.sh, published on GitHub) and what
+# Make the bootable package for a Redmi K40 / POCO F3 / Mi 11X out of the kit (build-kit.sh, published on GitHub) and what
 # cannot be published, made here on your computer:
 #   - the system image, from the iOS 16.5 IPSW for the iPhone X that sysimage/fetch.sh downloads from Apple's public
 #     servers (nothing is decrypted or circumvented);

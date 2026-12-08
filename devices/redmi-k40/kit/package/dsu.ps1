@@ -182,12 +182,13 @@ function Select-Phone {
         $serials = @($out -split "`r?`n" | Where-Object { $_ -match '\s+device\s*$' } | ForEach-Object { ($_ -split '\s+')[0] })
         $serials = @($serials | Where-Object { $_ -notmatch '^(emulator-\d+|127\.0\.0\.1:\d+|localhost:\d+)$' })
         $alioth = @($serials | Where-Object {
+            # alioth, or aliothin (Xiaomi Mi 11X, the same phone)
             try { (Invoke-Tool -Exe $Adb -Arguments @("-s", $_, "shell", "getprop", "ro.product.device") -TimeoutSec 10).Trim() -match '^alioth(in)?$' } catch { $false }
         })
         if ($alioth.Count -eq 0) {
             $hint = ""
             if ($out -match '\sunauthorized') { $hint = L "（有一台设备在等授权：在手机上点「允许 USB 调试」）" " (a device waits: tap Allow USB debugging on the phone)" }
-            throw ((L "没找到手机：要一台开机进了 Android、打开了 USB 调试、用数据线连着这台电脑的 alioth（K40 / POCO F3）" "No phone found: an alioth (K40 / POCO F3) booted into Android, with USB debugging on, connected to this PC") + $hint)
+            throw ((L "没找到手机：要一台开机进了 Android、打开了 USB 调试、用数据线连着这台电脑的 alioth（K40 / POCO F3 / Mi 11X）" "No phone found: an alioth (K40 / POCO F3 / Mi 11X) booted into Android, with USB debugging on, connected to this PC") + $hint)
         }
         if ($alioth.Count -gt 1) { throw (L "连着 $($alioth.Count) 台 alioth：用 -Serial 指定一台" "$($alioth.Count) alioths are connected: choose one with -Serial") }
         $script:Serial = $alioth[0]
@@ -200,6 +201,7 @@ function Select-Phone {
     }
     if (-not $ready) { throw (L "Android 还没启动完：进到 Android 桌面后再运行" "Android has not finished booting: run this again from Android's home screen") }
     $device = Invoke-PhoneShell "getprop ro.product.device"
+    # alioth, or aliothin (Xiaomi Mi 11X, the same phone)
     if ($device -notmatch '^alioth(in)?$') { throw (L "只支持 alioth，这台是：$device" "Only for the alioth; this one is: $device") }
 }
 

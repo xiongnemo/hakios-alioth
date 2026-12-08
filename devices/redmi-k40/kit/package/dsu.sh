@@ -66,6 +66,7 @@ select_phone() {
 		for s in $(tmo 30 adb devices | awk '$2 == "device" {print $1}'); do
 			case "$s" in emulator-*|127.0.0.1:*|localhost:*) continue ;; esac
 			d=$(tmo 10 adb -s "$s" shell getprop ro.product.device 2> /dev/null | tr -d '\r' || true)
+			# alioth, or aliothin (Xiaomi Mi 11X, the same phone)
 			[[ "$d" =~ ^alioth(in)?$ ]] && cands+=("$s")
 		done
 		if [ ${#cands[@]} -gt 1 ]; then
@@ -73,7 +74,7 @@ select_phone() {
 			[ ${#usb[@]} -eq 1 ] && for s in "${cands[@]}"; do case "$s" in "adb-${usb[0]}-"*|"${usb[0]}") ;; *) usb=(); break ;; esac; done
 			[ ${#usb[@]} -eq 1 ] && cands=("${usb[0]}")
 		fi
-		[ ${#cands[@]} -eq 1 ] || die "expected exactly one alioth (K40 / POCO F3) in Android on adb, found ${#cands[@]}; --serial chooses one"
+		[ ${#cands[@]} -eq 1 ] || die "expected exactly one alioth (K40 / POCO F3 / Mi 11X) in Android on adb, found ${#cands[@]}; --serial chooses one"
 		SERIAL=${cands[0]}
 	fi
 	echo "serial: $SERIAL"

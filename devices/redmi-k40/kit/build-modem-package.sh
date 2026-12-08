@@ -1,5 +1,5 @@
 #!/bin/bash
-# Local end-to-end builder for the cellular POCO F3 / Redmi K40 boot package
+# Local end-to-end builder for the cellular POCO F3 / Redmi K40 / Mi 11X boot package
 # (uses the locally compiled cellular XNU kernel, loader.efi, userland with
 # libhakios.prefs.dylib & CommCenter, pulled fw-modem/, fw-baseband/Mav17, and
 # reuses prebuilt Mesa/GL from alioth-kit-1.7.2).

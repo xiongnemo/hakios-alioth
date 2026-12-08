@@ -1,5 +1,5 @@
 #!/bin/bash
-# Read-only pull of the POCO F3 / Redmi K40 (alioth) external SDX55M modem firmware,
+# Read-only pull of the POCO F3 / Redmi K40 / Mi 11X (alioth) external SDX55M modem firmware,
 # EFS/DDR/debug partitions, and /readonly/firmware/image (modem_pr + *.jsn) from Android.
 # Nothing on the phone is modified. The resulting fw-modem/ contains device-unique EFS (IMEI)
 # and must NEVER be shared or packed with SHARE=1.
@@ -18,7 +18,8 @@ need() { echo "pull-modem-fw: $1 not found on the phone" >&2; exit 1; }
 state=$("${A[@]}" get-state 2>/dev/null | tr -d '\r' || true)
 [ "$state" = device ] || { echo "pull-modem-fw: no phone in Android over adb (state: ${state:-none})" >&2; exit 1; }
 model=$("${A[@]}" shell getprop ro.product.device | tr -d '\r')
-case "$model" in alioth|aliothin) ;; *) echo "pull-modem-fw: this is \"$model\", not alioth (Redmi K40 / POCO F3)" >&2; exit 1;; esac
+# alioth, or aliothin (Xiaomi Mi 11X, the same phone)
+case "$model" in alioth|aliothin) ;; *) echo "pull-modem-fw: this is \"$model\", not alioth (Redmi K40 / POCO F3 / Mi 11X)" >&2; exit 1;; esac
 run id | grep -q 'uid=0' || { echo "pull-modem-fw: su gave no root shell (allow it on the phone, then run this again)" >&2; exit 1; }
 
 mkdir -p "$OUT/fw-modem/sdx55m" "$OUT/fw-modem/parts" "$OUT/fw-modem/ro"

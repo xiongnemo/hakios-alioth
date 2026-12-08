@@ -1,5 +1,5 @@
 ﻿#requires -Version 5.1
-# Redmi K40 / POCO F3 (alioth) 上的 iOS 16：一键内存启动。不刷写、不擦除任何分区；重启手机即回到 Android。
+# Redmi K40 / POCO F3 / Mi 11X (alioth) 上的 iOS 16：一键内存启动。不刷写、不擦除任何分区；重启手机即回到 Android。
 [CmdletBinding()]
 # -Back：相机 App 里「后置摄像头」用哪一颗：wide 主摄（默认）、ultra 超广角、macro 微距
 # -Persist（start-keep-data.bat / 启动-保留数据.bat，可选）：系统镜像从手机上的 DSU 读入（dsu.ps1 install 装的），
@@ -338,10 +338,11 @@ if (-not $Serial) {
     $serials = @($serials | Where-Object { $_ -notmatch '^(emulator-\d+|127\.0\.0\.1:\d+|localhost:\d+)$' })
     # 只要 alioth（模拟器等其他 adb 设备不算）
     $aliothSerials = @($serials | Where-Object {
+        # alioth, or aliothin (Xiaomi Mi 11X, the same phone)
         try { (Invoke-Tool -Exe $Adb -Arguments @("-s", $_, "shell", "getprop", "ro.product.device") -TimeoutSec 10).Trim() -match '^alioth(in)?$' } catch { $false }
     })
     if ($aliothSerials.Count -ne 1) {
-        throw "期望恰好一台 alioth（K40 / POCO F3），实际 $($aliothSerials.Count) 台（全部 adb 设备：$($serials -join ', ')）；可用 -Serial 指定。"
+        throw "期望恰好一台 alioth（K40 / POCO F3 / Mi 11X），实际 $($aliothSerials.Count) 台（全部 adb 设备：$($serials -join ', ')）；可用 -Serial 指定。"
     }
     $Serial = $aliothSerials[0]
 }
@@ -356,6 +357,7 @@ for ($i = 0; $i -lt 90; $i++) {
 if (-not $AndroidReady) { throw "Android 尚未完成启动，请进入 Android 桌面后重新运行。" }
 
 $device = (Invoke-Tool -Exe $Adb -Arguments ($devTag + @("shell", "getprop", "ro.product.device"))).Trim()
+# alioth, or aliothin (Xiaomi Mi 11X, the same phone)
 if ($device -notmatch '^alioth(in)?$') { throw "此启动包只支持 alioth，当前设备：$device" }
 $UseDsu = $false
 $DsuData = $false

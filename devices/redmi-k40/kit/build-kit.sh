@@ -1,5 +1,5 @@
 #!/bin/bash
-# The kit for the Redmi K40 / POCO F3: what can be built from this repository alone and published -- the kernel with
+# The kit for the Redmi K40 / POCO F3 / Mi 11X: what can be built from this repository alone and published -- the kernel with
 # this phone's drivers, our programs and libraries for iOS (with Mesa's OpenGL ES), and the source they were built
 # from, with the scripts that make the rest on the user's own computer (assemble.sh: the system image from their IPSW,
 # the firmware from their phone, the loader with the iPhone identity, their Wi-Fi). GitHub Actions runs this

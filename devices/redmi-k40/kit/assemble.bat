@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 > nul
 setlocal
-rem Makes the bootable iOS package for a Redmi K40 / POCO F3 from this kit, in WSL (Windows Subsystem for Linux):
+rem Makes the bootable iOS package for a Redmi K40 / POCO F3 / Mi 11X from this kit, in WSL (Windows Subsystem for Linux):
 rem assemble.sh does the work (see README.md). The package appears beside this folder, as ios-alioth-k40.
 where wsl > nul 2>&1
 if errorlevel 1 goto nowsl
