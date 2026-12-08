@@ -136,11 +136,17 @@ brings the modem up, and since 2026-12-07 iOS's baseband manager in CommCenter b
 the radio `Online`; before that its updater found no images: the system image had only the `.bbfw` zip). Calls, SMS and mobile data with a SIM are not tried here yet. The device
 identifiers in About are blacked out.
 
-To try it: assemble the kit with `MODEM=1` (it then pulls the modem's firmware from your phone and fetches iOS's
-baseband firmware from the IPSW) and boot with `dt_baseband=1 mdm_step=6 mdm_msi=1 mdm_irq=1 mdm_cc=1 sbx=2` (in `boot\settings.txt`).
-So far, on two phones with a SIM ([#5](https://github.com/xiongnemo/hakios-alioth/issues/5), [#6](https://github.com/xiongnemo/hakios-alioth/issues/6)), the kernel brought the modem up and read the SIM, but iOS never opened
-the baseband driver (Settings: "An update is required to use cellular data"): the same missing images, fixed on 2026-12-07; not
-tried with a SIM yet.
+To try it: kit 1.11 or later, assembled with `MODEM=1` (it then pulls the modem's firmware from your phone, and fetches and
+unpacks iOS's baseband firmware from the IPSW), and boot with `dt_baseband=1 mdm_step=6 mdm_msi=1 mdm_irq=1 mdm_cc=1 sbx=2` (in `boot\settings.txt`).
+Such a package starts in airplane mode with Wi-Fi and Bluetooth on (`airplane=1`): turn airplane mode off in Control Center
+for the cellular radio.
+
+What contributors report with a SIM once the images are unpacked (the fix kit 1.11 carries, [#6](https://github.com/xiongnemo/hakios-alioth/issues/6)): on
+[@edi194](https://github.com/edi194)'s POCO F3, LTE data and SMS both ways in Messages (2026-12-07); on
+[@quanliew28](https://github.com/quanliew28)'s POCO F3, LTE data (2026-12-08); in the port author's own build, outgoing and
+incoming calls connect, with no call audio yet (2026-12-08; that fix is still in progress and not in this repository). eSIM is
+answered "not supported". Before kit 1.11, iOS never opened the baseband driver (Settings: "An update is required to use
+cellular data"): its updater found no images.
 
 **I cannot test anything cellular here, for real-life reasons.** Cellular stays the community port's: how far it
 works is what its author and the people who run it report. Reports with logs are very welcome ([issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)
@@ -397,4 +403,6 @@ Wi-Fi networks chosen and switched in Settings: [SunStarJ](https://github.com/Su
 Reports that moved this port forward: [@Potato4096](https://github.com/Potato4096) ([issue #1](https://github.com/xiongnemo/hakios-alioth/issues/1): USB host mode, for a phone whose touch panel had died), [@Sucharek233](https://github.com/Sucharek233) ([issue #2](https://github.com/xiongnemo/hakios-alioth/issues/2): a mainline Linux port with a working modem, pointers for cellular) and [@jiesenx](https://github.com/jiesenx) ([issue #3](https://github.com/xiongnemo/hakios-alioth/issues/3): the first replacement FocalTech screen, whose logs got its touch working).
 
 Kit assembly and vibration on another phone: [@quanliew28](https://github.com/quanliew28) ([issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)): assemble.sh stopping on `MODEM=0` and the missing `dtc` check, with the patch; the AW8697's resonance trim found by comparing every register with Android's (`haptic_trim`), and its boost short circuit flag that Android ignores (`haptic_bst_ignore`); the quiet speakers of a phone without its factory calibration; the kit's macOS / Linux scripts (`start.sh`, `dsu.sh`,
-`fetch-log.sh`, `assemble.sh` on a Mac); the first try of cellular with a SIM through the kit.
+`fetch-log.sh`, `assemble.sh` on a Mac); the first try of cellular with a SIM through the kit, and the A/B that keeps `bb_state` off.
+
+Cellular with a SIM: [@edi194](https://github.com/edi194) ([issue #6](https://github.com/xiongnemo/hakios-alioth/issues/6)), who measured where the kit's cellular path stopped, also found that iOS's baseband updater wants the Mav17 images unpacked, and was the first with LTE data and SMS on the kit (their `bootstage` / `BasebandState` patch is `bb_state`); the port's author, Otávio (GitHub [@otaviomorais](https://github.com/otaviomorais)), the build check that stops a `MODEM=1` assembly when the Mav17 images are missing (kit 1.11).

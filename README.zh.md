@@ -125,10 +125,14 @@ kit-v1.7.2 做的移植跑出来的（移植和截图都来自 `Otávio Henrique
 无线电 `Online`；之前它的更新程序找不到镜像：系统镜像里只有 `.bbfw` 压缩包）。插 SIM 卡的
 通话、短信和蜂窝数据在我们这边还没测。关于本机里的设备标识已涂黑。
 
-想试的话：组装 kit 时加 `MODEM=1`（会从你的手机提取调制解调器固件，并从 IPSW 取 iOS 的基带固件），启动参数用
-`dt_baseband=1 mdm_step=6 mdm_msi=1 mdm_irq=1 mdm_cc=1 sbx=2`（写进 `boot\settings.txt`）。
-目前两台插了 SIM 卡的手机（[#5](https://github.com/xiongnemo/hakios-alioth/issues/5)、[#6](https://github.com/xiongnemo/hakios-alioth/issues/6)）上，内核都能把调制解调器启动起来、读到 SIM 卡，但 iOS 始终没去打开基带驱动（设置里提示
-「需要更新才能使用蜂窝数据」）：原因同上，镜像缺失，2026-12-07 已修复；插 SIM 卡的情况还没试过。
+想试的话：用 kit 1.11 或更新的版本，组装时加 `MODEM=1`（会从你的手机提取调制解调器固件，并从 IPSW 取出、解包 iOS 的基带固件），启动参数用
+`dt_baseband=1 mdm_step=6 mdm_msi=1 mdm_irq=1 mdm_cc=1 sbx=2`（写进 `boot\settings.txt`）。这样组装的包开机时是飞行模式，Wi-Fi 和蓝牙照开
+（`airplane=1`）：在控制中心关掉飞行模式，蜂窝射频才会打开。
+
+镜像解包以后（也就是 kit 1.11 带的修复，[#6](https://github.com/xiongnemo/hakios-alioth/issues/6)），插了 SIM 卡的社区用户报告：[@edi194](https://github.com/edi194) 的 POCO F3 上
+LTE 数据能用，「信息」里短信能收能发（2026-12-07）；[@quanliew28](https://github.com/quanliew28) 的 POCO F3 上 LTE 数据能用（2026-12-08）；
+移植作者自己的版本里，拨出和打进的电话都能接通，但还没有通话声音（2026-12-08；这个修复还在进行，没有进本仓库）。eSIM 回答「不支持」。
+kit 1.11 之前，iOS 始终没去打开基带驱动（设置里提示「需要更新才能使用蜂窝数据」）：它的更新程序找不到镜像。
 
 **因为现实原因，我这边没法测试任何和蜂窝网络有关的东西。** 蜂窝网络仍是社区移植：它能用到什么程度，以移植作者和实际跑过
 的人的反馈为准。非常欢迎带日志的报告（[issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5) 里有第一次通过 kit 插 SIM 卡的尝试），修复也要靠能测的人——照本 README
@@ -358,4 +362,6 @@ FFT-infra 的 QcomXnuUsbDebug（USB 设备驱动）和 [Mesa](https://mesa3d.org
 
 推动了这个移植的报告：[@Potato4096](https://github.com/Potato4096)（[issue #1](https://github.com/xiongnemo/hakios-alioth/issues/1)：USB 主机模式，起因是一台触摸屏坏了的手机）、[@Sucharek233](https://github.com/Sucharek233)（[issue #2](https://github.com/xiongnemo/hakios-alioth/issues/2)：一个基带能用的主线 Linux 移植，蜂窝网络的线索）、[@jiesenx](https://github.com/jiesenx)（[issue #3](https://github.com/xiongnemo/hakios-alioth/issues/3)：第一块换过的 FocalTech 屏，靠他的日志让触摸能用了）。
 
-kit 组装和另一台手机上的振动：[@quanliew28](https://github.com/quanliew28)（[issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)）：assemble.sh 被 `MODEM=0` 卡住、没检查 `dtc`，附了补丁；逐个对比寄存器找出 AW8697 的谐振微调（`haptic_trim`），以及 Android 不理会的升压短路标志（`haptic_bst_ignore`）；没有出厂校准的手机喇叭很小声；kit 的 macOS / Linux 脚本（`start.sh`、`dsu.sh`、`fetch-log.sh`、Mac 上的 `assemble.sh`）；第一次通过 kit 插 SIM 卡试蜂窝网络。
+kit 组装和另一台手机上的振动：[@quanliew28](https://github.com/quanliew28)（[issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)）：assemble.sh 被 `MODEM=0` 卡住、没检查 `dtc`，附了补丁；逐个对比寄存器找出 AW8697 的谐振微调（`haptic_trim`），以及 Android 不理会的升压短路标志（`haptic_bst_ignore`）；没有出厂校准的手机喇叭很小声；kit 的 macOS / Linux 脚本（`start.sh`、`dsu.sh`、`fetch-log.sh`、Mac 上的 `assemble.sh`）；第一次通过 kit 插 SIM 卡试蜂窝网络，以及让 `bb_state` 保持关闭的对比测试。
+
+插 SIM 卡的蜂窝网络：[@edi194](https://github.com/edi194)（[issue #6](https://github.com/xiongnemo/hakios-alioth/issues/6)）：测出 kit 的蜂窝路径停在哪里，也找到了 iOS 的基带更新程序要的是解包后的 Mav17 镜像，第一个在 kit 上用上 LTE 数据和短信（`bootstage` / `BasebandState` 补丁即 `bb_state`）；移植作者 Otávio（GitHub [@otaviomorais](https://github.com/otaviomorais)）写了缺少 Mav17 镜像时让 `MODEM=1` 组装停下的检查（kit 1.11）。
