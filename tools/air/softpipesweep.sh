@@ -52,6 +52,16 @@ one() {
 	out=$(RWA_SOFTWARE=1 GALLIUM_DRIVER=$drv timeout "${TIMEOUT:-120}" "$WORK/softpipesweep" ${MAKE_ONLY:+-m} ${formats:+-c "$formats"} \
 		"${args[@]}" 2> "$err")
 	rc=$?
+	# (12-09, W9 A4) llvmpipe: LLVM's x86 backend cannot copy some 256-bit registers ("LLVM ERROR: Cannot emit
+	# physreg copy instruction" -- VideoProcessing's four SubframeDeblock*H kernels, LLVM 18/19 on the CI machines):
+	# the function again at 128-bit vectors, which compiles (said in the outcome's why)
+	local narrow=
+	if [ $rc != 0 ] && [ "$drv" = llvmpipe ] && grep -q 'LLVM ERROR: Cannot emit physreg copy' "$err"; then
+		out=$(LP_NATIVE_VECTOR_WIDTH=128 RWA_SOFTWARE=1 GALLIUM_DRIVER=$drv timeout "${TIMEOUT:-120}" "$WORK/softpipesweep" \
+			${MAKE_ONLY:+-m} ${formats:+-c "$formats"} "${args[@]}" 2> "$err")
+		rc=$?
+		narrow="at 128-bit vectors (LLVM cannot compile it at 256)"
+	fi
 	local last=${out##*$'\n'} phase=making
 	case "$out" in made*|*$'\n'made*) phase=running ;; esac
 	if [ $rc = 124 ]; then
@@ -59,8 +69,10 @@ one() {
 	elif [ $rc != 0 ]; then
 		local sig= msg
 		[ $rc -ge 128 ] && sig=$((rc - 128))
-		# the most specific line first: nir_to_tgsi names the opcode before its assertion does
-		msg=$(grep -m1 -E 'Unknown NIR opcode:|Unhandled|unsupported|not supported' "$err" | cut -c1-200)
+		# the most specific line first: nir_to_tgsi names the opcode before its assertion does (12-09: llvmpipe's
+		# visit_intrinsic the intrinsic, "Unsupported intrinsic: ...", and LLVM its own "LLVM ERROR: ...")
+		msg=$(grep -m1 -E 'Unknown NIR opcode:|Unhandled|unsupported|not supported|Unsupported intrinsic:|LLVM ERROR' "$err" |
+			cut -c1-200)
 		[ -n "$msg" ] || msg=$(grep -m1 -E 'Assertion|assert' "$err" | cut -c1-200)
 		# (NIR validation prints the shader, then "N errors:", then "error: CONDITION (file:line)" lines: the first)
 		[ -n "$msg" ] || msg=$(grep -m1 -E 'error: [A-Za-z_!(]' "$err" | sed 's/^ *//' | cut -c1-200)
@@ -69,8 +81,8 @@ one() {
 		printf 'DIED\t%s\t%s\t%s\t%s\n' "$stage" "$entry" "$phase, rc $rc${sig:+ (signal $sig)}: $msg" "$drv"
 	else
 		case "$last" in
-		ran*) printf 'ran\t%s\t%s\t\t%s\n' "$stage" "$entry" "$drv" ;;
-		made*) printf 'made\t%s\t%s\t\t%s\n' "$stage" "$entry" "$drv" ;;
+		ran*) printf 'ran\t%s\t%s\t%s\t%s\n' "$stage" "$entry" "$narrow" "$drv" ;;
+		made*) printf 'made\t%s\t%s\t%s\t%s\n' "$stage" "$entry" "$narrow" "$drv" ;;
 		notrun*) printf 'notrun\t%s\t%s\t%s\t%s\n' "$stage" "$entry" "${last#*: }" "$drv" ;;
 		refused*) printf 'refused\t%s\t%s\t%s\t%s\n' "$stage" "$entry" "${last#*: }" "$drv" ;;
 		*) printf 'DIED\t%s\t%s\t%s\t%s\n' "$stage" "$entry" "no verdict: ${last:0:200}" "$drv" ;;

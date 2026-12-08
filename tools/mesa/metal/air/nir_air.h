@@ -420,6 +420,8 @@ unsigned air_place_threadgroup_buffers(nir_shader *nir, const unsigned lengths[A
  * by slot, I/O as intrinsics. The Metal library's (air_metal.c) and the PC ir3_compiler's (air-ir3.patch) one road;
  * base_group keeps a kernel's load_base_workgroup_id (air_finalize.c). */
 void air_finalize_for_gallium(nir_shader *nir, bool fs_position_is_sysval, bool base_group);
+/* (12-09) the same with the I/O left as variables when lower_io is false: llvmpipe's (the PC's bench only) */
+void air_finalize_for_gallium_io(nir_shader *nir, bool fs_position_is_sysval, bool base_group, bool lower_io);
 
 /* (the K40's, 11-17) every array and string of `src` copied under mem_ctx into `dst` (which may be `src`): what
  * air_to_nir does to the info it hands back, for a caller that keeps a translation and hands out copies of it */
