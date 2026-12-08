@@ -1,0 +1,10 @@
+# The deaths of the sweep (tools/air/softpipesweep.sh) and of kernelref that are limits of the SOFTWARE renderer, not
+# of the Metal front-end -- the only deaths .github/workflows/metal-check.yml lets pass. Every other death fails it.
+# One line a limit: RENDERER <tab> CLASS <tab> PYTHON REGEX over the death's message <tab> why it is the renderer's
+# (12-09: the four of work/wsl/metal-softpipe-check.sh, the softpipe gaps upstream's air_metal.c lowers on a software
+# screen -- oosexgang/hakios-xnu-kernel common e72c3edd -- which our software_lowering (8656f2f9) now lowers too;
+# a death here means a value got past it)
+softpipe	8/16-bit values (widen_16bit)	Unknown NIR opcode: ([fiub]2[fiub](8|16)|[fiu]2f16|f2[fiu](8|16)|b2[fi](8|16)|(un)?pack_)|unknown texture type|ntt_get_load_const_src|ntt_emit_load_ubo: Assertion .bit_size == 32	TGSI has 32-bit registers only; upstream widens 8/16-bit values for software screens (widen_16bit)
+softpipe	irem / ffma (sw_lower_irem, lp_split_ffma)	Unknown NIR opcode: (irem|ffma)	nir_to_tgsi has no irem or ffma; upstream lowers them for software screens
+softpipe	an intrinsic nir_to_tgsi has no case for	ureg_swizzle: Assertion .reg.File != TGSI_FILE_NULL	an intrinsic TGSI has no register file for (load_constant / scratch before 12-09; subgroup operations, which now run on llvmpipe)
+softpipe	DEMOTE / FBFETCH in tgsi_exec	tgsi_exec.c:[0-9]+: exec_instruction: Assertion .0. failed	tgsi_exec has no DEMOTE or FBFETCH; upstream turns them into terminate / a texture read for software screens

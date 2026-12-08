@@ -22,6 +22,12 @@ unorm8 texels within 1, everything else exactly.
 
 usage: kernelref.py --suite                      the built-in set (alioth-tests kernels + upstream fixtures)
        kernelref.py FILE[.metallib|.bc|.ll] FUNCTION [--grid GX,GY,GZ:TX,TY,TZ] [--tex LOC:FMT:W:H] ...
+       kernelref.py --corpus LIST [--jobs N] [--out FILE.tsv]
+                                                  every kernel LIST names (FILE <tab> FUNCTION [<tab> LABEL] a line;
+                                                  tools/air/ci/sweep.sh: every kernel of the corpus) with the
+                                                  defaults, N at a time; one line each in FILE.tsv: VERDICT <tab>
+                                                  LABEL <tab> FUNCTION <tab> text
+The library runs on softpipe unless GALLIUM_DRIVER says otherwise (a build with llvmpipe linked in would pick it).
 """
 import argparse
 import os
@@ -46,7 +52,8 @@ ALIOTH_TESTS = os.environ.get(
 
 
 def llvm(tool):
-    for d in ("/usr/lib/llvm-20/bin", "/usr/lib/llvm-19/bin"):
+    for d in (os.environ.get("LLVM_BIN") or "/usr/lib/llvm-20/bin", "/usr/lib/llvm-20/bin", "/usr/lib/llvm-19/bin",
+              "/usr/lib/llvm-18/bin"):
         if os.path.exists(os.path.join(d, tool)):
             return os.path.join(d, tool)
     return tool
@@ -527,8 +534,9 @@ def run_case(case, tools, tol, verbose=False):
             return "SKIP", "CPU side: " + why
         cmd = [tools["kernelrun"], bc, name, "%d,%d,%d" % grid, "%d,%d,%d" % group] + sp_args
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=120,
-                               env=dict(os.environ, RWA_SOFTWARE="1"))
+            env = dict(os.environ, RWA_SOFTWARE="1")
+            env.setdefault("GALLIUM_DRIVER", "softpipe")
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=env)
         except subprocess.TimeoutExpired:
             return "DIED", "softpipe did not finish in 120 s"
         if r.returncode:
@@ -596,6 +604,39 @@ def build_tools(work):
     return dict(kernelrun=exe)
 
 
+def corpus_case(job):
+    """One kernel of --corpus (a worker process): (VERDICT, LABEL, FUNCTION, text)."""
+    case, tools, tol = job
+    try:
+        verdict, text = run_case(case, tools, tol)
+    except subprocess.CalledProcessError as e:
+        verdict, text = "SKIP", "kernelref could not read the module: %s exited %d" % (os.path.basename(e.cmd[0]), e.returncode)
+    except Exception as e:  # noqa: BLE001 -- a harness gap is named per kernel, the run goes on
+        verdict, text = "SKIP", "kernelref harness error: %s: %s" % (type(e).__name__, str(e)[:160])
+    return verdict, case.get("label", ""), case["fn"], " ".join(text.split())
+
+
+def run_corpus(path, tools, tol, jobs, out):
+    import concurrent.futures
+    cases = []
+    for line in open(path):
+        c = line.rstrip("\n").split("\t")
+        if len(c) >= 2 and c[0]:
+            cases.append(dict(file=c[0], fn=c[1], label=c[2] if len(c) > 2 else os.path.basename(c[0])))
+    counts = {}
+    with open(out, "w") if out else open(os.devnull, "w") as fp, \
+            concurrent.futures.ProcessPoolExecutor(max_workers=jobs) as pool:
+        for verdict, label, fn, text in pool.map(corpus_case, ((c, tools, tol) for c in cases), chunksize=4):
+            counts[verdict] = counts.get(verdict, 0) + 1
+            fp.write("%s\t%s\t%s\t%s\n" % (verdict, label, fn, text))
+            if verdict != "SKIP":
+                print("%-7s %-40s %s" % (verdict, (label + ":" + fn)[-40:], text[:200]))
+    print("kernelref: %d pass, %d FAIL, %d died on softpipe, %d refused by the library, %d skipped (of %d)"
+          % (counts.get("PASS", 0), counts.get("FAIL", 0), counts.get("DIED", 0), counts.get("REFUSED", 0),
+             counts.get("SKIP", 0), len(cases)))
+    return 1 if counts.get("FAIL") or counts.get("DIED") else 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("file", nargs="?")
@@ -605,9 +646,18 @@ def main():
     ap.add_argument("--tex", action="append", default=[], help="LOC:FMT:W:H (MTLPixelFormat 70 73 125 ...)")
     ap.add_argument("--tg", action="append", default=[], help="LOC:BYTES of [[threadgroup(LOC)]]")
     ap.add_argument("--tolerance", type=float, default=0.0, help="relative, for float words (default exact)")
+    ap.add_argument("--corpus", help="FILE <tab> FUNCTION [<tab> LABEL] a line: every kernel there, the defaults")
+    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
+    ap.add_argument("--out", help="--corpus: one line a kernel")
     args = ap.parse_args()
     if not os.path.exists(os.path.join(LIB, "libhakios.air.so")):
         raise SystemExit("kernelref.py: no %s/libhakios.air.so (work/wsl/mk-host-metal-sp.sh)" % LIB)
+    if args.corpus:
+        work = tempfile.mkdtemp(prefix="kernelref-")
+        try:
+            return run_corpus(args.corpus, build_tools(work), args.tolerance, args.jobs, args.out)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
     if args.suite:
         cases = suite()
     elif args.file and args.function:

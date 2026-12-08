@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""The Metal front-end check's report and gate, from the text the two halves of the run wrote:
+  --check DIR   check.sh's MC_OUT (corpus reports of the tree and the base, the NIR diff, debug ir3, reader check)
+  --sweep DIR   sweep.sh's MC_OUT (the sweep over every function, kernelref)
+Writes OUT/report.md (everything, every failure class with counts and examples), OUT/summary.md (the gates and the
+headline numbers: $GITHUB_STEP_SUMMARY) and OUT/gate.txt (PASS|FAIL <tab> gate <tab> detail). With --gate the exit
+status is 1 when a gate failed or a half that was asked for (--require check,sweep) left nothing.
+
+The gates (.github/workflows/metal-check.yml):
+  lost       no function the base revision translates is lost by the tree (the corpus report)
+  nir        the NIR and interface of every function both translate are identical (nirdiff.txt), no air2nir run died
+  ir3        the debug ir3_compiler compiles every function the tree gained
+  reader     upstream's reader check passes against the tree's reader
+  sweep      no function died in the sweep but of a renderer limit known-limits.tsv lists
+  kernelref  no kernel differs from LLVM's answer, and none died but of a listed limit
+usage: report.py [--check DIR] [--sweep DIR] --out DIR [--require check,sweep] [--gate]"""
+import argparse
+import collections
+import os
+import re
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def lines(path):
+    if not path or not os.path.exists(path):
+        return None
+    with open(path, errors='replace') as f:
+        return [l.rstrip('\n') for l in f]
+
+
+def read(path):
+    ls = lines(path)
+    return None if ls is None else '\n'.join(ls)
+
+
+def limits():
+    out = []
+    for l in lines(os.path.join(HERE, 'known-limits.tsv')) or []:
+        if not l.strip() or l.startswith('#'):
+            continue
+        r, cls, rx, why = (l.split('\t') + ['', '', '', ''])[:4]
+        out.append((r, cls, re.compile(rx), why))
+    return out
+
+
+LIMITS = limits()
+
+
+def limit_of(msg, renderer):
+    for r, cls, rx, _ in LIMITS:
+        if r in ('*', renderer) and rx.search(msg):
+            return cls
+    return None
+
+
+def norm_death(msg):
+    m = re.sub(r'^(making|running), rc \d+( \(signal \d+\))?: ', '', msg)
+    m = re.sub(r'\S*mesa-[0-9.]+/src/|\S*\.\./src/|\S*/src/(?=(gallium|compiler|freedreno|util|mesa)/)', '', m)
+    m = re.sub(r'^(softpipesweep|kernelrun|air2nir|ir3_compiler): ', '', m)
+    m = re.sub(r':\d+:', ':', m)
+    m = re.sub(r'0x[0-9a-fA-F]+', 'N', m)
+    m = re.sub(r'(?<![A-Za-z_])\d+(?![A-Za-z_])', 'N', m)
+    return m[:150]
+
+
+def norm_reason(msg):
+    m = re.sub(r"'[^']*'|\"[^\"]*\"", "'..'", msg)
+    m = re.sub(r'0x[0-9a-fA-F]+', 'N', m)
+    m = re.sub(r'(?<![A-Za-z_.])\d+(?![A-Za-z_])', 'N', m)
+    return m[:110]
+
+
+def table(rows, head):
+    out = ['| ' + ' | '.join(head) + ' |', '|' + '---|' * len(head)]
+    for r in rows:
+        out.append('| ' + ' | '.join(str(x).replace('|', '\\|') for x in r) + ' |')
+    return out
+
+
+def classes(items, key, n=25, ex=3):
+    """[(class, count, examples)] from (label, message) items, most common first"""
+    count, examples = collections.Counter(), collections.defaultdict(list)
+    for label, msg in items:
+        k = key(msg)
+        count[k] += 1
+        if len(examples[k]) < ex:
+            examples[k].append(label)
+    return [(k, c, examples[k]) for k, c in count.most_common(n)], len(count)
+
+
+def class_lines(cl, total_classes, what):
+    out = []
+    if not cl:
+        return ['(none)']
+    out += table([(c, '`%s`' % k, '; '.join('`%s`' % e for e in ex)) for k, c, ex in cl],
+                 ['count', what, 'examples'])
+    if total_classes > len(cl):
+        out.append('(%d more classes in the part reports)' % (total_classes - len(cl)))
+    return out
+
+
+# --- the corpus report -------------------------------------------------------------------------------------------
+
+def corpus(path):
+    """{(library, function): {field: value}} and the libraries whose air2nir run failed"""
+    fns, failed = {}, []
+    for l in lines(path) or []:
+        c = l.split('\t')
+        if len(c) < 2:
+            continue
+        f = {}
+        for kv in c[1:]:
+            k, _, v = kv.partition('=')
+            f.setdefault(k, v)
+        if 'air2nir' in f:
+            failed.append((c[0], f['air2nir']))
+            continue
+        fns[(c[0], f.get('module', ''))] = f
+    return fns, failed
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--check')
+    ap.add_argument('--sweep')
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--require', default='')
+    ap.add_argument('--gate', action='store_true')
+    a = ap.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+    gates = []      # (ok, name, detail)
+    R = []          # report.md
+    S = []          # summary.md
+    C = a.check if a.check and os.path.exists(os.path.join(a.check, 'tree.txt')) else None
+    W = a.sweep if a.sweep and os.path.exists(os.path.join(a.sweep, 'sweep', 'libs.tsv')) else None
+    for part, d in (('check', C), ('sweep', W)):
+        if part in a.require.split(',') and not d:
+            gates.append((False, part, 'the %s half of the run left no report' % part))
+    tree = (read(os.path.join(C or W or '', 'tree.txt')) or '?').split(' ', 1)
+    R.append('# Metal front-end host check')
+    R.append('')
+    R.append('tree `%s` %s' % (tree[0][:12], tree[1] if len(tree) > 1 else ''))
+    phone = set()
+    for d in (C, W):
+        for l in (lines(os.path.join(d, 'libs-phone.txt')) if d else None) or []:
+            phone.add(l)
+    tree_fns = {}
+
+    # --- check -----------------------------------------------------------------------------------------------------
+    if C:
+        base = (read(os.path.join(C, 'base.txt')) or '?').split(' ', 1)
+        R.append('base `%s` %s' % (base[0][:12], base[1] if len(base) > 1 else ''))
+        R.append('')
+        tree_fns, tree_failed = corpus(os.path.join(C, 'corpus-tree.txt'))
+        base_fns, base_failed = corpus(os.path.join(C, 'corpus-base.txt'))
+        libs = sorted({k[0] for k in tree_fns} | {k[0] for k in base_fns})
+        ok = lambda fns, k: fns.get(k, {}).get('translate') == 'ok'  # noqa: E731
+        t_ok = {k for k in tree_fns if ok(tree_fns, k)}
+        b_ok = {k for k in base_fns if ok(base_fns, k)}
+        gained, lost = sorted(t_ok - b_ok), sorted(b_ok - t_ok)
+        ph = {k for k in t_ok if k[0] in phone}
+        R.append('## 1. Translation: the corpus report (air2nir --report), tree against base')
+        R.append('')
+        R.append('%d libraries, %d functions; translated: tree **%d**, base %d; gained %d, **LOST %d**; '
+                 'the phone image + Flutter part (the PC\'s 117 libraries until 12-09, 3628 translated then): %d '
+                 'libraries, %d translated' % (len(libs), len(tree_fns), len(t_ok), len(b_ok), len(gained), len(lost),
+                                               len({l for l in libs if l in phone}), len(ph)))
+        R.append('')
+        stages = collections.Counter((f.get('stage', '?'), f.get('translate', '?')) for f in tree_fns.values())
+        R += table(sorted((s, stages[(s, 'ok')], stages[(s, 'fail')]) for s in {s for s, _ in stages}),
+                   ['stage', 'translated', 'not'])
+        R.append('')
+        R.append('reader=fail: %d; air2nir runs that died: tree %d %s, base %d' % (
+            sum(1 for f in tree_fns.values() if f.get('reader') == 'fail'), len(tree_failed),
+            ' '.join('`%s` (%s)' % x for x in tree_failed[:5]), len(base_failed)))
+        for k in lost[:50]:
+            R.append('- LOST `%s` `%s`' % k)
+        for k in gained[:50]:
+            R.append('- gained `%s` `%s`' % k)
+        R.append('')
+        errs = [('%s:%s' % k, f.get('error', '?')) for k, f in tree_fns.items() if f.get('translate') == 'fail']
+        cl, n = classes(errs, norm_reason, 30)
+        R.append('### Why the rest does not translate (the tree), by class')
+        R.append('')
+        R += class_lines(cl, n, 'air2nir error')
+        R.append('')
+        gates.append((not lost, 'lost', 'LOST %d of the base\'s %d translated (gained %d)' % (len(lost), len(b_ok), len(gained))))
+
+        R.append('## 2. NIR: every function both translate, base against tree')
+        R.append('')
+        nd = lines(os.path.join(C, 'nirdiff.txt'))
+        if nd is None:
+            gates.append((False, 'nir', 'no nirdiff.txt'))
+        else:
+            m = re.search(r'identical=(\d+) differ=(\d+) gained=(\d+) lost=(\d+) runfail=(\d+)', nd[-1] if nd else '')
+            if not m:
+                gates.append((False, 'nir', 'nirdiff.txt has no summary'))
+            else:
+                same, differ, gain, lo, rf = map(int, m.groups())
+                R.append('shader + interface blocks: %d identical, **%d differ**, %d only in the tree, **%d only in the '
+                         'base**, %d air2nir runs died' % (same, differ, gain, lo, rf))
+                gates.append((differ == 0 and lo == 0 and rf == 0, 'nir',
+                              '%d identical, %d differ, %d only in the base, %d runs died' % (same, differ, lo, rf)))
+            for l in nd[:-1][:60]:
+                R.append('- `%s`' % l)
+        R.append('')
+
+        R.append('## 3. Debug ir3_compiler (assertions, NIR validation), Adreno 650')
+        R.append('')
+        ig = lines(os.path.join(C, 'ir3-gained.tsv'))
+        if ig is None:
+            gates.append((False, 'ir3', 'no ir3-gained.tsv'))
+        else:
+            bad = [l.split('\t') for l in ig if l and not l.startswith('0\t')]
+            R.append('over the %d gained: %d failed' % (len(ig), len(bad)))
+            for b in bad[:40]:
+                R.append('- rc %s `%s` `%s`: %s' % (b[0], b[1], b[2], b[4] if len(b) > 4 else ''))
+            gates.append((not bad, 'ir3', '%d of the %d gained failed' % (len(bad), len(ig))))
+        ia = lines(os.path.join(C, 'ir3-all.tsv'))
+        if ia is not None:
+            rows = [l.split('\t') for l in ia if l]
+            badall = [r for r in rows if r[0] != '0']
+            secs = sum(int(r[3]) for r in rows if len(r) > 3 and r[3].isdigit())
+            R.append('')
+            R.append('over every translated function (informational; %s): %d compiled, %d failed, %d of %d run '
+                     '(%d s of compile time)' % (' '.join(lines(os.path.join(C, 'ir3-all.rc')) or ['-']),
+                                                 len(rows) - len(badall), len(badall), len(rows), len(t_ok), secs))
+            R.append('')
+            cl, n = classes([('%s:%s' % (r[1], r[2]), 'rc %s: %s' % (r[0], r[4] if len(r) > 4 else ''))
+                             for r in badall], norm_death, 25)
+            R += class_lines(cl, n, 'failure')
+        R.append('')
+
+        R.append('## 4. Reader check (upstream readercheck.c, ASan + UBSan)')
+        R.append('')
+        rc = lines(os.path.join(C, 'readercheck.txt')) or []
+        R += ['    ' + l for l in rc[-12:]]
+        R.append('')
+        m = [l for l in rc if l.startswith('readercheck exit ')]
+        gates.append((bool(m) and m[-1] == 'readercheck exit 0', 'reader', m[-1] if m else 'no result'))
+
+    # --- sweep -----------------------------------------------------------------------------------------------------
+    if W:
+        sw = os.path.join(W, 'sweep')
+        rows = []    # (set, library, outcome, stage, entry, why, renderer)
+        for l in lines(os.path.join(sw, 'libs.tsv')):
+            c = l.split('\t')
+            for r in lines(os.path.join(sw, c[0] + '.tsv')) or []:
+                f = (r.split('\t') + [''] * 5)[:5]
+                rows.append(('corpus', c[1]) + tuple(f))
+        for r in lines(os.path.join(sw, 'ca.tsv')) or []:
+            f = (r.split('\t') + [''] * 5)[:5]
+            rows.append(('ca', 'QuartzCore default.pipelinelib') + tuple(f))
+        rows = [r[:6] + (r[6] or 'softpipe',) for r in rows]
+        pc674 = lambda r: r[0] == 'ca' or r[1].startswith(('flutter/', 'public/')) or \
+            r[1].endswith('QuartzCore.framework/default.metallib')  # noqa: E731
+        OUT = ('ran', 'notrun', 'refused', 'DIED', 'TIMEOUT', 'made')
+
+        def counts(sel):
+            c = collections.Counter(r[2] for r in sel)
+            return [len(sel)] + [c[o] for o in OUT[:5]]
+        head = ['functions', 'ran', 'made, not run', 'refused', 'DIED', 'timed out']
+        R.append('## 5. The sweep: every function made into a pipeline and run once (softpipe; llvmpipe for subgroup code)')
+        R.append('')
+        R.append(' '.join(lines(os.path.join(sw, 'manifest.txt')) or []))
+        R.append('')
+        sets = [('everything', rows),
+                ('the corpus (every metallib)', [r for r in rows if r[0] == 'corpus']),
+                ('CoreAnimation\'s 451 specialised modules', [r for r in rows if r[0] == 'ca']),
+                ('the PC\'s 674 set until 12-09 (CA, QuartzCore, alioth-tests, Flutter)', [r for r in rows if pc674(r)]),
+                ('the phone image + Flutter libraries', [r for r in rows if r[0] == 'corpus' and r[1] in phone]),
+                ('on softpipe', [r for r in rows if r[6] == 'softpipe']),
+                ('on llvmpipe', [r for r in rows if r[6] == 'llvmpipe'])]
+        if tree_fns:
+            t = lambda r: tree_fns.get((r[1], r[4]), {}).get('translate')  # noqa: E731
+            sets.insert(2, ('... that air2nir translates (corpus report: translate=ok)',
+                            [r for r in rows if r[0] == 'corpus' and t(r) == 'ok']))
+            sets.insert(3, ('... that air2nir does not translate', [r for r in rows if r[0] == 'corpus' and t(r) == 'fail']))
+        R += table([[name] + counts(sel) for name, sel in sets], ['set'] + head)
+        R.append('')
+        deaths = [r for r in rows if r[2] == 'DIED']
+        known = [(r, limit_of(r[5], r[6])) for r in deaths]
+        other = [r for r, k in known if not k]
+        R.append('### Deaths by class (%d: %d of a listed renderer limit, %d OTHER)' % (len(deaths), len(deaths) - len(other), len(other)))
+        R.append('')
+        kc = collections.Counter(k for _, k in known if k)
+        for k, n in kc.most_common():
+            ex = [r for r, kk in known if kk == k][:3]
+            R.append('- %d x listed limit **%s** (e.g. %s)' % (n, k, '; '.join('`%s:%s`' % (r[1], r[4]) for r in ex)))
+        R.append('')
+        cl, n = classes([('%s:%s [%s, %s]' % (r[1], r[4], r[3], r[6]), r[5]) for r in other], norm_death, 40)
+        R.append('OTHER deaths (the gate), by message:')
+        R.append('')
+        R += class_lines(cl, n, 'death')
+        R.append('')
+        gates.append((not other, 'sweep', '%d functions: %d ran, %d DIED (%d of listed renderer limits, %d OTHER), %d timed out'
+                      % (len(rows), sum(1 for r in rows if r[2] == 'ran'), len(deaths), len(deaths) - len(other),
+                         len(other), sum(1 for r in rows if r[2] == 'TIMEOUT'))))
+        for title, outcome, sel in (
+                ('Refused (rwa_*_create said no) -- translated by air2nir', 'refused',
+                 lambda r: not tree_fns or tree_fns.get((r[1], r[4]), {}).get('translate') != 'fail'),
+                ('Refused -- not translated by air2nir either', 'refused',
+                 lambda r: tree_fns and tree_fns.get((r[1], r[4]), {}).get('translate') == 'fail'),
+                ('Made but not run (an input the bench could not make)', 'notrun', lambda r: True),
+                ('Timed out', 'TIMEOUT', lambda r: True)):
+            its = [('%s:%s [%s]' % (r[1], r[4], r[3]), r[5]) for r in rows if r[2] == outcome and sel(r)]
+            cl, n = classes(its, norm_reason, 30)
+            R.append('### %s: %d' % (title, len(its)))
+            R.append('')
+            R += class_lines(cl, n, 'reason')
+            R.append('')
+
+        R.append('## 6. kernelref: kernels on softpipe against LLVM on this processor')
+        R.append('')
+        ks = lines(os.path.join(W, 'kernelref-suite.txt')) or []
+        R += ['    ' + l for l in ks[-20:]]
+        R.append('')
+        m = re.search(r'kernelref: (\d+) pass, (\d+) FAIL, (\d+) died', ks[-1] if ks else '')
+        suite_ok = bool(m) and m.group(2) == '0' and m.group(3) == '0'
+        kc_rows = [l.split('\t') for l in lines(os.path.join(W, 'kernelref-corpus.tsv')) or [] if l]
+        kcount = collections.Counter(r[0] for r in kc_rows)
+        R.append('every kernel of the corpus (%d), the defaults: %d PASS, %d FAIL, %d DIED, %d REFUSED, %d SKIP' % (
+            len(kc_rows), kcount['PASS'], kcount['FAIL'], kcount['DIED'], kcount['REFUSED'], kcount['SKIP']))
+        R.append('')
+        kfail = [r for r in kc_rows if r[0] == 'FAIL']
+        kdied = [r for r in kc_rows if r[0] == 'DIED']
+        kdied_other = [r for r in kdied if not limit_of(r[3] if len(r) > 3 else '', 'softpipe')]
+        for r in kfail[:40]:
+            R.append('- FAIL `%s:%s`: %s' % (r[1], r[2], r[3][:300] if len(r) > 3 else ''))
+        for r in kdied[:40]:
+            R.append('- DIED `%s:%s`: %s' % (r[1], r[2], r[3][:300] if len(r) > 3 else ''))
+        R.append('')
+        passed = [r for r in kc_rows if r[0] == 'PASS']
+        R.append('PASS (%d): %s%s' % (len(passed), ', '.join('`%s:%s`' % (os.path.basename(r[1]), r[2]) for r in passed[:60]),
+                                      ' ...' if len(passed) > 60 else ''))
+        R.append('')
+        for title, v in (('Skipped (no exact CPU reference, or an input the harness cannot make)', 'SKIP'),
+                         ('Refused by the library', 'REFUSED')):
+            cl, n = classes([('%s:%s' % (r[1], r[2]), r[3] if len(r) > 3 else '') for r in kc_rows if r[0] == v],
+                            norm_reason, 30)
+            R.append('### %s: %d' % (title, kcount[v]))
+            R.append('')
+            R += class_lines(cl, n, 'reason')
+            R.append('')
+        gates.append((suite_ok and not kfail and not kdied_other and bool(ks), 'kernelref',
+                      'suite: %s; corpus: %d PASS, %d FAIL, %d DIED (%d of listed limits)' % (
+                          ks[-1] if ks else 'no result', kcount['PASS'], kcount['FAIL'], len(kdied),
+                          len(kdied) - len(kdied_other))))
+
+    # --- gates -----------------------------------------------------------------------------------------------------
+    S.append('## Metal front-end host check: %s' % ('PASS' if all(g[0] for g in gates) else 'FAIL'))
+    S.append('')
+    S.append('tree `%s`%s' % (tree[0][:12], ', base `%s`' % base[0][:12] if C else ''))
+    S.append('')
+    S += table([('PASS' if ok else '**FAIL**', name, detail) for ok, name, detail in gates], ['', 'gate', ''])
+    S.append('')
+    S.append('The whole report (every class with counts and examples) is the run\'s metal-check-report artifact.')
+    with open(os.path.join(a.out, 'summary.md'), 'w') as f:
+        f.write('\n'.join(S) + '\n')
+    with open(os.path.join(a.out, 'report.md'), 'w') as f:
+        f.write('\n'.join(S + [''] + R) + '\n')
+    with open(os.path.join(a.out, 'gate.txt'), 'w') as f:
+        for ok, name, detail in gates:
+            f.write('%s\t%s\t%s\n' % ('PASS' if ok else 'FAIL', name, detail))
+    print('\n'.join(S))
+    return 1 if a.gate and not all(g[0] for g in gates) else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
