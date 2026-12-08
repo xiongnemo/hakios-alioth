@@ -284,6 +284,7 @@ BTLEServer；`BTLE=0` 不放进去，见 `devices/redmi-k40/overlays/userland/bu
 | `dt_baseband=1` | 1（关） | 启动程序的设备树写上「这台手机有调制解调器」（PCIe 2 上的 SDX55）：iOS 认为有基带，设置里出现「蜂窝网络」 | 报告人的运行：设置里有「蜂窝网络」 |
 | `mdm_cc=1` | 1（关） | 内核里通往 CommCenter 的桥接（Otávio Henrique 的社区移植）：经调制解调器链路走 QMI、SIM 卡槽、数据通道；包含整个启动流程（`mdm_step=6`） | 报告人的运行："CommCenter bridge live"，读到了 SIM 卡 |
 | `bb_state=1` | 0/1（0） | 配合 `mdm_cc=1`：按 iOS 16.5 电话库的要求公布基带的启动阶段和状态——AppleBasebandPCIControl 上的 `bootstage`（开始时 0，X55 的 QMI 应答后变成 2，链路断了再回到 0）和 AppleBaseband 上的 `BasebandState`（3 已启动，4 就绪），每次变化也通知它们的客户端 | [@edi194](https://github.com/edi194)（[issue #6](https://github.com/xiongnemo/hakios-alioth/issues/6)）：开着它，他插了 SIM 卡的 POCO F3 上 LTE 数据和短信都能用（2026-12-07）；我们的手机（没有 SIM 卡）不开它也到了 "Baseband is ready"——我们这边没跑过 |
+| `wds_apn_local=1` | 0/1（0） | 配合 `mdm_cc=1`：在「设置 › 蜂窝网络 › 蜂窝数据网络」里手动改了接入点以后，iOS 推送的附着 APN（WDS 修改配置，配置号 255）由内核直接回答「成功」，不再发给 X55——X55 会拒绝，iOS 随后每 12 秒左右重启一次基带。调制解调器自己的附着配置保持不变 | [@quanliew28](https://github.com/quanliew28)（[issue #6](https://github.com/xiongnemo/hakios-alioth/issues/6)）：在他插了 SIM 卡的 POCO F3 上发现的重启循环；我们这边没跑过 |
 | `mdm_step=N` | 1–6（关） | 不带 `mdm_cc` 时内核把调制解调器启动到哪一步：上电、链路、固件……（6：全部；GPS 用的就是它） | 11-14：经它定位成功 |
 | `mdm_msi=1`、`mdm_irq=1` | 1（关） | 调制解调器链路的中断方式：PCIe 链路上的 MSI，以及接收它们的 SPI 中断线 | 在移植的测试参数里 |
 | `sbx=N` | 0–2（0） | 内核的沙盒状态跟踪（`kern_minimac`）：0 谁都不进沙盒，和以前一样；1 守护进程启动时套上各自的 seatbelt 配置；2 守护进程和应用（容器配置）。蜂窝移植自己的版本里它一直是开的；解析短信的 BlastDoor 没有沙盒就拒绝运行 | 我们这边没跑过 |

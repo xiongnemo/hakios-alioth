@@ -879,6 +879,26 @@ static void bb_wds_tlv_log(uint32_t service, const uint8_t *sdu, uint32_t n)
   BB_LOG("WDS req msg 0x%x len %u tlvs=[%s]\n", msg, n, desc);
 }
 
+// wds_apn_local=1 (off by default; 2026-12-08, issue #6 by @quanliew28): iOS's attach-APN push after a hand edit in
+// Settings > Cellular > Cellular Data Network -- WDS Modify Profile (0x28) naming profile index 255 (TLV 0x01 = type /
+// 255) with Apple's extension TLVs (0xa1..0xf0) -- is refused by the X55 (error 0x51), and CommCenter then resets the
+// baseband every ~12 s ("settings push failed!", "Failure to Push"). With the switch on it is answered "success" here
+// and not sent: the loop ends; the modem's own attach profile stays as it was (a hand-edited APN does not reach it).
+static bool bb_wds_apn_local;
+
+static bool bb_wds_attach_push(uint32_t service, const uint8_t *sdu, uint32_t n)
+{
+  if (service != CBD_SVC_WDS || !cbd_sdu_ok(sdu, n) || sdu[0] != 0u || cbd_rd16(sdu + 3) != 0x0028u) return false;
+  const uint32_t end = 7u + cbd_rd16(sdu + 5);
+  for (uint32_t at = 7u; at + 3u <= end;) {
+    const uint32_t type = sdu[at], len = cbd_rd16(sdu + at + 1);
+    if (at + 3u + len > end) break;
+    if (type == 0x01u && len == 2u) return sdu[at + 4] == 0xffu;
+    at += 3u + len;
+  }
+  return false;
+}
+
 // One write from ABM on a channel, after its bytes were copied in.
 static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
 {
@@ -967,6 +987,14 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       if (bb_req_lines++ < BB_REQ_LINES)
         BB_LOG("req svc 0x%x msg 0x%x txn %u cid %u answered here: success (vendor reporting)\n", r.service, cbd_rd16(sdu + 3),
                cbd_rd16(sdu + 1), r.cid);
+      break;
+    }
+    if (bb_wds_apn_local && bb_wds_attach_push(r.service, sdu, n)) {
+      const uint32_t m = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
+      if (m) bb_push(channel, bb_out, m);
+      static uint32_t apn_local_said;
+      if (apn_local_said++ < 8)
+        BB_LOG("WDS attach-APN push (Modify Profile 0x28, profile 255) answered here: success, not sent (wds_apn_local)\n");
       break;
     }
     if (r.service == CBD_SVC_WDS) bb_pdp_note(r.local_port, r.cid, r.channel, sdu, n);
@@ -2021,6 +2049,9 @@ extern "C" void umi_bb_publish(void)
   int bbstate = 0;
   bb_state_on = PE_parse_boot_argn("bb_state", &bbstate, sizeof bbstate) && bbstate == 1;
   if (bb_state_on) BB_LOG("bb_state=1: bootstage and BasebandState published for libTelephonyBasebandDynamic\n");
+  int apnlocal = 0;
+  bb_wds_apn_local = PE_parse_boot_argn("wds_apn_local", &apnlocal, sizeof apnlocal) && apnlocal == 1;
+  if (bb_wds_apn_local) BB_LOG("wds_apn_local=1: iOS's attach-APN push (WDS 0x28, profile 255) is answered here, not sent\n");
   IOService *provider = IOService::getResourceService();
   int made = 0;
   bb_nub_service = provider ? bb_publish<AppleBaseband>(provider, ~0u, "/baseband") : nullptr;
