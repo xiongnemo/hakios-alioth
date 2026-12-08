@@ -1279,6 +1279,30 @@ software_lowering(nir_shader *nir)
 {
    if (nir->info.stage == MESA_SHADER_COMPUTE)
       sw_samplerless_units(nir);
+   /* (12-09, W9 A4) a compact clip- or cull-distance array (the translator's float[N] at CLIP_DIST0) as the vec4s
+    * TGSI has: nir_lower_io's type_size_vec4 counts a float[6] as six slots, and nir_to_tgsi -- softpipe has no
+    * compact arrays, which Gallium's GL frontend lowers exactly so for such a screen -- made each of them a CLIPDIST
+    * register: semantic index 2 and up, and draw_create_vertex_shader's assertion (VectorKit's four Flyover vertex
+    * functions, six clip planes). freedreno takes the compact array as it is. (The pass knows the arrays by GLSL's
+    * names; the translator names them after the Metal member, so they are given GLSL's here, by location.) */
+   if (nir->info.stage != MESA_SHADER_COMPUTE) {
+      nir_foreach_variable_with_modes(var, nir, nir_var_shader_in | nir_var_shader_out) {
+         if (!var->data.compact || !glsl_type_is_array(var->type))
+            continue;
+         if (var->data.location == VARYING_SLOT_CLIP_DIST0)
+            var->name = ralloc_strdup(var, "gl_ClipDistance");
+         else if (var->data.location == VARYING_SLOT_CULL_DIST0)
+            var->name = ralloc_strdup(var, "gl_CullDistance");
+      }
+      bool vec4s = false;
+      NIR_PASS(vec4s, nir, nir_lower_clip_cull_distance_to_vec4s);
+      if (vec4s) {
+         /* (the old array is a shader_temp now, its stores left for dead code -- GL's linker's next two steps,
+          * or nir_to_tgsi meets them as "Unknown intrinsic: store_deref") */
+         nir_fixup_deref_modes(nir);
+         NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_temp, NULL);
+      }
+   }
    software_widen_io(nir);
    NIR_PASS(_, nir, constant_data_to_ubo, RWA_SW_CONSTANT_UBO);
    NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes,
