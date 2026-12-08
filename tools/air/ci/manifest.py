@@ -71,7 +71,7 @@ def main():
     os.makedirs(os.path.join(out, 'm'), exist_ok=True)
     total = by_nir = by_air = 0
     with open(os.path.join(out, 'libs.tsv'), 'w') as index:
-        for i, lib in enumerate((l.rstrip('\n') for l in open(libs) if l.strip()), 1):
+        for i, lib in enumerate((l.rstrip('\n') for l in open(libs, errors='replace') if l.strip()), 1):
             key = os.path.relpath(lib, corpus)
             try:
                 b, header, funcs = metallib.parse(lib)

@@ -38,7 +38,7 @@ def blocks(path):
 
 
 same = differ = gained = lost = runfail = 0
-for row in open(os.path.join(D, 'libs.tsv')):
+for row in open(os.path.join(D, 'libs.tsv'), errors='replace'):
     i, lib = row.rstrip('\n').split('\t', 1)
     key = os.path.relpath(lib, CORPUS)
     for side in 'ab':
