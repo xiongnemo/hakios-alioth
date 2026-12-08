@@ -170,6 +170,22 @@ shader_cache_env_once(void)
 			setenv("FD_GPU_TRACEPOINT", "-all,render_pass,binning_ib,render_gmem,render_sysmem,flush_batch", 0);
 		}
 	}
+	/* (2026-12-08, W9 B2b) gl_nodefer=1: freedreno sends every submit at once instead of merging small ones
+	 * (tools/mesa/fd-nodefer.patch, HAKIOS_FD_NODEFER) -- the compositor's frame ends wait less, for a few more ioctls */
+	if (strstr(args, "gl_nodefer=1") != NULL) {
+		setenv("HAKIOS_FD_NODEFER", "1", 0);
+	}
+	/* (2026-12-08, W9 B3a) gl_ir3_threads=N (1-16): so many ir3 compile threads for OpenGL ES instead of half the
+	 * processors online (tools/mesa/ir3-compile-threads.patch, HAKIOS_IR3_THREADS; Metal's metal_ir3_threads) */
+	const char *thr = strstr(args, "gl_ir3_threads=");
+	if (thr != NULL && (thr == args || thr[-1] == ' ')) {
+		int n = atoi(thr + strlen("gl_ir3_threads="));
+		if (n >= 1 && n <= 16) {
+			char value[8];
+			snprintf(value, sizeof(value), "%d", n);
+			setenv("HAKIOS_IR3_THREADS", value, 0);
+		}
+	}
 	if (strstr(args, "mesa_cache=0") != NULL) {
 		setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
 		return;

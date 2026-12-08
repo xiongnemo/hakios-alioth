@@ -110,6 +110,8 @@ umi_bt=1 cam=5 torch=3 usb=3`；日常行里其余的都成了代码自己的默
 | `gl_wrap_once=1` | 1（2026-11-26 起默认 1；0：和以前一样） | 渲染服务给 CGImage 加表面只加一次，不再每帧加 | 主屏幕掉帧 2.6 / 3.9 % → 1.7 / 2.0 %；显示线程忙的时间少了约 11 % |
 | `state_shaders=1` | 1（2026-11-26 起默认 1；0：和以前一样） | 保存 App 状态时，连同它的着色器缓存和 Metal 翻译结果（`Library/Caches/hakios-mesa`）一起存 | Flutter Check 重启后恢复状态：最长的一帧 33 → 5 ms；状态压缩包大 183 KB |
 | `mesa_cache_files=1` | 1（默认关） | OpenGL ES 和 Metal 的着色器缓存（Mesa 的，在每个程序的 Library/Caches/hakios-mesa）改成每条一个文件，不用 Mesa 的数据库——数据库每次读写都要一把进程锁和两把文件锁：六个着色器编译线程不再排队等它 | 还没在手机上跑过 |
+| `gl_nodefer=1` | 1（默认关） | OpenGL ES：freedreno 每次提交都马上交给内核，不再把小的提交攒在一起（`tools/mesa/fd-nodefer.patch`）；为了合成器每帧结束时少等，代价是每帧多几次进内核的调用 | 还没在手机上跑过 |
+| `gl_ir3_threads=N` | 1–16（默认：在线处理器的一半，3） | OpenGL ES：这么多个着色器编译线程（`tools/mesa/ir3-compile-threads.patch`，和 Metal 的 `metal_ir3_threads` 一样） | 还没在手机上跑过 |
 | `appgl_wait_ms=N` | 毫秒（和 `appgl_fps` 一起） | GL App 提交画面时，等它下一块表面不在屏幕上了再交，让 App 按屏幕能接的速度跑，不用固定的上限 | 地图 App 原来卡在 60，开了约 85 帧/秒，但间隔不均匀 |
 | `metal_upload=1` | 1 | Metal 的 `replaceRegion` 在库锁外面拷贝数据 | 结果正确，量不出提升（时间花在暂存内存的分配上） |
 | `metal_ptr_slots=1` | 1 | Metal 翻译器接受存进局部变量的指针（变量里存字节偏移，指向哪里在翻译时记住），以及纹理数组（`array<texture2d<T>, N>` 绑成 N 个纹理，运行时选元素） | 电脑上的语料：能翻译的 3,499 → 3,501（照片的网格渲染、一个人像着色器），没有丢的；还没在手机上跑 |

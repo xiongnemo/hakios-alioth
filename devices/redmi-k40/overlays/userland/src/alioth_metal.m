@@ -1461,7 +1461,7 @@ mesa_available(void)
 			rw_print("metal_gmem_search=0: freedreno's own choice of bins, as before 11-17\n");
 		}
 		/* (11-17) metal_ir3_threads=N: N shader compile threads (ir3q; freedreno's own is half the processors
-		 * online, 3) -- tools/mesa/metal/ir3-compile-threads.patch, HAKIOS_IR3_THREADS; a launch's first frames
+		 * online, 3) -- tools/mesa/ir3-compile-threads.patch, HAKIOS_IR3_THREADS; a launch's first frames
 		 * wait for that queue. THE DEFAULT is one fewer than the processors online (6 of 7): rounds b70/b71, every
 		 * Flutter launch cold (mesa_cache=0), 3 -> 6 threads: its 10th frame 136 / 267 / 235 -> 107 / 169 / 210 ms
 		 * after its first, the slowest frame 96 / 73 / 70 -> 77 / 61 / 48 ms, 120/s after either way.
