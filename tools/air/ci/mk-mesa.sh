@@ -22,7 +22,8 @@ cd "$B"
 PATCH_NAMES="tools/mesa/air-frontend.patch tools/mesa/metal/air-ir3.patch tools/mesa/ir3-round-default.patch
 	tools/mesa/metal/ir3-shift-split.patch tools/mesa/metal/ir3-ssbo-subdword.patch
 	tools/mesa/metal/ir3-cf-mixed-width.patch tools/mesa/metal/ir3-thread-grid-input.patch
-	tools/mesa/metal/air-metal.patch tools/mesa/metal/nir-phi-precision-8bit.patch"
+	tools/mesa/metal/air-metal.patch tools/mesa/metal/nir-phi-precision-8bit.patch
+	tools/mesa/metal/ntt-array-writemask.patch"
 TWEAK=swrast-1   # the version of this script's own change (below): a new one re-extracts the tree
 
 if [ ! -f mesa-$MESA_VERSION.tar.xz ]; then
