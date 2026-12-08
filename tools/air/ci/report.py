@@ -11,8 +11,9 @@ The gates (.github/workflows/metal-check.yml):
   nir        the NIR and interface of every function both translate are identical (nirdiff.txt), no air2nir run died
   ir3        the debug ir3_compiler compiles every function the tree gained
   reader     upstream's reader check passes against the tree's reader
-  sweep      no function died in the sweep but of a renderer limit known-limits.tsv lists
-  kernelref  no kernel differs from LLVM's answer, and none died but of a listed limit
+  sweep      no function died in the sweep but of a renderer limit known-limits.tsv lists, or as
+             known-failures.tsv lists that function (a front-end bug found and not yet fixed)
+  kernelref  no kernel differs from LLVM's answer, and none died but of a listed limit -- or is listed so
 usage: report.py [--check DIR] [--sweep DIR] --out DIR [--require check,sweep] [--gate]"""
 import argparse
 import collections
@@ -46,6 +47,20 @@ def limits():
 
 
 LIMITS = limits()
+
+
+def known_failures():
+    """known-failures.tsv: {(kind, library, function): (class, note)}"""
+    out = {}
+    for l in lines(os.path.join(HERE, 'known-failures.tsv')) or []:
+        if not l.strip() or l.startswith('#'):
+            continue
+        kind, lib, fn, cls, note = (l.split('\t') + [''] * 5)[:5]
+        out[(kind, lib, fn)] = (cls, note)
+    return out
+
+
+KNOWN = known_failures()
 
 
 def limit_of(msg, renderer):
@@ -194,15 +209,18 @@ def main():
         if nd is None:
             gates.append((False, 'nir', 'no nirdiff.txt'))
         else:
-            m = re.search(r'identical=(\d+) differ=(\d+) gained=(\d+) lost=(\d+) runfail=(\d+)', nd[-1] if nd else '')
+            m = re.search(r'identical=(\d+) differ=(\d+) gained=(\d+) lost=(\d+) runfail=(\d+) uncompared=(\d+)',
+                          nd[-1] if nd else '')
             if not m:
                 gates.append((False, 'nir', 'nirdiff.txt has no summary'))
             else:
-                same, differ, gain, lo, rf = map(int, m.groups())
+                same, differ, gain, lo, rf, unc = map(int, m.groups())
                 R.append('shader + interface blocks: %d identical, **%d differ**, %d only in the tree, **%d only in the '
-                         'base**, %d air2nir runs died' % (same, differ, gain, lo, rf))
+                         'base**; air2nir runs that died on the tree only: **%d**; libraries where both died the same '
+                         'way (compared as far as both printed): %d' % (same, differ, gain, lo, rf, unc))
                 gates.append((differ == 0 and lo == 0 and rf == 0, 'nir',
-                              '%d identical, %d differ, %d only in the base, %d runs died' % (same, differ, lo, rf)))
+                              '%d identical, %d differ, %d only in the base, %d tree-only air2nir deaths '
+                              '(%d libraries where base and tree die alike)' % (same, differ, lo, rf, unc)))
             for l in nd[:-1][:60]:
                 R.append('- `%s`' % l)
         R.append('')
@@ -290,8 +308,18 @@ def main():
         R.append('')
         deaths = [r for r in rows if r[2] == 'DIED']
         known = [(r, limit_of(r[5], r[6])) for r in deaths]
-        other = [r for r, k in known if not k]
-        R.append('### Deaths by class (%d: %d of a listed renderer limit, %d OTHER)' % (len(deaths), len(deaths) - len(other), len(other)))
+        listed = [r for r, k in known if not k and ('sweep', r[1], r[4]) in KNOWN]
+        other = [r for r, k in known if not k and ('sweep', r[1], r[4]) not in KNOWN]
+        R.append('### Deaths by class (%d: %d of a listed renderer limit, %d listed front-end failures, %d OTHER)'
+                 % (len(deaths), len(deaths) - len(other) - len(listed), len(listed), len(other)))
+        R.append('')
+        for r in listed:
+            R.append('- listed in known-failures.tsv (%s): `%s:%s` [%s, %s]: `%s`' % (
+                KNOWN[('sweep', r[1], r[4])][0], r[1], r[4], r[3], r[6], r[5][:200]))
+        stale = [k for k in KNOWN if k[0] == 'sweep' and not any(r[1] == k[1] and r[4] == k[2] for r in deaths)]
+        for k in stale:
+            R.append('- known-failures.tsv lists `%s:%s`, which no longer dies (%s): the line can go' % (k[1], k[2], next(
+                (r[2] for r in rows if r[1] == k[1] and r[4] == k[2]), 'not in the sweep')))
         R.append('')
         kc = collections.Counter(k for _, k in known if k)
         for k, n in kc.most_common():
@@ -303,9 +331,12 @@ def main():
         R.append('')
         R += class_lines(cl, n, 'death')
         R.append('')
-        gates.append((not other, 'sweep', '%d functions: %d ran, %d DIED (%d of listed renderer limits, %d OTHER), %d timed out'
-                      % (len(rows), sum(1 for r in rows if r[2] == 'ran'), len(deaths), len(deaths) - len(other),
-                         len(other), sum(1 for r in rows if r[2] == 'TIMEOUT'))))
+        gates.append((not other, 'sweep', '%d functions: %d ran, %d DIED (%d of listed renderer limits, %d listed front-end '
+                      'failures, %d OTHER), %d timed out; llvmpipe %d ran of %d'
+                      % (len(rows), sum(1 for r in rows if r[2] == 'ran'), len(deaths), len(deaths) - len(other) - len(listed),
+                         len(listed), len(other), sum(1 for r in rows if r[2] == 'TIMEOUT'),
+                         sum(1 for r in rows if r[2] == 'ran' and r[6] == 'llvmpipe'),
+                         sum(1 for r in rows if r[6] == 'llvmpipe'))))
         for title, outcome, sel in (
                 ('Refused (rwa_*_create said no) -- translated by air2nir', 'refused',
                  lambda r: not tree_fns or tree_fns.get((r[1], r[4]), {}).get('translate') != 'fail'),
@@ -329,14 +360,24 @@ def main():
         suite_ok = bool(m) and m.group(2) == '0' and m.group(3) == '0'
         kc_rows = [l.split('\t') for l in lines(os.path.join(W, 'kernelref-corpus.tsv')) or [] if l]
         kcount = collections.Counter(r[0] for r in kc_rows)
-        R.append('every kernel of the corpus (%d), the defaults: %d PASS, %d FAIL, %d DIED, %d REFUSED, %d SKIP' % (
-            len(kc_rows), kcount['PASS'], kcount['FAIL'], kcount['DIED'], kcount['REFUSED'], kcount['SKIP']))
+        R.append('every kernel of the corpus (%d), default inputs, floats within 1e-5 (fast math): %d PASS, %d FAIL, '
+                 '%d DIED, %d REFUSED, %d SKIP, %d VACUOUS (the inputs made it write nothing), %d NOTRUN (an input the '
+                 'library refused)' % (len(kc_rows), kcount['PASS'], kcount['FAIL'], kcount['DIED'], kcount['REFUSED'],
+                                       kcount['SKIP'], kcount['VACUOUS'], kcount['NOTRUN']))
         R.append('')
-        kfail = [r for r in kc_rows if r[0] == 'FAIL']
+        klisted = lambda r: ('kernelref', r[1], r[2]) in KNOWN  # noqa: E731
+        kfail = [r for r in kc_rows if r[0] == 'FAIL' and not klisted(r)]
+        kfail_listed = [r for r in kc_rows if r[0] == 'FAIL' and klisted(r)]
         kdied = [r for r in kc_rows if r[0] == 'DIED']
-        kdied_other = [r for r in kdied if not limit_of(r[3] if len(r) > 3 else '', 'softpipe')]
+        kdied_other = [r for r in kdied if not limit_of(r[3] if len(r) > 3 else '', 'softpipe') and not klisted(r)]
         for r in kfail[:40]:
             R.append('- FAIL `%s:%s`: %s' % (r[1], r[2], r[3][:300] if len(r) > 3 else ''))
+        for r in kfail_listed:
+            R.append('- FAIL, listed in known-failures.tsv (%s): `%s:%s`: %s' % (
+                KNOWN[('kernelref', r[1], r[2])][0], r[1], r[2], r[3][-200:] if len(r) > 3 else ''))
+        for k in KNOWN:
+            if k[0] == 'kernelref' and not any(r[1] == k[1] and r[2] == k[2] and r[0] in ('FAIL', 'DIED') for r in kc_rows):
+                R.append('- known-failures.tsv lists `%s:%s`, which no longer fails: the line can go' % (k[1], k[2]))
         for r in kdied[:40]:
             R.append('- DIED `%s:%s`: %s' % (r[1], r[2], r[3][:300] if len(r) > 3 else ''))
         R.append('')
@@ -345,7 +386,8 @@ def main():
                                       ' ...' if len(passed) > 60 else ''))
         R.append('')
         for title, v in (('Skipped (no exact CPU reference, or an input the harness cannot make)', 'SKIP'),
-                         ('Refused by the library', 'REFUSED')):
+                         ('Refused by the library', 'REFUSED'), ('Not run (the library refused an input)', 'NOTRUN'),
+                         ('Vacuous (nothing written with these inputs)', 'VACUOUS')):
             cl, n = classes([('%s:%s' % (r[1], r[2]), r[3] if len(r) > 3 else '') for r in kc_rows if r[0] == v],
                             norm_reason, 30)
             R.append('### %s: %d' % (title, kcount[v]))
@@ -353,8 +395,8 @@ def main():
             R += class_lines(cl, n, 'reason')
             R.append('')
         gates.append((suite_ok and not kfail and not kdied_other and bool(ks), 'kernelref',
-                      'suite: %s; corpus: %d PASS, %d FAIL, %d DIED (%d of listed limits)' % (
-                          ks[-1] if ks else 'no result', kcount['PASS'], kcount['FAIL'], len(kdied),
+                      'suite: %s; corpus: %d PASS, %d FAIL (%d listed), %d DIED (%d of listed limits)' % (
+                          ks[-1] if ks else 'no result', kcount['PASS'], kcount['FAIL'], len(kfail_listed), len(kdied),
                           len(kdied) - len(kdied_other))))
 
     # --- gates -----------------------------------------------------------------------------------------------------

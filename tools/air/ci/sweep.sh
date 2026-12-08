@@ -62,7 +62,9 @@ tail -1 "$MC_OUT/kernelref-suite.txt"
 while IFS=$'\t' read -r i key _; do
 	awk -F'\t' -v k="$key" '$2 == "kernel" { print $1 "\t" $3 "\t" k }' "$S/m/$i.tsv"
 done < "$S/libs.tsv" > "$S/kernels.tsv"
-python3 -I "$MC_ROOT/tools/air/kernelref.py" --corpus "$S/kernels.tsv" --jobs "$JOBS" --out "$MC_OUT/kernelref-corpus.tsv" \
+# (--tolerance 1e-5: Apple's kernels are built with fast math, which allows that much; the suite stays exact)
+python3 -I "$MC_ROOT/tools/air/kernelref.py" --corpus "$S/kernels.tsv" --jobs "$JOBS" --tolerance 1e-5 \
+	--out "$MC_OUT/kernelref-corpus.tsv" \
 	> "$MC_OUT/kernelref-corpus.txt" 2>&1 || true
 tail -1 "$MC_OUT/kernelref-corpus.txt"
 echo "sweep.sh: kernelref in $(( $(date +%s) - t2 )) s"

@@ -61,7 +61,10 @@ one() {
 		[ $rc -ge 128 ] && sig=$((rc - 128))
 		# the most specific line first: nir_to_tgsi names the opcode before its assertion does
 		msg=$(grep -m1 -E 'Unknown NIR opcode:|Unhandled|unsupported|not supported' "$err" | cut -c1-200)
-		[ -n "$msg" ] || msg=$(grep -m1 -E 'Assertion|assert|error|Error|abort' "$err" | cut -c1-200)
+		[ -n "$msg" ] || msg=$(grep -m1 -E 'Assertion|assert' "$err" | cut -c1-200)
+		# (NIR validation prints the shader, then "N errors:", then "error: CONDITION (file:line)" lines: the first)
+		[ -n "$msg" ] || msg=$(grep -m1 -E 'error: [A-Za-z_!(]' "$err" | sed 's/^ *//' | cut -c1-200)
+		[ -n "$msg" ] || msg=$(grep -m1 -E 'error|Error|abort' "$err" | cut -c1-200)
 		[ -n "$msg" ] || msg=$(tail -1 "$err" | cut -c1-200)
 		printf 'DIED\t%s\t%s\t%s\t%s\n' "$stage" "$entry" "$phase, rc $rc${sig:+ (signal $sig)}: $msg" "$drv"
 	else

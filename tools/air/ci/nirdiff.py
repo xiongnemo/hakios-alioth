@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """nirdiff.sh's comparison: DIR/a (the base revision's air2nir) against DIR/b (the tree's), library by library
 (DIR/libs.tsv: INDEX <tab> PATH), every nir_print_shader block keyed by (name, n-th of that name), every --interface
-block by (entry, n-th). Prints DIFFERS / LOST / RUNFAIL lines, then one summary line:
-    nirdiff: identical=N differ=N gained=N lost=N runfail=N
+block by (entry, n-th). Prints DIFFERS / LOST / RUNFAIL / UNCOMPARED lines, then one summary line:
+    nirdiff: identical=N differ=N gained=N lost=N runfail=N uncompared=N
 usage: nirdiff.py DIR CORPUS"""
 import collections
 import os
@@ -37,16 +37,23 @@ def blocks(path):
     return out
 
 
-same = differ = gained = lost = runfail = 0
+same = differ = gained = lost = runfail = uncompared = 0
 for row in open(os.path.join(D, 'libs.tsv'), errors='replace'):
     i, lib = row.rstrip('\n').split('\t', 1)
     key = os.path.relpath(lib, CORPUS)
+    # an air2nir run that died: on the tree's side only, a failure (RUNFAIL); on both sides the same way, the base's
+    # own crash (UNCOMPARED: what both printed before it is still compared)
+    rcs = {}
     for side in 'ab':
         rc = os.path.join(D, side, i + '.rc')
         if os.path.exists(rc):
-            runfail += 1
-            print('RUNFAIL %s %s: air2nir %s' % ('base' if side == 'a' else 'tree', key,
-                                                 ' '.join(open(rc).read().split())))
+            rcs[side] = ' '.join(open(rc).read().split())
+    if 'b' in rcs and rcs.get('a') == rcs['b']:
+        uncompared += 1
+        print('UNCOMPARED %s: air2nir %s on both sides' % (key, rcs['b']))
+    elif rcs:
+        runfail += 1
+        print('RUNFAIL %s: base %s, tree %s' % (key, rcs.get('a', 'ok'), rcs.get('b', 'ok')))
     for ext in ('nir', 'iface'):
         a = blocks(os.path.join(D, 'a', i + '.' + ext))
         b = blocks(os.path.join(D, 'b', i + '.' + ext))
@@ -63,4 +70,5 @@ for row in open(os.path.join(D, 'libs.tsv'), errors='replace'):
             else:
                 lost += 1
                 print('LOST    %s\t%s' % (key, name))
-print('nirdiff: identical=%d differ=%d gained=%d lost=%d runfail=%d' % (same, differ, gained, lost, runfail))
+print('nirdiff: identical=%d differ=%d gained=%d lost=%d runfail=%d uncompared=%d'
+      % (same, differ, gained, lost, runfail, uncompared))

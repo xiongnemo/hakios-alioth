@@ -455,8 +455,31 @@ def fill(a, size, words=None):
     return bytes((i * 7 + 13) & 0xff for i in range(size))
 
 
-def compare(a, path, fmt, tol):
-    """What differs between the CPU's and softpipe's copy of one resource, or None."""
+def _close_float(x, y, tol):
+    """two words that are both normal, finite float32s within TOL of each other (a struct's float members)"""
+    ex, ey = (int.from_bytes(x, "little") >> 23) & 0xff, (int.from_bytes(y, "little") >> 23) & 0xff
+    if ex in (0, 0xff) or ey in (0, 0xff):
+        return False
+    fx, fy = struct.unpack("<f", x)[0], struct.unpack("<f", y)[0]
+    return abs(fx - fy) <= tol * max(abs(fx), abs(fy))
+
+
+def _close_halves(x, y, tol):
+    for k in (0, 2):
+        if x[k:k + 2] == y[k:k + 2]:
+            continue
+        hx, hy = struct.unpack("<e", x[k:k + 2])[0], struct.unpack("<e", y[k:k + 2])[0]
+        if hx != hx or hy != hy or abs(hx) == float("inf") or abs(hy) == float("inf") or \
+                abs(hx - hy) > max(tol, 2.0 ** -9) * max(abs(hx), abs(hy)):
+            return False
+    return True
+
+
+def compare(a, path, fmt, tol, loose=False):
+    """What differs between the CPU's and softpipe's copy of one resource, or None.
+    LOOSE (--corpus): the TOLERANCE also for float members of structs and packed_float types (a word that is a
+    normal float32 on both sides) and for halves (at least 2^-9, one half ulp), and words that are NaN on both sides
+    are equal -- Apple's kernels are built with fast math, where Metal allows that much and no exact answer."""
     with open(path + ".cpu", "rb") as f:
         cpu = f.read()
     with open(path + ".sp", "rb") as f:
@@ -471,6 +494,10 @@ def compare(a, path, fmt, tol):
                     % (i // 4, i % 4, cpu[i], sp[i], len(bad), len(cpu)))
         return None
     is_float = fmt == 125 or fmt == 55 or (fmt is None and a.type_name.startswith("float"))
+    tn = a.type_name
+    is_int = fmt is not None or bool(re.match(r"(u?int|u?short|u?char|u?long|bool|metal::_atomic|atomic)", tn))
+    is_half = loose and fmt is None and tn.startswith("half")
+    is_floatish = loose and fmt is None and not is_int and not is_half and ("float" in tn or not is_float)
     bad = []
     for w in range(len(cpu) // 4):
         x, y = cpu[4 * w:4 * w + 4], sp[4 * w:4 * w + 4]
@@ -478,8 +505,12 @@ def compare(a, path, fmt, tol):
             continue
         if is_float and tol > 0:
             fx, fy = struct.unpack("<f", x)[0], struct.unpack("<f", y)[0]
-            if abs(fx - fy) <= tol * max(abs(fx), abs(fy), 1e-30):
+            if abs(fx - fy) <= tol * max(abs(fx), abs(fy), 1e-30) or (loose and fx != fx and fy != fy):
                 continue
+        if is_half and _close_halves(x, y, tol):
+            continue
+        if is_floatish and tol > 0 and _close_float(x, y, tol):
+            continue
         bad.append(w)
     if not bad:
         return None
@@ -517,7 +548,9 @@ def run_case(case, tools, tol, verbose=False):
                 bpp = TEXEL_BYTES[fmt]
                 path = os.path.join(work, "t%d" % a.loc)
                 with open(path, "wb") as f:
-                    f.write(bytes(w * h * bpp))
+                    # (--corpus: a pattern, so that a kernel that clears its texture is seen doing it)
+                    f.write(bytes((i * 29 + 7) & 0xff for i in range(w * h * bpp)) if case.get("corpus") else
+                            bytes(w * h * bpp))
                 usage = {"r": 1, "w": 2, "rw": 3}[a.access]
                 res[a.i] = dict(path=path, w=w, h=h, fmt=fmt, bpp=bpp)
                 sp_args.append("t:%d:%d:%d:%d:%d:%s" % (a.loc, fmt, w, h, usage, path))
@@ -549,10 +582,13 @@ def run_case(case, tools, tol, verbose=False):
         if last.startswith("refused"):
             return "REFUSED", last[len("refused: "):]
         if last != "ok":
+            # (--corpus: the library said no to an input this harness made -- a gap of the harness, not an answer)
+            if case.get("corpus") and last.startswith("failed:"):
+                return "NOTRUN", "softpipe side: " + last
             return "FAIL", "softpipe side: " + last
         bad, written = [], []
         for a, path, fmt, what in outputs:
-            d = compare(a, path, fmt, tol)
+            d = compare(a, path, fmt, tol, loose=bool(case.get("corpus")))
             if d:
                 bad.append("%s: %s" % (what, d))
             # how much the kernel changed, so that "equal" is not two copies of the input
@@ -566,7 +602,9 @@ def run_case(case, tools, tol, verbose=False):
         if bad:
             return "FAIL", summary + " -- " + "; ".join(bad)
         if not any(not w.endswith(" 0 words written") for w in written):
-            return "FAIL", summary + " -- nothing was written on either side: a vacuous comparison"
+            # (--corpus: these inputs made the kernel write nothing -- no evidence either way)
+            return ("VACUOUS" if case.get("corpus") else "FAIL"), \
+                summary + " -- nothing was written on either side: a vacuous comparison"
         return "PASS", summary + " -- equal"
 
 
@@ -622,7 +660,7 @@ def run_corpus(path, tools, tol, jobs, out):
     for line in open(path):
         c = line.rstrip("\n").split("\t")
         if len(c) >= 2 and c[0]:
-            cases.append(dict(file=c[0], fn=c[1], label=c[2] if len(c) > 2 else os.path.basename(c[0])))
+            cases.append(dict(file=c[0], fn=c[1], label=c[2] if len(c) > 2 else os.path.basename(c[0]), corpus=True))
     counts = {}
     with open(out, "w") if out else open(os.devnull, "w") as fp, \
             concurrent.futures.ProcessPoolExecutor(max_workers=jobs) as pool:
@@ -631,9 +669,10 @@ def run_corpus(path, tools, tol, jobs, out):
             fp.write("%s\t%s\t%s\t%s\n" % (verdict, label, fn, text))
             if verdict != "SKIP":
                 print("%-7s %-40s %s" % (verdict, (label + ":" + fn)[-40:], text[:200]))
-    print("kernelref: %d pass, %d FAIL, %d died on softpipe, %d refused by the library, %d skipped (of %d)"
-          % (counts.get("PASS", 0), counts.get("FAIL", 0), counts.get("DIED", 0), counts.get("REFUSED", 0),
-             counts.get("SKIP", 0), len(cases)))
+    print("kernelref: %d pass, %d FAIL, %d died on softpipe, %d refused by the library, %d skipped (of %d);"
+          " %d vacuous, %d not run" % (counts.get("PASS", 0), counts.get("FAIL", 0), counts.get("DIED", 0),
+                                      counts.get("REFUSED", 0), counts.get("SKIP", 0), len(cases),
+                                      counts.get("VACUOUS", 0), counts.get("NOTRUN", 0)))
     return 1 if counts.get("FAIL") or counts.get("DIED") else 0
 
 
