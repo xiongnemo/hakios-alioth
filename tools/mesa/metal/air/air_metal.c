@@ -612,6 +612,8 @@ sw_lower_irem(nir_builder *b, nir_alu_instr *alu, void *data)
  * Whether a 16-bit value is a half or an integer is what made it (an ALU op's output type) or, for a
  * load, a constant, a phi or a select, what reads it; an 8-bit one is an integer.
  */
+static int w16_made_kind(nir_def *def, unsigned depth);
+
 static bool
 w16_read_as_int(nir_def *def, unsigned depth)
 {
@@ -626,8 +628,14 @@ w16_read_as_int(nir_def *def, unsigned depth)
             /* (the K40's) mov, vecN and bcsel's two values first: in Mesa 25.0 their inputs are typed uint,
              * so the test below called every half they gather an integer -- k_gradient16's 0.5h and 1.0h
              * in its half4 store were stored as the integers 0x3800 and 0x3c00 */
-            if (nir_op_is_vec_or_mov(alu->op) || (alu->op == nir_op_bcsel && i > 0))
+            /* (12-09, W9 A4) and what the other values they gather are, first: a constant beside a half is a
+             * half (w16_made_kind) */
+            if (nir_op_is_vec_or_mov(alu->op) || (alu->op == nir_op_bcsel && i > 0)) {
+               int k = depth < 4 && alu->def.bit_size == def->bit_size ? w16_made_kind(&alu->def, depth + 1) : -1;
+               if (k >= 0)
+                  return k;
                return depth < 4 && alu->def.bit_size == def->bit_size && w16_read_as_int(&alu->def, depth + 1);
+            }
             nir_alu_type base = nir_alu_type_get_base_type(info->input_types[i]);
             if (base == nir_type_int || base == nir_type_uint)
                return true;
@@ -638,6 +646,9 @@ w16_read_as_int(nir_def *def, unsigned depth)
                return w16_read_as_int(&alu->def, depth + 1);
          }
       } else if (use->type == nir_instr_type_phi && depth < 4) {
+         int k = w16_made_kind(&nir_instr_as_phi(use)->def, depth + 1);   /* (12-09: its other values, first) */
+         if (k >= 0)
+            return k;
          return w16_read_as_int(&nir_instr_as_phi(use)->def, depth + 1);
       } else if (use->type == nir_instr_type_intrinsic) {
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(use);
@@ -650,23 +661,54 @@ w16_read_as_int(nir_def *def, unsigned depth)
    return false;
 }
 
+/* (12-09, W9 A4) what MADE a 16-bit value, when that says its kind: 1 an integer, 0 a half, -1 nothing typed --
+ * looking through mov, vecN, bcsel's two values and phis to what they gather (Mesa 25.0 types mov's and vecN's
+ * output uint, so read directly every vector of halves was an "integer": Espresso's half4 store packed the float32
+ * of each half's number as its bits, and wrote zeros) */
+static int
+w16_made_kind(nir_def *def, unsigned depth)
+{
+   nir_instr *p = def->parent_instr;
+   if (p->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(p);
+      if (nir_op_is_vec_or_mov(alu->op) || alu->op == nir_op_bcsel) {
+         for (unsigned i = alu->op == nir_op_bcsel ? 1 : 0; depth < 4 && i < nir_op_infos[alu->op].num_inputs; i++) {
+            int k = w16_made_kind(alu->src[i].src.ssa, depth + 1);
+            if (k >= 0)
+               return k;
+         }
+         return -1;
+      }
+      /* a half of a word (unpack_32_2x16_split_*): its bits or the half they are, as its readers say -- widen_16bit
+       * makes it whichever they read, and its uint16 output type says nothing */
+      if (alu->op == nir_op_unpack_32_2x16_split_x || alu->op == nir_op_unpack_32_2x16_split_y)
+         return -1;
+      nir_alu_type base = nir_alu_type_get_base_type(nir_op_infos[alu->op].output_type);
+      return base == nir_type_int || base == nir_type_uint ? 1 : base == nir_type_float ? 0 : -1;
+   }
+   if (p->type == nir_instr_type_tex) {
+      nir_alu_type base = nir_alu_type_get_base_type(nir_instr_as_tex(p)->dest_type);
+      return base == nir_type_int || base == nir_type_uint ? 1 : 0;
+   }
+   if (p->type == nir_instr_type_phi && depth < 4) {
+      nir_foreach_phi_src(src, nir_instr_as_phi(p)) {
+         int k = w16_made_kind(src->src.ssa, depth + 1);
+         if (k >= 0)
+            return k;
+      }
+   }
+   return -1;
+}
+
 static bool
 w16_is_int(nir_def *def)
 {
    if (def->bit_size == 8)
       return true;
-   nir_instr *p = def->parent_instr;
-   if (p->type == nir_instr_type_alu) {
-      nir_alu_type base = nir_alu_type_get_base_type(nir_op_infos[nir_instr_as_alu(p)->op].output_type);
-      if (base == nir_type_int || base == nir_type_uint)
-         return true;
-      if (base == nir_type_float)
-         return false;
-   }
-   if (p->type == nir_instr_type_tex) {
-      nir_alu_type base = nir_alu_type_get_base_type(nir_instr_as_tex(p)->dest_type);
-      return base == nir_type_int || base == nir_type_uint;
-   }
+   /* what made it, where that is typed; else what reads it (a load, a constant, a phi of those) */
+   int k = w16_made_kind(def, 0);
+   if (k >= 0)
+      return k;
    return w16_read_as_int(def, 0);
 }
 
@@ -679,6 +721,26 @@ w16_quantize(nir_builder *b, nir_def *x)
       nir_def *packed = nir_pack_half_2x16(b, nir_vec2(b, nir_channel(b, x, i), nir_imm_float(b, 0)));
       c[i] = nir_channel(b, nir_unpack_half_2x16(b, packed), 0);
    }
+   return nir_vec(b, c, x->num_components);
+}
+
+/* (12-09, W9 A4) a widened half (the float32 of its number) as the 16 bits of the half, zero-extended, per
+ * component -- and the other way, a widened 16-bit integer's bits as the half they are */
+static nir_def *
+w16_half_bits(nir_builder *b, nir_def *x)
+{
+   nir_def *c[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < x->num_components; i++)
+      c[i] = nir_iand_imm(b, nir_pack_half_2x16(b, nir_vec2(b, nir_channel(b, x, i), nir_imm_float(b, 0))), 0xffff);
+   return nir_vec(b, c, x->num_components);
+}
+
+static nir_def *
+w16_bits_half(nir_builder *b, nir_def *x)
+{
+   nir_def *c[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < x->num_components; i++)
+      c[i] = nir_channel(b, nir_unpack_half_2x16(b, nir_iand_imm(b, nir_channel(b, x, i), 0xffff)), 0);
    return nir_vec(b, c, x->num_components);
 }
 
@@ -707,6 +769,14 @@ w16_load(nir_builder *b, nir_intrinsic_instr *intr, bool as_int)
       c[i] = as_int ? v : nir_channel(b, nir_unpack_half_2x16(b, v), 0);
    }
    return nir_vec(b, c, intr->def.num_components);
+}
+
+/* (12-09) widen_16bit's record of a def it put in place of a narrow one: width | 0x100 for an integer, 0 for none */
+static unsigned
+w16_carried(struct hash_table *t, nir_def *d)
+{
+   struct hash_entry *e = _mesa_hash_table_search(t, d);
+   return e ? (unsigned)(uintptr_t)e->data : 0;
 }
 
 static nir_alu_type
@@ -742,6 +812,14 @@ widen_16bit(nir_shader *nir)
       }
       nir_builder b = nir_builder_create(impl);
 #define WIDTH(s) ((s)->index < known ? width[(s)->index] : 0)
+      /* (12-09, W9 A4) and for the reinterpretation below only: the width and kind of a def this pass put in
+       * place of a narrow one (an f2f16 rounded through pack_half_2x16, a narrow load as its word's bits, a
+       * constant, a sum masked again) -- the uses of the narrow def read that one now. (WIDTH stays what it
+       * was, 0 for those: the rest of the pass is unchanged.) */
+      struct hash_table *carried = _mesa_pointer_hash_table_create(NULL);
+#define CARRY(d, w, i) _mesa_hash_table_insert(carried, (d), (void *)(uintptr_t)((w) | ((i) ? 0x100u : 0)))
+#define NARROW(s) ((s)->index < known ? width[(s)->index] | (BITSET_TEST(is_int, (s)->index) ? 0x100u : 0) \
+                                      : w16_carried(carried, (s)))
 
       nir_foreach_block(block, impl) {
          nir_foreach_instr_safe(instr, block) {
@@ -752,8 +830,35 @@ widen_16bit(nir_shader *nir)
             case nir_instr_type_alu: {
                nir_alu_instr *alu = nir_instr_as_alu(instr);
                const nir_op_info *info = &nir_op_infos[alu->op];
+               /* (12-09, W9 A4) a 16-bit value read as the OTHER kind of number -- a half's bits read by an
+                * integer operation (u2u32, a shift, a mask: what nir_lower_mem_access_bit_sizes makes of a half
+                * stored into a dword, and LLVM's bitcast of a half to an i16), or an integer's bits read as a
+                * half -- converted to what the reader takes: widened, a half is the float32 of its number and an
+                * integer its value, which are not the same 32 bits. Espresso's float-to-half converts and the
+                * tessellation-factor kernels stored the float32's own bits (0xC0600000 for -3.5h) over both halves
+                * of the word. (Not for mov, vecN and bcsel's values, which carry either kind and whose readers
+                * decide, nor for pack_32_2x16_split, which takes each half by its kind below.) */
+               if (!nir_op_is_vec_or_mov(alu->op) && alu->op != nir_op_pack_32_2x16_split) {
+                  b.cursor = nir_before_instr(instr);
+                  for (unsigned i = 0; i < info->num_inputs; i++) {
+                     nir_def *s = alu->src[i].src.ssa;
+                     unsigned k = NARROW(s);
+                     if ((k & 0xff) != 16 || (alu->op == nir_op_bcsel && i > 0))
+                        continue;
+                     nir_alu_type base = nir_alu_type_get_base_type(info->input_types[i]);
+                     bool src_int = k & 0x100;
+                     if ((base == nir_type_int || base == nir_type_uint) && !src_int)
+                        nir_src_rewrite(&alu->src[i].src, w16_half_bits(&b, s));
+                     else if (base == nir_type_float && src_int)
+                        nir_src_rewrite(&alu->src[i].src, w16_bits_half(&b, s));
+                     else
+                        continue;
+                     progress = true;
+                  }
+               }
                unsigned sw = info->num_inputs ? WIDTH(alu->src[0].src.ssa) : 0;
                nir_def *r = NULL, *x = NULL;
+               int r_int = -1;
                b.cursor = nir_before_instr(instr);
                if (info->num_inputs)
                   x = nir_ssa_for_alu_src(&b, alu, 0);
@@ -782,8 +887,8 @@ widen_16bit(nir_shader *nir)
                case nir_op_unpack_32_2x16_split_y: {
                   nir_def *bits = alu->op == nir_op_unpack_32_2x16_split_x
                                      ? nir_iand_imm(&b, x, 0xffff) : nir_ushr_imm(&b, x, 16);
-                  r = w16_read_as_int(&alu->def, 0)
-                         ? bits : nir_channel(&b, nir_unpack_half_2x16(&b, bits), 0);
+                  r_int = w16_read_as_int(&alu->def, 0);
+                  r = r_int ? bits : nir_channel(&b, nir_unpack_half_2x16(&b, bits), 0);
                   break;
                }
                /* and two halves into a word: each the bits it is, a float as its half */
@@ -791,8 +896,11 @@ widen_16bit(nir_shader *nir)
                   nir_def *h[2];
                   for (unsigned i = 0; i < 2; i++) {
                      nir_def *s = nir_ssa_for_alu_src(&b, alu, i);
-                     bool int_src = !WIDTH(alu->src[i].src.ssa) ||
-                                    BITSET_TEST(is_int, alu->src[i].src.ssa->index);
+                     /* (12-09, W9 A4: NARROW, which knows a half this pass already rounded -- f2f16's
+                      * replacement -- as a half: WIDTH called it a 32-bit integer and packed its float32's low
+                      * bits, zero, as lane 0 of Espresso's half4 store) */
+                     unsigned k = NARROW(alu->src[i].src.ssa);
+                     bool int_src = !(k & 0xff) || (k & 0x100);
                      h[i] = int_src ? nir_iand_imm(&b, nir_u2u32(&b, s), 0xffff)
                                     : nir_pack_half_2x16(&b, nir_vec2(&b, s, nir_imm_float(&b, 0)));
                   }
@@ -861,6 +969,9 @@ widen_16bit(nir_shader *nir)
                   break;
                }
                if (r) {
+                  /* (its kind: what it was, or for a half of a word what it was made, its bits or the half) */
+                  if (dw && def->index < known)
+                     CARRY(r, dw, r_int >= 0 ? r_int : BITSET_TEST(is_int, def->index));
                   nir_def_replace(&alu->def, r);
                   progress = true;
                   break;
@@ -893,6 +1004,8 @@ widen_16bit(nir_shader *nir)
                      b.cursor = nir_after_instr(instr);
                      nir_def *m = nir_iand_imm(&b, &alu->def, BITFIELD_MASK(dw));
                      nir_def_rewrite_uses_after(&alu->def, m, m->parent_instr);
+                     if (def->index < known)
+                        CARRY(m, dw, BITSET_TEST(is_int, def->index));
                      break;
                   }
                   default:
@@ -912,7 +1025,9 @@ widen_16bit(nir_shader *nir)
                          : as_int ? nir_const_value_for_uint(lc->value[i].u16, 32)
                                   : nir_const_value_for_float(_mesa_half_to_float(lc->value[i].u16), 32);
                b.cursor = nir_before_instr(instr);
-               nir_def_replace(def, nir_build_imm(&b, def->num_components, 32, v));
+               nir_def *k = nir_build_imm(&b, def->num_components, 32, v);
+               CARRY(k, dw, as_int);
+               nir_def_replace(def, k);
                progress = true;
                break;
             }
@@ -937,7 +1052,9 @@ widen_16bit(nir_shader *nir)
                if (dw && (intr->intrinsic == nir_intrinsic_load_ubo ||
                           intr->intrinsic == nir_intrinsic_load_ssbo)) {
                   b.cursor = nir_before_instr(instr);
-                  nir_def_replace(def, w16_load(&b, intr, BITSET_TEST(is_int, def->index)));
+                  nir_def *l = w16_load(&b, intr, BITSET_TEST(is_int, def->index));
+                  CARRY(l, dw, BITSET_TEST(is_int, def->index));
+                  nir_def_replace(def, l);
                   progress = true;
                   break;
                }
@@ -963,6 +1080,9 @@ widen_16bit(nir_shader *nir)
          }
       }
 #undef WIDTH
+#undef CARRY
+#undef NARROW
+      _mesa_hash_table_destroy(carried, NULL);
       ralloc_free(width);
       ralloc_free(is_int);
       any |= sw_progress(impl, progress, nir_metadata_none);
