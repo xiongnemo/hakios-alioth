@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """nirdiff.sh's comparison: DIR/a (the base revision's air2nir) against DIR/b (the tree's), library by library
 (DIR/libs.tsv: INDEX <tab> PATH), every nir_print_shader block keyed by (name, n-th of that name), every --interface
-block by (entry, n-th). Prints DIFFERS / LOST / RUNFAIL / UNCOMPARED lines, then one summary line:
-    nirdiff: identical=N differ=N gained=N lost=N runfail=N uncompared=N
+block by (entry, n-th). Prints DIFFERS / LOST / RUNFAIL / UNCOMPARED / FIXED lines, then one summary line:
+    nirdiff: identical=N differ=N gained=N lost=N runfail=N uncompared=N fixed=N
+FIXED (12-09): a library on which the base's air2nir died and the tree's does not -- a front-end fix. What the base
+printed before it died is compared as everywhere else, except its LAST block, which the death may have cut short
+(stdout is a file, buffered): that one is identical when the tree's begins with it.
 usage: nirdiff.py DIR CORPUS"""
 import collections
 import os
@@ -37,30 +40,36 @@ def blocks(path):
     return out
 
 
-same = differ = gained = lost = runfail = uncompared = 0
+same = differ = gained = lost = runfail = uncompared = fixed = 0
 for row in open(os.path.join(D, 'libs.tsv'), errors='replace'):
     i, lib = row.rstrip('\n').split('\t', 1)
     key = os.path.relpath(lib, CORPUS)
-    # an air2nir run that died: on the tree's side only, a failure (RUNFAIL); on both sides the same way, the base's
-    # own crash (UNCOMPARED: what both printed before it is still compared)
+    # an air2nir run that died: on the tree's side, a failure (RUNFAIL); on both sides the same way, the base's
+    # own crash (UNCOMPARED: what both printed before it is still compared); on the base's side only, FIXED
     rcs = {}
     for side in 'ab':
         rc = os.path.join(D, side, i + '.rc')
         if os.path.exists(rc):
             rcs[side] = ' '.join(open(rc).read().split())
+    cut = False
     if 'b' in rcs and rcs.get('a') == rcs['b']:
         uncompared += 1
         print('UNCOMPARED %s: air2nir %s on both sides' % (key, rcs['b']))
-    elif rcs:
+    elif 'b' in rcs:
         runfail += 1
         print('RUNFAIL %s: base %s, tree %s' % (key, rcs.get('a', 'ok'), rcs.get('b', 'ok')))
+    elif rcs:
+        fixed += 1
+        cut = True
+        print('FIXED %s: base %s, tree ok' % (key, rcs['a']))
     for ext in ('nir', 'iface'):
         a = blocks(os.path.join(D, 'a', i + '.' + ext))
         b = blocks(os.path.join(D, 'b', i + '.' + ext))
+        last = list(a)[-1] if cut and a else None
         for k in sorted(set(a) | set(b)):
             name = k[0] + ('' if k[1] == 1 else ' #%d' % k[1])
             if k in a and k in b:
-                if a[k] == b[k]:
+                if a[k] == b[k] or (k == last and b[k].startswith(a[k])):
                     same += 1
                 else:
                     differ += 1
@@ -70,5 +79,5 @@ for row in open(os.path.join(D, 'libs.tsv'), errors='replace'):
             else:
                 lost += 1
                 print('LOST    %s\t%s' % (key, name))
-print('nirdiff: identical=%d differ=%d gained=%d lost=%d runfail=%d uncompared=%d'
-      % (same, differ, gained, lost, runfail, uncompared))
+print('nirdiff: identical=%d differ=%d gained=%d lost=%d runfail=%d uncompared=%d fixed=%d'
+      % (same, differ, gained, lost, runfail, uncompared, fixed))

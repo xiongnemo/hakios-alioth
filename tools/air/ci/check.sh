@@ -7,6 +7,7 @@
 #   ir3-all.tsv                        ... and over every function the tree translates (IR3_ALL=0: not)
 #   readercheck.txt                    upstream's reader check against the tree's reader (readercheck.sh)
 #   base.txt                           which revision the base is
+#   nir-changes.txt                    the lines BASE..HEAD adds to nir-changes.tsv (deliberate NIR changes)
 # usage: check.sh BASEREV
 set -uo pipefail
 . "$(dirname "$(readlink -f "$0")")/env.sh"
@@ -15,6 +16,8 @@ BASEREV=${1:?usage: check.sh BASEREV}
 O=$MC_OUT
 git -C "$MC_ROOT" log -1 --format='%H %s' "$BASEREV" > "$O/base.txt"
 git -C "$MC_ROOT" log -1 --format='%H %s' HEAD > "$O/tree.txt"
+# (12-09) the deliberate translation changes of the commits checked: the lines they ADD to nir-changes.tsv
+git -C "$MC_ROOT" diff "$BASEREV" HEAD -- tools/air/ci/nir-changes.tsv | sed -n 's/^+\([^+#]\)/\1/p' > "$O/nir-changes.txt" || true
 cp "$MC_CORPUS/libs-phone.txt" "$O/"
 step() { echo "== $(date +%T) $*"; }
 
