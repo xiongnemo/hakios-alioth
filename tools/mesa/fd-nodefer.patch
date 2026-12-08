@@ -1,0 +1,28 @@
+freedreno: HAKIOS_FD_NODEFER -- every submit to the kernel at once, no merging of small ones (W9 B2b; gl_osmesa.c sets it for gl_nodefer=1, Metal never does).
+
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+@@ -6,6 +6,7 @@
+  *    Rob Clark <robclark@freedesktop.org>
+  */
+ 
++#include <stdlib.h>
+ #include <assert.h>
+ #include <inttypes.h>
+ #include <pthread.h>
+@@ -310,6 +311,15 @@
+ {
+    struct fd_submit_sp *fd_submit = to_fd_submit_sp(submit);
+ 
++   /* (hakios, W9 B2b) HAKIOS_FD_NODEFER: every submit goes to the kernel at once, no merging of small ones -- the
++    * GL compositor's frame ends wait less, for 2-4 more ioctls a frame. gl_osmesa.c sets it for gl_nodefer=1.
++    */
++   static int hakios_nodefer = -1;
++   if (hakios_nodefer < 0)
++      hakios_nodefer = getenv("HAKIOS_FD_NODEFER") != NULL;
++   if (hakios_nodefer)
++      return false;
++
+    /* if too many bo's, it may not be worth the CPU cost of submit merging: */
+    if (fd_submit->nr_bos > 30)
+       return false;
