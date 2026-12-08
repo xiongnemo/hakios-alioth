@@ -2,11 +2,8 @@
 # (.github/workflows/metal-check.yml) stays a gate: one of these may go on failing, a NEW one fails the job. Not a
 # renderer's limit (those are known-limits.tsv): each line is a bug to fix, or to explain and move there. The report
 # says when a listed one passes again (the line can go).
+# EMPTY since 12-09 (W9): the last seven kernelref lines are real tests now -- three one-thread kernels and a
+# one-thread-per-group one that kernelref's 4 x 16 threads raced, and four fast-math kernels that patterned inputs
+# drove out of their domain, checked by their own math in tools/air/kernelchecks.py. A NEW LINE NEEDS THE OWNER'S OK:
+# a failure is fixed, or shown to be a limit (known-limits.tsv), or tested the way its answer is defined -- not listed.
 # KIND (sweep | kernelref) <tab> LIBRARY (below the corpus directory) <tab> FUNCTION <tab> CLASS <tab> what is known
-kernelref	rootfs/System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSImage.framework/default.metallib	compute_keypoint_row_cdf	the CPU's answer varies	RACY in run 48128278999 and FAIL in 48149778716: the CPU's own answer depends on the order of its threads, and kernelref's five reruns of the CPU side do not always see it vary -- listed until they do (12-09)
-kernelref	rootfs/System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSRayIntersector.framework/default.metallib	generateMortonCodes	NaN under fast math	CPU 0, softpipe 0x3FFFFFFF: a float to uint of a value out of range or NaN (clamp of NaN), undefined with fast math (12-09)
-kernelref	rootfs/System/Library/PrivateFrameworks/ACTFramework.framework/default.metallib	icp_resample_transform	out of range under fast math	CPU 3.5e27, softpipe 1.8e7 (4 words): a struct of pattern bytes as its uniforms (12-09)
-kernelref	rootfs/System/Library/PrivateFrameworks/CoreRE.framework/default.metallib	computeLaplacian	out of range under fast math	CPU -9.9e37, softpipe -inf (3 words): an overflow at the edge of float range with pattern inputs (12-09)
-kernelref	rootfs/System/Library/PrivateFrameworks/CoreRE.framework/default.metallib	performVertexBlend	out of range under fast math	CPU ~4e-28, softpipe 0 (19 words): tiny products, flushed on one side (12-09)
-kernelref	rootfs/System/Library/PrivateFrameworks/ACTFramework.framework/default.metallib	icp_solve	the CPU's answer varies	PASS in run 48119752867, FAIL in 48123900190, RACY in 48128278999, PASS in 48149778716 and 48156249389: the CPU's own answer depends on the order of its threads, and kernelref's five reruns of the CPU side do not always see it vary -- listed until they do (12-09)
-kernelref	rootfs/System/Library/PrivateFrameworks/CMImaging.framework/default.metallib	rwppSolveCholesky3x3	the CPU's answer varies	RACY in runs 48128278999, 48149778716 and 48156249389, FAIL in 48160223948 (CPU 0.502, softpipe 0.317): the CPU's own answer depends on the order of its threads, and kernelref's five reruns of the CPU side do not always see it vary -- listed until they do (12-09)

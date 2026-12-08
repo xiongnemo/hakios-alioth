@@ -20,6 +20,20 @@ work/wsl/mk-host-metal-sp.sh's build) with the same bytes in every buffer and te
 buffers and textures after the run are compared: buffers word for word (floats exactly unless --tolerance),
 unorm8 texels within 1, everything else exactly.
 
+When an answer is not one fixed set of bits (12-09, W9):
+  - the CPU's answer can depend on the order of its threads (a race, or SIMD lockstep assumed). On a mismatch the CPU
+    side runs again under 16 schedules -- the system's own twice, then one thread at a time: waves of W threads in
+    lockstep (round-robin at every memory access; a wave runs until each of its threads is done or at the barrier --
+    W = 4 is softpipe's own way), forwards and backwards, and seeded random interleavings. If its answers differ,
+    softpipe's must be one of them, or lie word by word inside the range they span; if they never differ, the
+    mismatch stands.
+  - --corpus: a kernel none of whose threads can tell itself apart (no thread position among its arguments, or only
+    ones marked unused) runs as one thread per threadgroup when it reads its group's position, else as one thread:
+    with more, every thread of a group does the same work on the same memory, a race of kernelref's own making.
+  - --corpus: the kernels kernelchecks.py lists (library + function) run its realistic inputs and dispatch instead of
+    the patterned defaults, compared with a fast-math tolerance (NaN / infinity only equal to the same class) and
+    checked by their own math -- a residual, a recomputed Morton code -- on softpipe's answer and on the CPU's.
+
 usage: kernelref.py --suite                      the built-in set (alioth-tests kernels + upstream fixtures)
        kernelref.py FILE[.metallib|.bc|.ll] FUNCTION [--grid GX,GY,GZ:TX,TY,TZ] [--tex LOC:FMT:W:H] ...
        kernelref.py --corpus LIST [--jobs N] [--out FILE.tsv]
@@ -30,13 +44,16 @@ usage: kernelref.py --suite                      the built-in set (alioth-tests 
 The library runs on softpipe unless GALLIUM_DRIVER says otherwise (a build with llvmpipe linked in would pick it).
 """
 import argparse
+import math
 import os
+import random
 import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -44,6 +61,7 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 import metallib  # noqa: E402
 sys.path.insert(0, HERE)
 import airdefs  # noqa: E402
+import kernelchecks  # noqa: E402
 
 SPBUILD = os.environ.get("SPBUILD", os.path.expanduser("~/alioth/build/mesa-host-metal-sp/build"))
 LIB = os.path.join(SPBUILD, "src/gallium/drivers/freedreno")
@@ -210,11 +228,28 @@ def our_definition(name):
 
 HOST_DECLS = """
 declare void @__kr_barrier()
+declare void @__kr_step()
 declare i32 @__kr_tex_width(ptr)
 declare i32 @__kr_tex_height(ptr)
 declare void @__kr_tex_write_f(ptr, i32, i32, float, float, float, float)
 declare void @__kr_tex_write_u(ptr, i32, i32, i32, i32, i32, i32)
 """
+
+# a memory access another thread can see (device or threadgroup memory): the schedules' switch point
+SHARED_ACCESS = re.compile(r"^\s+(?:%[-\w.$]+ = )?(?:load|store|atomicrmw|cmpxchg)\b.*\bptr addrspace\((?:1|3)\)")
+
+
+def stepped(ir):
+    """IR with a call of __kr_step before every access to shared memory (where a schedule may switch threads), and
+    the functions' memory() / nosync attributes dropped (a function that calls __kr_step touches more than them)"""
+    out = []
+    for line in ir.splitlines():
+        if line.startswith("attributes #"):
+            line = re.sub(r"\s*\bmemory\([^)]*\)|\s*\bnosync\b", "", line)
+        elif SHARED_ACCESS.match(line):
+            out.append("  call void @__kr_step()")
+        out.append(line)
+    return "\n".join(out)
 
 
 def host_ir(ll, name, args):
@@ -283,7 +318,8 @@ def host_ir(ll, name, args):
             return None, "argument %d is %s (%s), which this harness cannot make" % (a.i, a.kind, a.ty)
     wrapper = ("define void @__kr_thread(ptr %%res, ptr %%ids) {\n%s\n  call void @%s(%s)\n  ret void\n}\n"
                % ("\n".join(pre), name, ", ".join(call)))
-    return text + "\n" + HOST_DECLS + "\n" + "\n".join(ours.values()) + "\n" + defined_ir + "\n" + wrapper, None
+    return stepped(text + "\n" + HOST_DECLS + "\n" + "\n".join(ours.values())) + "\n" + defined_ir + "\n" + wrapper, \
+        None
 
 
 _TRIPLE = []
@@ -306,12 +342,65 @@ HARNESS = r"""
 struct kr_tex { unsigned w, h, fmt, bpp; unsigned char *data; };
 void __kr_thread(void **res, const unsigned *ids);
 static pthread_barrier_t bar;
-void __kr_barrier(void) { pthread_barrier_wait(&bar); }
+/* The schedule (argv[1]): "free" -- the group's threads as the system runs them; "wave:W[:rev]" -- one thread at a
+   time, waves of W threads (0: the whole group; :rev from the last thread back) in lockstep -- round-robin at every
+   access to shared memory (__kr_step) -- each wave running until all its threads are done or at the barrier, the
+   barrier opening when no thread can run (W = 4 is softpipe's way: a quad in lockstep, the quads one after another);
+   "random:S" -- one thread at a time, at each access a seeded random choice whether and to whom to switch. */
+enum { KR_RUN, KR_BAR, KR_DONE };
+static int kr_mode, kr_rev, kr_cur = -1, *kr_st;
+static unsigned kr_w, kr_n, kr_rng = 1;
+static pthread_mutex_t kr_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t *kr_cv;
+static __thread int kr_me;
+static unsigned kr_rand(void) { kr_rng = kr_rng * 1103515245u + 12345u; return kr_rng >> 16; }
+static int kr_at(unsigned p) { return kr_rev ? (int)(kr_n - 1 - p) : (int)p; }
+static int kr_pick(void) {	/* the thread to run now, the mutex held; -1: none can */
+	unsigned i, n = 0, k;
+	if (kr_mode == 2) {
+		if (kr_cur >= 0 && kr_st[kr_cur] == KR_RUN && kr_rand() % 3) return kr_cur;
+		for (i = 0; i < kr_n; i++) n += kr_st[i] == KR_RUN;
+		if (!n) return -1;
+		k = kr_rand() % n;
+		for (i = 0; i < kr_n; i++) if (kr_st[i] == KR_RUN && !k--) return (int)i;
+		return -1;
+	}
+	unsigned w = kr_w && kr_w < kr_n ? kr_w : kr_n;
+	if (kr_cur >= 0) {
+		unsigned p = kr_rev ? kr_n - 1 - kr_cur : (unsigned)kr_cur, w0 = p / w * w, w1 = w0 + w < kr_n ? w0 + w : kr_n;
+		for (i = 1; i <= w1 - w0; i++) { int t = kr_at(w0 + (p - w0 + i) % (w1 - w0)); if (kr_st[t] == KR_RUN) return t; }
+		for (i = w1; i < kr_n; i++) if (kr_st[kr_at(i)] == KR_RUN) return kr_at(i);
+	}
+	for (i = 0; i < kr_n; i++) if (kr_st[kr_at(i)] == KR_RUN) return kr_at(i);
+	return -1;
+}
+static int kr_next(void) {
+	int t = kr_pick(), any = 0;
+	if (t >= 0) return t;
+	for (unsigned i = 0; i < kr_n; i++) if (kr_st[i] == KR_BAR) { kr_st[i] = KR_RUN; any = 1; }
+	if (!any) return -1;
+	kr_cur = -1;	/* the barrier opens: from the first wave again */
+	return kr_pick();
+}
+static void kr_switch(void) {	/* the mutex held: the turn handed on, back when it comes round */
+	kr_cur = kr_next();
+	if (kr_cur >= 0 && kr_cur != kr_me) pthread_cond_signal(&kr_cv[kr_cur]);
+	while (kr_cur != kr_me) pthread_cond_wait(&kr_cv[kr_me], &kr_mu);
+}
+void __kr_step(void) {
+	if (!kr_mode) return;
+	pthread_mutex_lock(&kr_mu); kr_switch(); pthread_mutex_unlock(&kr_mu);
+}
+void __kr_barrier(void) {
+	if (!kr_mode) { pthread_barrier_wait(&bar); return; }
+	pthread_mutex_lock(&kr_mu); kr_st[kr_me] = KR_BAR; kr_switch(); pthread_mutex_unlock(&kr_mu);
+}
 unsigned __kr_tex_width(struct kr_tex *t) { return t->w; }
 unsigned __kr_tex_height(struct kr_tex *t) { return t->h; }
 static unsigned char unorm8(float f) { if (!(f > 0.0f)) return 0; if (f >= 1.0f) return 255;
 	return (unsigned char)nearbyintf(f * 255.0f); }
 void __kr_tex_write_f(struct kr_tex *t, unsigned x, unsigned y, float r, float g, float b, float a) {
+	__kr_step();
 	if (x >= t->w || y >= t->h) return;
 	unsigned char *p = t->data + ((size_t)y * t->w + x) * t->bpp;
 	float v[4] = { r, g, b, a };
@@ -324,6 +413,7 @@ void __kr_tex_write_f(struct kr_tex *t, unsigned x, unsigned y, float r, float g
 	}
 }
 void __kr_tex_write_u(struct kr_tex *t, unsigned x, unsigned y, unsigned r, unsigned g, unsigned b, unsigned a) {
+	__kr_step();
 	if (x >= t->w || y >= t->h) return;
 	unsigned char *p = t->data + ((size_t)y * t->w + x) * t->bpp;
 	unsigned v[4] = { r, g, b, a };
@@ -344,13 +434,38 @@ static void save(const char *path, const void *b, size_t n) {
 	FILE *f = fopen(p, "wb"); if (!f || fwrite(b, 1, n, f) != n) { perror(p); exit(2); } fclose(f);
 }
 struct job { void **res; unsigned ids[19]; };
-static void *run(void *p) { struct job *j = p; __kr_thread(j->res, j->ids); return NULL; }
-int main(void) {
+static void *run(void *p) {
+	struct job *j = p;
+	if (kr_mode) {
+		pthread_mutex_lock(&kr_mu);
+		kr_me = (int)j->ids[18];
+		while (kr_cur != kr_me) pthread_cond_wait(&kr_cv[kr_me], &kr_mu);
+		pthread_mutex_unlock(&kr_mu);
+	}
+	__kr_thread(j->res, j->ids);
+	if (kr_mode) {
+		pthread_mutex_lock(&kr_mu);
+		kr_st[kr_me] = KR_DONE;
+		kr_cur = kr_next();
+		if (kr_cur >= 0) pthread_cond_signal(&kr_cv[kr_cur]);
+		pthread_mutex_unlock(&kr_mu);
+	}
+	return NULL;
+}
+int main(int argc, char **argv) {
 	void *res[@@NPARAM@@ + 1] = { 0 };
 	size_t len[@@NPARAM@@ + 1] = { 0 };
 	struct kr_tex tex[@@NPARAM@@ + 1];
 	const unsigned G[3] = { @@GRID@@ }, T[3] = { @@GROUP@@ };
 	const unsigned nt = T[0] * T[1] * T[2];
+	const char *sched = argc > 1 ? argv[1] : "free";
+	if (!strncmp(sched, "wave:", 5)) { kr_mode = 1; kr_w = strtoul(sched + 5, NULL, 10); kr_rev = strstr(sched, ":rev") != NULL; }
+	else if (!strncmp(sched, "random:", 7)) { kr_mode = 2; kr_rng = (unsigned)strtoul(sched + 7, NULL, 10) * 2654435761u + 1; }
+	else if (strcmp(sched, "free")) { fprintf(stderr, "kernelref harness: no schedule %s\n", sched); return 2; }
+	kr_n = nt;
+	kr_st = calloc(nt, sizeof(*kr_st));
+	kr_cv = calloc(nt, sizeof(*kr_cv));
+	for (unsigned i = 0; i < nt; i++) pthread_cond_init(&kr_cv[i], NULL);
 @@SETUP@@
 	struct job *jobs = calloc(nt, sizeof(*jobs));
 	pthread_t *th = calloc(nt, sizeof(*th));
@@ -360,6 +475,9 @@ int main(void) {
 		memcpy(gres, res, sizeof(gres));
 @@GROUPMEM@@
 		pthread_barrier_init(&bar, NULL, nt);
+		for (unsigned i = 0; i < nt; i++) kr_st[i] = KR_RUN;
+		kr_cur = -1;
+		kr_cur = kr_mode ? kr_next() : -1;
 		unsigned g[3] = { gx, gy, gz }, k = 0;
 		for (unsigned tz = 0; tz < T[2]; tz++) for (unsigned ty = 0; ty < T[1]; ty++) for (unsigned tx = 0; tx < T[0]; tx++, k++) {
 			unsigned t[3] = { tx, ty, tz };
@@ -477,15 +595,11 @@ def _close_halves(x, y, tol):
     return True
 
 
-def compare(a, path, fmt, tol, loose=False):
-    """What differs between the CPU's and softpipe's copy of one resource, or None.
+def compare(a, cpu, sp, fmt, tol, loose=False):
+    """What differs between the CPU's and softpipe's copy (bytes) of one resource, or None.
     LOOSE (--corpus): the TOLERANCE also for float members of structs and packed_float types (a word that is a
     normal float32 on both sides) and for halves (at least 2^-9, one half ulp), and words that are NaN on both sides
     are equal -- Apple's kernels are built with fast math, where Metal allows that much and no exact answer."""
-    with open(path + ".cpu", "rb") as f:
-        cpu = f.read()
-    with open(path + ".sp", "rb") as f:
-        sp = f.read()
     if len(cpu) != len(sp):
         return "%d bytes on the CPU, %d from softpipe" % (len(cpu), len(sp))
     if fmt in UNORM8:
@@ -523,8 +637,190 @@ def compare(a, path, fmt, tol, loose=False):
                len(bad), len(cpu) // 4))
 
 
+def word_kind(a, fmt):
+    """how a resource's words read for the band: u8 (unorm8 bytes), f32, h16 (two halves), i32, u32, or any (a struct:
+    floats when every value of the word is a finite float32 that is not a denormal, else u32)"""
+    if fmt in UNORM8:
+        return "u8"
+    if fmt in (125, 55):
+        return "f32"
+    if fmt is not None:
+        return "u32"
+    tn = a.type_name
+    if re.match(r"(int|short|char|long)\b", tn):
+        return "i32"
+    if re.match(r"(uint|ushort|uchar|ulong|bool|metal::_atomic|atomic)", tn):
+        return "u32"
+    if tn.startswith("half"):
+        return "h16"
+    if tn.startswith(("float", "packed_float")):
+        return "f32"
+    return "any"
+
+
+def _plain(f):
+    return f == f and abs(f) != float("inf") and (f == 0.0 or abs(f) >= 2.0 ** -126)
+
+
+def word_values(kind, word):
+    """the numbers one word holds (a list: unorm8 bytes and halves are several)"""
+    if kind == "u8":
+        return list(word)
+    if kind == "h16":
+        return list(struct.unpack("<2e", word))
+    if kind == "f32":
+        return [struct.unpack("<f", word)[0]]
+    if kind == "i32":
+        return [struct.unpack("<i", word)[0]]
+    return [struct.unpack("<I", word)[0]]
+
+
+def outside_band(a, fmt, sp, answers):
+    """softpipe's first word that none of the CPU's ANSWERS has and that lies outside the range they span, the part
+    by part (a NaN only inside when an answer has a NaN there): text, or None"""
+    kind = word_kind(a, fmt)
+    for w in range(len(sp) // 4):
+        x = sp[4 * w:4 * w + 4]
+        vs = [ans[4 * w:4 * w + 4] for ans in answers]
+        if x in vs:
+            continue
+        k = kind
+        if k == "any":
+            k = "f32" if all(_plain(struct.unpack("<f", v)[0]) for v in vs + [x]) else "u32"
+        xs, cols = word_values(k, x), list(zip(*[word_values(k, v) for v in vs]))
+        for i, xv in enumerate(xs):
+            col = cols[i]
+            nums = [v for v in col if v == v]
+            if xv != xv:
+                if len(nums) < len(col):
+                    continue
+            elif nums and min(nums) <= xv <= max(nums):
+                continue
+            return "word %d: softpipe %r, the CPU's %d answers span %r .. %r" % (
+                w, xv, len(answers), min(nums) if nums else "NaN", max(nums) if nums else "NaN")
+    return None
+
+
+def fclass(f):
+    return "NaN" if f != f else "+inf" if f == float("inf") else "-inf" if f == -float("inf") else "number"
+
+
+def fast_equal(x, y, ulps, absol):
+    """two float32 words equal under fast math: the same class (NaN, +inf, -inf, a number), and numbers within ULPS
+    units in the last place of the larger or within ABS; a denormal counts as zero (denorms_disable)"""
+    fx, fy = struct.unpack("<f", x)[0], struct.unpack("<f", y)[0]
+    if fclass(fx) != fclass(fy):
+        return False
+    if fclass(fx) != "number":
+        return True
+    fx, fy = (0.0 if abs(f) < 2.0 ** -126 else f for f in (fx, fy))
+    m = max(abs(fx), abs(fy))
+    ulp = 2.0 ** (math.frexp(m)[1] - 24) if m else 2.0 ** -149
+    return abs(fx - fy) <= max(ulps * ulp, absol)
+
+
+def compare_spec(a, cpu, sp, fmt, spec):
+    """compare() for a kernelchecks.py run: its own comparison of the output, or float words under fast math
+    (spec's tol) and everything else exactly"""
+    same = (spec.get("same") or {}).get(a.loc)
+    if same:
+        return same(cpu, sp)
+    if len(cpu) != len(sp):
+        return "%d bytes on the CPU, %d from softpipe" % (len(cpu), len(sp))
+    kind = (spec.get("kinds") or {}).get(a.loc) or ("f32" if "float" in a.type_name or fmt in (125, 55) else "u32")
+    t = spec.get("tol") or {}
+    ulps, absol = t.get("ulps", 64), t.get("abs", 0.0)
+    bad = [w for w in range(len(cpu) // 4) if cpu[4 * w:4 * w + 4] != sp[4 * w:4 * w + 4] and
+           not (kind == "f32" and fast_equal(cpu[4 * w:4 * w + 4], sp[4 * w:4 * w + 4], ulps, absol))]
+    if not bad:
+        return None
+    w = bad[0]
+    f = "<f" if kind == "f32" else "<i" if kind == "i32" else "<I"
+    return ("word %d: CPU %r, softpipe %r (%d of %d words differ beyond %d ulps / %g)"
+            % (w, struct.unpack(f, cpu[4 * w:4 * w + 4])[0], struct.unpack(f, sp[4 * w:4 * w + 4])[0], len(bad),
+               len(cpu) // 4, ulps, absol))
+
+
+def schedules(nt, n=16):
+    """the CPU side's schedules for a group of NT threads (the harness's argv[1]): the system's own twice, the waves,
+    and seeded random ones to make N"""
+    out, seen = ["free", "free"], set()
+    for s in ("wave:1", "wave:1:rev", "wave:4", "wave:4:rev", "wave:2", "wave:8", "wave:16", "wave:32", "wave:0",
+              "wave:0:rev"):
+        w = int(s.split(":")[1])
+        key = (nt if w == 0 or w >= nt else w, s.endswith(":rev"))
+        if key not in seen:
+            seen.add(key)
+            out.append(s)
+    seed = 1
+    while len(out) < n:
+        out.append("random:%d" % seed)
+        seed += 1
+    return out[:n]
+
+
+def cpu_answers(work, outputs, nt, first_seconds):
+    """[(schedule, {path: bytes} or None)]: the CPU side again under each schedule (None: it did not finish)"""
+    tmo = min(120, max(20, 10 * first_seconds))
+    out = []
+    for s in schedules(nt):
+        try:
+            r = subprocess.run([os.path.join(work, "harness"), s], capture_output=True, timeout=tmo)
+        except subprocess.TimeoutExpired:
+            out.append((s, None))
+            continue
+        if r.returncode:
+            out.append((s, None))
+            continue
+        ans = {}
+        for _, path, _, _ in outputs:
+            with open(path + ".cpu", "rb") as f:
+                ans[path] = f.read()
+        out.append((s, ans))
+    return out
+
+
+def lone_threads(args):
+    """the dispatch for a kernel none of whose threads can tell itself apart -- no thread position among its arguments,
+    or only ones marked unused: one thread per threadgroup (4 groups) when it reads its group's position, else one
+    thread. With more, every thread of a group does the same work on the same memory: a race of kernelref's making,
+    which no dispatch with one answer has. None: the threads can tell themselves apart."""
+    used = [a for a in args if a.role == "id" and '"air.arg_unused"' not in a.md]
+    if any(a.kind in ("air.thread_position_in_grid", "air.thread_position_in_threadgroup",
+                      "air.thread_index_in_threadgroup") for a in used):
+        return None
+    if any(a.kind == "air.threadgroup_position_in_grid" for a in used):
+        return ((4, 1, 1), (1, 1, 1))
+    return ((1, 1, 1), (1, 1, 1))
+
+
+VERDICT_ORDER = ("DIED", "FAIL", "REFUSED", "NOTRUN", "SKIP", "VACUOUS", "PASS")
+
+
 def run_case(case, tools, tol, verbose=False):
-    """('PASS'|'FAIL'|'DIED'|'REFUSED'|'SKIP', text)."""
+    """('PASS'|'FAIL'|'DIED'|'REFUSED'|'SKIP'|'NOTRUN'|'VACUOUS', text); --corpus: a kernel kernelchecks.py lists is
+    run as it says"""
+    make = kernelchecks.CHECKS.get((case.get("label", ""), case["fn"])) if case.get("corpus") else None
+    if not make:
+        return run_one(case, tools, tol)
+    runs = make(random.Random("%s:%s" % (case["label"], case["fn"])))
+    verdicts, texts = [], []
+    for r in runs:
+        c = dict(case)
+        if r.get("corpus"):
+            c["grid"], c["what"] = kernelchecks.CORPUS_GRID, r.get("what", "the corpus default")
+        else:
+            c["spec"] = r
+        v, t = run_one(c, tools, tol)
+        verdicts.append(v)
+        texts.append("[%s] %s: %s" % (v, r.get("what", ""), t))
+    return min(verdicts, key=VERDICT_ORDER.index), \
+        "checked by kernelchecks.py, %d runs: %s" % (len(runs), " || ".join(texts))
+
+
+def run_one(case, tools, tol):
+    """one dispatch of one kernel: ('PASS'|'FAIL'|'DIED'|'REFUSED'|'SKIP'|'NOTRUN'|'VACUOUS', text)"""
+    spec = case.get("spec")
     with tempfile.TemporaryDirectory() as work:
         bc = module_bitcode(case["file"], case["fn"], work)
         ll = subprocess.run([llvm("llvm-dis"), "-o", "-", bc], capture_output=True, text=True, check=True).stdout
@@ -534,19 +830,29 @@ def run_case(case, tools, tol, verbose=False):
         if re.search(r"air\.function_constant|is_function_constant_defined", ll):
             return "SKIP", "function constants (the contract has no specialisation; Metal specialises first)"
         twod = any(a.role == "id" and a.ty.startswith("<") for a in args)
-        grid, group = case.get("grid") or (((2, 2, 1), (4, 4, 1)) if twod else ((4, 1, 1), (16, 1, 1)))
-        res, sp_args, outputs = {}, [], []
+        grid, group = (spec or {}).get("grid") or case.get("grid") or \
+            (case.get("corpus") and lone_threads(args)) or \
+            (((2, 2, 1), (4, 4, 1)) if twod else ((4, 1, 1), (16, 1, 1)))
+        res, sp_args, outputs, inputs = {}, [], [], {}
         for a in args:
             if a.role == "buffer":
-                size = case.get("bufsize", {}).get(a.loc) or a.size or 4096
                 path = os.path.join(work, "b%d" % a.loc)
+                if spec:
+                    if a.loc not in spec["buf"]:
+                        return "SKIP", "kernelchecks.py gives no buffer %d" % a.loc
+                    data = spec["buf"][a.loc]
+                else:
+                    size = case.get("bufsize", {}).get(a.loc) or a.size or 4096
+                    data = fill(a, size, case.get("buf", {}).get(a.loc), corpus=bool(case.get("corpus")))
                 with open(path, "wb") as f:
-                    f.write(fill(a, size, case.get("buf", {}).get(a.loc), corpus=bool(case.get("corpus"))))
+                    f.write(data)
+                inputs[a.loc] = data
                 res[a.i] = dict(path=path)
                 sp_args.append("b:%d:%s" % (a.loc, path))
                 outputs.append((a, path, None, "buffer %d (%s)" % (a.loc, a.type_name)))
             elif a.role == "texture":
-                fmt, w, h = case.get("tex", {}).get(a.loc, (73 if "uint" in a.type_name else 70, 8, 8))
+                fmt, w, h = ((spec or {}).get("tex") or case.get("tex", {})).get(
+                    a.loc, (73 if "uint" in a.type_name else 70, 8, 8))
                 bpp = TEXEL_BYTES[fmt]
                 path = os.path.join(work, "t%d" % a.loc)
                 with open(path, "wb") as f:
@@ -564,7 +870,9 @@ def run_case(case, tools, tol, verbose=False):
             elif a.role == "sampler":
                 res[a.i] = {}
                 sp_args.append("s:%d" % a.loc)
+        t0 = time.time()
         why = run_cpu(ll, name, args, res, grid, group, work)
+        first_seconds = time.time() - t0
         if why:
             return "SKIP", "CPU side: " + why
         cmd = [tools["kernelrun"], bc, name, "%d,%d,%d" % grid, "%d,%d,%d" % group] + sp_args
@@ -588,44 +896,82 @@ def run_case(case, tools, tol, verbose=False):
             if case.get("corpus") and last.startswith("failed:"):
                 return "NOTRUN", "softpipe side: " + last
             return "FAIL", "softpipe side: " + last
-        bad, written = [], []
+        cpu, sp = {}, {}
         for a, path, fmt, what in outputs:
-            d = compare(a, path, fmt, tol, loose=bool(case.get("corpus")))
-            if d:
-                bad.append("%s: %s" % (what, d))
+            with open(path + ".cpu", "rb") as f0, open(path + ".sp", "rb") as f1:
+                cpu[path], sp[path] = f0.read(), f1.read()
+
+        def differs(ans):
+            """what differs between softpipe's answer and the CPU's ANS ({path: bytes}), resource by resource"""
+            out = []
+            for a, path, fmt, what in outputs:
+                d = compare_spec(a, ans[path], sp[path], fmt, spec) if spec else \
+                    compare(a, ans[path], sp[path], fmt, tol, loose=bool(case.get("corpus")))
+                if d:
+                    out.append("%s: %s" % (what, d))
+            return out
+        bad, written = differs(cpu), []
+        for a, path, fmt, what in outputs:
             # how much the kernel changed, so that "equal" is not two copies of the input
-            with open(path, "rb") as f0, open(path + ".cpu", "rb") as f1:
-                x, y = f0.read(), f1.read()
+            with open(path, "rb") as f0:
+                x, y = f0.read(), cpu[path]
             changed = sum(1 for w in range(len(x) // 4) if x[4 * w:4 * w + 4] != y[4 * w:4 * w + 4])
             written.append("%s %d word%s written" % (what, changed, "" if changed == 1 else "s"))
         n = group[0] * group[1] * group[2] * grid[0] * grid[1] * grid[2]
-        summary = "%d threads in %dx%dx%d groups of %dx%dx%d; %s" % (
-            n, grid[0], grid[1], grid[2], group[0], group[1], group[2], ", ".join(written) or "no outputs")
-        if bad and case.get("corpus"):
-            # (--corpus) is LLVM's answer an answer? The harness runs each threadgroup's threads as real threads: a
-            # kernel whose result depends on their order (a race, or SIMD-group lockstep assumed without a barrier)
-            # has none. The CPU side again, five times: a different result is RACY, not a FAIL.
-            first = {}
+        summary = "%d thread%s in %dx%dx%d groups of %dx%dx%d; %s" % (
+            n, "" if n == 1 else "s", grid[0], grid[1], grid[2], group[0], group[1], group[2],
+            ", ".join(written) or "no outputs")
+        nt = group[0] * group[1] * group[2]
+        how = "equal" + (" (fast math: %d ulps / %g)" % ((spec.get("tol") or {}).get("ulps", 64),
+                                                         (spec.get("tol") or {}).get("abs", 0.0)) if spec else "")
+        if bad and nt > 1 and (case.get("corpus") or spec):
+            # is LLVM's answer one answer? The CPU side again under the 16 schedules: if its answers differ, the
+            # result depends on the order of the threads and softpipe's must be one of them (or inside their range)
+            runs = cpu_answers(work, outputs, nt, first_seconds)
+            done = [(s, ans) for s, ans in runs if ans is not None]
+            distinct = []
+            for s, ans in [("free", cpu)] + done:
+                if all(ans != d for _, d in distinct):
+                    distinct.append((s, ans))
+            lost = len(runs) - len(done)
+            note = "%d distinct in %d runs under %d schedules%s" % (
+                len(distinct), len(done) + 1, len(runs), ", %d did not finish" % lost if lost else "")
+            if len(distinct) == 1:
+                bad.append("the CPU's answer is the same in every run (%s)" % note)
+            else:
+                match = next((s for s, ans in distinct if not differs(ans)), None)
+                if match:
+                    bad, how = [], "softpipe's answer is the CPU's under schedule %s (the CPU's answer varies: %s)" % (
+                        match, note)
+                else:
+                    out = [d for d in ("%s: %s" % (what, outside_band(a, fmt, sp[path], [ans[path] for _, ans in distinct]))
+                                       for a, path, fmt, what in outputs) if not d.endswith(": None")]
+                    if out:
+                        bad = ["none of the CPU's answers (%s) and outside the range they span: %s" % (note, "; ".join(out))]
+                    else:
+                        bad, how = [], "softpipe's answer is none of the CPU's but inside the range they span, word by " \
+                            "word (the CPU's answer varies: %s)" % note
+        if spec and spec.get("props"):
+            outs = {}
             for a, path, fmt, what in outputs:
-                with open(path + ".cpu", "rb") as f0:
-                    first[path] = f0.read()
-            for _ in range(5):
-                try:
-                    subprocess.run([os.path.join(work, "harness")], capture_output=True, timeout=120)
-                except subprocess.TimeoutExpired:
-                    break
-                for a, path, fmt, what in outputs:
-                    with open(path + ".cpu", "rb") as f0:
-                        if f0.read() != first[path]:
-                            return "RACY", summary + " -- the CPU's own answer changes from run to run (%s): " \
-                                "the result depends on the order of the threads; " % what + "; ".join(bad)
+                outs[a.loc] = sp[path]
+            mine = {a.loc: cpu[path] for a, path, fmt, what in outputs}
+            p_cpu, p_sp = spec["props"](inputs, mine), spec["props"](inputs, outs)
+            if p_cpu:
+                bad.append("the CPU's answer fails kernelchecks.py's check too -- the check is wrong: " +
+                           "; ".join(p_cpu[:3]))
+            if p_sp:
+                bad.append("softpipe's answer fails the kernel's math: %s%s" % (
+                    "; ".join(p_sp[:4]), " (%d problems)" % len(p_sp) if len(p_sp) > 4 else ""))
+            if not p_cpu and not p_sp:
+                how += "; the kernel's math holds on both answers"
         if bad:
             return "FAIL", summary + " -- " + "; ".join(bad)
         if not any(not w.endswith(" 0 words written") for w in written):
             # (--corpus: these inputs made the kernel write nothing -- no evidence either way)
             return ("VACUOUS" if case.get("corpus") else "FAIL"), \
                 summary + " -- nothing was written on either side: a vacuous comparison"
-        return "PASS", summary + " -- equal"
+        return "PASS", summary + " -- " + how
 
 
 def suite():
@@ -686,13 +1032,16 @@ def run_corpus(path, tools, tol, jobs, out):
             concurrent.futures.ProcessPoolExecutor(max_workers=jobs) as pool:
         for verdict, label, fn, text in pool.map(corpus_case, ((c, tools, tol) for c in cases), chunksize=4):
             counts[verdict] = counts.get(verdict, 0) + 1
+            for k, mark in (("checked", "checked by kernelchecks.py"), ("varies", "the CPU's answer varies")):
+                counts[k] = counts.get(k, 0) + (mark in text)
             fp.write("%s\t%s\t%s\t%s\n" % (verdict, label, fn, text))
             if verdict != "SKIP":
                 print("%-7s %-40s %s" % (verdict, (label + ":" + fn)[-40:], text[:200]))
     print("kernelref: %d pass, %d FAIL, %d died on softpipe, %d refused by the library, %d skipped (of %d);"
-          " %d vacuous, %d not run, %d racy" % (counts.get("PASS", 0), counts.get("FAIL", 0), counts.get("DIED", 0),
-                                               counts.get("REFUSED", 0), counts.get("SKIP", 0), len(cases),
-                                               counts.get("VACUOUS", 0), counts.get("NOTRUN", 0), counts.get("RACY", 0)))
+          " %d vacuous, %d not run; %d checked by kernelchecks.py, %d against the CPU's varying answers"
+          % (counts.get("PASS", 0), counts.get("FAIL", 0), counts.get("DIED", 0), counts.get("REFUSED", 0),
+             counts.get("SKIP", 0), len(cases), counts.get("VACUOUS", 0), counts.get("NOTRUN", 0),
+             counts.get("checked", 0), counts.get("varies", 0)))
     return 1 if counts.get("FAIL") or counts.get("DIED") else 0
 
 

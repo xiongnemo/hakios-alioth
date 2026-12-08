@@ -15,7 +15,10 @@ The gates (.github/workflows/metal-check.yml):
   reader     upstream's reader check passes against the tree's reader
   sweep      no function died in the sweep but of a renderer limit known-limits.tsv lists, or as
              known-failures.tsv lists that function (a front-end bug found and not yet fixed)
-  kernelref  no kernel differs from LLVM's answer, and none died but of a listed limit -- or is listed so
+  kernelref  no kernel differs from LLVM's answer -- where that varies with the order of the threads, from every
+             answer of kernelref's 16 schedules and from the range they span; for kernelchecks.py's kernels, beyond
+             fast math or from what their math says -- and none died but of a listed limit, or is listed so
+             (known-failures.tsv, an allowlist that takes a new line only with the owner's OK)
 usage: report.py [--check DIR] [--sweep DIR] --out DIR [--require check,sweep] [--gate]"""
 import argparse
 import collections
@@ -386,11 +389,20 @@ def main():
         suite_ok = bool(m) and m.group(2) == '0' and m.group(3) == '0'
         kc_rows = [l.split('\t') for l in lines(os.path.join(W, 'kernelref-corpus.tsv')) or [] if l]
         kcount = collections.Counter(r[0] for r in kc_rows)
+        text = lambda r: r[3] if len(r) > 3 else ''  # noqa: E731
+        checked = [r for r in kc_rows if 'checked by kernelchecks.py' in text(r)]
+        varies = [r for r in kc_rows if r[0] == 'PASS' and "the CPU's answer varies" in text(r)]
         R.append('every kernel of the corpus (%d), default inputs, floats within 1e-5 (fast math): %d PASS, %d FAIL, '
                  '%d DIED, %d REFUSED, %d SKIP, %d VACUOUS (the inputs made it write nothing), %d NOTRUN (an input the '
-                 'library refused), %d RACY (the CPU\'s own answer varies from run to run)' % (
+                 'library refused); %d checked by their own math instead (kernelchecks.py: realistic inputs, their '
+                 'dispatch, properties), %d passed against the set of the CPU\'s answers (it varies with the order of '
+                 'the threads: 16 schedules)' % (
                      len(kc_rows), kcount['PASS'], kcount['FAIL'], kcount['DIED'], kcount['REFUSED'], kcount['SKIP'],
-                     kcount['VACUOUS'], kcount['NOTRUN'], kcount['RACY']))
+                     kcount['VACUOUS'], kcount['NOTRUN'], len(checked), len(varies)))
+        R.append('')
+        R.append('known-failures.tsv lists %s.' % (
+            '%d kernelref kernels' % sum(1 for k in KNOWN if k[0] == 'kernelref') if any(k[0] == 'kernelref' for k in KNOWN)
+            else 'no kernelref kernel (an empty allowlist: a new line needs the owner\'s OK)'))
         R.append('')
         klisted = lambda r: ('kernelref', r[1], r[2]) in KNOWN  # noqa: E731
         kfail = [r for r in kc_rows if r[0] == 'FAIL' and not klisted(r)]
@@ -412,10 +424,22 @@ def main():
         R.append('PASS (%d): %s%s' % (len(passed), ', '.join('`%s:%s`' % (os.path.basename(r[1]), r[2]) for r in passed[:60]),
                                       ' ...' if len(passed) > 60 else ''))
         R.append('')
+        R.append('### Checked by their own math (tools/air/kernelchecks.py): %d' % len(checked))
+        R.append('')
+        for r in checked:
+            R.append('- %s `%s:%s`:' % (r[0], r[1], r[2]))
+            for part in text(r).split(': ', 1)[-1].split(' || '):
+                R.append('  - %s' % part[:600])
+        R.append('')
+        R.append('### Passed against the set of the CPU\'s answers (the order of the threads changes it): %d' % len(varies))
+        R.append('')
+        for r in varies:
+            m = re.search(r"softpipe's answer is [^;|]*\(the CPU's answer varies: [^)]*\)", text(r))
+            R.append('- `%s:%s`: %s' % (r[1], r[2], m.group(0) if m else text(r)[-300:]))
+        R.append('')
         for title, v in (('Skipped (no exact CPU reference, or an input the harness cannot make)', 'SKIP'),
                          ('Refused by the library', 'REFUSED'), ('Not run (the library refused an input)', 'NOTRUN'),
-                         ('Vacuous (nothing written with these inputs)', 'VACUOUS'),
-                         ('Racy (threads race on the CPU: no reference)', 'RACY')):
+                         ('Vacuous (nothing written with these inputs)', 'VACUOUS')):
             cl, n = classes([('%s:%s' % (r[1], r[2]), r[3] if len(r) > 3 else '') for r in kc_rows if r[0] == v],
                             norm_reason, 30)
             R.append('### %s: %d' % (title, kcount[v]))
@@ -423,9 +447,11 @@ def main():
             R += class_lines(cl, n, 'reason')
             R.append('')
         gates.append((suite_ok and not kfail and not kdied_other and bool(ks), 'kernelref',
-                      'suite: %s; corpus: %d PASS, %d FAIL (%d listed), %d DIED (%d of listed limits)' % (
-                          ks[-1] if ks else 'no result', kcount['PASS'], kcount['FAIL'], len(kfail_listed), len(kdied),
-                          len(kdied) - len(kdied_other))))
+                      'suite: %s; corpus: %d PASS (%d checked by their own math, %d against the CPU\'s varying answers), '
+                      '%d FAIL (%d listed), %d DIED (%d of listed limits)' % (
+                          ks[-1] if ks else 'no result', kcount['PASS'],
+                          sum(1 for r in checked if r[0] == 'PASS'), len(varies), kcount['FAIL'], len(kfail_listed),
+                          len(kdied), len(kdied) - len(kdied_other))))
 
     # --- gates -----------------------------------------------------------------------------------------------------
     S.append('## Metal front-end host check: %s' % ('PASS' if all(g[0] for g in gates) else 'FAIL'))
