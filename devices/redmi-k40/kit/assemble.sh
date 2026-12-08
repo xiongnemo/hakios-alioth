@@ -227,6 +227,9 @@ else
 		*) die "KIT_LANG must be en, zh-Hans or zh-Hant (the languages the system image has)" ;;
 	esac
 	if [ "$KIT_TOUCH" = 1 ]; then SETTINGS_WORDS+=("touch_crc0=1"); fi
+	# (2026-12-08, the owner) a cellular package (MODEM=1) starts in airplane mode with Wi-Fi and Bluetooth on: the
+	# radio is switched in Control Center (init.c airplane=1). Out of boot/settings.txt, iOS starts with the radio on.
+	if [ "${MODEM:-0}" = 1 ] && [[ " ${KIT_ARGS:-} " != *" airplane="* ]]; then SETTINGS_WORDS+=("airplane=1"); fi
 	# (an array, never a plain $KIT_ARGS: metal_apps=* would be a file-name pattern)
 	read -r -a EXTRA_WORDS <<< "$KIT_ARGS" || true
 	# (printable ASCII only, whatever the computer's locale: a range like [!-~] follows the locale's collation)
@@ -325,6 +328,9 @@ if [ "$SETTINGS_KEEP" = 0 ]; then
 		echo "#"
 		echo "#   lang=zh-Hans    简体中文界面 / Simplified Chinese (lang=zh-Hant: 繁體中文; no lang=: English)"
 		echo "#   touch_crc0=1    换过的屏触摸没反应时 / a replacement screen whose touch does not respond (issue #4)"
+		echo "#   airplane=1      开机时飞行模式，Wi-Fi 和蓝牙照开，蜂窝在控制中心里开关（MODEM=1 的包默认有）"
+		echo "#                   start in airplane mode with Wi-Fi and Bluetooth on; Control Center switches the cellular"
+		echo "#                   radio (MODEM=1 packages have it)"
 		echo "#   more / 更多: https://github.com/xiongnemo/hakios-alioth/blob/alioth/docs/alioth/boot-args.md"
 		echo "#"
 		for w in "${SETTINGS_WORDS[@]}"; do echo "$w"; done
