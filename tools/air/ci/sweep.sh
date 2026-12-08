@@ -23,9 +23,21 @@ cp "$MC_CORPUS/libs-phone.txt" "$MC_OUT/"
 t0=$(date +%s)
 # 1. the NIR of every function, to find the subgroup code (the tree's air2nir, assertions on: a library it dies on
 #    is decided by the AIR instead)
+#    (its deaths -- an assertion of the front-end a release build does not make -- are kept: air2nir-assert.tsv)
+nir1() {   # INDEX LIBRARY AIR2NIR DIR
+	local rc=0
+	timeout 900 "$3" "$2" > "$4/$1.nir" 2> "$4/$1.err" || rc=$?
+	if [ "$rc" = 124 ] || [ "$rc" -ge 128 ]; then
+		printf '%s\t%s\t%s\tafter %s\t%s\n' "$1" "${2#"$MC_CORPUS"/}" "$rc" "$(grep -a '^name: ' "$4/$1.nir" | tail -1 | cut -c7-)" \
+			"$(grep -a -m1 -E 'Assertion|error|abort' "$4/$1.err" | sed 's#[^ ]*mesa-[0-9.]*/src/##; s#\.\./src/##' | cut -c1-240)"
+	fi
+	rm -f "$4/$1.err"
+}
+export -f nir1
 nl -ba -w1 -s$'\t' "$MC_CORPUS/libs.txt" |
-	xargs -d '\n' -P "$JOBS" -I{} bash -c 'IFS=$'"'"'\t'"'"' read -r i l <<< "$1"; timeout 900 "$2" "$l" > "$3/$i.nir" 2> /dev/null || true' \
-		_ {} "$AIR2NIR_SP" "$S/nir"
+	xargs -d '\n' -P "$JOBS" -I{} bash -c 'IFS=$'"'"'\t'"'"' read -r i l <<< "$1"; nir1 "$i" "$l" "$2" "$3"' \
+		_ {} "$AIR2NIR_SP" "$S/nir" | LC_ALL=C sort -n > "$O/air2nir-assert.tsv"
+echo "sweep.sh: the tree's air2nir with assertions died on $(wc -l < "$O/air2nir-assert.tsv") libraries"
 python3 -I "$HERE/manifest.py" "$MC_CORPUS/libs.txt" "$MC_CORPUS" "$S" "$S/nir" | tee "$O/manifest.txt"
 cp "$S/libs.tsv" "$O/libs.tsv"
 rm -rf "$S/nir"

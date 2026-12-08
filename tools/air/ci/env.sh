@@ -33,3 +33,4 @@ AIR2NIR_SP=$SPBUILD/src/compiler/air/air2nir
 : "${GALLIUM_DRIVER:=softpipe}"
 export MC_ROOT MC_WORK MC_CORPUS MC_OUT MC_MESA JOBS LLVM_BIN PATH SPBUILD GALLIUM_DRIVER
 mkdir -p "$MC_WORK" "$MC_OUT"
+ulimit -c 0 2> /dev/null || true   # (a dying shader process writes no core file)

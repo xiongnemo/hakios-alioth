@@ -93,7 +93,7 @@ fi
 
 find "$C/rootfs" -type f -name '*.metallib' -size +1k | LC_ALL=C sort > "$C/libs-rootfs.txt"
 ls "$C"/flutter/*.metallib > "$C/libs-flutter.txt"
-cat "$C/libs-rootfs.txt" "$C/libs-flutter.txt" "$C/public/alioth-tests.metallib" > "$C/libs.txt"
+{ cat "$C/libs-rootfs.txt" "$C/libs-flutter.txt"; echo "$C/public/alioth-tests.metallib"; } > "$C/libs.txt"
 # (as the other lists' keys: the path below MC_CORPUS)
 sed 's#^#'"$C"'/rootfs/#' "$C/system.files" | LC_ALL=C sort | LC_ALL=C comm -12 - "$C/libs-rootfs.txt" |
 	cat - "$C/libs-flutter.txt" | sed 's#^'"$C"'/##' > "$C/libs-phone.txt"

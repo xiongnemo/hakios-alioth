@@ -266,6 +266,14 @@ def main():
         R.append('')
         R.append(' '.join(lines(os.path.join(sw, 'manifest.txt')) or []))
         R.append('')
+        aa = [l.split('\t') for l in lines(os.path.join(sw, 'air2nir-assert.tsv')) or [] if l]
+        R.append('The tree\'s air2nir built with assertions (build-sp) printing the NIR of every library: died on %d '
+                 '(a front-end assertion the release corpus report does not make; informational):' % len(aa))
+        R.append('')
+        for c in aa[:30]:
+            c = (c + [''] * 5)[:5]
+            R.append('- `%s` rc %s, %s: `%s`' % (c[1], c[2], c[3], c[4]))
+        R.append('')
         sets = [('everything', rows),
                 ('the corpus (every metallib)', [r for r in rows if r[0] == 'corpus']),
                 ('CoreAnimation\'s 451 specialised modules', [r for r in rows if r[0] == 'ca']),
