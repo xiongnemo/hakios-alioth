@@ -2223,6 +2223,31 @@ format_is_depth_stencil(enum pipe_format f)
 }
 
 /*
+ * (the K40's, 12-09) A colour attachment's clear value as Gallium reads it. MTLClearColor is four doubles whatever the
+ * attachment's format, and the driver hands them over as floats; Gallium's union is read as .ui of a pure unsigned
+ * format and .i of a pure signed one (freedreno packs the GMEM clear and the 2D engine's solid colour from those), so
+ * the floats' BITS were taken for the integers: System Check's Pixels tab (pix.fmt.*int.clear) cleared R8Uint to 3
+ * and read 255 (3.0f is 0x40400000, saturated to the channel), R32Sint to -3 and read -1069547520. Now the value
+ * itself, as a cast takes it: NaN 0, saturated at the 32-bit ends (the format's own range is freedreno's to clamp to,
+ * as it did with the bits). A float holds every integer up to 2^24 exactly; past that the driver's floats already
+ * rounded the double.
+ */
+static void
+clear_value(enum pipe_format format, const float *rgba, union pipe_color_union *out)
+{
+   for (unsigned c = 0; c < 4; c++) {
+      double v = rgba ? rgba[c] : 0.0;
+
+      if (util_format_is_pure_uint(format))
+         out->ui[c] = !(v > 0.0) ? 0u : v >= 4294967295.0 ? UINT32_MAX : (uint32_t)v;
+      else if (util_format_is_pure_sint(format))
+         out->i[c] = v != v ? 0 : v <= -2147483648.0 ? INT32_MIN : v >= 2147483647.0 ? INT32_MAX : (int32_t)v;
+      else
+         out->f[c] = (float)v;
+   }
+}
+
+/*
  * THE FOUR PACKED 16-BIT FORMATS ARE OFF BY DEFAULT, and that is not timidity: the
  * table above says which pipe_format each Metal name means under the reading taken,
  * and `air_metal_test --pixel-formats` measures that THIS LIBRARY implements that
@@ -9646,9 +9671,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    }
 
    /* clear_color NULL is MTLLoadActionLoad: keep what the attachment holds. A pointer
-    * to four floats is MTLLoadActionClear, and the union is filled from them -- for an
-    * integer attachment the bits of the float land in the right place when the colour
-    * is zero, which is the one air_run uses.
+    * to four floats is MTLLoadActionClear, and the union is filled from them -- as
+    * integers for an integer attachment (clear_value, 12-09: the floats' bits were
+    * right only for the zero air_run uses), so such an attachment is cleared on its own.
     *
     * Depth and stencil are each their own pointer and so their own load action, because
     * a pass that clears the depth and keeps the stencil is ordinary and one action for
@@ -9669,11 +9694,22 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
             if (!(draw->clear_color_mask & (1u << i)) || !draw->color[i])
                continue;
             union pipe_color_union each;
-            memcpy(each.f, &draw->clear_colors[4 * i], sizeof(each.f));
+            clear_value(draw->color[i]->view_format, &draw->clear_colors[4 * i], &each);
             pipe->clear(pipe, PIPE_CLEAR_COLOR0 << i, NULL, &each, 0.0, 0);
          }
       } else if (draw->clear_color) {
-         mask |= PIPE_CLEAR_COLOR;
+         /* (12-09) one colour for all: the float attachments in the one clear below, an integer one on its own */
+         for (unsigned i = 0; i < draw->color_count && i < PIPE_MAX_COLOR_BUFS; i++) {
+            if (!draw->color[i])
+               continue;
+            if (util_format_is_pure_integer(draw->color[i]->view_format)) {
+               union pipe_color_union each;
+               clear_value(draw->color[i]->view_format, draw->clear_color, &each);
+               pipe->clear(pipe, PIPE_CLEAR_COLOR0 << i, NULL, &each, 0.0, 0);
+            } else {
+               mask |= PIPE_CLEAR_COLOR0 << i;
+            }
+         }
       }
       /* An aspect is cleared only if the attachment has it: clearing the stencil of a
        * Depth32Float buffer is a caller's mistake, but Gallium's clear would either
@@ -9885,7 +9921,8 @@ rwa_render_clear(struct rwa_device *device, struct rwa_texture *const *color,
          goto out;
       }
       fb.cbufs[i] = surf[i];
-      if (clear_color)
+      /* (12-09) an integer attachment is cleared on its own, its value as integers (clear_value) */
+      if (clear_color && !util_format_is_pure_integer(color[i]->view_format))
          mask |= PIPE_CLEAR_COLOR0 << i;
    }
    if (depth) {
@@ -9905,12 +9942,22 @@ rwa_render_clear(struct rwa_device *device, struct rwa_texture *const *color,
    pipe->set_framebuffer_state(pipe, &fb);
    for (unsigned c = 0; c < 4; c++)
       clear.f[c] = clear_color ? clear_color[c] : 0.0f;
+   bool cleared = false;
+   for (unsigned i = 0; clear_color && i < color_count; i++) {
+      if (!color[i] || !util_format_is_pure_integer(color[i]->view_format))
+         continue;
+      union pipe_color_union each;
+      clear_value(color[i]->view_format, clear_color, &each);
+      pipe->clear(pipe, PIPE_CLEAR_COLOR0 << i, NULL, &each, 0.0, 0);
+      cleared = true;
+   }
    if (mask)
       pipe->clear(pipe, mask, NULL, &clear, clear_depth ? (double)*clear_depth : 0.0,
                   clear_stencil ? *clear_stencil & 0xff : 0);
+   cleared = cleared || mask != 0;
    if (kept)
       return 0;     /* (the command buffer's flush and fence say when it is done; the surfaces are the textures') */
-   rc = finish_or_say_why(device, mask != 0, "clear", why, why_size);
+   rc = finish_or_say_why(device, cleared, "clear", why, why_size);
    pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
 out:
    for (unsigned i = 0; i < color_count; i++)
