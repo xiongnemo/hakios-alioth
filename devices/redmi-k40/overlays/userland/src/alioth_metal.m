@@ -692,6 +692,12 @@ alioth_shader_cache_env(void)
 		setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
 		return;
 	}
+	/* (2026-12-08, W9 B1) mesa_cache_files=1: Mesa's multi-file cache (one file per entry) in place of its database,
+	 * the default, whose every read and write takes a process mutex and two exclusive flocks (util/mesa_cache_db.c);
+	 * the AIR translation cache was 2.7x slower on that database (b98). Off by default. */
+	if (strstr(args, "mesa_cache_files=1") != NULL) {
+		setenv("MESA_DISK_CACHE_MULTI_FILE", "1", 0);
+	}
 	if (getenv("MESA_SHADER_CACHE_DIR") == NULL && home != NULL && home[0] != 0) {
 		snprintf(dir, sizeof(dir), "%s/Library/Caches/hakios-mesa", home);
 		setenv("MESA_SHADER_CACHE_DIR", dir, 0);
