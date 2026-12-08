@@ -1,4 +1,4 @@
-# The Redmi K40 / POCO F3 kit (devices/redmi-k40/kit/build-kit.sh): the kernel with this phone's drivers and our
+# The Redmi K40 / POCO F3 / Mi 11X kit (devices/redmi-k40/kit/build-kit.sh): the kernel with this phone's drivers and our
 # programs for iOS, built from this repository alone, with the scripts that assemble the bootable package on the
 # user's own computer (assemble.bat / assemble.sh). A tag kit-v<version> publishes it on the Releases page; started
 # by hand (Actions > kit > Run workflow) it is kept as the run's artifact.
@@ -91,8 +91,8 @@ jobs:
         run: |
           v=${GITHUB_REF_NAME#kit-v}
           cat > notes.md <<'EOF'
-          The kernel with the Redmi K40 / POCO F3's drivers and our programs for iOS 16.5, built from this repository
-          alone: half of a bootable package. Unpack it and run `assemble.bat` (Windows, with WSL) or `assemble.sh`
+          The kernel with the drivers of the Redmi K40 / POCO F3 / Xiaomi Mi 11X (the Mi 11X not tried here) and our
+          programs for iOS 16.5, built from this repository alone: half of a bootable package. Unpack it and run `assemble.bat` (Windows, with WSL) or `assemble.sh`
           (Linux) with the phone connected in Android: it downloads the IPSW from Apple's servers, copies the firmware
           from your phone (root needed), asks for your Wi-Fi and writes the package, `ios-alioth-k40/` with
           `start.bat`. See the README's "Getting a package you can boot" and the kit's README.md.

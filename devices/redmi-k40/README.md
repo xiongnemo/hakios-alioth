@@ -1,7 +1,8 @@
-# Redmi K40 / POCO F3 (alioth, Snapdragon 870)
+# Redmi K40 / POCO F3 / Mi 11X (alioth, Snapdragon 870)
 
-The device package for the Redmi K40 / POCO F3. What runs, with screenshots: the [top README](../../README.md). How
-each part works and what was measured: [docs/alioth/status.md](../../docs/alioth/status.md).
+The device package for the Redmi K40 / POCO F3 / Xiaomi Mi 11X (the Mi 11X, codename `aliothin`: not tried here).
+What runs, with screenshots: the [top README](../../README.md). How each part works and what was measured:
+[docs/alioth/status.md](../../docs/alioth/status.md).
 
 ## Layout
 

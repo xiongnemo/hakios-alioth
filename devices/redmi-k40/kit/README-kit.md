@@ -1,4 +1,4 @@
-# alioth kit: iOS 16.5 on the Redmi K40 / POCO F3
+# alioth kit: iOS 16.5 on the Redmi K40 / POCO F3 / Mi 11X
 
 Built by GitHub Actions from [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth) alone. It is half
 of a bootable package; `assemble.bat` (Windows) or `assemble.sh` (Linux) makes the other half on your computer.
@@ -13,7 +13,8 @@ of a bootable package; `assemble.bat` (Windows) or `assemble.sh` (Linux) makes t
 
 ## What you need
 
-- A Redmi K40 / POCO F3 (`alioth`) with its bootloader unlocked, USB debugging on, and **root** in Android (Magisk or
+- A Redmi K40 / POCO F3 / Xiaomi Mi 11X (`alioth`; the Mi 11X -- sold in India, the same hardware, codename
+  `aliothin` -- not tried here) with its bootloader unlocked, USB debugging on, and **root** in Android (Magisk or
   the like): the audio and sensor DSPs' firmware, the Bluetooth firmware and the sensors' calibration are readable by
   root only. Nothing on the phone is written.
 - Windows 10 or 11 with WSL (`wsl --install` in an administrator PowerShell), or Linux -- or macOS with Homebrew

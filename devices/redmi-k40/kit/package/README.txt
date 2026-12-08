@@ -1,5 +1,5 @@
-iOS 16.5 on the Redmi K40 / POCO F3 (alioth) -- a RAM-only boot package
-=======================================================================
+iOS 16.5 on the Redmi K40 / POCO F3 / Mi 11X (alioth) -- a RAM-only boot package
+================================================================================
 
 How to use
 ----------
@@ -103,6 +103,9 @@ By hand (what start.bat does), with the phone in its bootloader:
 The system image has to be staged first, on its own disk: with "oem ramdisk none" only the payload's small root
 disk is there, and the kernel stops at "Process 1 exec of /sbin/launchd failed". start.bat also sets the clock
 (epoch=) and the apps' token in the payload's arguments before staging it; by hand iOS starts with an old clock.
+
+Phones: the alioth only -- Redmi K40 / POCO F3 / Xiaomi Mi 11X. The Mi 11X (sold in India; the same hardware,
+codename aliothin) -- not tried here. The Mi 11X Pro (haydnin, Snapdragon 888) is a different phone: not supported.
 
 What works and what does not: https://github.com/xiongnemo/hakios-alioth (说明.txt has the same in Chinese).
 

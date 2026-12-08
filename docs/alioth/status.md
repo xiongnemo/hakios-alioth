@@ -2,8 +2,9 @@
 
 English · [中文](status.zh.md)
 
-State of the Redmi K40 / POCO F3 (`alioth`, Snapdragon 870 / SM8250) port as of December 2026. Every "works" here
-was checked on the phone; numbers are measurements from it.
+State of the Redmi K40 / POCO F3 / Xiaomi Mi 11X (`alioth`, Snapdragon 870 / SM8250) port as of December 2026. Every
+"works" here was checked on the phone, a Redmi K40; numbers are measurements from it. The Xiaomi Mi 11X (sold in
+India; the same hardware, codename `aliothin`) -- not tried here.
 The boot-args added in November are listed in [boot-args.md](boot-args.md): the code's own defaults since November 26, the haptics' defaults, the daily line since November 29 (`devices/redmi-k40/boot.args`), and the ones that stay off until given.
 
 ## How it boots

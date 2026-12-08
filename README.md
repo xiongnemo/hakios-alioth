@@ -1,4 +1,4 @@
-# iOS 16 on the Redmi K40 / POCO F3 (alioth)
+# iOS 16 on the Redmi K40 / POCO F3 / Mi 11X (alioth)
 
 English · [中文](README.zh.md)
 
@@ -13,7 +13,7 @@ English · [中文](README.zh.md)
 > The repository's owner is very busy in real life, so issues are read about once every two days: expect a
 > turnaround of roughly 48 hours.
 
-The stock iOS 16.5 (20F66) user space on the Redmi K40 / POCO F3 (`alioth`, Snapdragon 870), running on the
+The stock iOS 16.5 (20F66) user space on the Redmi K40 / POCO F3 / Xiaomi Mi 11X (`alioth`, Snapdragon 870), running on the
 open-source XNU kernel with our own boot loader and drivers. It is a port of [HakiOS](https://github.com/oosexgang/hakios-os)
 to this phone, built on the Mi 10 port of the same SoC family
 ([hackios-xnu-kernel-umi](https://github.com/JopangJovan/hackios-xnu-kernel-umi)). HakiOS itself, the project as a
@@ -304,6 +304,10 @@ yours:
 | Modem firmware | `2.5.c1-gl-21664.3-0307_0159_075a1c585d` (Android's baseband version) |
 | `reserved-memory` | as in [`prebuilt/device-tree.dtb`](devices/redmi-k40/prebuilt/device-tree.dtb): `removed_region@80b00000` (0x5300000 long), then `pil_gpu_region@8681a000`, `pil_slpi_region@88c00000`, `pil_adsp_region@8bb00000` among the others |
 
+The Xiaomi Mi 11X (sold in India; the same hardware, codename `aliothin`) -- not tried here: the kit's scripts
+accept it, but nothing of this port has been run on one. The Mi 11X Pro (`haydnin`, Snapdragon 888) is a different
+phone and is **not** supported.
+
 What is fitted to this phone so far:
 
 - The device tree the boot stage hands the kernel is this phone's (`devices/redmi-k40/prebuilt/device-tree.dtb`), not
@@ -344,7 +348,7 @@ A bootable package has two halves, and only one of them can be published.
 **What is made on your computer**, because it cannot be redistributed: the system image (Apple's iOS files), the
 phone's firmware (the vendor's), the loader's iPhone identity (taken from Apple's device tree) and your Wi-Fi password.
 
-What you need: a Redmi K40 / POCO F3 with its bootloader unlocked, USB debugging on and root in Android (Magisk or the
+What you need: a Redmi K40 / POCO F3 / Xiaomi Mi 11X with its bootloader unlocked, USB debugging on and root in Android (Magisk or the
 like: the DSPs' firmware, the Bluetooth firmware and the sensors' calibration are readable by root only; nothing is
 written to the phone); a PC with Windows 10 or 11 and WSL, or Linux, or a Mac with Homebrew (the macOS / Linux scripts by
 [@quanliew28](https://github.com/quanliew28), [issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5), from kit 1.11 on); about 15 GB of free disk space; an Internet

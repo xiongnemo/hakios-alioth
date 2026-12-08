@@ -1,4 +1,4 @@
-# 在系统设置中管理 Wi-Fi（Redmi K40 / POCO F3）
+# 在系统设置中管理 Wi-Fi（Redmi K40 / POCO F3 / 小米 Mi 11X）
 
 目标是在 iOS 16.5 的「设置 → Wi-Fi」中扫描、输入密码添加网络、切换网络。
 沿用系统的 wifid、MobileWiFi、钥匙串和 DHCP，不另做 Wi-Fi 页面或保存明文密码的服务。

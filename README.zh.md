@@ -1,4 +1,4 @@
-# 在 Redmi K40 / POCO F3（alioth）上运行 iOS 16
+# 在 Redmi K40 / POCO F3 / 小米 Mi 11X（alioth）上运行 iOS 16
 
 [English](README.md) · 中文
 
@@ -9,7 +9,7 @@
 > 和原装 K40 不一样的手机（换过的屏幕、其他非原装配件）只能尽力支持：我们这边没法测试，这类修复要靠你的日志和测试。
 > 仓库作者现实生活十分忙碌，大概两天左右看一次 issue，回复周期约 48 小时。
 
-在 Redmi K40 / POCO F3（`alioth`，骁龙 870）上运行原版 iOS 16.5（20F66）用户空间，底层是开源的 XNU 内核，
+在 Redmi K40 / POCO F3 / 小米 Mi 11X（`alioth`，骁龙 870）上运行原版 iOS 16.5（20F66）用户空间，底层是开源的 XNU 内核，
 配上我们自己的引导程序和驱动。这是 [HakiOS](https://github.com/oosexgang/hakios-os) 在这台手机上的移植，
 以同一 SoC 家族的小米 10 移植（[hackios-xnu-kernel-umi](https://github.com/JopangJovan/hackios-xnu-kernel-umi)）为基础。
 HakiOS 本身（整个项目和它支持的其他手机）在 [oosexgang/hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel)；这台手机的代码在
@@ -281,6 +281,9 @@ IPA 在各个仓库的 Releases 页面。
 | 基带固件 | `2.5.c1-gl-21664.3-0307_0159_075a1c585d`（Android 里显示的基带版本） |
 | `reserved-memory` | 与 [`prebuilt/device-tree.dtb`](devices/redmi-k40/prebuilt/device-tree.dtb) 相同：`removed_region@80b00000`（长 0x5300000），其后有 `pil_gpu_region@8681a000`、`pil_slpi_region@88c00000`、`pil_adsp_region@8bb00000` 等 |
 
+小米 Mi 11X（在印度销售；硬件相同，代号 `aliothin`）——这里没试过：kit 的脚本认它，但这个移植的任何部分都还没在
+这样一台手机上跑过。小米 Mi 11X Pro（`haydnin`，骁龙 888）是另一款手机，**不支持**。
+
 目前按这台手机写死的地方：
 
 - 启动阶段交给内核的设备树是这台手机的（`devices/redmi-k40/prebuilt/device-tree.dtb`），不是你那台的。
@@ -314,7 +317,7 @@ IMEI、Wi-Fi 名称和密码、蓝牙和 MAC 地址。
 **在你电脑上生成的部分**，因为不能再分发：系统镜像（苹果的 iOS 文件）、手机固件（厂商的）、引导程序里的 iPhone 身份信息
 （取自苹果的设备树），以及你的 Wi-Fi 密码。
 
-你需要：已解锁 Bootloader、打开了 USB 调试、Android 里有 root（Magisk 之类：DSP 固件、蓝牙固件和传感器校准数据只有 root 能读；不会往手机写任何东西）的 Redmi K40 / POCO F3；一台装有 WSL 的 Windows 10 或 11 电脑，或者 Linux，或者装了 Homebrew 的 Mac（macOS / Linux 脚本由 [@quanliew28](https://github.com/quanliew28) 编写，[issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)，kit 1.11 起）；
+你需要：已解锁 Bootloader、打开了 USB 调试、Android 里有 root（Magisk 之类：DSP 固件、蓝牙固件和传感器校准数据只有 root 能读；不会往手机写任何东西）的 Redmi K40 / POCO F3 / 小米 Mi 11X；一台装有 WSL 的 Windows 10 或 11 电脑，或者 Linux，或者装了 Homebrew 的 Mac（macOS / Linux 脚本由 [@quanliew28](https://github.com/quanliew28) 编写，[issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)，kit 1.11 起）；
 约 15 GB 可用磁盘空间；能上网。开发用的电脑是 Windows 10（IoT 企业版 LTSC 2021，版本 21H2，内部版本 19044.7807）加 WSL 1（Debian）；
 只在这上面开发和测试过：Windows 11、WSL 2、Linux 和 macOS 开发者都没试过。你的手机可能和开发用的这台不一样：见上面的[开发用的这台手机](#开发用的这台手机)。
 
