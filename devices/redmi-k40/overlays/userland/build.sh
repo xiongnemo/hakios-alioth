@@ -1165,6 +1165,13 @@ elif [ -f $IOS/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 			# image without the images, instead of +69 MB. MAV17_BBFW=1 keeps it.
 			[ "${MAV17_BBFW:-0}" = 1 ] || { rm -f "$bbfw"; echo "  the .bbfw itself left out (MAV17_BBFW=1 keeps it)"; }
 		done
+		# (2026-12-08, from @otaviomorais's 2d176e07, issue #6) no Info.plist or no .mbn after that: stop here -- on the
+		# phone it would only show as the baseband declared dead ("an update is required")
+		if [ ! -f sysroot/usr/local/standalone/firmware/Baseband/Mav17/Info.plist ] ||
+		   ! ls sysroot/usr/local/standalone/firmware/Baseband/Mav17/*.mbn > /dev/null 2>&1; then
+			echo "build.sh: Mav17 has no Info.plist / .mbn images after the unpack (BBUpdater would declare the baseband dead): stop" >&2
+			exit 1
+		fi
 		chmod -R u+rw,go+r sysroot/usr/local/standalone/firmware/Baseband/Mav17
 		find sysroot/usr/local/standalone/firmware/Baseband/Mav17 -maxdepth 1 -type f -exec ln -f {} \
 			sysroot/private/preboot/$BB_HASH/usr/local/standalone/firmware/Baseband/Mav17/ \;
