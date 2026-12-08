@@ -1,0 +1,73 @@
+(hakios, the K40's Metal, 12-09, W9 A4) nir_opt_phi_precision: an i2i32 / u2u32 of 8-bit phi sources pushed past the
+phi makes an 8-bit phi, and a constant among the sources was converted to 16 bits (nir_i2i16 / nir_f2f16, written
+for the 16-bit case) and checked for 16 bits only: the new phi had a 16-bit source, which NIR validation names
+"src->ssa->bit_size & bit_sizes" in a debug build -- ir3's pipeline runs the pass, so a release build went on with
+invalid NIR (MPSCore's reduce_add_int8_int32 / single_pass_scan_int8_int32, MPSNDArray's gatherNDGradient_base and
+three more, metal-check's debug ir3 over every translated function). The constant is checked and converted at the
+width the other sources are widened from. Against the pristine 25.0.7 (the tarball); also applied to the PC build's
+tree (tools/air/ci/mk-mesa.sh).
+
+--- a/src/compiler/nir/nir_opt_phi_precision.c
++++ b/src/compiler/nir/nir_opt_phi_precision.c
+@@ -266,26 +266,30 @@
+ }
+ 
+ static bool
+-can_convert_load_const(nir_load_const_instr *lc, nir_op op)
++can_convert_load_const(nir_load_const_instr *lc, nir_op op, unsigned bit_size)
+ {
+    nir_alu_type type = op_to_type(op);
+ 
+    /* Note that we only handle phi's with bit_size == 32: */
+    assert(lc->def.bit_size == 32);
+ 
++   /* (hakios, the K40's Metal, 12-09) at the width the other sources are
++    * widened from -- 8 bits as well as 16 -- and not always 16 */
+    for (unsigned i = 0; i < lc->def.num_components; i++) {
+       switch (type) {
+       case nir_type_int:
+-         if (lc->value[i].i32 != (int32_t)(int16_t)lc->value[i].i32)
++         if (bit_size == 8 ? lc->value[i].i32 != (int32_t)(int8_t)lc->value[i].i32
++                           : lc->value[i].i32 != (int32_t)(int16_t)lc->value[i].i32)
+             return false;
+          break;
+       case nir_type_uint:
+-         if (lc->value[i].u32 != (uint32_t)(uint16_t)lc->value[i].u32)
++         if (bit_size == 8 ? lc->value[i].u32 != (uint32_t)(uint8_t)lc->value[i].u32
++                           : lc->value[i].u32 != (uint32_t)(uint16_t)lc->value[i].u32)
+             return false;
+          break;
+       case nir_type_float:
+-         if (lc->value[i].f32 != _mesa_half_to_float(
+-                                    _mesa_float_to_half(lc->value[i].f32)))
++         if (bit_size != 16 || lc->value[i].f32 != _mesa_half_to_float(
++                                                      _mesa_float_to_half(lc->value[i].f32)))
+             return false;
+          break;
+       default:
+@@ -349,7 +353,7 @@
+       if (instr->type != nir_instr_type_load_const)
+          continue;
+ 
+-      if (!can_convert_load_const(nir_instr_as_load_const(instr), op))
++      if (!can_convert_load_const(nir_instr_as_load_const(instr), op, *bit_size))
+          return INVALID_OP;
+    }
+ 
+@@ -391,10 +395,14 @@
+           */
+          nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+ 
++         /* (hakios, the K40's Metal, 12-09) to the new phi's width: an i2i32
++          * of 8-bit sources made an 8-bit phi with a 16-bit i2i16 of the
++          * constant beside them -- NIR validation's "src->ssa->bit_size &
++          * bit_sizes" in a debug build (MPS's int8 reduce and scan kernels) */
+          if (op_to_type(op) == nir_type_float) {
+-            new_src = nir_f2f16(b, &lc->def);
++            new_src = nir_f2fN(b, &lc->def, bit_size);
+          } else {
+-            new_src = nir_i2i16(b, &lc->def);
++            new_src = nir_i2iN(b, &lc->def, bit_size);
+          }
+       } else {
+          /* at this point we know the sources source is a conversion: */
