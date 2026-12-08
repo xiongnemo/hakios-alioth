@@ -437,8 +437,10 @@ TEXEL_BYTES = {70: 4, 80: 4, 73: 4, 125: 16, 123: 16, 55: 4, 53: 4}
 UNORM8 = (70, 80)
 
 
-def fill(a, size, words=None):
-    """A buffer's starting bytes: what the case gives, or a pattern by the declared element type."""
+def fill(a, size, words=None, corpus=False):
+    """A buffer's starting bytes: what the case gives, or a pattern by the declared element type (--corpus: a type
+    that names float or half anywhere -- packed_float3, simd_half4 -- gets the float or half pattern too, so that the
+    kernel meets numbers of its domain and not bytes that read as 1e38)."""
     if words is not None:
         kind, vals = words
         b = b"".join(struct.pack("<" + {"u32": "I", "i32": "i", "f32": "f"}[kind], v) for v in vals)
@@ -446,9 +448,9 @@ def fill(a, size, words=None):
     t = a.type_name
     if "atomic" in t:
         return bytes(size)
-    if t.startswith("float"):
+    if t.startswith("float") or (corpus and "float" in t):
         return b"".join(struct.pack("<f", ((w * 13) % 29 - 14) / 4.0) for w in range(size // 4))
-    if t.startswith("half"):
+    if t.startswith("half") or (corpus and "half" in t):
         return b"".join(struct.pack("<e", ((w * 13) % 29 - 14) / 4.0) for w in range(size // 2))
     if re.match(r"(u?int|u?short|u?char|u?long|bool)", t):
         return b"".join(struct.pack("<I", (w * 7 + 13) % 1000) for w in range(size // 4))
@@ -539,7 +541,7 @@ def run_case(case, tools, tol, verbose=False):
                 size = case.get("bufsize", {}).get(a.loc) or a.size or 4096
                 path = os.path.join(work, "b%d" % a.loc)
                 with open(path, "wb") as f:
-                    f.write(fill(a, size, case.get("buf", {}).get(a.loc)))
+                    f.write(fill(a, size, case.get("buf", {}).get(a.loc), corpus=bool(case.get("corpus"))))
                 res[a.i] = dict(path=path)
                 sp_args.append("b:%d:%s" % (a.loc, path))
                 outputs.append((a, path, None, "buffer %d (%s)" % (a.loc, a.type_name)))
