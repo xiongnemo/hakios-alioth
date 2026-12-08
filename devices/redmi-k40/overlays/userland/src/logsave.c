@@ -14,7 +14,8 @@
  * Only where /private/var is the kept data volume (HFS+): a /private/var in memory would only fill memory -- unless
  * logsave=2. logsave=0: off. A kernel without kern.hakios.conslog: nothing to do, it ends.
  *
- * logsave_rotate=N (2026-12-05, the owner: "空闲时 rotate + 压缩"; off by default -- without it, one file as above):
+ * logsave_rotate=N (2026-12-05, the owner: "空闲时 rotate + 压缩"; ON by default since 2026-12-08, the owner:
+ * "logsave 的日志轮换开吧" -- 16 MB when not given; logsave_rotate=0: one file per boot as above):
  * this boot's console goes into segments of N MB, console-YYYYMMDD-HHMMSS-pNNN.log, a new one as soon as the live one
  * is full (only a close and an open). A segment that is closed -- and an earlier boot's whole file -- is packed into
  * NAME.gz by a thread of background priority (CPU and disk throttled by the system) when the phone is idle: the
@@ -511,6 +512,10 @@ main(void)
 {
 	long arg = boot_value("logsave");
 	long rotate = boot_value("logsave_rotate");
+	/* (2026-12-08, the owner) on by default: segments of 16 MB, as run on the phone 12-05; logsave_rotate=0 is off */
+	if (rotate < 0) {
+		rotate = 16;
+	}
 	struct statfs fs;
 	struct conslog_head *head;
 	char path[1024], stamp[32], *buf;
