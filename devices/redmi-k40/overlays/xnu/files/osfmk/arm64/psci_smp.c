@@ -446,6 +446,7 @@ psci_smp_stop_here(void)
  * refuses it (USB power, the modem, cpu_suspend, no power key: hakios_sleep_refused()).
  */
 extern void loader_log_line(const char *line);          /* loader_return.c: the log the loader keeps whole */
+extern bool hakios_sleep_run_over(void);           /* loader_return.c: loader_return_wall=1's end has come */
 extern bool hakios_sleep_alive(bool feed);              /* loader_return.c: the watchdog fed and the heartbeat raised */
 extern int  umi_keys_sleep_power(void);                 /* bsd/dev/umi_keys.c: 1 the power key is down, 0 not, -1 no answer */
 extern int  umi_keys_sleep_vbus(void);                  /* ... 1 USB power from outside, 0 none, -1 not known */
@@ -667,6 +668,8 @@ psci_smp_sleep_boot_cpu(void)
 			reason = "USB power (a cable)";
 		} else if (wake_at != 0 && now >= wake_at) {
 			reason = "the wake asked for";
+		} else if (hakios_sleep_run_over()) {
+			reason = "the run's end (loader_return_after by the counter, loader_return_wall=1)";
 		} else if (test_at != 0 && now >= test_at) {
 			reason = "sleep_wake_after";
 		} else if (key_misses >= PSCI_SLEEP_KEY_MISSES) {
