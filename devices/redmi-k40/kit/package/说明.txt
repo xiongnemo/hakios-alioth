@@ -138,15 +138,20 @@ iOS 的数据保留。（先「删除DSU.bat」再「安装DSU.bat」也行，�
   MCPE-30223，真 iPhone X 也一样）。这里让 Minecraft 自己看到的机型是 iPhone 8 Plus（同一颗 A11），界面就完整了
 - System Check 的 GPU 页（原来的 GPU Check）：一次跑完图形能力检查（OpenGL ES 1/2/3、各种纹理格式含 PVRTC、MSAA、
   GLKit、Core Image、SceneKit、SpriteKit、Metal、刷新率），每项显示通过 / 失败和原因。当时的 GPU Check 在这台手机上
-  83 项通过 81 项，剩下两项是 Metal（那时这个移植还没有 Metal 设备）
+  83 项通过 81 项，剩下两项是 Metal（那时这个移植还没有 Metal 设备）；现在 System Check 的 GPU 页 83 项全部通过
 
 还不能用 / 已知问题
 ------------------
 - 相机 App 里不能在主摄 / 超广角 / 微距之间直接切换（每次启动选一颗，见上）
 - 手指滑动时约四分之三的帧是 120 Hz 节奏，其余多为 16 ms；剩下的主要是每帧的渲染开销
-- 距离传感器、指纹、NFC、GPS、蜂窝网络：还没有驱动
-- 没有 Metal（只有 OpenGL ES）：要 Metal 的 App 会打开就闪退，比如
-  很多 3D 游戏（新版 Minecraft 也是 Metal）。界面、照片、Safari 这些不受影响
+- 距离传感器、指纹：还没有驱动
+- NFC：能读卡（自带的 NFC Reader，和用 Core NFC 的 App），不能模拟卡，没有 Apple Pay
+- GPS：走调制解调器，能定位，所有 App 都能用；第一次定位要几十秒
+- 蜂窝网络：要用 MODEM=1 组装（社区移植，默认关）。插了 SIM 卡的贡献者报告 4G 数据和短信能用；
+  电话能接通但还没有声音。我们这边没有 SIM 卡，没试过
+- Metal：安装的 App 能拿到 Metal 设备（这个移植自己的驱动），System Check 的 Metal 页 98 项通过 95 项。
+  系统自己的界面（主屏幕、合成器）还是 OpenGL ES。有些 Metal 功能还不支持（比如曲面细分），
+  用到它们的游戏可能画不对或打不开
 - GPU 卡死还不能自动恢复：一个应用让 GPU 卡住（比如着色器死循环），整机画面都会停，只能重启手机
 - 游戏每次启动都会再问一次能不能发通知（数据盘在内存里，答案不保留）
 - 辅助触控里的「主屏幕」点了没反应（悬浮按钮、菜单、控制中心都能用）
