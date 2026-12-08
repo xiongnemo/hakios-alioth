@@ -362,8 +362,9 @@ def main():
         kcount = collections.Counter(r[0] for r in kc_rows)
         R.append('every kernel of the corpus (%d), default inputs, floats within 1e-5 (fast math): %d PASS, %d FAIL, '
                  '%d DIED, %d REFUSED, %d SKIP, %d VACUOUS (the inputs made it write nothing), %d NOTRUN (an input the '
-                 'library refused)' % (len(kc_rows), kcount['PASS'], kcount['FAIL'], kcount['DIED'], kcount['REFUSED'],
-                                       kcount['SKIP'], kcount['VACUOUS'], kcount['NOTRUN']))
+                 'library refused), %d RACY (the CPU\'s own answer varies from run to run)' % (
+                     len(kc_rows), kcount['PASS'], kcount['FAIL'], kcount['DIED'], kcount['REFUSED'], kcount['SKIP'],
+                     kcount['VACUOUS'], kcount['NOTRUN'], kcount['RACY']))
         R.append('')
         klisted = lambda r: ('kernelref', r[1], r[2]) in KNOWN  # noqa: E731
         kfail = [r for r in kc_rows if r[0] == 'FAIL' and not klisted(r)]
@@ -387,7 +388,8 @@ def main():
         R.append('')
         for title, v in (('Skipped (no exact CPU reference, or an input the harness cannot make)', 'SKIP'),
                          ('Refused by the library', 'REFUSED'), ('Not run (the library refused an input)', 'NOTRUN'),
-                         ('Vacuous (nothing written with these inputs)', 'VACUOUS')):
+                         ('Vacuous (nothing written with these inputs)', 'VACUOUS'),
+                         ('Racy (threads race on the CPU: no reference)', 'RACY')):
             cl, n = classes([('%s:%s' % (r[1], r[2]), r[3] if len(r) > 3 else '') for r in kc_rows if r[0] == v],
                             norm_reason, 30)
             R.append('### %s: %d' % (title, kcount[v]))

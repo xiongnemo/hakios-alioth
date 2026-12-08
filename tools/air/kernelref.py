@@ -601,6 +601,24 @@ def run_case(case, tools, tol, verbose=False):
         n = group[0] * group[1] * group[2] * grid[0] * grid[1] * grid[2]
         summary = "%d threads in %dx%dx%d groups of %dx%dx%d; %s" % (
             n, grid[0], grid[1], grid[2], group[0], group[1], group[2], ", ".join(written) or "no outputs")
+        if bad and case.get("corpus"):
+            # (--corpus) is LLVM's answer an answer? The harness runs each threadgroup's threads as real threads: a
+            # kernel whose result depends on their order (a race, or SIMD-group lockstep assumed without a barrier)
+            # has none. The CPU side again, five times: a different result is RACY, not a FAIL.
+            first = {}
+            for a, path, fmt, what in outputs:
+                with open(path + ".cpu", "rb") as f0:
+                    first[path] = f0.read()
+            for _ in range(5):
+                try:
+                    subprocess.run([os.path.join(work, "harness")], capture_output=True, timeout=120)
+                except subprocess.TimeoutExpired:
+                    break
+                for a, path, fmt, what in outputs:
+                    with open(path + ".cpu", "rb") as f0:
+                        if f0.read() != first[path]:
+                            return "RACY", summary + " -- the CPU's own answer changes from run to run (%s): " \
+                                "the result depends on the order of the threads; " % what + "; ".join(bad)
         if bad:
             return "FAIL", summary + " -- " + "; ".join(bad)
         if not any(not w.endswith(" 0 words written") for w in written):
@@ -672,9 +690,9 @@ def run_corpus(path, tools, tol, jobs, out):
             if verdict != "SKIP":
                 print("%-7s %-40s %s" % (verdict, (label + ":" + fn)[-40:], text[:200]))
     print("kernelref: %d pass, %d FAIL, %d died on softpipe, %d refused by the library, %d skipped (of %d);"
-          " %d vacuous, %d not run" % (counts.get("PASS", 0), counts.get("FAIL", 0), counts.get("DIED", 0),
-                                      counts.get("REFUSED", 0), counts.get("SKIP", 0), len(cases),
-                                      counts.get("VACUOUS", 0), counts.get("NOTRUN", 0)))
+          " %d vacuous, %d not run, %d racy" % (counts.get("PASS", 0), counts.get("FAIL", 0), counts.get("DIED", 0),
+                                               counts.get("REFUSED", 0), counts.get("SKIP", 0), len(cases),
+                                               counts.get("VACUOUS", 0), counts.get("NOTRUN", 0), counts.get("RACY", 0)))
     return 1 if counts.get("FAIL") or counts.get("DIED") else 0
 
 
