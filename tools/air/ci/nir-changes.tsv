@@ -1,0 +1,6 @@
+# Deliberate changes of a function's translation, function by function: metal-check's NIR gate (report.py) lets a
+# function's NIR and interface differ from the base's only when the commits being checked ADD its line here
+# (check.sh: git diff BASE HEAD of this file); every other difference fails the job. A line stays as the record of
+# which commit changed which translation and why -- it allows nothing to a later commit.
+# LIBRARY (below the corpus directory) <tab> FUNCTION <tab> why
+rootfs/System/Library/VideoProcessors/NRFV3.bundle/default.metallib	H13FastPostDemosaicProc::postDemosaicProcStage_YCC4202YUV420	12-09 W9 A4: ycc2rgb's <9 x float> matrix, carried as its lanes (air_to_nir.c odd_vector) instead of a nine-lane def nir_op_vec asserts on; the base's air2nir died on it (release: SIGSEGV printing the library)

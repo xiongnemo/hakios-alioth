@@ -190,6 +190,40 @@ air_nir_components(const struct air_type *t)
    return t->kind == AIR_TYPE_VECTOR ? t->count : 1;
 }
 
+/*
+ * (12-09, W9 A4) A VECTOR OF A WIDTH NIR HAS NO VECTOR FOR -- NIR's are 1 to 5, 8 and 16 lanes
+ * (nir_num_components_valid), LLVM's any number: NRFV3's ycc2rgb builds its 3x3 matrix as a <9 x float> of nine
+ * insertelements and takes the rows out with three shufflevectors. Built as a nine-lane NIR def it died: nir_op_vec
+ * asserts "bad component count" (and a release build, past the assertion, crashed printing the library's NIR).
+ * Such a vector is CARRIED as an aggregate of its lanes (AIR_VAL_AGG, one scalar each): a constant, an undef, an
+ * insertelement, an extractelement and a shufflevector take it and make it; anything else that meets it is refused
+ * by name ("an aggregate where a number belongs", air_get_ssa). No vector of a width NIR has is touched by this.
+ */
+static bool
+odd_vector(const struct air_type *t)
+{
+   return t && t->kind == AIR_TYPE_VECTOR && !nir_num_components_valid(t->count);
+}
+
+/* lane k of a value that is a vector (an SSA def) or an odd-width vector's lanes (above); NULL past its end */
+static nir_def *
+vector_lane(struct air_ctx *c, struct air_val *v, unsigned k, unsigned bits)
+{
+   if (v->kind == AIR_VAL_SSA)
+      return k < v->def->num_components ? nir_channel(&c->b, v->def, k) : NULL;
+   if (v->kind != AIR_VAL_AGG || k >= v->num_elems)
+      return NULL;
+   if (!v->elems[k] || v->elems[k]->kind != AIR_VAL_SSA)
+      return nir_undef(&c->b, 1, bits);
+   return v->elems[k]->def;
+}
+
+static unsigned
+vector_lanes(const struct air_val *v)
+{
+   return v->kind == AIR_VAL_SSA ? v->def->num_components : v->kind == AIR_VAL_AGG ? v->num_elems : 0;
+}
+
 /* The glsl type a NIR function parameter needs to carry a value of this AIR
  * type, matching what air_nir_bit_size and air_nir_components say the def will
  * be. NIR tracks a value's real type by use, so the only thing that has to be
@@ -364,7 +398,7 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
          struct air_ptr p = { .class = AIR_PTR_NONE, .pointee = t->elem };
          return air_val_ptr(c, p);
       }
-      if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
+      if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY || odd_vector(t)) {
          unsigned n = t->kind == AIR_TYPE_STRUCT ? t->num_members : t->count;
          struct air_val *v = air_val_agg(c, n);
          for (unsigned i = 0; i < n; i++) {
@@ -386,6 +420,12 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
          /* fields stay NONE until insertvalue puts something there */
          return v;
       }
+      if (odd_vector(t)) {   /* (12-09: its lanes, each an undef scalar) */
+         struct air_val *v = air_val_agg(c, t->count);
+         for (unsigned i = 0; i < t->count; i++)
+            v->elems[i] = air_val_ssa(c, nir_undef(&c->b, 1, air_nir_bit_size(c, t->elem)));
+         return v;
+      }
       if (t->kind == AIR_TYPE_POINTER) {
          struct air_ptr p = { .class = AIR_PTR_NONE, .pointee = t->elem };
          return air_val_ptr(c, p);
@@ -393,7 +433,7 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
       return air_val_ssa(c, nir_undef(&c->b, air_nir_components(t), air_nir_bit_size(c, t)));
 
    case AIR_CONST_AGGREGATE: {
-      if (t->kind == AIR_TYPE_VECTOR) {
+      if (t->kind == AIR_TYPE_VECTOR && !odd_vector(t)) {   /* (an odd width: its lanes, below) */
          nir_def *comps[NIR_MAX_VEC_COMPONENTS];
          if (k->num_elems > NIR_MAX_VEC_COMPONENTS)
             return air_error(c, "instruction: a vector constant of %u elements", k->num_elems), NULL;
@@ -413,7 +453,7 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
       const struct air_type *et = t->kind == AIR_TYPE_STRUCT ? NULL : t->elem;
       if (!et)
          return air_error(c, "instruction: a data constant of a struct type"), NULL;
-      if (t->kind == AIR_TYPE_VECTOR) {
+      if (t->kind == AIR_TYPE_VECTOR && !odd_vector(t)) {   /* (an odd width: its lanes, below) */
          nir_def *comps[NIR_MAX_VEC_COMPONENTS];
          if (k->num_elems > NIR_MAX_VEC_COMPONENTS)
             return air_error(c, "instruction: a vector constant of %u elements", k->num_elems), NULL;
@@ -3439,6 +3479,29 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       return true;
    }
    case AIR_OP_EXTRACTELT: {
+      if (odd_vector(in->operands[0]->type)) {
+         /* (12-09) a lane of an odd-width vector (odd_vector): the lane, or at a run-time index the lane it names */
+         struct air_val *agg = air_get(c, in->operands[0]);
+         nir_def *i = air_get_ssa(c, in->operands[1]);
+         if (!agg || !i)
+            return false;
+         unsigned bits = air_nir_bit_size(c, in->base.type), n = vector_lanes(agg);
+         if (agg->kind != AIR_VAL_AGG)
+            return air_error(c, "instruction: an extractelement of a %u-lane vector that is not its lanes", n);
+         if (i->bit_size == 1)
+            i = nir_b2i32(&c->b, i);
+         nir_def *r;
+         if (nir_src_is_const(nir_src_for_ssa(i))) {
+            uint64_t k = nir_src_as_uint(nir_src_for_ssa(i));
+            r = k < n ? vector_lane(c, agg, k, bits) : nir_undef(&c->b, 1, bits);
+         } else {
+            r = vector_lane(c, agg, 0, bits);
+            for (unsigned k = 1; k < n; k++)
+               r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, i, k), vector_lane(c, agg, k, bits), r);
+         }
+         air_set(c, &in->base, air_val_ssa(c, r));
+         return true;
+      }
       nir_def *v = air_get_ssa(c, in->operands[0]);
       nir_def *i = air_get_ssa(c, in->operands[1]);
       if (!v || !i)
@@ -3450,6 +3513,32 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       return true;
    }
    case AIR_OP_INSERTELT: {
+      if (odd_vector(in->base.type)) {
+         /* (12-09) a lane of an odd-width vector (odd_vector) replaced: new lanes, the one named the value -- at a
+          * run-time index each lane chosen by a compare, as nir_vector_insert does it */
+         struct air_val *agg = air_get(c, in->operands[0]);
+         nir_def *x = air_get_ssa(c, in->operands[1]);
+         nir_def *i = air_get_ssa(c, in->operands[2]);
+         if (!agg || !x || !i)
+            return false;
+         unsigned bits = air_nir_bit_size(c, in->base.type->elem), n = in->base.type->count;
+         if (agg->kind != AIR_VAL_AGG || agg->num_elems != n)
+            return air_error(c, "instruction: an insertelement into a %u-lane vector that is not its lanes", n);
+         if (i->bit_size == 1)
+            i = nir_b2i32(&c->b, i);
+         struct air_val *r = air_val_agg(c, n);
+         bool imm = nir_src_is_const(nir_src_for_ssa(i));
+         uint64_t at = imm ? nir_src_as_uint(nir_src_for_ssa(i)) : 0;
+         for (unsigned k = 0; k < n; k++) {
+            nir_def *lane = vector_lane(c, agg, k, bits);
+            if (imm)
+               r->elems[k] = air_val_ssa(c, k == at ? x : lane);
+            else
+               r->elems[k] = air_val_ssa(c, nir_bcsel(&c->b, nir_ieq_imm(&c->b, i, k), x, lane));
+         }
+         air_set(c, &in->base, r);
+         return true;
+      }
       nir_def *v = air_get_ssa(c, in->operands[0]);
       nir_def *x = air_get_ssa(c, in->operands[1]);
       nir_def *i = air_get_ssa(c, in->operands[2]);
@@ -3470,10 +3559,23 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       return true;
    }
    case AIR_OP_SHUFFLEVEC: {
-      nir_def *x = air_get_ssa(c, in->operands[0]);
-      nir_def *y = air_get_ssa(c, in->operands[1]);
+      /* (12-09) an odd-width vector (odd_vector) on either side, or as the result, is its lanes: the operands as
+       * values, a lane taken from either by vector_lane, the result built as lanes when it is one */
+      struct air_val *xv = NULL, *yv = NULL;
+      const bool lanes = odd_vector(in->operands[0]->type) || odd_vector(in->operands[1]->type) ||
+                         odd_vector(in->base.type);
+      nir_def *x = NULL, *y = NULL;
+      if (lanes) {
+         xv = air_get(c, in->operands[0]);
+         yv = air_get(c, in->operands[1]);
+         if (!xv || !yv)
+            return false;
+      } else {
+         x = air_get_ssa(c, in->operands[0]);
+         y = air_get_ssa(c, in->operands[1]);
+      }
       struct air_val *mv = air_get(c, in->operands[2]);
-      if (!x || !y || !mv)
+      if ((!lanes && (!x || !y)) || !mv)
          return false;
       unsigned n = air_nir_components(in->base.type);
       nir_def *comps[NIR_MAX_VEC_COMPONENTS];
@@ -3513,6 +3615,19 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
                              air_value_kind_name(in->operands[2]),
                              mk ? mk->num_elems : 0, n);
          }
+         if (lanes) {
+            unsigned bits = air_nir_bit_size(c, air_type_scalar(in->base.type));
+            unsigned nx = vector_lanes(xv), ny = vector_lanes(yv);
+            if (undef)
+               comps[i] = nir_undef(&c->b, 1, bits);
+            else if (sel < nx)
+               comps[i] = vector_lane(c, xv, sel, bits);
+            else if (sel - nx < ny)
+               comps[i] = vector_lane(c, yv, sel - nx, bits);
+            else
+               return air_error(c, "instruction: a shuffle index past its inputs");
+            continue;
+         }
          if (undef) {
             comps[i] = nir_undef(&c->b, 1, x->bit_size);
          } else if (sel < x->num_components) {
@@ -3522,6 +3637,13 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          } else {
             return air_error(c, "instruction: a shuffle index past its inputs");
          }
+      }
+      if (odd_vector(in->base.type)) {
+         struct air_val *r = air_val_agg(c, n);
+         for (unsigned i = 0; i < n; i++)
+            r->elems[i] = air_val_ssa(c, comps[i]);
+         air_set(c, &in->base, r);
+         return true;
       }
       air_set(c, &in->base, air_val_ssa(c, nir_vec(&c->b, comps, n)));
       return true;

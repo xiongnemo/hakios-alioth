@@ -9,6 +9,8 @@ status is 1 when a gate failed or a half that was asked for (--require check,swe
 The gates (.github/workflows/metal-check.yml):
   lost       no function the base revision translates is lost by the tree (the corpus report)
   nir        the NIR and interface of every function both translate are identical (nirdiff.txt), no air2nir run died
+             on the tree -- but for a function whose line in nir-changes.tsv the commits checked add (a deliberate
+             change of its translation)
   ir3        the debug ir3_compiler compiles every function the tree gained
   reader     upstream's reader check passes against the tree's reader
   sweep      no function died in the sweep but of a renderer limit known-limits.tsv lists, or as
@@ -209,20 +211,44 @@ def main():
         if nd is None:
             gates.append((False, 'nir', 'no nirdiff.txt'))
         else:
-            m = re.search(r'identical=(\d+) differ=(\d+) gained=(\d+) lost=(\d+) runfail=(\d+) uncompared=(\d+)',
-                          nd[-1] if nd else '')
+            m = re.search(r'identical=(\d+) differ=(\d+) gained=(\d+) lost=(\d+) runfail=(\d+) uncompared=(\d+)'
+                          r'(?: fixed=(\d+))?', nd[-1] if nd else '')
+            # (12-09) the deliberate changes: nir-changes.tsv's lines the commits checked ADD (check.sh writes them
+            # to nir-changes.txt) -- a function there may differ from the base; every other difference fails
+            allowed = set()
+            for l in lines(os.path.join(C, 'nir-changes.txt')) or []:
+                c = l.split('\t')
+                if len(c) >= 2 and c[0] and not c[0].startswith('#'):
+                    allowed.add((c[0], c[1]))
+
+            def diff_key(l):
+                """a DIFFERS line's (library, function); the interface block's too"""
+                if not l.startswith('DIFFERS '):
+                    return None
+                key, _, name = l[len('DIFFERS '):].partition('\t')
+                name = re.sub(r' #\d+$', '', name)
+                return key, name[len('interface '):] if name.startswith('interface ') else name
+            dl = [l for l in nd[:-1] if diff_key(l) in allowed]
             if not m:
                 gates.append((False, 'nir', 'nirdiff.txt has no summary'))
             else:
-                same, differ, gain, lo, rf, unc = map(int, m.groups())
-                R.append('shader + interface blocks: %d identical, **%d differ**, %d only in the tree, **%d only in the '
-                         'base**; air2nir runs that died on the tree only: **%d**; libraries where both died the same '
-                         'way (compared as far as both printed): %d' % (same, differ, gain, lo, rf, unc))
-                gates.append((differ == 0 and lo == 0 and rf == 0, 'nir',
-                              '%d identical, %d differ, %d only in the base, %d tree-only air2nir deaths '
-                              '(%d libraries where base and tree die alike)' % (same, differ, lo, rf, unc)))
+                same, differ, gain, lo, rf, unc = map(int, m.groups()[:6])
+                fx = int(m.group(7) or 0)
+                R.append('shader + interface blocks: %d identical, **%d differ** (%d of them deliberate: nir-changes.tsv), '
+                         '%d only in the tree, **%d only in the base**; air2nir runs that died on the tree only: **%d**; '
+                         'libraries where both died the same way (compared as far as both printed): %d; where only the '
+                         'base died (a fix; compared as far as the base printed): %d'
+                         % (same, differ, len(dl), gain, lo, rf, unc, fx))
+                gates.append((differ - len(dl) == 0 and lo == 0 and rf == 0, 'nir',
+                              '%d identical, %d differ%s, %d only in the base, %d tree-only air2nir deaths '
+                              '(%d libraries where base and tree die alike%s)'
+                              % (same, differ - len(dl), ' (+%d deliberate, nir-changes.tsv)' % len(dl) if dl else '',
+                                 lo, rf, unc, ', %d where only the base died' % fx if fx else '')))
             for l in nd[:-1][:60]:
-                R.append('- `%s`' % l)
+                R.append('- `%s`%s' % (l, ' -- deliberate (nir-changes.tsv)' if l in dl else ''))
+            for k in sorted(allowed - {diff_key(l) for l in dl}):
+                R.append('- nir-changes.tsv adds `%s:%s`, whose NIR does not differ from the base\'s (only in the '
+                         'tree, or the same)' % k)
         R.append('')
 
         R.append('## 3. Debug ir3_compiler (assertions, NIR validation), Adreno 650')
