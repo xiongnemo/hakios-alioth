@@ -148,6 +148,15 @@ incoming calls connect, with no call audio yet (2026-12-08; that fix is still in
 answered "not supported". Before kit 1.11, iOS never opened the baseband driver (Settings: "An update is required to use
 cellular data"): its updater found no images.
 
+<p>
+  <img src="docs/alioth/screenshots/community/cellular-sim-about.png" width="200" alt="About: the network and the carrier, LTE in the status bar; IMEI and ICCID removed">
+  <img src="docs/alioth/screenshots/community/cellular-sim-settings.png" width="200" alt="Settings, Cellular: cellular data on, 44.4 MB counted in the current period">
+  <img src="docs/alioth/screenshots/community/cellular-sim-safari.png" width="200" alt="Safari loading apple.com over LTE">
+</p>
+
+On [@edi194](https://github.com/edi194)'s POCO F3 with a SIM, 2026-12-07: About with the carrier, Settings > Cellular with the data counted, Safari
+over LTE (their screenshots, used with their permission; they removed the IMEI and ICCID).
+
 **I cannot test anything cellular here, for real-life reasons.** Cellular stays the community port's: how far it
 works is what its author and the people who run it report. Reports with logs are very welcome ([issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)
 has the first try with a SIM through the kit), and fixes come from those who can test them -- applied by hand and
@@ -405,4 +414,4 @@ Reports that moved this port forward: [@Potato4096](https://github.com/Potato409
 Kit assembly and vibration on another phone: [@quanliew28](https://github.com/quanliew28) ([issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)): assemble.sh stopping on `MODEM=0` and the missing `dtc` check, with the patch; the AW8697's resonance trim found by comparing every register with Android's (`haptic_trim`), and its boost short circuit flag that Android ignores (`haptic_bst_ignore`); the quiet speakers of a phone without its factory calibration; the kit's macOS / Linux scripts (`start.sh`, `dsu.sh`,
 `fetch-log.sh`, `assemble.sh` on a Mac); the first try of cellular with a SIM through the kit, and the A/B that keeps `bb_state` off.
 
-Cellular with a SIM: [@edi194](https://github.com/edi194) ([issue #6](https://github.com/xiongnemo/hakios-alioth/issues/6)), who measured where the kit's cellular path stopped, also found that iOS's baseband updater wants the Mav17 images unpacked, and was the first with LTE data and SMS on the kit (their `bootstage` / `BasebandState` patch is `bb_state`); the port's author, Otávio (GitHub [@otaviomorais](https://github.com/otaviomorais)), the build check that stops a `MODEM=1` assembly when the Mav17 images are missing (kit 1.11).
+Cellular with a SIM: [@edi194](https://github.com/edi194) ([issue #6](https://github.com/xiongnemo/hakios-alioth/issues/6)), who measured where the kit's cellular path stopped, also found that iOS's baseband updater wants the Mav17 images unpacked, and was the first with LTE data and SMS on the kit (their `bootstage` / `BasebandState` patch is `bb_state`), and the screenshots with a SIM above; the port's author, Otávio (GitHub [@otaviomorais](https://github.com/otaviomorais)), the build check that stops a `MODEM=1` assembly when the Mav17 images are missing (kit 1.11).
