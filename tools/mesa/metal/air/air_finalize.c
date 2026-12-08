@@ -224,6 +224,16 @@ out_once_enabled(void)
 void
 air_finalize_for_gallium(nir_shader *nir, bool fs_position_is_sysval, bool base_group)
 {
+   air_finalize_for_gallium_io(nir, fs_position_is_sysval, base_group, true);
+}
+
+/* (12-09, W9 A4) lower_io false: the I/O left as variables, for llvmpipe (the PC's bench), which takes varyings as
+ * variables and has no load_barycentric_* / load_interpolated_input (upstream common e72c3edd's finalize_for_gallium
+ * skips nir_lower_io for it too). Every other caller -- freedreno on the phone, the PC's ir3_compiler -- comes in
+ * through air_finalize_for_gallium above and gets what it always got. */
+void
+air_finalize_for_gallium_io(nir_shader *nir, bool fs_position_is_sysval, bool base_group, bool lower_io)
+{
    NIR_PASS(_, nir, scratch_to_local_array);
    /* A fragment shader's [[position]]: the frontend hands it over as a system-value
     * variable, because that is the one form both of the drivers behind this library can
@@ -315,6 +325,7 @@ air_finalize_for_gallium(nir_shader *nir, bool fs_position_is_sysval, bool base_
    }
    if (nir->info.stage == MESA_SHADER_VERTEX)
       nir_assign_io_var_locations(nir, nir_var_shader_out, &nir->num_outputs, MESA_SHADER_VERTEX);
-   NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
-            type_size_vec4, nir_lower_io_use_interpolated_input_intrinsics);
+   if (lower_io)
+      NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
+               type_size_vec4, nir_lower_io_use_interpolated_input_intrinsics);
 }

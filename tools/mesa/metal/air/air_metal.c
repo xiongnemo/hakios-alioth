@@ -518,8 +518,37 @@ compute_cap(struct pipe_screen *screen, enum pipe_compute_cap cap, uint64_t *out
  */
 
 /* the constant buffer a load of the shader's constant data becomes (constant_data_to_ubo): past
- * Metal's 31 buffer indices (upstream's nir_air.h AIR_CONSTANT_DATA_UBO) */
+ * Metal's 31 buffer indices (upstream's nir_air.h AIR_CONSTANT_DATA_UBO) -- softpipe's */
 #define RWA_SW_CONSTANT_UBO 31
+/* (12-09, W9 A4) llvmpipe keeps 16 constant buffers (LP_MAX_TGSI_CONST_BUFFERS) and asserts at 31
+ * (llvmpipe_set_constant_buffer): there the constant data goes just past the shader's own (sw_constant_ubo) */
+#define RWA_LP_CONSTANT_UBOS 16
+
+/* (12-09, W9 A4) which software screen: softpipe takes NIR through nir_to_tgsi (TGSI), llvmpipe -- the sweep's
+ * renderer for subgroup code, which TGSI has no instructions for -- through its own NIR backend (gallivm) */
+static bool
+screen_is_softpipe(struct pipe_screen *screen)
+{
+   return !strcmp(screen->get_name(screen), "softpipe");
+}
+
+static bool
+screen_is_llvmpipe(struct pipe_screen *screen)
+{
+   return !strncmp(screen->get_name(screen), "llvmpipe", 8);   /* "llvmpipe (LLVM 19.1.7, 256 bits)" */
+}
+
+/* the constant buffer index a shader's constant data is read from on a software screen: softpipe's 31, or on
+ * llvmpipe the first index past the shader's own constant buffers (Metal's [[buffer(n)]] are the indices, so
+ * num_ubos is one past the highest), at most its last. The same answer for a translated shader and for the clone
+ * the driver is given, which is lowered before anything changes its num_ubos (finalize_for_gallium). */
+static unsigned
+sw_constant_ubo(struct pipe_screen *screen, const nir_shader *nir)
+{
+   if (!screen_is_llvmpipe(screen))
+      return RWA_SW_CONSTANT_UBO;
+   return MIN2(nir->info.num_ubos, RWA_LP_CONSTANT_UBOS - 1);
+}
 /* the units a framebuffer fetch's copies are read from (sw_fbfetch_instr), past the textures this
  * library binds */
 #define RWA_FBFETCH_UNIT RWA_MAX_TEXTURES
@@ -1012,18 +1041,19 @@ software_widen_io(nir_shader *nir)
 }
 
 /* from oosexgang/hakios-xnu-kernel common e72c3edd: constant_data_to_ubo (air_metal.c 820-848). The shader's
- * constant data read as the constant buffer at RWA_SW_CONSTANT_UBO: nir_to_tgsi has no load_constant ("Unknown
- * intrinsic" and then an assertion in ureg_swizzle); sw_bind_constant_data binds the data there. */
+ * constant data read as the constant buffer at index UBO (sw_constant_ubo: RWA_SW_CONSTANT_UBO on softpipe):
+ * nir_to_tgsi has no load_constant ("Unknown intrinsic" and then an assertion in ureg_swizzle), nor has llvmpipe's
+ * NIR backend; sw_bind_constant_data binds the data there. */
 static bool
 constant_data_to_ubo_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   (void)data;
+   const unsigned *ubo = data;
    if (intr->intrinsic != nir_intrinsic_load_constant)
       return false;
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *off = nir_iadd_imm(b, intr->src[0].ssa, nir_intrinsic_base(intr));
    nir_def *v = nir_load_ubo(b, intr->def.num_components, intr->def.bit_size,
-                             nir_imm_int(b, RWA_SW_CONSTANT_UBO), off,
+                             nir_imm_int(b, *ubo), off,
                              .align_mul = nir_intrinsic_align_mul(intr),
                              .align_offset = nir_intrinsic_align_offset(intr),
                              .range_base = 0, .range = ~0u);
@@ -1032,13 +1062,13 @@ constant_data_to_ubo_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data
 }
 
 static bool
-constant_data_to_ubo(nir_shader *nir)
+constant_data_to_ubo(nir_shader *nir, unsigned ubo)
 {
    if (!nir->constant_data_size)
       return false;
    bool progress = nir_shader_intrinsics_pass(nir, constant_data_to_ubo_instr,
-                                              nir_metadata_control_flow, NULL);
-   nir->info.num_ubos = MAX2(nir->info.num_ubos, RWA_SW_CONSTANT_UBO + 1);
+                                              nir_metadata_control_flow, &ubo);
+   nir->info.num_ubos = MAX2(nir->info.num_ubos, ubo + 1);
    return progress;
 }
 
@@ -1250,7 +1280,7 @@ software_lowering(nir_shader *nir)
    if (nir->info.stage == MESA_SHADER_COMPUTE)
       sw_samplerless_units(nir);
    software_widen_io(nir);
-   NIR_PASS(_, nir, constant_data_to_ubo);
+   NIR_PASS(_, nir, constant_data_to_ubo, RWA_SW_CONSTANT_UBO);
    NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes,
             &(nir_lower_mem_access_bit_sizes_options){
                .callback = sw_mem_access_size_align, .modes = nir_var_mem_ssbo,
@@ -1276,15 +1306,95 @@ software_lowering(nir_shader *nir)
    NIR_PASS(_, nir, nir_opt_dce);
 }
 
+/* (12-09, W9 A4) LLVMPIPE ONLY (the PC's bench: the sweep runs subgroup code there, which TGSI cannot express).
+ * llvmpipe takes NIR through gallivm's own backend and none of softpipe's TGSI gaps are its gaps -- it has 8- and
+ * 16-bit arithmetic, ffma, irem, scratch -- so software_lowering is not for it. What it lacks of what the frontend
+ * hands a Gallium driver, before air_finalize_for_gallium: load_constant (the constant data as a constant buffer it
+ * has, sw_constant_ubo), demote (terminate), a framebuffer fetch as load_output (sw_fbfetch_instr, as on softpipe:
+ * rwa_render_draw binds the copies for every software screen). */
+static void
+llvmpipe_lowering(nir_shader *nir, struct pipe_screen *screen)
+{
+   NIR_PASS(_, nir, constant_data_to_ubo, sw_constant_ubo(screen, nir));
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, demote_to_terminate, nir_metadata_control_flow, NULL);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      bool fetched = false;
+      NIR_PASS(fetched, nir, nir_shader_intrinsics_pass, sw_fbfetch_instr, nir_metadata_control_flow, NULL);
+      if (fetched) {
+         nir->info.fs.uses_fbfetch_output = false;
+         nir->info.outputs_read = 0;
+      }
+   }
+}
+
+/* ... and after it what a GL or Vulkan frontend does for llvmpipe and this library did not (12-09: 96 of the sweep's
+ * 418 llvmpipe functions died making or running the pipeline -- comparisons as 1-bit booleans its do_alu_action has
+ * no case for, a 1-bit local its register lowering declares 32 bits wide, quad operations its visit_intrinsic does
+ * not take): the subgroup operations it has no case for rewritten into the ones it has (quad and rotate into
+ * shuffles, first_invocation into a ballot -- nir_lower_subgroups, with llvmpipe's own options plus those), the
+ * samplers and textures the code uses named in the info -- llvmpipe compiles the bound samplers' states into the
+ * variant for
+ * those, and nothing else sets samplers_used (upstream's, "glassref, 28 Oct") -- and screen->finalize_nir, which is
+ * llvmpipe's lp_build_opt_nir: its texture, ALU and subgroup lowering and nir_lower_bool_to_int32. (Mesa 25.0's
+ * llvmpipe has an ffma of its own: upstream's lp_split_ffma is not needed here.) */
+static void
+llvmpipe_finalize(nir_shader *nir, struct pipe_screen *screen)
+{
+   uint64_t width = 0;
+   compute_cap(screen, PIPE_COMPUTE_CAP_SUBGROUP_SIZES, &width);   /* lp_native_vector_width / 32 */
+   const nir_lower_subgroups_options subgroups = {
+      .subgroup_size = width ? (uint8_t)width : 8,
+      .ballot_bit_size = 32,
+      .ballot_components = 1,
+      .lower_to_scalar = true,
+      .lower_subgroup_masks = true,
+      .lower_relative_shuffle = true,
+      .lower_inverse_ballot = true,
+      .lower_vote_bool_eq = true,
+      .lower_first_invocation_to_ballot = true,
+      .lower_quad = true,
+      .lower_quad_broadcast_dynamic = true,
+      .lower_quad_vote = true,
+      .lower_rotate_to_shuffle = true,
+      .lower_rotate_clustered_to_shuffle = true,
+   };
+   NIR_PASS(_, nir, nir_lower_subgroups, &subgroups);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (tex->texture_index < ARRAY_SIZE(nir->info.textures_used) * BITSET_WORDBITS)
+               BITSET_SET(nir->info.textures_used, tex->texture_index);
+            if (nir_tex_instr_need_sampler(tex) &&
+                tex->sampler_index < ARRAY_SIZE(nir->info.samplers_used) * BITSET_WORDBITS)
+               BITSET_SET(nir->info.samplers_used, tex->sampler_index);
+         }
+      }
+   }
+   if (screen->finalize_nir)
+      free(screen->finalize_nir(screen, nir));
+}
+
 /* What a Gallium driver expects of a shader it is handed -- (the K40's, 11-18) one function of the frontend now,
  * air_finalize_for_gallium (air_finalize.c), the road the PC's ir3_compiler takes too (air-ir3.patch): until 11-18
  * the PC did its own passes, and a lowering that lived only here was never exercised there (round b84).
- * (12-09) On softpipe -- the PC's test bench, never the phone -- software_lowering first. */
+ * (12-09) On softpipe -- the PC's test bench, never the phone -- software_lowering first.
+ * (12-09, W9 A4) On llvmpipe -- the bench's renderer for subgroup code -- llvmpipe_lowering first, the I/O left as
+ * variables, llvmpipe_finalize last. Any other screen (freedreno) gets exactly air_finalize_for_gallium. */
 static void
 finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen, bool base_group)
 {
-   if (!strcmp(screen->get_name(screen), "softpipe"))
+   if (screen_is_softpipe(screen)) {
       software_lowering(nir);
+   } else if (screen_is_llvmpipe(screen)) {
+      llvmpipe_lowering(nir, screen);
+      air_finalize_for_gallium_io(nir, screen->caps.fs_position_is_sysval, base_group, false);
+      llvmpipe_finalize(nir, screen);
+      return;
+   }
    air_finalize_for_gallium(nir, screen->caps.fs_position_is_sysval, base_group);
 }
 
@@ -1297,7 +1407,7 @@ sw_bind_constant_data(struct pipe_context *pipe, enum pipe_shader_type stage, co
    struct pipe_constant_buffer cdata = {
       .user_buffer = nir->constant_data, .buffer_size = nir->constant_data_size,
    };
-   pipe->set_constant_buffer(pipe, stage, RWA_SW_CONSTANT_UBO, false, &cdata);
+   pipe->set_constant_buffer(pipe, stage, sw_constant_ubo(pipe->screen, nir), false, &cdata);
 }
 
 struct rwa_device *
@@ -4281,6 +4391,16 @@ rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
          continue;
       switch (r->kind) {
       case AIR_RESOURCE_CONSTANT_BUFFER:
+         /* (12-09, W9 A4) LLVMPIPE ONLY (the PC's bench): it keeps 16 constant buffers and asserts on a 17th
+          * (llvmpipe_set_constant_buffer) -- MPSNDArray's ndArrayPooling kernels read [[buffer(23)]] and (29) as
+          * constant buffers. Refused by name there, as softpipe's limits are; freedreno takes 31 (never here). */
+         if (device->software && r->index >= RWA_LP_CONSTANT_UBOS && screen_is_llvmpipe(device->screen)) {
+            say(why, why_size, "%s reads constant buffer %u, and llvmpipe keeps %u",
+                compute->info.entry_point ? compute->info.entry_point : "the kernel", r->index,
+                RWA_LP_CONSTANT_UBOS);
+            goto fail;
+         }
+         FALLTHROUGH;
       case AIR_RESOURCE_DEVICE_BUFFER:
          compute->caps.buffers = MAX2(compute->caps.buffers, r->index + 1);
          break;
@@ -6941,8 +7061,9 @@ make_stage_cso(struct rwa_device *device, nir_shader *nir, char *why, size_t why
     * sampler sample textures of several kinds -- and a shader whose function constants are left undefined keeps
     * both of the kinds they choose between. Refused by name on softpipe instead of dying there. (The K40's: keyed
     * on the sampler unit TGSI declares, sampler_index, as this library does not renumber samples to their
-    * texture's unit the way upstream's software_pair_samplers does.) */
-   if (device->software) {
+    * texture's unit the way upstream's software_pair_samplers does.) (12-09, W9 A4: softpipe's only -- llvmpipe
+    * has no TGSI.) */
+   if (device->software && screen_is_softpipe(device->screen)) {
       uint8_t kind[PIPE_MAX_SAMPLERS] = { 0 };
       nir_foreach_function_impl(impl, clone) {
          nir_foreach_block(block, impl) {
