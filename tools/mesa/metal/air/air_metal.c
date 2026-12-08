@@ -147,6 +147,11 @@ struct rwa_device {
       unsigned num_views, num_samplers;
    } kept[2];
 
+   /* (12-09) SOFTWARE SCREENS ONLY: the samplers bind_stage last bound for a fragment stage, which a draw's
+    * framebuffer-fetch copies bind again from unit 0 with theirs after them -- the draw module's polygon-stipple
+    * stage wraps softpipe's bind_sampler_states and asserts that every bind starts at 0 */
+   void *sw_frag_samplers[RWA_MAX_TEXTURES];
+
    /* (the K40's, 11-16) rwa_device_set_lock: the caller's lock around every call into this library, let go while a
     * module is translated (AIR -> NIR touches no Gallium state and keeps none of its own) and, from 11-17, while a render
     * pipeline's two shader stages are made (rwa_render_create says why that is safe); taken again before its other
@@ -499,13 +504,800 @@ compute_cap(struct pipe_screen *screen, enum pipe_compute_cap cap, uint64_t *out
    return true;
 }
 
+/* ---------------------------------------------------------------------------------------
+ * SOFTPIPE ONLY (12-09, W9 A1a: the PC's test bench, work/wsl/metal-softpipe-check.sh).
+ *
+ * softpipe takes NIR through nir_to_tgsi, and TGSI lacks several things the frontend emits: 8- and
+ * 16-bit values, irem, ffma, demote, framebuffer fetch, load_constant and scratch. Each of these
+ * killed the process making or running the pipeline -- 542 of the bench's 674 functions on 12-09 --
+ * and none of them is a fault of the translation. The passes below take them out on a SOFTWARE
+ * screen only: finalize_for_gallium runs them when the screen is softpipe and never on freedreno,
+ * so the phone's NIR and everything ir3 is handed are what they were. Ported from upstream and
+ * adapted to Mesa 25.0's NIR (def->parent_instr for nir_def_instr, nir_metadata_preserve for
+ * nir_progress, nir_def_rewrite_uses_after's third argument).
+ */
+
+/* the constant buffer a load of the shader's constant data becomes (constant_data_to_ubo): past
+ * Metal's 31 buffer indices (upstream's nir_air.h AIR_CONSTANT_DATA_UBO) */
+#define RWA_SW_CONSTANT_UBO 31
+/* the units a framebuffer fetch's copies are read from (sw_fbfetch_instr), past the textures this
+ * library binds */
+#define RWA_FBFETCH_UNIT RWA_MAX_TEXTURES
+
+static bool
+sw_progress(nir_function_impl *impl, bool progress, nir_metadata preserved)
+{
+   nir_metadata_preserve(impl, progress ? preserved : nir_metadata_all);
+   return progress;
+}
+
+/* from oosexgang/hakios-xnu-kernel common e72c3edd: lp_split_ffma (components/metal/tools/mesa/air/air_metal.c
+ * 401-416). TGSI's MAD is not a fused multiply-add, and nir_to_tgsi has no case for ffma ("Unknown NIR opcode:
+ * ffma"): split. The fused and the unfused results differ by a rounding. */
+static bool
+lp_split_ffma(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   (void)data;
+   if (alu->op != nir_op_ffma)
+      return false;
+   b->cursor = nir_before_instr(&alu->instr);
+   unsigned n = alu->def.num_components;
+   nir_def *r = nir_fadd(b, nir_fmul(b, nir_mov_alu(b, alu->src[0], n), nir_mov_alu(b, alu->src[1], n)),
+                         nir_mov_alu(b, alu->src[2], n));
+   nir_def_replace(&alu->def, r);
+   return true;
+}
+
+/* from oosexgang/hakios-xnu-kernel common e72c3edd: sw_lower_irem (air_metal.c 418-432). TGSI has IDIV and a MOD
+ * nir_to_tgsi gives imod, and no case for irem ("Unknown NIR opcode: irem"). a - (a / b) * b, the quotient truncated
+ * toward zero as IDIV's is, is irem's own definition (the sign of the dividend). */
+static bool
+sw_lower_irem(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   (void)data;
+   if (alu->op != nir_op_irem)
+      return false;
+   b->cursor = nir_before_instr(&alu->instr);
+   unsigned n = alu->def.num_components;
+   nir_def *x = nir_mov_alu(b, alu->src[0], n), *y = nir_mov_alu(b, alu->src[1], n);
+   nir_def_replace(&alu->def, nir_isub(b, x, nir_imul(b, nir_idiv(b, x, y), y)));
+   return true;
+}
+
+/* from oosexgang/hakios-xnu-kernel common e72c3edd: widen_16bit and its helpers w16_read_as_int, w16_is_int,
+ * w16_quantize, w16_sext, w16_load, w16_type32 (air_metal.c 434-808).
+ *
+ * TGSI has no 8- or 16-bit registers: a half that reaches it is "Unknown NIR opcode: f2f16" and an abort, a byte
+ * loaded from a constant buffer an assertion in ntt_emit_load_ubo, a 16-bit texture result "unknown texture type".
+ * So every narrow value is widened:
+ *
+ *   a half becomes the float32 holding the same number, and f2f16 rounds to half exactly (through
+ *   pack_half_2x16 and back, which TGSI has as PK2H and UP2H);
+ *   an 8- or 16-bit integer becomes the 32-bit one zero-extended, masked again after the operations that
+ *   can carry past its width, and sign-extended for the operations that read a sign;
+ *   a narrow load from a constant or device buffer becomes the 32-bit words around it, the bytes or
+ *   halves taken out of them;
+ *   textures and images say float32 or (u)int32 where they said the 16-bit type (I/O variables are
+ *   software_widen_io's, which runs first).
+ *
+ * Whether a 16-bit value is a half or an integer is what made it (an ALU op's output type) or, for a
+ * load, a constant, a phi or a select, what reads it; an 8-bit one is an integer.
+ */
+static bool
+w16_read_as_int(nir_def *def, unsigned depth)
+{
+   nir_foreach_use(src, def) {
+      nir_instr *use = nir_src_parent_instr(src);
+      if (use->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(use);
+         const nir_op_info *info = &nir_op_infos[alu->op];
+         for (unsigned i = 0; i < info->num_inputs; i++) {
+            if (&alu->src[i].src != src)
+               continue;
+            /* (the K40's) mov, vecN and bcsel's two values first: in Mesa 25.0 their inputs are typed uint,
+             * so the test below called every half they gather an integer -- k_gradient16's 0.5h and 1.0h
+             * in its half4 store were stored as the integers 0x3800 and 0x3c00 */
+            if (nir_op_is_vec_or_mov(alu->op) || (alu->op == nir_op_bcsel && i > 0))
+               return depth < 4 && alu->def.bit_size == def->bit_size && w16_read_as_int(&alu->def, depth + 1);
+            nir_alu_type base = nir_alu_type_get_base_type(info->input_types[i]);
+            if (base == nir_type_int || base == nir_type_uint)
+               return true;
+            if (base == nir_type_float)
+               return false;
+            /* mov, vecN, bcsel's two values: what reads those decides */
+            if (depth < 4 && alu->def.bit_size == def->bit_size)
+               return w16_read_as_int(&alu->def, depth + 1);
+         }
+      } else if (use->type == nir_instr_type_phi && depth < 4) {
+         return w16_read_as_int(&nir_instr_as_phi(use)->def, depth + 1);
+      } else if (use->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(use);
+         if (nir_intrinsic_has_src_type(intr)) {
+            nir_alu_type base = nir_alu_type_get_base_type(nir_intrinsic_src_type(intr));
+            return base == nir_type_int || base == nir_type_uint;
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+w16_is_int(nir_def *def)
+{
+   if (def->bit_size == 8)
+      return true;
+   nir_instr *p = def->parent_instr;
+   if (p->type == nir_instr_type_alu) {
+      nir_alu_type base = nir_alu_type_get_base_type(nir_op_infos[nir_instr_as_alu(p)->op].output_type);
+      if (base == nir_type_int || base == nir_type_uint)
+         return true;
+      if (base == nir_type_float)
+         return false;
+   }
+   if (p->type == nir_instr_type_tex) {
+      nir_alu_type base = nir_alu_type_get_base_type(nir_instr_as_tex(p)->dest_type);
+      return base == nir_type_int || base == nir_type_uint;
+   }
+   return w16_read_as_int(def, 0);
+}
+
+/* x (a float32) rounded to the nearest half and back, per component */
+static nir_def *
+w16_quantize(nir_builder *b, nir_def *x)
+{
+   nir_def *c[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < x->num_components; i++) {
+      nir_def *packed = nir_pack_half_2x16(b, nir_vec2(b, nir_channel(b, x, i), nir_imm_float(b, 0)));
+      c[i] = nir_channel(b, nir_unpack_half_2x16(b, packed), 0);
+   }
+   return nir_vec(b, c, x->num_components);
+}
+
+/* a widened BITS-bit integer, sign-extended to 32 */
+static nir_def *
+w16_sext(nir_builder *b, nir_def *x, unsigned bits)
+{
+   return nir_ishr_imm(b, nir_ishl_imm(b, x, 32 - bits), 32 - bits);
+}
+
+/* a narrow load of N components from a constant or device buffer, as 32-bit words */
+static nir_def *
+w16_load(nir_builder *b, nir_intrinsic_instr *intr, bool as_int)
+{
+   nir_def *c[NIR_MAX_VEC_COMPONENTS];
+   nir_def *index = intr->src[0].ssa, *offset = intr->src[1].ssa;
+   unsigned bytes = intr->def.bit_size / 8;
+   for (unsigned i = 0; i < intr->def.num_components; i++) {
+      nir_def *byte = nir_iadd_imm(b, offset, bytes * i);
+      nir_def *at = nir_iand_imm(b, byte, ~3u);
+      nir_def *word = intr->intrinsic == nir_intrinsic_load_ubo
+                         ? nir_load_ubo(b, 1, 32, index, at, .align_mul = 4, .range = ~0u)
+                         : nir_load_ssbo(b, 1, 32, index, at, .align_mul = 4);
+      nir_def *shift = nir_imul_imm(b, nir_iand_imm(b, byte, bytes == 1 ? 3 : 2), 8);
+      nir_def *v = nir_iand_imm(b, nir_ushr(b, word, shift), BITFIELD_MASK(intr->def.bit_size));
+      c[i] = as_int ? v : nir_channel(b, nir_unpack_half_2x16(b, v), 0);
+   }
+   return nir_vec(b, c, intr->def.num_components);
+}
+
+static nir_alu_type
+w16_type32(nir_alu_type t)
+{
+   unsigned size = nir_alu_type_get_type_size(t);
+   return size == 8 || size == 16 ? nir_alu_type_get_base_type(t) | 32 : t;
+}
+
+static bool
+widen_16bit(nir_shader *nir)
+{
+   bool any = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      bool progress = false;
+      nir_index_ssa_defs(impl);
+      /* what everything was, before anything changes: the narrow width (0 for none), and whether
+       * the value is an integer (indexed by the defs there were: what this pass makes is 32 bits
+       * and past the end) */
+      unsigned known = impl->ssa_alloc;
+      uint8_t *width = rzalloc_array(NULL, uint8_t, known + 1);
+      BITSET_WORD *is_int = rzalloc_array(NULL, BITSET_WORD, BITSET_WORDS(impl->ssa_alloc));
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            nir_def *def = nir_instr_def(instr);
+            if (def && (def->bit_size == 8 || def->bit_size == 16)) {
+               width[def->index] = def->bit_size;
+               if (w16_is_int(def))
+                  BITSET_SET(is_int, def->index);
+            }
+         }
+      }
+      nir_builder b = nir_builder_create(impl);
+#define WIDTH(s) ((s)->index < known ? width[(s)->index] : 0)
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            nir_def *def = nir_instr_def(instr);
+            unsigned dw = def && (def->bit_size == 8 || def->bit_size == 16) ? def->bit_size : 0;
+
+            switch (instr->type) {
+            case nir_instr_type_alu: {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               const nir_op_info *info = &nir_op_infos[alu->op];
+               unsigned sw = info->num_inputs ? WIDTH(alu->src[0].src.ssa) : 0;
+               nir_def *r = NULL, *x = NULL;
+               b.cursor = nir_before_instr(instr);
+               if (info->num_inputs)
+                  x = nir_ssa_for_alu_src(&b, alu, 0);
+               switch (alu->op) {
+               case nir_op_f2f16:
+                  r = sw ? x : w16_quantize(&b, x);
+                  break;
+               case nir_op_f2f32:
+                  if (sw)
+                     r = x;
+                  break;
+               case nir_op_u2u8: case nir_op_u2u16: case nir_op_i2i8: case nir_op_i2i16:
+                  /* to a narrower or the same width: the low bits; to a wider one: as it is */
+                  r = sw && sw <= dw ? x
+                                     : nir_iand_imm(&b, sw ? x : nir_u2u32(&b, x), BITFIELD_MASK(dw));
+                  if (sw && sw < dw && (alu->op == nir_op_i2i8 || alu->op == nir_op_i2i16))
+                     r = nir_iand_imm(&b, w16_sext(&b, x, sw), BITFIELD_MASK(dw));
+                  break;
+               case nir_op_u2u32:
+                  if (sw)
+                     r = x;
+                  break;
+               /* a half of a word (what nir_lower_pack makes of a narrow load out of a wider
+                * one): its bits, or the half they are where what reads it reads a float */
+               case nir_op_unpack_32_2x16_split_x:
+               case nir_op_unpack_32_2x16_split_y: {
+                  nir_def *bits = alu->op == nir_op_unpack_32_2x16_split_x
+                                     ? nir_iand_imm(&b, x, 0xffff) : nir_ushr_imm(&b, x, 16);
+                  r = w16_read_as_int(&alu->def, 0)
+                         ? bits : nir_channel(&b, nir_unpack_half_2x16(&b, bits), 0);
+                  break;
+               }
+               /* and two halves into a word: each the bits it is, a float as its half */
+               case nir_op_pack_32_2x16_split: {
+                  nir_def *h[2];
+                  for (unsigned i = 0; i < 2; i++) {
+                     nir_def *s = nir_ssa_for_alu_src(&b, alu, i);
+                     bool int_src = !WIDTH(alu->src[i].src.ssa) ||
+                                    BITSET_TEST(is_int, alu->src[i].src.ssa->index);
+                     h[i] = int_src ? nir_iand_imm(&b, nir_u2u32(&b, s), 0xffff)
+                                    : nir_pack_half_2x16(&b, nir_vec2(&b, s, nir_imm_float(&b, 0)));
+                  }
+                  r = nir_ior(&b, h[0], nir_ishl_imm(&b, h[1], 16));
+                  break;
+               }
+               case nir_op_i2i32:
+                  if (sw)
+                     r = w16_sext(&b, x, sw);
+                  break;
+               case nir_op_u2f16: case nir_op_u2f32:
+                  if (alu->op == nir_op_u2f16 || sw)
+                     r = nir_u2f32(&b, sw ? x : nir_u2u32(&b, x));
+                  break;
+               case nir_op_i2f16: case nir_op_i2f32:
+                  if (alu->op == nir_op_i2f16 || sw)
+                     r = nir_i2f32(&b, sw ? w16_sext(&b, x, sw) : nir_i2i32(&b, x));
+                  break;
+               case nir_op_f2u8: case nir_op_f2u16: case nir_op_f2i8: case nir_op_f2i16:
+                  r = nir_iand_imm(&b, alu->op == nir_op_f2u8 || alu->op == nir_op_f2u16 ? nir_f2u32(&b, x)
+                                                                                         : nir_f2i32(&b, x),
+                                   BITFIELD_MASK(dw));
+                  break;
+               case nir_op_b2f16:
+                  r = nir_b2f32(&b, x);
+                  break;
+               case nir_op_b2i8: case nir_op_b2i16:
+                  r = nir_b2i32(&b, x);
+                  break;
+               /* the packed normalised conversions: TGSI has none of them ("Unknown NIR opcode:
+                * unpack_unorm_4x8"), so they are the arithmetic GLSL's specification gives them */
+               case nir_op_unpack_unorm_4x8: case nir_op_unpack_snorm_4x8:
+               case nir_op_unpack_unorm_2x16: case nir_op_unpack_snorm_2x16: {
+                  bool snorm = alu->op == nir_op_unpack_snorm_4x8 || alu->op == nir_op_unpack_snorm_2x16;
+                  unsigned n = alu->op == nir_op_unpack_unorm_4x8 || alu->op == nir_op_unpack_snorm_4x8 ? 4 : 2;
+                  unsigned bits = 32 / n;
+                  float max = (float)((1u << (snorm ? bits - 1 : bits)) - 1);
+                  nir_def *c[4];
+                  for (unsigned i = 0; i < n; i++) {
+                     nir_def *f = snorm ? nir_i2f32(&b, nir_ishr_imm(&b, nir_ishl_imm(&b, x, 32 - bits * (i + 1)), 32 - bits))
+                                        : nir_u2f32(&b, nir_iand_imm(&b, nir_ushr_imm(&b, x, bits * i), BITFIELD_MASK(bits)));
+                     f = nir_fmul_imm(&b, f, 1.0 / max);
+                     c[i] = snorm ? nir_fmax(&b, f, nir_imm_float(&b, -1.0)) : f;
+                  }
+                  r = nir_vec(&b, c, n);
+                  break;
+               }
+               case nir_op_pack_unorm_4x8: case nir_op_pack_snorm_4x8:
+               case nir_op_pack_unorm_2x16: case nir_op_pack_snorm_2x16: {
+                  bool snorm = alu->op == nir_op_pack_snorm_4x8 || alu->op == nir_op_pack_snorm_2x16;
+                  unsigned n = alu->op == nir_op_pack_unorm_4x8 || alu->op == nir_op_pack_snorm_4x8 ? 4 : 2;
+                  unsigned bits = 32 / n;
+                  float max = (float)((1u << (snorm ? bits - 1 : bits)) - 1);
+                  r = nir_imm_int(&b, 0);
+                  for (unsigned i = 0; i < n; i++) {
+                     nir_def *f = nir_channel(&b, x, i);
+                     f = snorm ? nir_fmin(&b, nir_fmax(&b, f, nir_imm_float(&b, -1.0)), nir_imm_float(&b, 1.0))
+                               : nir_fsat(&b, f);
+                     nir_def *q = nir_f2i32(&b, nir_fround_even(&b, nir_fmul_imm(&b, f, max)));
+                     q = nir_ishl_imm(&b, nir_iand_imm(&b, q, BITFIELD_MASK(bits)), bits * i);
+                     r = nir_ior(&b, r, q);
+                  }
+                  break;
+               }
+               default:
+                  break;
+               }
+               if (r) {
+                  nir_def_replace(&alu->def, r);
+                  progress = true;
+                  break;
+               }
+               /* an operation that reads a sign: the narrow integers it reads, sign-extended */
+               switch (alu->op) {
+               case nir_op_ilt: case nir_op_ige: case nir_op_imin: case nir_op_imax:
+               case nir_op_ishr: case nir_op_idiv: case nir_op_irem: case nir_op_imod:
+               case nir_op_isign: case nir_op_iabs:
+                  for (unsigned i = 0; i < info->num_inputs; i++) {
+                     nir_def *s = alu->src[i].src.ssa;
+                     if (WIDTH(s) && !(alu->op == nir_op_ishr && i == 1)) {
+                        nir_src_rewrite(&alu->src[i].src, w16_sext(&b, s, WIDTH(s)));
+                        progress = true;
+                     }
+                  }
+                  break;
+               default:
+                  break;
+               }
+               if (dw) {
+                  alu->def.bit_size = 32;
+                  progress = true;
+                  /* what can carry past the width, masked again */
+                  switch (alu->op) {
+                  case nir_op_iadd: case nir_op_isub: case nir_op_imul: case nir_op_ishl:
+                  case nir_op_ineg: case nir_op_inot: case nir_op_ishr: case nir_op_isign:
+                  case nir_op_iabs: case nir_op_idiv: case nir_op_irem: case nir_op_imod:
+                  case nir_op_imin: case nir_op_imax: {
+                     b.cursor = nir_after_instr(instr);
+                     nir_def *m = nir_iand_imm(&b, &alu->def, BITFIELD_MASK(dw));
+                     nir_def_rewrite_uses_after(&alu->def, m, m->parent_instr);
+                     break;
+                  }
+                  default:
+                     break;
+                  }
+               }
+               break;
+            }
+            case nir_instr_type_load_const: {
+               if (!dw)
+                  break;
+               nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+               nir_const_value v[NIR_MAX_VEC_COMPONENTS];
+               bool as_int = BITSET_TEST(is_int, def->index);
+               for (unsigned i = 0; i < def->num_components; i++)
+                  v[i] = dw == 8 ? nir_const_value_for_uint(lc->value[i].u8, 32)
+                         : as_int ? nir_const_value_for_uint(lc->value[i].u16, 32)
+                                  : nir_const_value_for_float(_mesa_half_to_float(lc->value[i].u16), 32);
+               b.cursor = nir_before_instr(instr);
+               nir_def_replace(def, nir_build_imm(&b, def->num_components, 32, v));
+               progress = true;
+               break;
+            }
+            case nir_instr_type_undef:
+            case nir_instr_type_phi:
+               if (dw) {
+                  def->bit_size = 32;
+                  progress = true;
+               }
+               break;
+            case nir_instr_type_tex: {
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (dw) {
+                  tex->def.bit_size = 32;
+                  tex->dest_type = w16_type32(tex->dest_type);
+                  progress = true;
+               }
+               break;
+            }
+            case nir_instr_type_intrinsic: {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (dw && (intr->intrinsic == nir_intrinsic_load_ubo ||
+                          intr->intrinsic == nir_intrinsic_load_ssbo)) {
+                  b.cursor = nir_before_instr(instr);
+                  nir_def_replace(def, w16_load(&b, intr, BITSET_TEST(is_int, def->index)));
+                  progress = true;
+                  break;
+               }
+               if (dw) {
+                  def->bit_size = 32;
+                  progress = true;
+               }
+               if (nir_intrinsic_has_dest_type(intr) && w16_type32(nir_intrinsic_dest_type(intr)) !=
+                                                           nir_intrinsic_dest_type(intr)) {
+                  nir_intrinsic_set_dest_type(intr, w16_type32(nir_intrinsic_dest_type(intr)));
+                  progress = true;
+               }
+               if (nir_intrinsic_has_src_type(intr) && w16_type32(nir_intrinsic_src_type(intr)) !=
+                                                          nir_intrinsic_src_type(intr)) {
+                  nir_intrinsic_set_src_type(intr, w16_type32(nir_intrinsic_src_type(intr)));
+                  progress = true;
+               }
+               break;
+            }
+            default:
+               break;
+            }
+         }
+      }
+#undef WIDTH
+      ralloc_free(width);
+      ralloc_free(is_int);
+      any |= sw_progress(impl, progress, nir_metadata_none);
+   }
+   return any;
+}
+
+/* from oosexgang/hakios-xnu-kernel common e72c3edd: software_widen_outputs (air_metal.c 7268-7318), and the
+ * K40's extension to INPUTS: upstream's frontend makes every varying 32 bits (its make_io_var), ours keeps a
+ * half varying 16-bit, as the phone's ir3 takes it -- so on a software screen every 16-bit vector or scalar
+ * input and output variable (a vertex attribute, a varying on either side, a colour output) is made its 32-bit
+ * kind here, before widen_16bit: a load of one converted down to the 16 bits the shader computes in (which
+ * widen_16bit then widens), a store converted up. softpipe has no 16-bit arithmetic at all. */
+static void
+software_widen_io(nir_shader *nir)
+{
+   bool any = false;
+   nir_foreach_variable_with_modes(var, nir, nir_var_shader_in | nir_var_shader_out) {
+      const struct glsl_type *t = var->type;
+      if (!glsl_type_is_vector_or_scalar(t))
+         continue;
+      unsigned n = glsl_get_vector_elements(t);
+      if (glsl_get_base_type(t) == GLSL_TYPE_FLOAT16)
+         var->type = glsl_vec_type(n);
+      else if (glsl_get_base_type(t) == GLSL_TYPE_INT16)
+         var->type = glsl_vector_type(GLSL_TYPE_INT, n);
+      else if (glsl_get_base_type(t) == GLSL_TYPE_UINT16)
+         var->type = glsl_vector_type(GLSL_TYPE_UINT, n);
+      else
+         continue;
+      any = true;
+   }
+   if (!any)
+      return;
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_deref) {
+               nir_deref_instr *d = nir_instr_as_deref(instr);
+               if (d->deref_type == nir_deref_type_var &&
+                   (d->var->data.mode & (nir_var_shader_in | nir_var_shader_out)))
+                  d->type = d->var->type;
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *io = nir_instr_as_intrinsic(instr);
+            if (io->intrinsic != nir_intrinsic_load_deref && io->intrinsic != nir_intrinsic_store_deref)
+               continue;
+            nir_deref_instr *d = nir_src_as_deref(io->src[0]);
+            if (d->deref_type != nir_deref_type_var ||
+                !(d->var->data.mode & (nir_var_shader_in | nir_var_shader_out)))
+               continue;
+            enum glsl_base_type base = glsl_get_base_type(d->var->type);
+            if (io->intrinsic == nir_intrinsic_store_deref) {
+               if (io->src[1].ssa->bit_size != 16 || glsl_get_bit_size(d->type) != 32)
+                  continue;
+               b.cursor = nir_before_instr(instr);
+               nir_def *v = base == GLSL_TYPE_FLOAT ? nir_f2f32(&b, io->src[1].ssa)
+                          : base == GLSL_TYPE_INT   ? nir_i2i32(&b, io->src[1].ssa)
+                                                    : nir_u2u32(&b, io->src[1].ssa);
+               nir_src_rewrite(&io->src[1], v);
+            } else {
+               if (io->def.bit_size != 16 || glsl_get_bit_size(d->type) != 32)
+                  continue;
+               io->def.bit_size = 32;
+               b.cursor = nir_after_instr(instr);
+               nir_def *v = base == GLSL_TYPE_FLOAT ? nir_f2f16(&b, &io->def) : nir_i2i16(&b, &io->def);
+               nir_def_rewrite_uses_after(&io->def, v, v->parent_instr);
+            }
+         }
+      }
+      nir_metadata_preserve(impl, nir_metadata_control_flow);
+   }
+}
+
+/* from oosexgang/hakios-xnu-kernel common e72c3edd: constant_data_to_ubo (air_metal.c 820-848). The shader's
+ * constant data read as the constant buffer at RWA_SW_CONSTANT_UBO: nir_to_tgsi has no load_constant ("Unknown
+ * intrinsic" and then an assertion in ureg_swizzle); sw_bind_constant_data binds the data there. */
+static bool
+constant_data_to_ubo_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   (void)data;
+   if (intr->intrinsic != nir_intrinsic_load_constant)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *off = nir_iadd_imm(b, intr->src[0].ssa, nir_intrinsic_base(intr));
+   nir_def *v = nir_load_ubo(b, intr->def.num_components, intr->def.bit_size,
+                             nir_imm_int(b, RWA_SW_CONSTANT_UBO), off,
+                             .align_mul = nir_intrinsic_align_mul(intr),
+                             .align_offset = nir_intrinsic_align_offset(intr),
+                             .range_base = 0, .range = ~0u);
+   nir_def_replace(&intr->def, v);
+   return true;
+}
+
+static bool
+constant_data_to_ubo(nir_shader *nir)
+{
+   if (!nir->constant_data_size)
+      return false;
+   bool progress = nir_shader_intrinsics_pass(nir, constant_data_to_ubo_instr,
+                                              nir_metadata_control_flow, NULL);
+   nir->info.num_ubos = MAX2(nir->info.num_ubos, RWA_SW_CONSTANT_UBO + 1);
+   return progress;
+}
+
+/* from oosexgang/hakios-xnu-kernel common e72c3edd: scratch_to_temp_array (air_metal.c 810-819, 850-920).
+ * Private memory as a local array of words, for a screen without scratch: nir_to_tgsi has no case for
+ * load_scratch and store_scratch ("Unknown intrinsic", then an assertion in ureg_swizzle). A local array is what
+ * TGSI has, so each scratch access becomes an access to word offset/4 of one. The accesses are 32-bit words
+ * (widen_16bit has run) or 64-bit ones as two words, low first; anything else is left alone, and nir_to_tgsi
+ * says so as before. (air_finalize.c's scratch_to_local_array does this for ir3 only within 256 bytes.) */
+static bool
+scratch_to_temp_array(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl || !nir->scratch_size)
+      return false;
+   unsigned words = DIV_ROUND_UP(nir->scratch_size, 4);
+   nir_variable *arr = nir_local_variable_create(impl, glsl_array_type(glsl_uint_type(), words, 4),
+                                                 "scratch_words");
+   bool progress = false;
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         bool load = intr->intrinsic == nir_intrinsic_load_scratch;
+         if (!load && intr->intrinsic != nir_intrinsic_store_scratch)
+            continue;
+         nir_def *value = load ? NULL : intr->src[0].ssa;
+         unsigned bits = load ? intr->def.bit_size : value->bit_size;
+         if (bits != 32 && bits != 64)
+            continue;
+         b.cursor = nir_before_instr(instr);
+         nir_def *word = nir_ushr_imm(&b, intr->src[load ? 0 : 1].ssa, 2);
+         nir_deref_instr *base = nir_build_deref_var(&b, arr);
+         if (bits == 64) {
+            /* a 64-bit value as two words, low first */
+            unsigned n = load ? intr->def.num_components : value->num_components;
+            unsigned mask = load ? 0 : nir_intrinsic_write_mask(intr);
+            nir_def *comps[4];
+            for (unsigned k = 0; k < n; k++) {
+               nir_deref_instr *lo = nir_build_deref_array(&b, base, nir_iadd_imm(&b, word, 2 * k));
+               nir_deref_instr *hi = nir_build_deref_array(&b, base, nir_iadd_imm(&b, word, 2 * k + 1));
+               if (load) {
+                  comps[k] = nir_pack_64_2x32_split(&b, nir_load_deref(&b, lo), nir_load_deref(&b, hi));
+               } else if (mask & (1u << k)) {
+                  nir_def *v = nir_channel(&b, value, k);
+                  nir_store_deref(&b, lo, nir_unpack_64_2x32_split_x(&b, v), 1);
+                  nir_store_deref(&b, hi, nir_unpack_64_2x32_split_y(&b, v), 1);
+               }
+            }
+            if (load)
+               nir_def_replace(&intr->def, nir_vec(&b, comps, n));
+            else
+               nir_instr_remove(instr);
+            progress = true;
+            continue;
+         }
+         if (load) {
+            nir_def *comps[4];
+            for (unsigned k = 0; k < intr->def.num_components; k++)
+               comps[k] = nir_load_deref(&b, nir_build_deref_array(&b, base,
+                                                                    nir_iadd_imm(&b, word, k)));
+            nir_def_replace(&intr->def, nir_vec(&b, comps, intr->def.num_components));
+         } else {
+            unsigned mask = nir_intrinsic_write_mask(intr);
+            for (unsigned k = 0; k < value->num_components; k++)
+               if (mask & (1u << k))
+                  nir_store_deref(&b, nir_build_deref_array(&b, base, nir_iadd_imm(&b, word, k)),
+                                  nir_channel(&b, value, k), 1);
+            nir_instr_remove(instr);
+         }
+         progress = true;
+      }
+   }
+   if (progress)
+      nir->scratch_size = 0;
+   return sw_progress(impl, progress, nir_metadata_none);
+}
+
+/* from oosexgang/hakios-xnu-kernel common e72c3edd: demote_to_terminate (air_metal.c 922-937). demote(_if) as
+ * terminate(_if): tgsi_exec has no case for DEMOTE and asserts. A discarded fragment that keeps running only
+ * matters to the derivatives of its quad after the discard; softpipe's KILL ends it, which is what it can do. */
+static bool
+demote_to_terminate(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   (void)data;
+   if (intr->intrinsic == nir_intrinsic_demote) {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_terminate(b);
+   } else if (intr->intrinsic == nir_intrinsic_demote_if) {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_terminate_if(b, intr->src[0].ssa);
+   } else {
+      return false;
+   }
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+/* from oosexgang/hakios-xnu-kernel common e72c3edd: sw_mem_access_size_align (air_metal.c 1049-1066).
+ * softpipe's buffers are dwords: nir_to_tgsi stores a byte or a half of a buffer as a whole word, which zeroes
+ * the bytes beside it. So a narrow buffer access is made of dwords before widen_16bit sees it -- a load with a
+ * shift, a store as the pair of atomics NIR keeps for this -- which is what ir3 does for the phone. */
+static nir_mem_access_size_align
+sw_mem_access_size_align(nir_intrinsic_op intrin, uint8_t bytes, uint8_t bit_size,
+                         uint32_t align_mul, uint32_t align_offset, bool offset_is_const,
+                         enum gl_access_qualifier access, const void *cb_data)
+{
+   (void)intrin; (void)offset_is_const; (void)access; (void)cb_data;
+   uint32_t align = nir_combined_align(align_mul, align_offset);
+   if (bit_size >= 32 && align >= 4 && !(bytes & 3))
+      return (nir_mem_access_size_align){ .num_components = MIN2(bytes / 4, 4),
+                                          .bit_size = 32, .align = 4,
+                                          .shift = nir_mem_access_shift_method_scalar };
+   return (nir_mem_access_size_align){ .num_components = 1, .bit_size = 32, .align = 4,
+                                       .shift = nir_mem_access_shift_method_scalar };
+}
+
+/* from oosexgang/hakios-xnu-kernel common e72c3edd: sw_fbfetch_instr and fbfetch_mask (air_metal.c 1092-1157).
+ * A framebuffer fetch (`[[color(n)]]`, load_output with fb_fetch_output) as a texel fetch from a copy of the
+ * attachment taken before the draw (rwa_render_draw), at the fragment's own pixel, from unit
+ * RWA_FBFETCH_UNIT + n. TGSI's interpreter has no FBFETCH -- an assertion in the host's tgsi_exec. A copy before
+ * the draw is what one draw sees of the draws before it. (The K40's: the pixel is read off the shader's frag
+ * coord VARIABLE, which air_finalize.c turns into the position varying softpipe fills; the intrinsic upstream
+ * uses reads zeros there.) */
+static bool
+sw_fbfetch_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   (void)data;
+   if (intr->intrinsic != nir_intrinsic_load_output || !nir_intrinsic_io_semantics(intr).fb_fetch_output)
+      return false;
+   unsigned rt = nir_intrinsic_io_semantics(intr).location - FRAG_RESULT_DATA0;
+   if (rt >= 8)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_variable *coord = nir_get_variable_with_location(b->shader, nir_var_system_value,
+                                                        SYSTEM_VALUE_FRAG_COORD, glsl_vec4_type());
+   nir_def *pos = nir_f2i32(b, nir_trim_vector(b, nir_load_var(b, coord), 2));
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 2);
+   tex->op = nir_texop_txf;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->texture_index = RWA_FBFETCH_UNIT + rt;
+   tex->sampler_index = RWA_FBFETCH_UNIT + rt;
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, pos);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   BITSET_SET(b->shader->info.textures_used, RWA_FBFETCH_UNIT + rt);
+   BITSET_SET(b->shader->info.textures_used_by_txf, RWA_FBFETCH_UNIT + rt);
+   nir_def *v = nir_channels(b, &tex->def,
+                             BITFIELD_MASK(intr->def.num_components) << nir_intrinsic_component(intr));
+   if (intr->def.bit_size != 32)
+      v = nir_f2fN(b, v, intr->def.bit_size);
+   nir_def_replace(&intr->def, v);
+   return true;
+}
+
+/* which attachments a fragment stage reads with a framebuffer fetch, one bit each */
+static unsigned
+fbfetch_mask(nir_shader *nir)
+{
+   unsigned mask = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_output &&
+                nir_intrinsic_io_semantics(intr).fb_fetch_output) {
+               unsigned rt = nir_intrinsic_io_semantics(intr).location - FRAG_RESULT_DATA0;
+               if (rt < 8)
+                  mask |= 1u << rt;
+            }
+         }
+      }
+   }
+   return mask;
+}
+
+/* from oosexgang/hakios-xnu-kernel common e72c3edd: sw_samplerless_units (air_metal.c 1159-1177). A texture
+ * instruction that takes no sampler -- a fetch, a size or level query -- finds its view by the unit TGSI names
+ * for the sampler, and that number was 0 for every one of them: a kernel reading two textures read the first
+ * twice. Its unit is its texture's. (Compute stages only, as upstream.) */
+static void
+sw_samplerless_units(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (!nir_tex_instr_need_sampler(tex))
+               tex->sampler_index = tex->texture_index;
+         }
+      }
+   }
+}
+
+/* The software screen's passes, in upstream's order (its finalize_for_gallium, air_metal.c 1194-1229), before
+ * the frontend's own finalize: software_widen_io first (the K40's), then the rest. */
+static void
+software_lowering(nir_shader *nir)
+{
+   if (nir->info.stage == MESA_SHADER_COMPUTE)
+      sw_samplerless_units(nir);
+   software_widen_io(nir);
+   NIR_PASS(_, nir, constant_data_to_ubo);
+   NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes,
+            &(nir_lower_mem_access_bit_sizes_options){
+               .callback = sw_mem_access_size_align, .modes = nir_var_mem_ssbo,
+               .may_lower_unaligned_stores_to_atomics = true });
+   /* (its byte of a dword comes out as unpack_32_4x8, which widen_16bit does not take apart: to shifts and
+    * masks first) */
+   NIR_PASS(_, nir, nir_lower_pack);
+   NIR_PASS(_, nir, nir_copy_prop);
+   NIR_PASS(_, nir, nir_opt_dce);
+   NIR_PASS(_, nir, widen_16bit);
+   NIR_PASS(_, nir, nir_shader_alu_pass, lp_split_ffma, nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, nir_shader_alu_pass, sw_lower_irem, nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, demote_to_terminate, nir_metadata_control_flow, NULL);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      bool fetched = false;
+      NIR_PASS(fetched, nir, nir_shader_intrinsics_pass, sw_fbfetch_instr, nir_metadata_control_flow, NULL);
+      if (fetched) {
+         nir->info.fs.uses_fbfetch_output = false;
+         nir->info.outputs_read = 0;
+      }
+   }
+   NIR_PASS(_, nir, scratch_to_temp_array);
+   NIR_PASS(_, nir, nir_opt_dce);
+}
+
 /* What a Gallium driver expects of a shader it is handed -- (the K40's, 11-18) one function of the frontend now,
  * air_finalize_for_gallium (air_finalize.c), the road the PC's ir3_compiler takes too (air-ir3.patch): until 11-18
- * the PC did its own passes, and a lowering that lived only here was never exercised there (round b84). */
+ * the PC did its own passes, and a lowering that lived only here was never exercised there (round b84).
+ * (12-09) On softpipe -- the PC's test bench, never the phone -- software_lowering first. */
 static void
 finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen, bool base_group)
 {
+   if (!strcmp(screen->get_name(screen), "softpipe"))
+      software_lowering(nir);
    air_finalize_for_gallium(nir, screen->caps.fs_position_is_sysval, base_group);
+}
+
+/* the shader's constant data where constant_data_to_ubo made it read from (software screens) */
+static void
+sw_bind_constant_data(struct pipe_context *pipe, enum pipe_shader_type stage, const nir_shader *nir)
+{
+   if (!nir || !nir->constant_data_size)
+      return;
+   struct pipe_constant_buffer cdata = {
+      .user_buffer = nir->constant_data, .buffer_size = nir->constant_data_size,
+   };
+   pipe->set_constant_buffer(pipe, stage, RWA_SW_CONSTANT_UBO, false, &cdata);
 }
 
 struct rwa_device *
@@ -4549,6 +5341,9 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       bound->num_samplers = num_samplers;
    }
 
+   if (device->software && stage == PIPE_SHADER_FRAGMENT)
+      memcpy(device->sw_frag_samplers, samplers, sizeof(device->sw_frag_samplers));   /* (12-09: rwa_render_draw) */
+
    bound->num_ssbo = num_ssbo;
    bound->num_images = num_images;
    return 0;
@@ -4749,6 +5544,8 @@ dispatch_from(struct rwa_compute *compute, const struct rwa_bindings *bindings,
                   compute->compare_sampler,
                   bindings, table, table_count, name, &bound, false, why, why_size) != 0)
       return -1;
+   if (device->software)
+      sw_bind_constant_data(pipe, PIPE_SHADER_COMPUTE, compute->nir);   /* (12-09: constant_data_to_ubo) */
 
    struct pipe_grid_info grid = {
       .work_dim = 3,
@@ -6117,6 +6914,13 @@ struct rwa_render {
     * the draw binds the streams it names instead of the quad.
     */
    struct rwa_vertex_state vstate;
+
+   /* (12-09) SOFTWARE SCREENS ONLY: the translated stages, whose constant data sw_bind_constant_data binds at
+    * each draw (constant_data_to_ubo), and the attachments the fragment stage reads with a framebuffer fetch,
+    * copied before each draw for it to read (sw_fbfetch_instr) -- from oosexgang/hakios-xnu-kernel common
+    * e72c3edd: struct rwa_render.sw_fbfetch */
+   nir_shader *sw_fs, *sw_vs;
+   unsigned sw_fbfetch;
 };
 
 /* Clone, finalise and compile one stage, handing the driver a copy it may steal. The
@@ -6131,6 +6935,35 @@ make_stage_cso(struct rwa_device *device, nir_shader *nir, char *why, size_t why
    if (!clone) {
       say(why, why_size, "out of memory compiling a shader stage");
       return NULL;
+   }
+   /* from oosexgang/hakios-xnu-kernel common e72c3edd: make_stage_cso's software-screen refusal (air_metal.c
+    * 7333-7368). TGSI gives a sampler unit ONE texture target (tgsi_scan asserts it), where Metal lets one
+    * sampler sample textures of several kinds -- and a shader whose function constants are left undefined keeps
+    * both of the kinds they choose between. Refused by name on softpipe instead of dying there. (The K40's: keyed
+    * on the sampler unit TGSI declares, sampler_index, as this library does not renumber samples to their
+    * texture's unit the way upstream's software_pair_samplers does.) */
+   if (device->software) {
+      uint8_t kind[PIPE_MAX_SAMPLERS] = { 0 };
+      nir_foreach_function_impl(impl, clone) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_tex)
+                  continue;
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (tex->sampler_index >= PIPE_MAX_SAMPLERS)
+                  continue;
+               uint8_t k = 1 + (tex->sampler_dim | tex->is_array << 4 | tex->is_shadow << 5);
+               if (kind[tex->sampler_index] && kind[tex->sampler_index] != k) {
+                  say(why, why_size, "the %s stage samples with sampler %u textures of two kinds, which "
+                                     "softpipe's TGSI cannot give one unit",
+                      nir->info.stage == MESA_SHADER_VERTEX ? "vertex" : "fragment", tex->sampler_index);
+                  ralloc_free(clone);
+                  return NULL;
+               }
+               kind[tex->sampler_index] = k;
+            }
+         }
+      }
    }
    finalize_for_gallium(clone, device->screen, false);
 
@@ -7503,6 +8336,12 @@ rwa_render_create(struct rwa_device *device,
     * (round b42) -- a frame lost on the run thread while the raster thread built a pipeline.
     */
    t_translated = os_time_get_nano();
+   if (device->software) {
+      /* (12-09) both under mem_ctx, as long as the pipeline (the generated stage has no constant data) */
+      render->sw_fbfetch = fbfetch_mask(fs);
+      render->sw_fs = fs;
+      render->sw_vs = render->generated_vertex ? NULL : vs;
+   }
    render->fs_cso = make_stage_cso(device, fs, why, why_size);
    if (!render->fs_cso)
       goto fail;
@@ -8519,6 +9358,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    pipe->set_vertex_buffers(pipe, nvb, vbs);
 
    struct rwa_bound fbound = { 0 }, vbound = { 0 };
+   struct pipe_sampler_view *sw_fetch[8] = { 0 };   /* (12-09: softpipe's framebuffer fetch, below) */
+   void *sw_samplers[RWA_FBFETCH_UNIT + 8] = { 0 };
+   unsigned sw_fetch_units = 0;
    int rc = -1;
    if (bind_stage(device, PIPE_SHADER_FRAGMENT, &render->finfo, render->frag_own_sampler,
                   render->frag_compare_sampler,
@@ -8531,6 +9373,12 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                   &draw->vertex, draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname,
                   &vbound, draw->keep_bound != 0, why, why_size) != 0)
       goto unbind;
+   if (device->software) {
+      /* (12-09) the stages' constant data where constant_data_to_ubo made them read it */
+      sw_bind_constant_data(pipe, PIPE_SHADER_FRAGMENT, render->sw_fs);
+      if (!render->generated_vertex)
+         sw_bind_constant_data(pipe, PIPE_SHADER_VERTEX, render->sw_vs);
+   }
 
    /* clear_color NULL is MTLLoadActionLoad: keep what the attachment holds. A pointer
     * to four floats is MTLLoadActionClear, and the union is filled from them -- for an
@@ -8576,6 +9424,50 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          pipe->clear(pipe, mask, NULL, &clear,
                      draw->clear_depth ? (double)*draw->clear_depth : 0.0,
                      draw->clear_stencil ? *draw->clear_stencil & 0xff : 0);
+   }
+
+   /* from oosexgang/hakios-xnu-kernel common e72c3edd: rwa_render_draw's framebuffer-fetch copies (air_metal.c
+    * 9567-9601). SOFTPIPE ONLY: each attachment the fragment stage reads with a framebuffer fetch, copied as it is
+    * now -- after this pass's clears -- and bound at unit RWA_FBFETCH_UNIT + n, where sw_fbfetch_instr made the
+    * fetch a texel fetch; a sampler state beside each, since softpipe dereferences the state of every unit a
+    * shader touches -- bound from unit 0 with the stage's own before them (rwa_device.sw_frag_samplers). Let go
+    * at unbind. */
+   if (device->software && render->sw_fbfetch) {
+      memcpy(sw_samplers, device->sw_frag_samplers, sizeof(device->sw_frag_samplers));
+      for (unsigned i = 0; i < 8 && i < draw->color_count; i++) {
+         if (!(render->sw_fbfetch & (1u << i)) || !draw->color[i])
+            continue;
+         struct rwa_texture *ct = draw->color[i];
+         struct pipe_resource *src = ct->res;
+         unsigned level = ct->base_level, layer = ct->base_layer;
+         struct pipe_resource tmpl = {
+            .target = PIPE_TEXTURE_2D, .format = src->format,
+            .width0 = u_minify(src->width0, level), .height0 = u_minify(src->height0, level),
+            .depth0 = 1, .array_size = 1, .bind = PIPE_BIND_SAMPLER_VIEW,
+         };
+         struct pipe_resource *copy = device->screen->resource_create(device->screen, &tmpl);
+         if (!copy) {
+            say(why, why_size, "no copy of colour attachment %u to read its framebuffer fetch from", i);
+            goto unbind;
+         }
+         struct pipe_box box;
+         u_box_3d(0, 0, layer, tmpl.width0, tmpl.height0, 1, &box);
+         pipe->resource_copy_region(pipe, copy, 0, 0, 0, 0, src, level, &box);
+         struct pipe_sampler_view vt;
+         u_sampler_view_default_template(&vt, copy, copy->format);
+         sw_fetch[i] = pipe->create_sampler_view(pipe, copy, &vt);
+         pipe_resource_reference(&copy, NULL);
+         if (!sw_fetch[i]) {
+            say(why, why_size, "no view of colour attachment %u's copy for its framebuffer fetch", i);
+            goto unbind;
+         }
+         sw_samplers[RWA_FBFETCH_UNIT + i] = default_sampler(device);
+         sw_fetch_units = i + 1;
+      }
+      if (sw_fetch_units) {
+         pipe->set_sampler_views(pipe, PIPE_SHADER_FRAGMENT, RWA_FBFETCH_UNIT, sw_fetch_units, 0, false, sw_fetch);
+         pipe->bind_sampler_states(pipe, PIPE_SHADER_FRAGMENT, 0, RWA_FBFETCH_UNIT + sw_fetch_units, sw_samplers);
+      }
    }
 
    {
@@ -8635,6 +9527,18 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    rc = draw->keep_bound ? 0 : finish_or_say_why(device, true, "draw", why, why_size);
 
 unbind:
+   /* (12-09) the framebuffer-fetch copies first (software screens only): their units let go, the stage's own
+    * samplers bound again as bind_stage left them, so that unbind_stage -- or a keep_bound draw's record of
+    * them -- finds what it expects */
+   if (sw_fetch_units) {
+      for (unsigned i = 0; i < 8; i++)
+         sw_samplers[RWA_FBFETCH_UNIT + i] = NULL;
+      pipe->set_sampler_views(pipe, PIPE_SHADER_FRAGMENT, RWA_FBFETCH_UNIT, 0, sw_fetch_units, false, NULL);
+      pipe->bind_sampler_states(pipe, PIPE_SHADER_FRAGMENT, 0, RWA_FBFETCH_UNIT + sw_fetch_units, sw_samplers);
+   }
+   for (unsigned i = 0; i < 8; i++)
+      if (sw_fetch[i])
+         pipe_sampler_view_reference(&sw_fetch[i], NULL);
    unbind_stage(device, PIPE_SHADER_FRAGMENT, &fbound);
    if (!render->generated_vertex)
       unbind_stage(device, PIPE_SHADER_VERTEX, &vbound);
