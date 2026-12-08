@@ -1,0 +1,26 @@
+(hakios, the K40's Metal, 12-09, W9) nir_to_tgsi: an array temporary was declared with all four channels, where a
+plain register gets the channels of its components. A load whose destination is chased into an element of an array
+-- a scalar load_ssbo stored straight into private memory, which software_lowering's scratch_to_temp_array makes an
+array of words -- so became LOAD TEMP[k] (xyzw), and tgsi_exec's exec_load_membuf takes the load's size from the
+mask: a 4-byte load bounded as 16, the last three words of any buffer read as zero (kernelref's 36-byte 3x3 matrix
+and 12-byte vector of CMImaging's rwppSolveCholesky3x3, metal-check). The element's mask is its components'. Software
+path only (nir_to_tgsi serves softpipe); against the pristine 25.0.7 (the tarball), also applied to the PC build's
+tree (tools/air/ci/mk-mesa.sh).
+
+--- a/src/gallium/auxiliary/nir/nir_to_tgsi.c
++++ b/src/gallium/auxiliary/nir/nir_to_tgsi.c
+@@ -1124,7 +1124,13 @@
+ 
+       if (num_array_elems != 0) {
+          struct ureg_dst decl = ureg_DECL_array_temporary(c->ureg, num_array_elems, true);
+-         c->reg_temp[index] = decl;
++         /* (hakios) an element's components, as a plain register gets below: an intrinsic's destination chased
++          * into an element (ntt_get_dest) keeps this mask, and tgsi_exec's LOAD reads -- and bounds -- as many
++          * dwords as the mask has channels */
++         uint32_t write_mask = BITFIELD_MASK(nir_intrinsic_num_components(nir_reg));
++         if (nir_intrinsic_bit_size(nir_reg) == 64)
++            write_mask = ntt_64bit_write_mask(write_mask);
++         c->reg_temp[index] = ureg_writemask(decl, write_mask);
+          assert(c->num_temps == decl.Index);
+          c->num_temps += num_array_elems;
+       }
