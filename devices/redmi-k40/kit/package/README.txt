@@ -16,8 +16,10 @@ kernel's command line). If a baseband change stops the system from booting, this
 cellular -- and shows whether the modem driver is what hung the boot.
 
 With start.bat nothing on the phone is flashed, erased or written; Android and its data are untouched. iOS keeps its
-own data in RAM, so every boot starts fresh. apps\: IPAs installed at every boot (see apps\说明.txt). To keep iOS's
-data between boots instead, see "Keeping iOS's data (optional)" below.
+own data in RAM, so every boot starts fresh. apps\: IPAs installed at every boot (see apps\说明.txt); assemble put
+System Check (GPU Check, Sensor Check and Motion Test in one, with Metal, Video, GPS and Effects tabs) and Map
+(OpenStreetMap) there, from their GitHub releases. To keep iOS's data between boots instead, see "Keeping iOS's data
+(optional)" below.
 
 The phone's whole console log
 -----------------------------

@@ -112,17 +112,20 @@ iOS 的数据保留。（先「删除DSU.bat」再「安装DSU.bat」也行，�
   · 放进这个包的 apps 文件夹：每次启动时电脑通过局域网把它们装到手机上（见 apps\说明.txt）
   · 手机上的「IPA 安装」App：输入下载地址，或者在 Safari /「文件」里打开 .ipa →「共享」→「IPA 安装」
   实测：开源天气应用 OSS Weather 2.14.0 能装、能联网显示天气。手机重启后装的应用会消失
-  （apps 文件夹里自带 GPU Check、Sensor Check、Motion Test 和 Map，组装时从它们的 GitHub Releases 下载，所以每次启动都会自动装上；
+  （apps 文件夹里自带 System Check 和 Map，组装时从它们的 GitHub Releases 下载，所以每次启动都会自动装上；
   从小到大依次装，几百 MB 的游戏最后装）
 - Map（自带）：OpenStreetMap 地图，2.0 起是矢量地图，用 GPU 绘制（OpenGL ES 或 Metal；苹果地图已从系统里去掉）。拖动、双指缩放、
   定位蓝点和精度圈；右下角按钮依次切换 不跟随 / 跟随 / 跟随并显示朝向（真北）；顶上可以搜地名
-- Sensor Check（自带）：一屏列出 App 能用到的所有传感器和硬件输入、实时数值和是否可用。
-  在这台手机上：光线、运动、指南针、麦克风、摄像头、蓝牙、电池、120 Hz 都有数；气压计、计步、
+- System Check（自带）：原来的 GPU Check、Sensor Check、Motion Test 合成的一个 App，七个标签页：GPU、Metal、Video、
+  Sensors、Motion、GPS、Effects。GPU、Metal、Video、Effects 按 Run 才开始测；Sensors、Motion、GPS 只在自己的页面
+  在前台时开传感器。Sensors 页一屏列出 App 能用到的所有传感器和硬件输入、实时数值和是否可用。
+  当时的 Sensor Check 在这台手机上：光线、运动、指南针、麦克风、摄像头、蓝牙、电池、120 Hz 都有数；气压计、计步、
   运动状态一直「等待数据」（K40 没有气压计，iOS 以为它是 iPhone X），距离传感器显示可用但不会变（还没驱动）
 - 定位（Wi-Fi 定位，经苹果的定位服务）：开机自动打开「定位服务」，App 请求位置时照常弹授权框；
   实测 OSS Weather 用「当前位置」找到了所在的区。还没有 GPS，精度取决于周围的 Wi-Fi
 - 运动传感器：加速度计、陀螺仪、姿态 / 重力都是真实数据（传感器 DSP），App 用 Core Motion 就能拿到。
-  自带的 Motion Test 显示全部数值，上面有一个跟着手机转的 3D 手机模型（点它回到正对你的样子）
+  自带的 System Check 的 Motion 页（原来的 Motion Test）显示全部数值，上面有一个跟着手机转的 3D 手机模型
+  （点它回到正对你的样子）
 - 指南针：「指南针」App 显示朝向，随手机转动（先拿着手机画几个 8 字让磁力计校准）。App 有定位权限时
   给的是真北（按 NOAA 世界磁场模型 WMM2025 换算当地磁偏角），没有定位时是磁北
 - 游戏和其他 OpenGL ES 应用：应用在自己的进程里用 GPU（Adreno 650，Mesa freedreno）画 OpenGL ES 1 / 2 / 3，
@@ -133,9 +136,9 @@ iOS 的数据保留。（先「删除DSU.bat」再「安装DSU.bat」也行，�
   （iPhone X 是 60 Hz 屏，不限的话有的游戏会空转到每秒上千帧、点按钮没反应）
 - Minecraft 1.2 在 iPhone X 上会把顶上一排（血量、饥饿、暂停）切掉一半，这是游戏自己的 bug（Mojang 的
   MCPE-30223，真 iPhone X 也一样）。这里让 Minecraft 自己看到的机型是 iPhone 8 Plus（同一颗 A11），界面就完整了
-- GPU Check（自带）：一次跑完 83 项图形能力检查（OpenGL ES 1/2/3、各种纹理格式含 PVRTC、MSAA、GLKit、
-  Core Image、SceneKit、SpriteKit、Metal、刷新率），每项显示通过 / 失败和原因。在这台手机上 81 项通过，
-  剩下两项都是 Metal（没有 Metal 设备，预期之内；见下）
+- System Check 的 GPU 页（原来的 GPU Check）：一次跑完图形能力检查（OpenGL ES 1/2/3、各种纹理格式含 PVRTC、MSAA、
+  GLKit、Core Image、SceneKit、SpriteKit、Metal、刷新率），每项显示通过 / 失败和原因。当时的 GPU Check 在这台手机上
+  83 项通过 81 项，剩下两项是 Metal（那时这个移植还没有 Metal 设备）
 
 还不能用 / 已知问题
 ------------------

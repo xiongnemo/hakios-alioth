@@ -361,8 +361,9 @@ cp "$P"/*.ps1 "$P"/*.bat "$P"/说明.txt "$P"/README.txt "$OUT/"
 cp "$P"/*.sh "$OUT/" && chmod +x "$OUT"/*.sh
 cp "$P"/apps-说明.txt "$OUT/apps/说明.txt"
 cp "$PT"/adb.exe "$PT"/fastboot.exe "$PT"/AdbWinApi.dll "$PT"/AdbWinUsbApi.dll "$OUT/bin/" 2> /dev/null || true
-# the apps written for this port, from their releases on GitHub (installed at every boot from apps/)
-for app in ios-gpu-check:GPUCheck ios-sensor-check:SensorCheck ios-motion-test:MotionTest ios-map:Map; do
+# the apps written for this port, from their releases on GitHub (installed at every boot from apps/): System Check
+# (GPU Check, Sensor Check and Motion Test in one, SystemCheck-<version>.ipa) and Map
+for app in ios-system-check:SystemCheck ios-map:Map; do
 	repo=${app%%:*} ipa=${app##*:}
 	url=$(curl -fsSL "https://api.github.com/repos/xiongnemo/$repo/releases/latest" | grep -o "https://[^\"]*/$ipa-[^\"]*\.ipa" | head -1 || true)
 	[ -n "$url" ] && curl -fsSL -o "$OUT/apps/$(basename "$url")" "$url" && echo "apps/$(basename "$url")" || echo "($repo: no release to fetch)"
