@@ -6,7 +6,8 @@
 #   sweep/libs.tsv, sweep/INDEX.tsv   one line a function of corpus library INDEX: outcome, stage, entry, why, renderer
 #   sweep/ca.tsv                      CoreAnimation's 451 specialised modules (ca.py), with this panel's formats
 #   kernelref-suite.txt               kernelref.py --suite (alioth-tests kernels + the fixtures, their own inputs)
-#   kernelref-corpus.tsv/.txt         kernelref.py --corpus over every kernel of the corpus, the defaults
+#   kernelref-corpus.tsv/.txt         kernelref.py --corpus over every kernel of the corpus, the defaults (the kernels
+#                                     tools/air/kernelchecks.py lists: its realistic inputs, dispatch and checks)
 # usage: sweep.sh            env: TIMEOUT (60 s a function), JOBS
 set -euo pipefail
 . "$(dirname "$(readlink -f "$0")")/env.sh"
