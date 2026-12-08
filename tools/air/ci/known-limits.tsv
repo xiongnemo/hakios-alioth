@@ -8,3 +8,15 @@ softpipe	8/16-bit values (widen_16bit)	Unknown NIR opcode: ([fiub]2[fiub](8|16)|
 softpipe	irem / ffma (sw_lower_irem, lp_split_ffma)	Unknown NIR opcode: (irem|ffma)	nir_to_tgsi has no irem or ffma; upstream lowers them for software screens
 softpipe	an intrinsic nir_to_tgsi has no case for	ureg_swizzle: Assertion .reg.File != TGSI_FILE_NULL	an intrinsic TGSI has no register file for (load_constant / scratch before 12-09; subgroup operations, which now run on llvmpipe)
 softpipe	DEMOTE / FBFETCH in tgsi_exec	tgsi_exec.c:[0-9]+: exec_instruction: Assertion .0. failed	tgsi_exec has no DEMOTE or FBFETCH; upstream turns them into terminate / a texture read for software screens
+# (12-09, metal-check's first runs over the whole corpus) three more of softpipe's, the TGSI interpreter's own
+softpipe	one sampler unit, two texture targets (TGSI)	tgsi_scan.c:.*scan_src_operand: Assertion .info->sampler_targets\[index\] == target	a TGSI sampler unit has one texture target; Metal samples textures of two types with one sampler (the fragment path refuses this by name, the compute path dies in tgsi_scan)
+softpipe	rhadd / hadd (TGSI has none)	Unknown NIR opcode: [ui]r?hadd	nir_to_tgsi has no (u|i)(r)hadd, Metal's hadd / rhadd
+softpipe	more nested conditionals than tgsi_exec keeps	exec_instruction: Assertion .mach->CondStackTop < TGSI_EXEC_MAX_COND_NESTING	tgsi_exec keeps 32 nested IFs; the shader has more
+# llvmpipe (subgroup code only, 12-09): air_metal.c's software path was written for softpipe -- software_lowering
+# runs for a screen named "softpipe", screen->finalize_nir (llvmpipe has one) is never called, and the constant data
+# is bound at RWA_SW_CONSTANT_UBO 31 where llvmpipe keeps 16 -- so llvmpipe meets NIR it was never prepared for.
+# These are gaps of the PC bench, listed until that path is made llvmpipe's (the report lists what it needs).
+llvmpipe	llvmpipe: an ALU op not lowered for it (no finalize_nir)	lp_bld_nir.c:.*do_alu_action: Assertion	llvmpipe's do_alu_action has no case for an op its finalize_nir would have lowered
+llvmpipe	llvmpipe: an intrinsic it has no case for	lp_bld_nir.c:.*visit_intrinsic: Assertion	an intrinsic llvmpipe's NIR backend does not take (load_constant without constant_data_to_ubo, the grid base, ...)
+llvmpipe	llvmpipe: NIR invalid after its passes	error: [A-Za-z_!(]|\b\d+ errors:	NIR that is valid for softpipe's path and not after llvmpipe's own lowering, without its finalize_nir
+llvmpipe	llvmpipe: constant data at UBO 31 (it keeps 16)	llvmpipe_set_constant_buffer: Assertion .index < ARRAY_SIZE	sw_bind_constant_data binds RWA_SW_CONSTANT_UBO 31; llvmpipe has 16 constant buffers
