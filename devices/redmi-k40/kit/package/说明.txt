@@ -114,7 +114,7 @@ iOS 的数据保留。（先「删除DSU.bat」再「安装DSU.bat」也行，�
   实测：开源天气应用 OSS Weather 2.14.0 能装、能联网显示天气。手机重启后装的应用会消失
   （apps 文件夹里自带 GPU Check、Sensor Check、Motion Test 和 Map，组装时从它们的 GitHub Releases 下载，所以每次启动都会自动装上；
   从小到大依次装，几百 MB 的游戏最后装）
-- Map（自带）：OpenStreetMap 地图，CPU 绘制（苹果地图要 Metal，已从系统里去掉）。拖动、双指缩放、
+- Map（自带）：OpenStreetMap 地图，2.0 起是矢量地图，用 GPU 绘制（OpenGL ES 或 Metal；苹果地图已从系统里去掉）。拖动、双指缩放、
   定位蓝点和精度圈；右下角按钮依次切换 不跟随 / 跟随 / 跟随并显示朝向（真北）；顶上可以搜地名
 - Sensor Check（自带）：一屏列出 App 能用到的所有传感器和硬件输入、实时数值和是否可用。
   在这台手机上：光线、运动、指南针、麦克风、摄像头、蓝牙、电池、120 Hz 都有数；气压计、计步、
