@@ -252,6 +252,10 @@ struct rwa_device {
    struct pipe_vertex_buffer held_vb[PIPE_MAX_ATTRIBS];
    unsigned held_nvb;
    bool held_vb_known;
+
+   /* (2026-12-09, W10 P2b) HAKIOS_METAL_UBO_RANGE=1: a constant buffer served by a copy is copied only up to the
+    * stage's last read of it (ubo_read_ends), where the stage's loads say how far that is (device_switches) */
+   bool ubo_range;
 };
 
 /* (2026-12-09, W10 P0.3) every entry of rwa_device.held unknown: the next bind of each slot is made, and not the same */
@@ -477,6 +481,9 @@ struct rwa_compute {
       void *cso;
       unsigned block[3];
       unsigned shared[AIR_TG_BUFFERS];  /* the threadgroup buffers' lengths it was compiled with */
+      /* (2026-12-09, W10 P2b) how far this state reads each constant buffer slot (ubo_read_ends, with
+       * HAKIOS_METAL_UBO_RANGE): its own, as the block size baked in may fold an offset */
+      unsigned ubo_end[PIPE_MAX_CONSTANT_BUFFERS];
    } states[RWA_COMPUTE_STATES];
    unsigned next_state;           /* the entry made next once all are taken */
 };
@@ -1601,6 +1608,44 @@ sw_bind_constant_data(struct rwa_device *device, enum pipe_shader_type stage, co
       device->held[k].cb[slot].res = NULL;
 }
 
+/*
+ * (2026-12-09, W10 P2b) The device's switches, from the environment (the K40's driver sets them from boot-args,
+ * alioth_metal.m); none is on unless asked for.
+ *
+ * HAKIOS_METAL_UBO_ALIGN=16 (or 32): a constant buffer at an offset of that multiple is bound where it is instead of
+ * being copied (bind_stage). freedreno's 64 (freedreno_screen.c: constant_buffer_offset_alignment = 64, with no
+ * reason given; turnip's minUniformBufferOffsetAlignment is 64 the same way) is not what its own code needs of the
+ * address, as far as the code and the register database show:
+ *   - the UBO descriptor is a byte address (a6xx.xml A6XX_UBO: BASE_LO 0-31, BASE_HI 0-16, no shr), and
+ *     fd6_emit_ubos writes the binding's offset into it as it is: an ldc through it has no alignment of its own;
+ *   - the ranges ir3 pushes into the constant file go through CP_LOAD_STATE6 SS6_INDIRECT, whose EXT_SRC_ADDR is
+ *     dword-granular (adreno_pm4.xml: low 2, shr 2); ir3_emit_user_consts asserts only (offset % 16) == 0 of the
+ *     source (the binding's offset plus the range's start), and fd6_emit_const_bo asserts dst_off % 4 and
+ *     num_unit % 4 -- the destination and the size in units of four vec4s, 64 bytes, which is ir3's
+ *     const_upload_unit (4 from a4xx on, ir3_compiler.c); ir3_nir_analyze_ubo_ranges rounds each range to that
+ *     unit RELATIVE TO THE BINDING (get_ubo_load_range), so a 16-byte binding offset keeps the source 16-aligned.
+ * So 64 is the granularity of what is pushed, and 16 is what freedreno itself checks. Whether the A650's command
+ * processor reads a 16-aligned source correctly is not in any of that: System Check's pix.draw.ubo_offsets is the
+ * test (work/out/w10/pix-ubo-offsets.md). A diagnostic: it only ever lowers the screen's number, never below 16
+ * (Metal's 4 would put a binding inside a vec4).
+ *
+ * HAKIOS_METAL_UBO_RANGE=1: rwa_device.ubo_range.
+ */
+static void
+device_switches(struct rwa_device *device)
+{
+   const char *e = getenv("HAKIOS_METAL_UBO_ALIGN");
+
+   if (e) {
+      unsigned want = (unsigned)atoi(e);
+
+      if ((want == 16 || want == 32) && want < device->ubo_offset_align)
+         device->ubo_offset_align = want;
+   }
+   e = getenv("HAKIOS_METAL_UBO_RANGE");
+   device->ubo_range = e && e[0] == '1';
+}
+
 struct rwa_device *
 rwa_device_open(char *why, size_t why_size)
 {
@@ -1742,6 +1787,7 @@ rwa_device_open(char *why, size_t why_size)
     */
    device->ubo_offset_align = MAX2(device->screen->caps.constant_buffer_offset_alignment, 1);
    device->ssbo_offset_align = MAX2(device->screen->caps.shader_buffer_offset_alignment, 1);
+   device_switches(device);   /* (2026-12-09, W10) */
 
    return device;
 
@@ -4748,17 +4794,21 @@ rwa_compute_destroy(struct rwa_compute *compute)
  * threadgroup size into the code, so the shader as translated has to stay untouched for
  * the next size.
  */
+static void ubo_read_ends(nir_shader *nir, unsigned end[PIPE_MAX_CONSTANT_BUFFERS]);   /* (W10 P2b, by the stages) */
+
 static void *
 compute_state_for(struct rwa_compute *compute, const unsigned block[3], const unsigned shared_extra[AIR_TG_BUFFERS],
-                  char *why, size_t why_size)
+                  const unsigned **ubo_end, char *why, size_t why_size)
 {
    struct rwa_device *device = compute->device;
 
    for (unsigned i = 0; i < RWA_COMPUTE_STATES; i++) {
       if (compute->states[i].cso && compute->states[i].block[0] == block[0] &&
           compute->states[i].block[1] == block[1] && compute->states[i].block[2] == block[2] &&
-          !memcmp(compute->states[i].shared, shared_extra, sizeof(compute->states[i].shared)))
+          !memcmp(compute->states[i].shared, shared_extra, sizeof(compute->states[i].shared))) {
+         *ubo_end = compute->states[i].ubo_end;   /* (2026-12-09, W10 P2b) */
          return compute->states[i].cso;
+      }
    }
 
    /* (the K40's, 11-17) a free entry, or the oldest made */
@@ -4788,6 +4838,10 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], const un
    air_place_threadgroup_buffers(cs, shared_extra);
 
    finalize_for_gallium(cs, device->screen, !device->software);
+   /* (2026-12-09, W10 P2b) how far it reads its constant buffers, before the driver takes the shader */
+   unsigned reads[PIPE_MAX_CONSTANT_BUFFERS] = { 0 };
+   if (device->ubo_range)
+      ubo_read_ends(cs, reads);
 
    void *cso = device->pipe->create_compute_state(device->pipe,
       &(struct pipe_compute_state){
@@ -4830,6 +4884,8 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], const un
    compute->states[slot].block[1] = block[1];
    compute->states[slot].block[2] = block[2];
    memcpy(compute->states[slot].shared, shared_extra, sizeof(compute->states[slot].shared));
+   memcpy(compute->states[slot].ubo_end, reads, sizeof(reads));
+   *ubo_end = compute->states[slot].ubo_end;
    /* (11-18) NOT waited for here as a render pipeline's stages are (rwa_render_draw): a6xx's compute state is an
     * fd6_compute_state WRAPPING its ir3_shader_state (fd6_compute.cc), and ir3_get_shader on it waited on a fence that
     * is not one -- round b111 hung at System Check's metal.heap (28be3d1, fixed in the next commit) */
@@ -5345,11 +5401,13 @@ struct rwa_bound {
  * `compare_sampler` is slot_shapes' answer for the same stage: which sampler slots a
  * shadow texture instruction reads, which is what decides, per slot, which of a
  * sampler's two state objects is bound.
+ * (2026-12-09, W10 P2b) `ubo_end`: how far the stage reads each constant buffer slot (ubo_read_ends; 0 not known),
+ * which bounds a copy with HAKIOS_METAL_UBO_RANGE=1.
  */
 static int
 bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
            const struct air_shader_info *info, void **own_sampler,
-           const bool *compare_sampler,
+           const bool *compare_sampler, const unsigned *ubo_end,
            const struct rwa_bindings *bindings, const struct rwa_buffer_bind *table,
            unsigned table_count, const char *name, struct rwa_bound *bound, bool keep, char *why,
            size_t why_size)
@@ -5486,6 +5544,16 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
             bool rest = !(r->size && r->size <= left);
             size_t want = rest ? left : r->size;
 
+            /* (2026-12-09, W10 P2b) HAKIOS_METAL_UBO_RANGE=1: no further than the stage reads, in whole vec4s,
+             * where its loads say how far that is -- a 48-byte block of a megabyte copies 48, not the megabyte */
+            if (device->ubo_range && ubo_end && ubo_end[r->index]) {
+               size_t reads = ALIGN((size_t)ubo_end[r->index], 16);
+
+               if (reads < want) {
+                  device->bind_counts[RWA_BC_COPY_TRIMMED_BYTES] += want - reads;
+                  want = reads;
+               }
+            }
             cb.user_buffer = (const char *)b->map + boffset;
             cb.buffer_offset = 0;
             cb.buffer_size = (unsigned)want;
@@ -5911,7 +5979,8 @@ dispatch_from(struct rwa_compute *compute, const struct rwa_bindings *bindings,
    unsigned tg_lengths[AIR_TG_BUFFERS];
    for (unsigned i = 0; i < AIR_TG_BUFFERS; i++)
       tg_lengths[i] = (compute->dynamic_mask & (1u << i)) ? compute->dynamic_bytes[i] : 0;
-   void *cso = compute_state_for(compute, group_size, tg_lengths, why, why_size);
+   const unsigned *ubo_end = NULL;   /* (2026-12-09, W10 P2b) */
+   void *cso = compute_state_for(compute, group_size, tg_lengths, &ubo_end, why, why_size);
    if (!cso)
       return -1;
    pipe->bind_compute_state(pipe, cso);
@@ -5923,7 +5992,7 @@ dispatch_from(struct rwa_compute *compute, const struct rwa_bindings *bindings,
     */
    struct rwa_bound bound = { 0 };
    if (bind_stage(device, PIPE_SHADER_COMPUTE, &compute->info, compute->own_sampler,
-                  compute->compare_sampler,
+                  compute->compare_sampler, ubo_end,
                   bindings, table, table_count, name, &bound, false, why, why_size) != 0)
       return -1;
    if (device->software)
@@ -7274,6 +7343,9 @@ struct rwa_render {
     * compute state there is no threadgroup size to recompile for
     */
    void *vs_cso, *fs_cso;
+   /* (2026-12-09, W10 P2b) how far each stage reads each constant buffer slot (ubo_read_ends, with
+    * HAKIOS_METAL_UBO_RANGE; zeros otherwise) */
+   unsigned vs_ubo_end[PIPE_MAX_CONSTANT_BUFFERS], fs_ubo_end[PIPE_MAX_CONSTANT_BUFFERS];
    bool stages_ready;             /* (11-18) their compile waited for once, without the lock: rwa_render_draw */
    void *blend, *dsa, *rast, *velem;
 
@@ -7310,8 +7382,64 @@ struct rwa_render {
  * it may or may not have taken it, and neither driver in this build reaches this (both
  * return a state object and report a bad shader later, at the draw).
  */
+/*
+ * (2026-12-09, W10 P2b) How far into each constant buffer slot a stage reads, out of the NIR the driver is handed
+ * (after finalize_for_gallium): the end of its last load at a constant offset, or of a load's known range. 0 -- "not
+ * known" -- for a slot read at an offset with no bound, for every slot when a load's slot is not a constant, and for a
+ * slot not read at all; bind_stage then copies what it copied before. ir3 reads no byte past these (it rounds the
+ * ranges it pushes to 64 bytes, inside the copy's 64-aligned upload; see device_switches).
+ */
+static void
+ubo_read_ends(nir_shader *nir, unsigned end[PIPE_MAX_CONSTANT_BUFFERS])
+{
+   bool unknown[PIPE_MAX_CONSTANT_BUFFERS] = { 0 }, any_slot = false;
+
+   memset(end, 0, PIPE_MAX_CONSTANT_BUFFERS * sizeof(end[0]));
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_ubo && intr->intrinsic != nir_intrinsic_load_ubo_vec4)
+               continue;
+            if (!nir_src_is_const(intr->src[0])) {
+               any_slot = true;
+               continue;
+            }
+            uint64_t slot = nir_src_as_uint(intr->src[0]), last;
+            if (slot >= PIPE_MAX_CONSTANT_BUFFERS)
+               continue;
+            unsigned bytes = intr->def.num_components * MAX2(intr->def.bit_size / 8, 1);
+            if (intr->intrinsic == nir_intrinsic_load_ubo_vec4) {
+               /* (softpipe's form: the offset in vec4s, a component within) the whole of the vec4s it touches */
+               if (!nir_src_is_const(intr->src[1])) {
+                  unknown[slot] = true;
+                  continue;
+               }
+               last = (nir_src_as_uint(intr->src[1]) + nir_intrinsic_base(intr)) * 16 +
+                      ALIGN(nir_intrinsic_component(intr) * MAX2(intr->def.bit_size / 8, 1) + bytes, 16);
+            } else if (nir_src_is_const(intr->src[1])) {
+               last = nir_src_as_uint(intr->src[1]) + bytes;
+            } else if (nir_intrinsic_range(intr) != ~0u) {
+               last = (uint64_t)nir_intrinsic_range_base(intr) + nir_intrinsic_range(intr);
+            } else {
+               unknown[slot] = true;
+               continue;
+            }
+            end[slot] = (unsigned)MAX2((uint64_t)end[slot], MIN2(last, (uint64_t)UINT32_MAX));
+         }
+      }
+   }
+   for (unsigned i = 0; i < PIPE_MAX_CONSTANT_BUFFERS; i++)
+      if (unknown[i] || any_slot)
+         end[i] = 0;
+}
+
+/* (2026-12-09, W10 P2b) `ubo_end`, when not NULL and HAKIOS_METAL_UBO_RANGE is on: ubo_read_ends of what the driver
+ * is given; zeros otherwise */
 static void *
-make_stage_cso(struct rwa_device *device, nir_shader *nir, char *why, size_t why_size)
+make_stage_cso(struct rwa_device *device, nir_shader *nir, unsigned *ubo_end, char *why, size_t why_size)
 {
    nir_shader *clone = nir_shader_clone(NULL, nir);
    if (!clone) {
@@ -7349,6 +7477,12 @@ make_stage_cso(struct rwa_device *device, nir_shader *nir, char *why, size_t why
       }
    }
    finalize_for_gallium(clone, device->screen, false);
+   if (ubo_end) {
+      if (device->ubo_range)
+         ubo_read_ends(clone, ubo_end);   /* (before the driver takes it) */
+      else
+         memset(ubo_end, 0, PIPE_MAX_CONSTANT_BUFFERS * sizeof(ubo_end[0]));
+   }
 
    struct pipe_shader_state templ = { .type = PIPE_SHADER_IR_NIR, .ir.nir = clone };
    struct pipe_context *pipe = device->pipe;
@@ -8725,14 +8859,14 @@ rwa_render_create(struct rwa_device *device,
       render->sw_fs = fs;
       render->sw_vs = render->generated_vertex ? NULL : vs;
    }
-   render->fs_cso = make_stage_cso(device, fs, why, why_size);
+   render->fs_cso = make_stage_cso(device, fs, render->fs_ubo_end, why, why_size);
    if (!render->fs_cso)
       goto fail;
    /* (the K40's) the clip distances the vertex stage writes (air_to_nir.c translate_output), read
     * before the generated stage is freed below: the rasterizer enables that many planes
     */
    unsigned clip_planes = vs ? MIN2(vs->info.clip_distance_array_size, 8) : 0;
-   render->vs_cso = make_stage_cso(device, vs, why, why_size);
+   render->vs_cso = make_stage_cso(device, vs, render->vs_ubo_end, why, why_size);
    /* the generated stage is standalone (not under mem_ctx); the driver has a clone, so
     * the source is this library's to free either way
     */
@@ -9774,13 +9908,13 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    unsigned sw_fetch_units = 0;
    int rc = -1;
    if (bind_stage(device, PIPE_SHADER_FRAGMENT, &render->finfo, render->frag_own_sampler,
-                  render->frag_compare_sampler,
+                  render->frag_compare_sampler, render->fs_ubo_end,
                   &draw->fragment, draw->fragment_buffer_table, draw->fragment_buffer_table_count,
                   fname, &fbound, draw->keep_bound != 0, why, why_size) != 0)
       goto unbind;
    if (!render->generated_vertex &&
        bind_stage(device, PIPE_SHADER_VERTEX, &render->vinfo, render->vert_own_sampler,
-                  render->vert_compare_sampler,
+                  render->vert_compare_sampler, render->vs_ubo_end,
                   &draw->vertex, draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname,
                   &vbound, draw->keep_bound != 0, why, why_size) != 0)
       goto unbind;

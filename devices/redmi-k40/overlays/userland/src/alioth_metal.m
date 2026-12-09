@@ -1578,6 +1578,28 @@ mesa_available(void)
 				    sizes);
 			}
 		}
+		/* (2026-12-09, W10 P2b) metal_ubo_align=16 (or 32): a constant buffer at an offset of that multiple is bound
+		 * where it is instead of copied (air_metal.c device_switches says why freedreno's 64 is not its own code's
+		 * need; a diagnostic until System Check's pix.draw.ubo_offsets passes with it); metal_ubo_range=1: a copy no
+		 * further than the shader reads -- HAKIOS_METAL_UBO_ALIGN, HAKIOS_METAL_UBO_RANGE */
+		if ((at = strstr(args, "metal_ubo_align=")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_METAL_UBO_ALIGN") == NULL) {
+			int align = atoi(at + strlen("metal_ubo_align="));
+
+			if (align == 16 || align == 32) {
+				char value[8];
+
+				snprintf(value, sizeof(value), "%d", align);
+				setenv("HAKIOS_METAL_UBO_ALIGN", value, 0);
+				rw_print("metal_ubo_align=%d: constant buffers at offsets of %d bytes bound where they are, not "
+				    "copied (a diagnostic)\n", align, align);
+			}
+		}
+		if ((at = strstr(args, "metal_ubo_range=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_METAL_UBO_RANGE") == NULL) {
+			setenv("HAKIOS_METAL_UBO_RANGE", "1", 0);
+			rw_print("metal_ubo_range=1: a constant buffer's copy no further than its shader reads\n");
+		}
 		/* (11-21) metal_upload=1: -replaceRegion:'s copy outside the library's lock (locked_texture_write) */
 		if ((at = strstr(args, "metal_upload=1")) != NULL && (at == args || at[-1] == ' ')) {
 			metal_upload_split = true;
