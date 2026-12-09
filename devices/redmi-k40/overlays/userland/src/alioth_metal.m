@@ -761,6 +761,8 @@ enum { BC_DRAWS, BC_CB, BC_CB_SAME, BC_CB_SKIPPED, BC_COPY_OFFSET, BC_COPY_OFFSE
 	BC_VB_SKIPPED, BC_VIEWS, BC_VIEWS_SAME, BC_SAMPLERS, BC_SAMPLERS_SAME, BC_N };
 
 /* (2026-12-09, W10 P0.3) a mirror's copy counted: `which` 2 a fill from the caller's memory, 4 a copy back */
+static int alioth_work_lazy(void);      /* (W10 P2a, with the work pool) */
+
 static void
 alioth_mirror_count(unsigned which, uint64_t bytes)
 {
@@ -942,8 +944,10 @@ alioth_stats_commit(void)
 	uint64_t zeroed = __atomic_exchange_n(&alioth_work_zeroed, 0, __ATOMIC_RELAXED);
 
 	if (reused != 0) {
-		rw_print("stats: works zeroed: %llu bytes for %llu from the pool (%.0f a work)\n",
-		    (unsigned long long)zeroed, (unsigned long long)reused, (double)zeroed / (double)reused);
+		rw_print("stats: works zeroed: %llu bytes for %llu from the pool (%.0f a work%s)\n",
+		    (unsigned long long)zeroed, (unsigned long long)reused, (double)zeroed / (double)reused,
+		    alioth_work_lazy() == 1 ? ", up to their counts at recycle: metal_work_lazy=1" :
+		    alioth_work_lazy() == 2 ? ", at recycle and whole when checked: metal_work_lazy=2" : "");
 	}
 	uint64_t mc[6];
 
@@ -7001,6 +7005,151 @@ alioth_work_pool_on(void)
 	return on;
 }
 
+/*
+ * (2026-12-09, W10 P2a) Boot-arg metal_work_lazy=1: A WORK CLEARED AT RECYCLE, UP TO WHAT IT USED. +allocWithZone:
+ * zeroed the whole of a pooled work (~2.4 KB) at every draw -- memset under it was 1.6-2.4 % of Flutter's Runner (W10's
+ * profiles) -- when most of it is eight binding tables of 32 entries (vertex buffers and their offsets, buffers and
+ * their offsets, textures, samplers, the vertex stage's textures and samplers) of which a draw fills a few. Now -dealloc
+ * clears a work going back to the pool, each table only up to its count and everything else whole, and +allocWithZone:
+ * takes it back as it is.
+ *
+ * Why the rest is zero already: every writer of a table writes the indices below the count it sets in the same place
+ * (-recordDraw:..., -aliothDispatchWork:; the clear-only and discard works set no table), and nothing writes one past
+ * it -- every reader stops at the count (the run, -aliothRetainReferences, -aliothKeepReferencesIn:, -dealloc, the
+ * mirrors' and shadows' walks). So an entry at or past a count is still the zero the last clear (or the runtime's
+ * calloc, for a fresh work) left, and the work comes back byte for byte as the memset made it. The tables' places are
+ * read once from the runtime (ivar_getOffset), checked to be eight separate 32-entry arrays in order; anything else
+ * and the switch says so and stays off.
+ *
+ * metal_work_lazy=2, the checker: the same, and +allocWithZone: compares every byte of the work it takes back with
+ * zero, says the first that is not (its offset and the ivar holding it), and zeroes the whole as before. Off (the
+ * default): the whole memset at +allocWithZone:, as before.
+ */
+static struct alioth_work_table {
+	ptrdiff_t at;           /* where the table starts in the instance */
+	unsigned count;         /* which count bounds it (alioth_work_used) */
+} alioth_work_tables[8];
+_Static_assert(sizeof(size_t) == sizeof(void *) && sizeof(id) == sizeof(void *),
+    "metal_work_lazy takes every entry of a work's tables (ids and size_t offsets) as one word");
+static size_t alioth_work_size;
+
+static int
+alioth_work_lazy(void)
+{
+	static dispatch_once_t once;
+	static int lazy;
+
+	dispatch_once(&once, ^{
+		char args[1024] = "";
+		size_t len = sizeof(args) - 1;
+		const char *at;
+		Class cls = objc_getClass("AliothMetalWork");
+		static const char *names[8] = { "vertexBuffers", "vertexBufferOffsets", "buffers", "bufferOffsets",
+			"textures", "samplers", "vertexTextures", "vertexSamplers" };
+		static const unsigned counts[8] = { 0, 0, 1, 1, 2, 3, 4, 5 };
+
+		if (!alioth_work_pool_on() || sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0 ||
+		    (at = strstr(args, "metal_work_lazy=")) == NULL || (at != args && at[-1] != ' ')) {
+			return;
+		}
+		int asked = atoi(at + strlen("metal_work_lazy="));
+
+		if (asked != 1 && asked != 2) {
+			return;
+		}
+		alioth_work_size = cls != Nil ? class_getInstanceSize(cls) : 0;
+		for (unsigned i = 0; i < 8; i++) {
+			Ivar v = cls != Nil ? class_getInstanceVariable(cls, names[i]) : NULL;
+
+			alioth_work_tables[i].at = v != NULL ? ivar_getOffset(v) : -1;
+			alioth_work_tables[i].count = counts[i];
+		}
+		/* (eight arrays of RW_MAX_BUFFERS words in this order, apart, inside the instance) */
+		ptrdiff_t end = 0;
+
+		for (unsigned i = 0; i < 8; i++) {
+			if (alioth_work_tables[i].at < end) {
+				rw_print("metal_work_lazy=%d: AliothMetalWork's table %s is not where this expects it; works are "
+				    "zeroed whole, as without it\n", asked, names[i]);
+				return;
+			}
+			end = alioth_work_tables[i].at + (ptrdiff_t)(RW_MAX_BUFFERS * sizeof(void *));
+		}
+		if ((size_t)end > alioth_work_size) {
+			rw_print("metal_work_lazy=%d: AliothMetalWork is smaller than its tables; works are zeroed whole\n", asked);
+			return;
+		}
+		lazy = asked;
+		rw_print("metal_work_lazy=%d: a pooled work is cleared at recycle up to its counts (%zu bytes a work in "
+		    "all)%s\n", lazy, alioth_work_size, lazy == 2 ? "; checked against a zeroed one when taken back" : "");
+	});
+	return lazy;
+}
+
+/* (W10 P2a) entry `count` of a work's counts, as alioth_work_tables names them */
+static unsigned
+alioth_work_used(AliothMetalWork *w, unsigned count)
+{
+	unsigned n = count == 0 ? w->vertexBufferCount : count == 1 ? w->count : count == 2 ? w->textureCount :
+	    count == 3 ? w->samplerCount : count == 4 ? w->vertexTextureCount : w->vertexSamplerCount;
+
+	return MIN(n, (unsigned)RW_MAX_BUFFERS);
+}
+
+/* (W10 P2a) metal_work_lazy: a work's bytes zeroed (objc_destructInstance done), its tables only up to their counts --
+ * the counts read before any of it is cleared. The bytes zeroed. */
+static size_t
+alioth_work_clear_used(AliothMetalWork *w)
+{
+	char *base = (char *)w;
+	unsigned used[8];
+	size_t at = 0, zeroed = 0;
+
+	for (unsigned i = 0; i < 8; i++) {
+		used[i] = alioth_work_used(w, alioth_work_tables[i].count);
+	}
+	for (unsigned i = 0; i < 8; i++) {
+		size_t to = (size_t)alioth_work_tables[i].at + used[i] * sizeof(void *);
+
+		memset(base + at, 0, to - at);
+		zeroed += to - at;
+		at = (size_t)alioth_work_tables[i].at + RW_MAX_BUFFERS * sizeof(void *);
+	}
+	memset(base + at, 0, alioth_work_size - at);
+	return zeroed + (alioth_work_size - at);
+}
+
+/* (W10 P2a) metal_work_lazy=2: the first byte of a work taken back from the pool that is not zero, said with the ivar
+ * it is in */
+static void
+alioth_work_check(Class cls, const unsigned char *bytes, size_t size)
+{
+	size_t i = 0;
+
+	while (i < size && bytes[i] == 0) {
+		i++;
+	}
+	if (i == size) {
+		return;
+	}
+	unsigned n = 0;
+	Ivar *ivars = class_copyIvarList(cls, &n);
+	const char *name = "?";
+	ptrdiff_t from = 0;
+
+	for (unsigned k = 0; k < n; k++) {
+		ptrdiff_t o = ivar_getOffset(ivars[k]);
+
+		if (o <= (ptrdiff_t)i && o >= from) {
+			from = o;
+			name = ivar_getName(ivars[k]);
+		}
+	}
+	RW_AGAIN("metal_work_lazy=2: a work taken back from the pool has byte %zu (%s + %zu) = 0x%02x where a zeroed one "
+	    "has 0; zeroed whole\n", i, i < 8 ? "isa" : name, i - (size_t)from, bytes[i]);
+	free(ivars);
+}
+
 @implementation AliothMetalWork
 
 + (id)allocWithZone:(NSZone *)zone
@@ -7019,8 +7168,16 @@ alioth_work_pool_on(void)
 		return [super allocWithZone:zone];
 	}
 	__atomic_fetch_add(&alioth_work_counts[0], 1, __ATOMIC_RELAXED);
-	memset(bytes, 0, class_getInstanceSize(self));
-	__atomic_fetch_add(&alioth_work_zeroed, class_getInstanceSize(self), __ATOMIC_RELAXED);   /* (W10 P0.3) */
+	/* (2026-12-09, W10 P2a) metal_work_lazy=1: cleared at recycle already (-dealloc); =2 checked first */
+	int lazy = alioth_work_lazy();
+
+	if (lazy == 2) {
+		alioth_work_check(self, bytes, class_getInstanceSize(self));
+	}
+	if (lazy != 1) {
+		memset(bytes, 0, class_getInstanceSize(self));
+		__atomic_fetch_add(&alioth_work_zeroed, class_getInstanceSize(self), __ATOMIC_RELAXED);   /* (W10 P0.3) */
+	}
 	return objc_constructInstance(self, bytes);
 }
 
@@ -7138,6 +7295,10 @@ alioth_work_pool_on(void)
 		BOOL kept = NO;
 
 		objc_destructInstance(self);
+		/* (2026-12-09, W10 P2a) metal_work_lazy: cleared here, up to what it used, not whole when taken back */
+		if (alioth_work_lazy() != 0) {
+			__atomic_fetch_add(&alioth_work_zeroed, alioth_work_clear_used(self), __ATOMIC_RELAXED);
+		}
 		os_unfair_lock_lock(&alioth_work_lock);
 		if (alioth_work_pooled < sizeof(alioth_work_pool) / sizeof(alioth_work_pool[0])) {
 			alioth_work_pool[alioth_work_pooled++] = self;
