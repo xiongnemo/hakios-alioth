@@ -121,6 +121,85 @@ def class_lines(cl, total_classes, what):
     return out
 
 
+# --- the SIMD-group audit (W10 P3.1) -------------------------------------------------------------------------------
+
+SIGN_WORDS = {
+    'tid&31': 'a thread index & 31', 'tid>>5': 'a thread index / 32', 'tid%32': 'a thread index % 32',
+    'sg*32': 'SIMD-group index * 32', 'lane~32': 'a lane against 31 / 32', 'delta16': 'a shuffle by 16',
+    'lane31': 'lane 31 read', 'mask32': 'a vote masked to 32 bits', 'matrix': 'simdgroup_matrix (32 lanes by definition)'}
+
+
+def simd_audit(rows, tree_fns, headline):
+    """report lines for simd-audit.tsv (LIBRARY FUNCTION TYPE OPS ARGS WIDTH SIGNS a line), with each function's
+    translation (the tree's corpus report); a headline for summary.md appended to HEADLINE"""
+    fns = []
+    for l in rows:
+        c = l.split('\t')
+        if len(c) < 7:
+            continue
+        ops = dict((o.rsplit(':', 1)[0], int(o.rsplit(':', 1)[1])) for o in c[3].split(',') if ':' in o)
+        signs = dict((s.rsplit(':', 1)[0], int(s.rsplit(':', 1)[1])) for s in c[6].split(',') if ':' in s)
+        tr = tree_fns.get((c[0], c[1]), {})
+        fns.append(dict(lib=c[0], fn=c[1], type=c[2], ops=ops, args=c[4], width=c[5], signs=signs,
+                        ok=tr.get('translate') == 'ok', error=tr.get('error', '')))
+    reads = [f for f in fns if f['width'] != '-']
+    hard = [f for f in fns if f['signs']]
+    hard_only = [f for f in hard if f['width'] == '-']
+    n_ok = sum(1 for f in fns if f['ok'])
+    out = ['## 4a. SIMD-group functions (simd-audit.py; informational)', '',
+           'This GPU\'s SIMD-group is 64 or 128 lanes (ir3), Apple\'s 32; a translated function\'s SIMD-group is the '
+           'implementation\'s (air_intrinsics.c). %d functions use a SIMD-group or quad-group feature, %d of them '
+           'translated; **%d read the width** (get_simd_width / get_simdgroup_size / [[threads_per_simdgroup]] / '
+           '[[simdgroups_per_threadgroup]]); **%d show signs of a width of 32 written in**, %d of them without reading '
+           'it.' % (len(fns), n_ok, len(reads), len(hard), len(hard_only)), '']
+    headline.append('SIMD-group audit: %d functions use SIMD-group features (%d translated); %d read the width, %d show '
+                    'signs of a hard-coded 32 (%d without reading the width).' % (
+                        len(fns), n_ok, len(reads), len(hard), len(hard_only)))
+    by_op = collections.defaultdict(lambda: [0, 0, 0])
+    for f in fns:
+        for o in f['ops']:
+            by_op[o][0] += 1
+            by_op[o][1] += f['ok']
+            by_op[o][2] += f['ops'][o]
+    out += table(sorted(((o, v[0], v[1], v[2]) for o, v in by_op.items()), key=lambda r: (-r[1], r[0])),
+                 ['operation', 'functions', 'translated', 'call sites'])
+    out.append('')
+    by_sign = collections.defaultdict(lambda: [0, 0, 0])
+    for f in hard:
+        for s in f['signs']:
+            by_sign[s][0] += 1
+            by_sign[s][1] += f['width'] == '-'
+            by_sign[s][2] += f['ok']
+    out += table(sorted(((s, SIGN_WORDS.get(s, s), v[0], v[1], v[2]) for s, v in by_sign.items()),
+                        key=lambda r: -r[2]), ['sign', 'what', 'functions', 'not reading the width', 'translated'])
+    out.append('')
+    out.append('### Signs of a width of 32, function by function (a sign is not a proof: read the width column beside it)')
+    out.append('')
+    groups = collections.OrderedDict()
+    for f in sorted(hard, key=lambda f: (f['lib'], f['fn'])):
+        k = (f['lib'], tuple(sorted(f['ops'])), f['width'], tuple(sorted(f['signs'])))
+        groups.setdefault(k, []).append(f)
+    rows_ = []
+    for (lib, ops, width, signs), fs in groups.items():
+        names = ', '.join('`%s`' % f['fn'] for f in fs[:3]) + (' and %d more' % (len(fs) - 3) if len(fs) > 3 else '')
+        rows_.append(('/'.join(lib.split('/')[-2:]), names, '%d / %d' % (sum(f['ok'] for f in fs),
+                                                                                       len(fs)),
+                      ', '.join('%s:%d' % (s, fs[0]['signs'][s]) for s in signs), width,
+                      ', '.join(ops)[:120]))
+    out += table(rows_[:80], ['library', 'functions', 'translated', 'signs', 'reads the width', 'operations'])
+    if len(rows_) > 80:
+        out.append('(%d more groups in simd-audit.tsv)' % (len(rows_) - 80))
+    out.append('')
+    bad = [f for f in fns if not f['ok']]
+    out.append('### Not translated: %d' % len(bad))
+    out.append('')
+    out += table([('/'.join(f['lib'].split('/')[-2:]), '`%s`' % f['fn'], f['type'],
+                   (f['error'] or 'not in the corpus report')[:160]) for f in bad[:60]],
+                 ['library', 'function', 'type', 'why (the tree\'s corpus report)'])
+    out.append('')
+    return out
+
+
 # --- the corpus report -------------------------------------------------------------------------------------------
 
 def corpus(path):
@@ -153,6 +232,7 @@ def main():
     gates = []      # (ok, name, detail)
     R = []          # report.md
     S = []          # summary.md
+    headline = []   # summary.md lines under the gates (informational)
     C = a.check if a.check and os.path.exists(os.path.join(a.check, 'tree.txt')) else None
     W = a.sweep if a.sweep and os.path.exists(os.path.join(a.sweep, 'sweep', 'libs.tsv')) else None
     for part, d in (('check', C), ('sweep', W)):
@@ -287,6 +367,10 @@ def main():
         R.append('')
         m = [l for l in rc if l.startswith('readercheck exit ')]
         gates.append((bool(m) and m[-1] == 'readercheck exit 0', 'reader', m[-1] if m else 'no result'))
+
+        sa = lines(os.path.join(C, 'simd-audit.tsv'))
+        if sa is not None:
+            R += simd_audit(sa, tree_fns, headline)
 
     # --- sweep -----------------------------------------------------------------------------------------------------
     if W:
@@ -460,6 +544,9 @@ def main():
     S.append('')
     S += table([('PASS' if ok else '**FAIL**', name, detail) for ok, name, detail in gates], ['', 'gate', ''])
     S.append('')
+    for h in headline:
+        S.append(h)
+        S.append('')
     S.append('The whole report (every class with counts and examples) is the run\'s metal-check-report artifact.')
     with open(os.path.join(a.out, 'summary.md'), 'w') as f:
         f.write('\n'.join(S) + '\n')

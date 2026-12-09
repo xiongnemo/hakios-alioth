@@ -8,6 +8,7 @@
 #   readercheck.txt                    upstream's reader check against the tree's reader (readercheck.sh)
 #   base.txt                           which revision the base is
 #   nir-changes.txt                    the lines BASE..HEAD adds to nir-changes.tsv (deliberate NIR changes)
+#   simd-audit.tsv                     every function using a SIMD-group feature: operations, width read, signs of 32
 # usage: check.sh BASEREV
 set -uo pipefail
 . "$(dirname "$(readlink -f "$0")")/env.sh"
@@ -41,6 +42,13 @@ bash "$HERE/ir3-debug.sh" "$O/gained.keys" "$O/ir3-gained.tsv"
 step "reader check"
 bash "$HERE/readercheck.sh" "$O/readercheck.txt"
 echo "readercheck rc $?" >> "$O/readercheck.txt"
+
+# (W10 P3.1) every function that uses a SIMD-group feature: its operations, whether it reads the width, the signs of a
+# width of 32 written into it (informational: report.py's section 5)
+step "SIMD-group audit"
+python3 -I "$HERE/simd-audit.py" "$MC_CORPUS/libs.txt" "$MC_CORPUS" > "$O/simd-audit.tsv" 2> "$O/simd-audit.log" || \
+	echo "simd-audit.py rc $?" >> "$O/simd-audit.log"
+cat "$O/simd-audit.log"
 
 if [ "${IR3_ALL:-1}" = 1 ]; then
 	step "debug ir3 over all $(wc -l < "$MC_WORK/tree.keys") translated (budget ${IR3_BUDGET:-2400} s)"
