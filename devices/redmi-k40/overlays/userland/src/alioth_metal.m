@@ -1825,12 +1825,15 @@ mesa_available(void)
 #define RW_AGAIN(...)							\
 	do {								\
 		static unsigned long rw_times_;				\
+		/* (12-09: counted first, then tested -- the old	\
+		 * ++n & (n - 1) read n unsequenced, -Wunsequenced) */	\
+		unsigned long rw_now_ = ++rw_times_;			\
 									\
-		if ((++rw_times_ & (rw_times_ - 1)) == 0) {		\
+		if ((rw_now_ & (rw_now_ - 1)) == 0) {			\
 			rw_print(__VA_ARGS__);				\
-			if (rw_times_ > 1) {				\
+			if (rw_now_ > 1) {				\
 				rw_print("  ... and that is the %lu'th "\
-					 "time\n", rw_times_);		\
+					 "time\n", rw_now_);		\
 			}						\
 		}							\
 	} while (0)
@@ -13402,8 +13405,10 @@ alioth_ca_metal_caps(AliothMetalDevice *device)
 			strlcat(fams, one, sizeof(fams));
 		}
 	}
-#define CAP_U(name) ([device respondsToSelector:(s = sel_getUid(name))] ? (long)u(device, s) : -1L)
-#define CAP_B(name) ([device respondsToSelector:(s = sel_getUid(name))] ? (int)b(device, s) : -1)
+/* (12-09) the selector looked up twice, not kept in `s`: several of these in one call's arguments wrote `s` unsequenced
+ * (-Wunsequenced) */
+#define CAP_U(name) ([device respondsToSelector:sel_getUid(name)] ? (long)u(device, sel_getUid(name)) : -1L)
+#define CAP_B(name) ([device respondsToSelector:sel_getUid(name)] ? (int)b(device, sel_getUid(name)) : -1)
 	id vendor = [device respondsToSelector:(s = sel_getUid("vendorName"))] ? o(device, s) : nil;
 
 	rw_print("ca_metal=1: the device answers CoreAnimation: families {%s}, vendorName %s, maxFragmentTextures %ld, "
