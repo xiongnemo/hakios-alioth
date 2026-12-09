@@ -303,12 +303,30 @@ Not tried here (no SIM); the test line is `dt_baseband=1 mdm_step=6 mdm_msi=1 md
 | `mdm_step=N` | 1–6 (off) | how far the kernel takes the modem without `mdm_cc`: power, link, firmware, ... (6: all of it; GPS uses it) | 11-14: GNSS fix through it |
 | `mdm_msi=1`, `mdm_irq=1` | 1 (off) | the modem link's interrupts: MSI on the PCIe link, and the SPI line for them | in the port's test line |
 | `sbx=N` | 0–2 (0) | the kernel's sandbox state tracking (`kern_minimac`): 0 nobody sandboxed, as before; 1 daemons get their seatbelt profiles at exec; 2 daemons and apps (container profile). The cellular port's own build had it always on; BlastDoor, which parses SMS, refuses to run unsandboxed | not run here |
-| `mdm_voice=1` | 1 (off) | the voice-call observer runs without `/var/db/hakios-voice/on`; required with `voice_audio` below | call diagnostics in the community port |
-| `voice_audio=N` | 1–3 (0) | call audio stages: 1 the modem/DSP mailbox only, 2 plus passive ADSP voice sessions, 3 plus route, microphone and START_VOICE | stage 3 reached START_VOICE; modem mailbox writes not yet observed |
-| `voice_route=N` | 0–1 (0) | call-audio route: 0 earpiece, 1 loudspeaker | community-port test line uses 1 |
-| `voice_volume=N` | 0–100 (70) | requested call-audio volume percent | community-port test line uses 100 |
-| `voice_below=N` | 96–816 (240) | call-audio amplifier attenuation in eighths of a dB | community-port test line uses 144 (-18 dB) |
-| `voice_qrtr_fwd=N` | 0–1 (0) | forward QRTR service announcements between the SDX55 and audio DSP; keep 0 for the known call-signalling baseline | 1 is experimental and was implicated in a signalling regression |
+
+### Call audio (the community port, [issue #7](https://github.com/xiongnemo/hakios-alioth/issues/7))
+
+From Otávio Henrique's call-audio patches. Everything below is off unless its boot-arg is given; without `voice_audio`
+a call is silent, as before. The contributor's report on a POCO F3: two-way audio on the loudspeaker (AMR-WB), then the
+earpiece, and the call screen's Speaker button switching the route during a call. He notes that the chain of fixes was
+not taken apart, so which of them are needed is not known. Not tried here (no SIM). His line, added to the cellular
+line above: `mdm_voice=1 voice_audio=3 voice_route=0 voice_volume=100 voice_below=144 voice_qrtr_fwd=0 voice_sat=1
+voice_mailbox_early=1 voice_servreg_fwd=1 voice_codec_diag=1 voice_route_ios=1`.
+
+| boot-arg | values (default: off) | what it does | measured |
+|---|---|---|---|
+| `mdm_voice=1` | 1 (off) | with `mdm_cc=1`: the kernel watches the calls (QMI voice) without the file `/var/db/hakios-voice/on`; `voice_audio` acts only on calls it sees | the contributor's line: 1 |
+| `voice_audio=N` | 1–3 (0) | the call's sound, in stages: 1 the voice mailbox only (128 KB shared by the modem and the audio DSP), 2 and the DSP's passive voice sessions, 3 and the voice processor, the route, the microphone and START_VOICE (the call is heard). 0 or absent: nothing of the call audio runs (the DSP also gets no service locator from us) | the contributor's line: 3; not tried here |
+| `voice_route=N` | 0/1 (0) | the call's route at its start: 0 the earpiece amplifier alone (the loudspeaker's muted), 1 both amplifiers (loudspeaker) | the contributor's line: 0 |
+| `voice_route_ios=1` | 1 (off) | with `voice_audio=3`: the route follows iOS during a call -- the call screen's Speaker button (a library in InCallService, only in `MODEM=1` packages) and a receiver route in the audio plug-in | the contributor's report: the Speaker button switches live |
+| `voice_volume=N` | 0–100 (70) | the call's downlink volume, percent | the contributor's line: 100 |
+| `voice_below=N` | 96–816 (240) | the loudest the amplifiers may be during a call, in eighths of a dB under full (240 = -30 dB, never louder than 96 = -12 dB); 0.5 dB more per volume point under 100 | the contributor's line: 144 (-18 dB) |
+| `voice_mic=0` | 0 (1) | no microphone in a call: the other side hears nothing | not tried |
+| `voice_sat=1` | 1 (off) | the audio DSP's MHI satellite: its GLINK channel `mhi_sat` answered (left unanswered otherwise), the modem's event ring 4 left to the DSP (IP_HW0 then on rings 5 and 6, the layout of the phone's vendor kernel), armed 15 s after the cellular link is up | the contributor's line: 1 |
+| `voice_mailbox_early=1` | 1 (off) | with `voice_audio` and `voice_sat=1`: the voice mailbox is set up as soon as the satellite is up, before the first call | the contributor's line: 1 |
+| `voice_servreg_fwd=1` | 1 (off) | the service registry's messages (QMI service 64) passed between the SDX55 and the audio DSP, through the AP | the contributor's line: 1 |
+| `voice_qrtr_fwd=1` | 1 (off) | all QRTR traffic passed between the SDX55 and the audio DSP | the contributor: experimental, linked to a call-signalling regression; his line has 0 |
+| `voice_codec_diag=1` | 1 (off) | a second QMI voice client subscribes to the modem's speech-codec reports; they are logged and repeated in the loader's log at the run's end (`voice-codec:` lines) | the contributor's line: 1 |
 
 ## Haptics
 

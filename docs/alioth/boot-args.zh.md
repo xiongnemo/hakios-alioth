@@ -291,6 +291,29 @@ BTLEServer；`BTLE=0` 不放进去，见 `devices/redmi-k40/overlays/userland/bu
 | `mdm_msi=1`、`mdm_irq=1` | 1（关） | 调制解调器链路的中断方式：PCIe 链路上的 MSI，以及接收它们的 SPI 中断线 | 在移植的测试参数里 |
 | `sbx=N` | 0–2（0） | 内核的沙盒状态跟踪（`kern_minimac`）：0 谁都不进沙盒，和以前一样；1 守护进程启动时套上各自的 seatbelt 配置；2 守护进程和应用（容器配置）。蜂窝移植自己的版本里它一直是开的；解析短信的 BlastDoor 没有沙盒就拒绝运行 | 我们这边没跑过 |
 
+### 通话声音（社区移植，[issue #7](https://github.com/xiongnemo/hakios-alioth/issues/7)）
+
+来自 Otávio Henrique 的通话声音补丁。下面每一项不写对应参数就不起作用；不写 `voice_audio` 时通话和以前一样没有声音。
+贡献者在 POCO F3 上的报告：先是免提（AMR-WB）双向有声，然后是听筒，通话界面的「扬声器」按钮也能在通话中切换。
+他说明这一串修改没有逐个拆开验证，所以不知道其中哪些是必需的。我们这边没测过（没有 SIM 卡）。他的参数（加在上面的蜂窝测试参数后面）：
+`mdm_voice=1 voice_audio=3 voice_route=0 voice_volume=100 voice_below=144 voice_qrtr_fwd=0 voice_sat=1
+voice_mailbox_early=1 voice_servreg_fwd=1 voice_codec_diag=1 voice_route_ios=1`。
+
+| 参数 | 取值（默认关） | 作用 | 实测 |
+|---|---|---|---|
+| `mdm_voice=1` | 1（关） | 配合 `mdm_cc=1`：内核不需要 `/var/db/hakios-voice/on` 这个文件也会观察通话（QMI 语音）；`voice_audio` 只对它观察到的通话起作用 | 贡献者的参数：1 |
+| `voice_audio=N` | 1–3（0） | 通话声音，分阶段：1 只建语音信箱（调制解调器和音频 DSP 共用的 128 KB），2 再加 DSP 的被动语音会话，3 再加语音处理、路由、麦克风和 START_VOICE（能听到通话）。0 或不写：通话声音的代码一概不跑（我们也不向 DSP 提供服务定位器） | 贡献者的参数：3；我们这边没测过 |
+| `voice_route=N` | 0/1（0） | 通话开始时的路由：0 只用听筒功放（扬声器功放静音），1 两个功放都用（免提） | 贡献者的参数：0 |
+| `voice_route_ios=1` | 1（关） | 配合 `voice_audio=3`：通话中路由跟着 iOS 走——通话界面的「扬声器」按钮（InCallService 里的一个库，只在 `MODEM=1` 的包里）和音频插件里的听筒路由 | 贡献者的报告：「扬声器」按钮能实时切换 |
+| `voice_volume=N` | 0–100（70） | 通话下行音量，百分比 | 贡献者的参数：100 |
+| `voice_below=N` | 96–816（240） | 通话时功放最响能到多少，单位是八分之一 dB（满幅以下；240 = -30 dB，最响不超过 96 = -12 dB）；音量每低于 100 一格再小 0.5 dB | 贡献者的参数：144（-18 dB） |
+| `voice_mic=0` | 0（1） | 通话不用麦克风：对方听不到这边 | 没测过 |
+| `voice_sat=1` | 1（关） | 音频 DSP 的 MHI 卫星通道：回应它的 GLINK 通道 `mhi_sat`（不写时照旧不回应），调制解调器的事件环 4 留给 DSP（IP_HW0 随之改用环 5 和 6，即手机原厂内核的布局），蜂窝链路起来 15 秒后启用 | 贡献者的参数：1 |
+| `voice_mailbox_early=1` | 1（关） | 配合 `voice_audio` 和 `voice_sat=1`：卫星通道一起来就建语音信箱，不等第一通电话 | 贡献者的参数：1 |
+| `voice_servreg_fwd=1` | 1（关） | 服务注册（QMI 服务 64）的消息经 AP 在 SDX55 和音频 DSP 之间转发 | 贡献者的参数：1 |
+| `voice_qrtr_fwd=1` | 1（关） | SDX55 和音频 DSP 之间的全部 QRTR 流量都转发 | 贡献者：实验性的，和一次通话信令的退步有关；他的参数里是 0 |
+| `voice_codec_diag=1` | 1（关） | 第二个 QMI 语音客户端订阅调制解调器的语音编码报告；写进日志，运行结束时在启动程序的日志里再列一遍（`voice-codec:` 开头的行） | 贡献者的参数：1 |
+
 ## 振动
 
 从 2026-11-29 起，前五个在这台手机上**默认就是开的**（主人用手指一个个比出来的）；写对应的参数可以把某一项改回以前的样子。

@@ -131,7 +131,9 @@ kit-v1.7.2 做的移植跑出来的（移植和截图都来自 `Otávio Henrique
 
 镜像解包以后（也就是 kit 1.11 带的修复，[#6](https://github.com/xiongnemo/hakios-alioth/issues/6)），插了 SIM 卡的社区用户报告：[@edi194](https://github.com/edi194) 的 POCO F3 上
 LTE 数据能用，「信息」里短信能收能发（2026-12-07）；[@quanliew28](https://github.com/quanliew28) 的 POCO F3 上 LTE 数据能用（2026-12-08）；
-移植作者自己的版本里，拨出和打进的电话都能接通，但还没有通话声音（2026-12-08；这个修复还在进行，没有进本仓库）。eSIM 回答「不支持」。
+移植作者自己的版本里，拨出和打进的电话都能接通（2026-12-08）；加上他的通话声音补丁（[issue #7](https://github.com/xiongnemo/hakios-alioth/issues/7)，
+2026-12-09），他报告在他的 POCO F3 上通话双向有声：免提、听筒，以及通话界面的「扬声器」按钮。这些补丁已经在本仓库里，默认关闭
+（`voice_*` 开机参数，见[通话声音](docs/alioth/boot-args.zh.md#通话声音社区移植issue-7)）；我们这边没测过（没有 SIM 卡）。eSIM 回答「不支持」。
 kit 1.11 之前，iOS 始终没去打开基带驱动（设置里提示「需要更新才能使用蜂窝数据」）：它的更新程序找不到镜像。
 
 <p>
@@ -365,7 +367,9 @@ IMEI、Wi-Fi 名称和密码、蓝牙和 MAC 地址。
 FFT-infra 的 QcomXnuUsbDebug（USB 设备驱动）和 [Mesa](https://mesa3d.org/)（freedreno）。
 
 这台手机上的蜂窝网络：`Otávio Henrique` ([@otaviomoraiis](https://t.me/otaviomoraiis) on Telegram)。他基于 kit-v1.7.2 做的 SDX55 移植（源自小米 10 /
-小米 10S 的蜂窝桥接）已经合并进本仓库（2026-12-05，默认关闭），上面的截图也来自他。
+小米 10S 的蜂窝桥接）已经合并进本仓库（2026-12-05，默认关闭），上面的截图也来自他；还有通话声音（GitHub
+[@otaviomorais](https://github.com/otaviomorais)，[issue #7](https://github.com/xiongnemo/hakios-alioth/issues/7)，2026-12-09：调制解调器和音频 DSP
+之间的语音信箱、DSP 的语音会话、听筒路由和「扬声器」按钮；默认关闭，`voice_audio`）。
 
 换过屏、带 FocalTech 触摸芯片的手机上的触摸：[@areltiyan](https://github.com/areltiyan)。他发现这块芯片的报告在 CRC 的位置是 00 00，并写了修复
 （`touch_crc0`，[issue #4](https://github.com/xiongnemo/hakios-alioth/issues/4)）。

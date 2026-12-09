@@ -144,8 +144,10 @@ for the cellular radio.
 What contributors report with a SIM once the images are unpacked (the fix kit 1.11 carries, [#6](https://github.com/xiongnemo/hakios-alioth/issues/6)): on
 [@edi194](https://github.com/edi194)'s POCO F3, LTE data and SMS both ways in Messages (2026-12-07); on
 [@quanliew28](https://github.com/quanliew28)'s POCO F3, LTE data (2026-12-08); in the port author's own build, outgoing and
-incoming calls connect, with no call audio yet (2026-12-08; that fix is still in progress and not in this repository). eSIM is
-answered "not supported". Before kit 1.11, iOS never opened the baseband driver (Settings: "An update is required to use
+incoming calls connect (2026-12-08), and with his call-audio patches ([issue #7](https://github.com/xiongnemo/hakios-alioth/issues/7),
+2026-12-09) he reports two-way audio on his POCO F3: loudspeaker, earpiece and the call screen's Speaker button. Those patches
+are in this repository, off by default (the `voice_*` boot-args, [Call audio](docs/alioth/boot-args.md#call-audio-the-community-port-issue-7));
+not tried here (no SIM). eSIM is answered "not supported". Before kit 1.11, iOS never opened the baseband driver (Settings: "An update is required to use
 cellular data"): its updater found no images.
 
 <p>
@@ -406,7 +408,10 @@ in to an Apple account is not possible and not a goal.
 and [Mesa](https://mesa3d.org/) (freedreno).
 
 Cellular on this phone: `Otávio Henrique` ([@otaviomoraiis](https://t.me/otaviomoraiis) on Telegram), whose SDX55 port (on kit-v1.7.2, from the
-Mi 10 / Mi 10S cellular bridge) is merged here (2026-12-05, off by default), the screenshots above included.
+Mi 10 / Mi 10S cellular bridge) is merged here (2026-12-05, off by default), the screenshots above included; and call audio
+(GitHub [@otaviomorais](https://github.com/otaviomorais), [issue #7](https://github.com/xiongnemo/hakios-alioth/issues/7), 2026-12-09:
+the voice mailbox between the modem and the audio DSP, the DSP's voice sessions, the earpiece route and the Speaker button;
+off by default, `voice_audio`).
 
 Touch on a replacement screen with a FocalTech part: [@areltiyan](https://github.com/areltiyan), who found that its reports carry 00 00 where the
 CRC belongs and wrote the fix (`touch_crc0`, [issue #4](https://github.com/xiongnemo/hakios-alioth/issues/4)).
