@@ -9003,6 +9003,25 @@ alioth_tile_skip_any(void)
 
 @end
 
+/*
+ * (the K40's, 12-09) What an encoder is given to bind -- a depth/stencil state, a sampler, a buffer, a texture -- KEPT
+ * by the encoder until another takes its slot or the encoder goes, as the pipeline state already was and as Metal's
+ * own encoders keep what they are given. An application under ARC that makes the object in the call that binds it,
+ * `[e setDepthStencilState:[device newDepthStencilStateWithDescriptor:d]]`, has released it before its next draw; the
+ * slot held the dead pointer, the draw recorded it, and the command buffer's run sent -mesaDepthStencil to whatever
+ * the allocator had put there since: System Check 1.5's pix.draw.depth and pix.draw.stencil died of
+ * "-[__NSArrayM mesaDepthStencil]: unrecognized selector". (The draw's work keeps them from there, as before.)
+ */
+static void
+alioth_bind_slot(id *slot, id object)
+{
+	if (*slot != object) {
+		[object retain];
+		[*slot release];
+		*slot = object;
+	}
+}
+
 @implementation AliothMetalRenderEncoder {
 	AliothMetalCommandBuffer *_commandBuffer;   /* not retained: it owns the encoder */
 	id _recorder;                               /* (the K40's) -aliothSetRecorder:; _commandBuffer by default */
@@ -9311,6 +9330,15 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 - (void)dealloc
 {
 	[_pipeline release];
+	[_depthStencilState release];   /* (12-09: kept, alioth_bind_slot, as each binding below) */
+	for (unsigned i = 0; i < RW_MAX_BUFFERS; i++) {
+		[_vertexBuffers[i] release];
+		[_fragmentBuffers[i] release];
+		[_fragmentTextures[i] release];
+		[_fragmentSamplers[i] release];
+		[_vertexTextures[i] release];
+		[_vertexSamplers[i] release];
+	}
 	[super dealloc];
 }
 
@@ -9333,7 +9361,7 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 		_complained = YES;
 		return;
 	}
-	_vertexBuffers[index] = buffer;
+	alioth_bind_slot(&_vertexBuffers[index], buffer);
 	_vertexBufferOffsets[index] = offset;
 	if (index + 1 > _vertexBufferCount) {
 		_vertexBufferCount = (unsigned)index + 1;
@@ -9360,7 +9388,7 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 		_complained = YES;
 		return;
 	}
-	_fragmentBuffers[index] = buffer;
+	alioth_bind_slot(&_fragmentBuffers[index], buffer);
 	_fragmentBufferOffsets[index] = offset;
 	if (index + 1 > _fragmentBufferCount) {
 		_fragmentBufferCount = (unsigned)index + 1;
@@ -9393,7 +9421,7 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 	if (index >= RW_MAX_BUFFERS) {
 		return;
 	}
-	_fragmentTextures[index] = texture;
+	alioth_bind_slot(&_fragmentTextures[index], texture);
 	if (index + 1 > _fragmentTextureCount) {
 		_fragmentTextureCount = (unsigned)index + 1;
 	}
@@ -9404,7 +9432,7 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 	if (index >= RW_MAX_BUFFERS) {
 		return;
 	}
-	_fragmentSamplers[index] = sampler;
+	alioth_bind_slot(&_fragmentSamplers[index], sampler);
 	if (index + 1 > _fragmentSamplerCount) {
 		_fragmentSamplerCount = (unsigned)index + 1;
 	}
@@ -9463,7 +9491,8 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 /* The depth/stencil state, recorded like the pipeline state: nothing runs at encode time,
  * so what a draw tests against is whatever was bound when that draw was encoded. A state
  * from another driver -- or nil, which is Metal's "no test, no write" -- is passed on as
- * nil, and the library draws with its own zeroed state, which is the same thing. */
+ * nil, and the library draws with its own zeroed state, which is the same thing.
+ * (12-09) Kept, as the pipeline is (alioth_bind_slot says why). */
 - (void)setDepthStencilState:(id)state
 {
 	if (state != nil && ![state isKindOfClass:[AliothMetalDepthStencilState class]]) {
@@ -9472,7 +9501,7 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 		         class_getName(object_getClass(state)));
 		state = nil;
 	}
-	_depthStencilState = state;
+	alioth_bind_slot(&_depthStencilState, state);
 }
 /* (the K40's) the blend colour, for the pipelines whose factors are BlendColor / BlendAlpha (rwa_draw.blend_color) */
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a
@@ -9704,7 +9733,7 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 	if (index >= RW_MAX_BUFFERS) {
 		return;
 	}
-	_vertexTextures[index] = texture;
+	alioth_bind_slot(&_vertexTextures[index], texture);
 	if (index + 1 > _vertexTextureCount) {
 		_vertexTextureCount = (unsigned)index + 1;
 	}
@@ -9720,7 +9749,7 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 	if (index >= RW_MAX_BUFFERS) {
 		return;
 	}
-	_vertexSamplers[index] = sampler;
+	alioth_bind_slot(&_vertexSamplers[index], sampler);
 	if (index + 1 > _vertexSamplerCount) {
 		_vertexSamplerCount = (unsigned)index + 1;
 	}
@@ -11331,6 +11360,11 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 - (void)dealloc
 {
 	[_pipeline release];
+	for (unsigned i = 0; i < RW_MAX_BUFFERS; i++) {        /* (12-09: kept, alioth_bind_slot) */
+		[_buffers[i] release];
+		[_textures[i] release];
+		[_samplers[i] release];
+	}
 	[super dealloc];
 }
 
@@ -11348,7 +11382,7 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 	 * library takes a `constant` binding at any offset (uploading the block when the
 	 * GPU cannot fetch from that offset) and refuses a `device` one the GPU cannot
 	 * fetch from, by name, where the shader's own address space is in hand. */
-	_buffers[index] = buffer;
+	alioth_bind_slot(&_buffers[index], buffer);
 	_offsets[index] = offset;
 	if (index + 1 > _highest) {
 		_highest = (unsigned)index + 1;
@@ -11362,7 +11396,7 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 		         (unsigned long)index, RW_MAX_BUFFERS);
 		return;
 	}
-	_textures[index] = texture;
+	alioth_bind_slot(&_textures[index], texture);
 	if (index + 1 > _highestTexture) {
 		_highestTexture = (unsigned)index + 1;
 	}
@@ -11382,7 +11416,7 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 		         (unsigned long)index, RW_MAX_BUFFERS);
 		return;
 	}
-	_samplers[index] = sampler;
+	alioth_bind_slot(&_samplers[index], sampler);
 	if (index + 1 > _highestSampler) {
 		_highestSampler = (unsigned)index + 1;
 	}
