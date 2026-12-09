@@ -287,6 +287,11 @@ package manager's bash) and [NFC Reader](https://github.com/xiongnemo/ios-nfc-re
   the boot firmware to the other slot, whose firmware is not installed here.
 - USB disks in the Files app: a disk shows up under Locations as a drive of its own (2026-12-04, `usb_live=1`, started by hand) and "On My iPhone" lists its folders, but a disk's items are not listed: under the reads of Files' extension the drive drops off USB, the blocker now; mounting it by itself when it is plugged in is still to do. Filza browses the disks. Writing to them (`usbmsc_write=1`) not tried. A disk's Location left from an earlier boot is removed at the next start.
 - Cellular with a SIM (calls, SMS, mobile data) on our phone: the code is merged (above), but there is no SIM here to try it. NFC beyond reading cards: card emulation, Apple Pay, NDEF and ISO 15693 in Core NFC. The fingerprint sensor, the proximity sensor.
+- **AirDrop: not supported.** AirDrop's link between two devices is AWDL, Apple's own Wi-Fi peer-to-peer protocol,
+  which an iPhone's Broadcom Wi-Fi provides. This phone's Wi-Fi is a Qualcomm QCA6390, and its closed firmware has
+  no monitor mode (Linux turned it off for this chip: "QCA6390 does not support monitor mode", commit 3f6e6c3291ed)
+  and decides by itself when to change channels -- so AWDL cannot be built on it. Only an external USB Wi-Fi
+  adapter could carry AWDL, which would be months of work; not planned.
 - Power: with the screen off the panel sleeps and the GPU is powered off, but the display engine stays powered and the
   cores have no deep idle yet: about 450 mA from the battery with the screen off (2026-12-05), about 10 hours from full.
 
