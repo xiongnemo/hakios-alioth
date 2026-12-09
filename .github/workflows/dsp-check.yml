@@ -1,0 +1,56 @@
+# The compute DSP's (cDSP) camera kernels against the phone's CPU ISP, byte for byte, without a phone and without
+# anything of Qualcomm's: devices/redmi-k40/dsp/build.sh builds our skel with upstream LLVM alone (no Hexagon SDK) and
+# checks its ELF as the DSP's loader wants it, runs the HVX kernels and the skel's own entry point under qemu-hexagon
+# (Hexagon v66, 128-byte HVX) on made-up RAW10 frames, and compares the bytes with camera_isp.c built for this runner
+# (x86) and for arm64 (its NEON road, under qemu-aarch64). Inputs are synthetic only -- no camera frames, no firmware,
+# no DSP shell; the artifact is our skel and the comparison's table. Started by hand too (Actions > dsp-check).
+name: dsp-check
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'devices/redmi-k40/dsp/**'
+      - 'devices/redmi-k40/overlays/userland/src/camera_isp.*'
+      - 'userland/src/hakios.camera.h'
+      - '.github/workflows/dsp-check.yml'
+concurrency:
+  group: dsp-check-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  dsp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools (LLVM 19 with its Hexagon target, an arm64 cross compiler, qemu)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-19 lld-19 llvm-19 gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+            qemu-user-static python3 > /dev/null
+          # qemu-hexagon: Debian 13's qemu-user 10.0.13 (static binaries; HVX, a v66 model), pinned by its hash --
+          # from Debian's pool, or from snapshot.debian.org by its SHA-1 once the pool has moved on
+          deb=/tmp/qemu-user.deb
+          curl -fsSL --retry 5 --retry-delay 10 -o $deb \
+              http://deb.debian.org/debian/pool/main/q/qemu/qemu-user_10.0.13+ds-0+deb13u1_amd64.deb ||
+            curl -fsSL --retry 5 --retry-delay 10 -o $deb \
+              https://snapshot.debian.org/file/dec1373851d29f91642c197f4a339d0d2ad25ed0
+          echo "ca6ede739327a20ae5a3498230c8a3a9a072c586e131bc6bcc1201eb1725e336  $deb" | sha256sum -c
+          dpkg -x $deb /tmp/qemu
+          /tmp/qemu/usr/bin/qemu-hexagon --version | head -1
+          /tmp/qemu/usr/bin/qemu-hexagon -cpu help | tr '\n' ' '; echo
+          clang-19 --version | head -1
+      - name: Build, check the skel, run under qemu, compare with camera_isp.c
+        env:
+          QEMU_HEXAGON: /tmp/qemu/usr/bin/qemu-hexagon
+          ARM64_CC: aarch64-linux-gnu-gcc
+          QEMU_AARCH64: qemu-aarch64-static
+        run: bash devices/redmi-k40/dsp/build.sh "$RUNNER_TEMP/dsp"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dsp-check
+          path: |
+            ${{ runner.temp }}/dsp/libhakios_hvx_skel.so
+            ${{ runner.temp }}/dsp/compare.md
+          if-no-files-found: warn
+          retention-days: 30
