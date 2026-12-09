@@ -1,0 +1,25 @@
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc	2026-12-09 11:01:58.467714000 +1100
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc	2026-12-09 11:01:58.486999100 +1100
+@@ -1505,6 +1505,22 @@
+ 
+          util_pack_color_union(pfmt, &uc, &swapped);
+ 
++         /* (hakios, the K40's Metal, 12-09) The tiles hold a 5-5-5-1 colour in ONE layout whatever the format's swap
++          * -- red in bits 0-4, green 5-9, blue 10-14, alpha 15 -- and the swap is applied where the tiles are loaded
++          * and stored. For the four formats of FMT6_5_5_5_1_UNORM the swizzle above is right only for the two whose
++          * fields keep their widths (R5G5B5A1 WZYX, B5G5R5A1 WXYZ); ZYXW and XYZW reverse the whole word, alpha
++          * included, so A1R5G5B5 and A1B5G5R5 packed their swizzled colour one bit off: Metal's A1BGR5Unorm
++          * (A1R5G5B5 here) cleared to (0.2, 0.55, 0.8, 0.6) read back (2, 19, 7, 1)/31 where (6, 17, 25, 1) was
++          * meant -- System Check's pix.fmt.a1bgr5unorm.clear, and .blend over that clear. turnip's
++          * pack_blit_event_clear_value packs every 5-bit 5-5-5-1 / 1-5-5-5 clear as r5g5b5a1_unorm of the colour as
++          * it is, and so does this now (the same word for the two that were right). The 4-4-4-4 formats' fields are
++          * all one width, so their swizzle is exact (pix.fmt.abgr4unorm.clear passed).
++          */
++         if (fd6_color_format(pfmt, TILE6_LINEAR) == FMT6_5_5_5_1_UNORM) {
++            memset(&uc, 0, sizeof(uc));
++            util_pack_color_union(PIPE_FORMAT_R5G5B5A1_UNORM, &uc, color);
++         }
++
+          OUT_PKT4(ring, REG_A6XX_RB_BLIT_DST_INFO, 1);
+          OUT_RING(ring,
+                   A6XX_RB_BLIT_DST_INFO_TILE_MODE(TILE6_LINEAR) |
