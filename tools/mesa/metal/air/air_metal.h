@@ -686,6 +686,20 @@ enum {
 };
 unsigned rwa_device_bind_counts(struct rwa_device *device, uint64_t *out, unsigned n);
 
+/* (2026-12-10, W10 P7.1) What this library refused or served short so far in this process, counted whatever any
+ * switch says; the K40's metal_stats=1 says them on its "stats: refused:" line (looked up, not required). Fills up to
+ * n, answers how many there are. */
+enum {
+   RWA_RC_ROG,                /* render pipelines whose fragment function uses [[raster_order_group]], translated
+                               * without the ordering (no blend_coherent: the device answers NO for the feature) */
+   RWA_RC_ROG_REFUSED,        /* ... refused instead, under metal_strict=1 */
+   RWA_RC_SATALPHA_REFUSED,   /* render pipelines refused for an alpha factor of MTLBlendFactorSourceAlphaSaturated */
+   RWA_RC_SATALPHA_PROBE,     /* ... built with SRC_ALPHA_SATURATE as it is (metal_blend_probe=1) */
+   RWA_RC_SATALPHA_ONE,       /* ... built with One, Metal's F(a) = 1 (metal_blend_satalpha=1) */
+   RWA_RC_N
+};
+unsigned rwa_refusal_counts(uint64_t *out, unsigned n);
+
 /* Wait for everything dispatched so far, with a real fence. 0, or -1 and a sentence. */
 int rwa_finish(struct rwa_device *device, char *why, size_t why_size);
 

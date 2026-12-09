@@ -5560,13 +5560,13 @@ blend_min(float a, float b)
  * one channel of one term. For channel 3 a "Color" factor means that term's alpha, which
  * is what every specification of this equation means by it.
  *
- * MTLBlendFactorSourceAlphaSaturated is written with GL's alpha rule -- 1 -- because
- * that is what BOTH back ends implement (softpipe says "multiply alpha by 1.0";
- * freedreno's a2xx driver says "hardware doesn't support SRC_ALPHA_SATURATE for alpha,
- * but it is equivalent to ONE"), and the library refuses that factor for the two alpha
- * fields for exactly that reason: Metal's one equation says min(As, 1 - Ad) there. The
- * alpha case below is therefore unreachable from a served pipeline and is written out so
- * the two readings can be printed next to each other.
+ * MTLBlendFactorSourceAlphaSaturated's alpha factor is 1, which is Metal's own rule
+ * (Apple's reference: "F(rgb) = min(Source.a, 1 - Dest.a)", "F(a) = 1"; corrected
+ * 2026-12-10, W10 P4.7 -- this comment said Metal's equation gave min(As, 1 - Ad) there)
+ * and GL's, and softpipe's ("multiply alpha by 1.0"). The library still refuses it for
+ * the two alpha fields by default, because the A650's blender has not been read for it;
+ * HAKIOS_METAL_BLEND_SATALPHA=1 or HAKIOS_METAL_BLEND_PROBE=1 serve it, and then the
+ * alpha case below is what the row must draw.
  */
 static float
 metal_factor(unsigned f, unsigned channel, const float src[4], const float dst[4],
@@ -6028,7 +6028,16 @@ run_blend(const char *path, const char *func)
       struct rwa_render *render =
          rwa_render_create(device, NULL, 0, NULL, bitcode, bitcode_size, func, &shape,
                            &info, why, sizeof(why));
-      if (c->must_refuse) {
+      /* (2026-12-10, W10 P4.7) an alpha factor of SourceAlphaSaturated is served under
+       * HAKIOS_METAL_BLEND_SATALPHA=1 (as One) or HAKIOS_METAL_BLEND_PROBE=1 (as softpipe's
+       * SRC_ALPHA_SATURATE, whose alpha case is also 1): then the row is a served one, and
+       * metal_factor's F(a) = 1 -- Metal's own -- is what it must draw */
+      bool must_refuse = c->must_refuse;
+      if (must_refuse && c->b.source_alpha_blend_factor == BF_SRC_ALPHA_SAT &&
+          ((getenv("HAKIOS_METAL_BLEND_SATALPHA") && getenv("HAKIOS_METAL_BLEND_SATALPHA")[0] == '1') ||
+           (getenv("HAKIOS_METAL_BLEND_PROBE") && getenv("HAKIOS_METAL_BLEND_PROBE")[0] == '1')))
+         must_refuse = false;
+      if (must_refuse) {
          if (render) {
             printf("blend: NOT REFUSED  %s: the pipeline was made, so this would have "
                    "drawn something\n", c->what);
