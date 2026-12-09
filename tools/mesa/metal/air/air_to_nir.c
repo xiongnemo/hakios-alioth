@@ -2128,8 +2128,15 @@ air_simd32_width(void)
 #ifdef __APPLE__
       char args[1100] = "";
       size_t len = sizeof(args) - 1;
-      if (!on && sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0)
-         on = strstr(args, "metal_simd32=1") != NULL;
+      /* (12-10) on the phone a DEFAULT now (metal.simd2 passes at width 32 everywhere): metal_simd32=0 turns it off;
+       * HAKIOS_AIR_SIMD32 set decides either way (the host builds CI runs keep their env-only behaviour) */
+      if (e == NULL) {
+         on = true;
+         if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0)
+            for (const char *at = strstr(args, "metal_simd32=0"); at; at = strstr(at + 1, "metal_simd32=0"))
+               if ((at == args || at[-1] == ' ') && (at[14] == '\0' || at[14] == ' '))
+                  on = false;
+      }
 #endif
       const char *l = getenv("HAKIOS_AIR_SIMD32_LANES");
       unsigned w = l && (!strcmp(l, "4") || !strcmp(l, "8") || !strcmp(l, "16")) ? (unsigned)atoi(l) : 32;

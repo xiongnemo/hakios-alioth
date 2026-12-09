@@ -7838,9 +7838,16 @@ blend_satalpha_mode(void)
 #ifdef __APPLE__
       char args[1100] = "";
       size_t len = sizeof(args) - 1;
+      /* (12-10) satalpha is a DEFAULT on the phone now (pix.draw.blend.saturate exact; Pixels 444/0/0):
+       * metal_blend_satalpha=0 turns it off (the probe then shows the factor as-is) */
+      if (s == NULL)
+         sat = true;
       if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
          probe = probe || strstr(args, "metal_blend_probe=1") != NULL;
-         sat = sat || strstr(args, "metal_blend_satalpha=1") != NULL;
+         if (s == NULL)
+            for (const char *at = strstr(args, "metal_blend_satalpha=0"); at; at = strstr(at + 1, "metal_blend_satalpha=0"))
+               if ((at == args || at[-1] == ' ') && (at[22] == '\0' || at[22] == ' '))
+                  sat = false;
       }
 #endif
       mode = sat ? 2 : probe ? 1 : 0;
