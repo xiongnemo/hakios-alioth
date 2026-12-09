@@ -172,7 +172,8 @@ INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd conta
 /redwood/lib/libhakios.lsd.dylib lsd
 /redwood/lib/libhakios.mad.dylib apsd eapolclient
 /redwood/lib/libhakios.fpd.dylib fileproviderd
-/redwood/lib/libhakios.uvfs.dylib UVFSService"}
+/redwood/lib/libhakios.uvfs.dylib UVFSService
+/redwood/lib/libhakios.commcenter.dylib CommCenter"}
 [ "${BLUETOOTH-0}" != 1 ] || INJECT="$INJECT
 /redwood/lib/libhakios.bluetooth.dylib bluetoothd
 /redwood/lib/libhakios.bthid.dylib BTLEServer bluetoothd"
@@ -356,6 +357,11 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 			-o obj/libhakios.dylib src/inject.c
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.sb.dylib -framework CoreFoundation -framework IOKit -lobjc \
 			-o obj/libhakios.sb.dylib src/inject_sb.c
+		# ... and inside stock CommCenter (from the thyme port): the Dual-Physical-SIM personality shim.
+		# Interposes RegionInfo -> CH/A (dual physical SIM policy) and patches GsmRadioPersonality::create
+		# to HardwareConfiguration 28 (D53gAP, SDX55M: supportsGemini=1, supports5G=1).
+		$DYN -dynamiclib -install_name /redwood/lib/libhakios.commcenter.dylib -framework CoreFoundation \
+			-o obj/libhakios.commcenter.dylib src/inject_commcenter.c
 		# ... the tweak loader of the package manager's prefix (src/inject_tweaks.c): it goes into a
 		# program either as the one library the kernel inserts or opened by a library of ours
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.tweaks.dylib -framework CoreFoundation -lobjc \
@@ -556,6 +562,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	[ -f obj/libhakios.fairplay.dylib ] && cp obj/libhakios.fairplay.dylib root/lib/
 	[ -f obj/libhakios.app.dylib ] && cp obj/libhakios.app.dylib root/lib/
 	[ -f obj/libhakios.ui.dylib ] && cp obj/libhakios.ui.dylib root/lib/
+	[ -f obj/libhakios.commcenter.dylib ] && cp obj/libhakios.commcenter.dylib root/lib/
 	[ -f obj/libhakios.at.dylib ] && cp obj/libhakios.at.dylib root/lib/
 	[ -f obj/libhakios.pb.dylib ] && cp obj/libhakios.pb.dylib root/lib/
 	[ -f obj/libhakios.search.dylib ] && cp obj/libhakios.search.dylib root/lib/
@@ -675,6 +682,9 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	# and not by what select-system.py extracted here (--root-volume; seven jobs turn on the difference,
 	# fairplayd among them).
 	cp com.hakios.demo.plist com.hakios.wifi.plist root/LaunchDaemons/
+[ -f /mnt/e/hakios/com.hakios.probe2.plist ] && cp /mnt/e/hakios/com.hakios.probe2.plist root/LaunchDaemons/
+[ -f /mnt/e/hakios/com.hakios.probe3.plist ] && cp /mnt/e/hakios/com.hakios.probe3.plist root/LaunchDaemons/
+[ -f /mnt/e/hakios/com.hakios.probe4.plist ] && cp /mnt/e/hakios/com.hakios.probe4.plist root/LaunchDaemons/
 	[ -f com.hakios.usbsh.plist ] && cp com.hakios.usbsh.plist root/LaunchDaemons/
 	[ -f com.hakios.usbmux.plist ] && cp com.hakios.usbmux.plist root/LaunchDaemons/
 	[ -f root/bin/usbmount ] && cp com.hakios.usbmount.plist root/LaunchDaemons/

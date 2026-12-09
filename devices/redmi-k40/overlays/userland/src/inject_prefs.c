@@ -6,6 +6,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -188,11 +189,68 @@ ensure_tap_to_wake_capability(void)
 	}
 }
 
+
+/*
+ * (2026-12-09) Settings > Messages opened as an empty page while the bundle itself loads (SMSPreferences
+ * answers settingsClassName = CKSettingsMessagesController). Say which half is missing: whether the class
+ * can be found at all, and how many specifiers a pane whose class says "Message" builds.
+ */
+static void
+probe_messages_bundle(void)
+{
+	static int probed;
+	Class cls;
+	void *handle;
+
+	if (probed) {
+		return;
+	}
+	probed = 1;
+	cls = objc_getClass("CKSettingsMessagesController");
+	handle = dlopen("/System/Library/PrivateFrameworks/CommunicationsSetupUI.framework/CommunicationsSetupUI",
+	    RTLD_LAZY | RTLD_NOLOAD);
+	if (cls == NULL && handle != NULL) {
+		cls = objc_getClass("CKSettingsMessagesController");
+	}
+	say("hakios-prefs: Messages probe: class %s, CommunicationsSetupUI %s, chatkit class %s\n",
+	    cls != NULL ? "found" : "MISSING", handle != NULL ? "loaded" : "not loaded",
+	    objc_getClass("CKSettingsMessagesController") != NULL ? "yes" : "no");
+	dlclose(handle);
+}
+
+static void
+log_pane_appeared(id self)
+{
+	static const char *seen[48];
+	static int seen_count;
+	const char *name = class_name_of(self);
+	id list = NULL;
+	unsigned long count = 0;
+	int i;
+
+	for (i = 0; i < seen_count; i++) {
+		if (strcmp(seen[i], name) == 0) {
+			return;
+		}
+	}
+	if (seen_count < 48) {
+		seen[seen_count++] = name;
+	}
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"),
+	    sel_registerName("specifiers"))) {
+		list = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("specifiers"));
+		count = list != NULL ?
+		    ((unsigned long (*)(id, SEL))objc_msgSend)(list, sel_registerName("count")) : 0;
+	}
+	say("hakios-prefs: pane %s: %lu specifiers\n", name, count);
+}
+
 static void
 prefs_viewDidLoad(id self, SEL _cmd)
 {
 	ensure_capability_override();
 	ensure_tap_to_wake_capability();
+	probe_messages_bundle();
 	hook_cell_page(self);
 	if (original_viewDidLoad != NULL) {
 		((void (*)(id, SEL))original_viewDidLoad)(self, _cmd);
@@ -215,6 +273,8 @@ prefs_viewDidAppear(id self, SEL _cmd, BOOL animated)
 {
 	ensure_capability_override();
 	ensure_tap_to_wake_capability();
+	probe_messages_bundle();
+	log_pane_appeared(self);
 	if (original_viewDidAppear != NULL) {
 		((void (*)(id, SEL, BOOL))original_viewDidAppear)(self, _cmd, animated);
 	}
@@ -230,14 +290,581 @@ prefs_reloadSpecifiers(id self, SEL _cmd)
 	}
 }
 
+
+
+/* (2026-12-09) Settings > Messages is an empty page: the row exists and SMSPreferences.bundle loads, but no
+ * page of its appears. Name, for every pane that does appear, its class and its specifier count, and watch the
+ * Messages controller itself (init, loadView, viewDidLoad, specifiers) plus the IM daemon link it waits on, so
+ * the log says whether the controller is never made, made empty, or made and then not shown. */
+#include <dispatch/dispatch.h>
+#include <stdlib.h>
+
+static int pm_polls, pm_bundle_done, pm_controller_done, pm_daemon_done;
+static IMP pm_settings_class_name, pm_bundle_specifiers;
+static IMP pm_init, pm_load_view, pm_view_did_load, pm_view_will_appear, pm_view_did_appear, pm_specifiers;
+static IMP pm_daemon_block;
+
+static const char *
+pm_text(id object)
+{
+	const char *text;
+
+	if (object == NULL) {
+		return "(nil)";
+	}
+	if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, sel_registerName("respondsToSelector:"),
+	    sel_registerName("UTF8String"))) {
+		return class_name_of(object);
+	}
+	text = ((const char *(*)(id, SEL))objc_msgSend)(object, sel_registerName("UTF8String"));
+	return text != NULL ? text : "(null)";
+}
+
+static unsigned long
+pm_count(id list)
+{
+	if (list == NULL) {
+		return 0;
+	}
+	return ((unsigned long (*)(id, SEL))objc_msgSend)(list, sel_registerName("count"));
+}
+
+static BOOL
+pm_owns(Class cls, const char *name)
+{
+	unsigned int count = 0, i;
+	Method *list;
+	BOOL found = NO;
+
+	if (cls == NULL) {
+		return NO;
+	}
+	list = class_copyMethodList(cls, &count);
+	for (i = 0; list != NULL && i < count; i++) {
+		if (strcmp(sel_getName(method_getName(list[i])), name) == 0) {
+			found = YES;
+			break;
+		}
+	}
+	free(list);
+	return found;
+}
+
+static void
+pm_hook(Class cls, const char *name, IMP replacement, IMP *original)
+{
+	Class owner = cls;
+	Method method;
+
+	if (cls == NULL) {
+		return;
+	}
+	if (!pm_owns(cls, name)) {
+		owner = object_getClass(cls);
+		if (!pm_owns(owner, name)) {
+			say("hakios-prefs: %s does not define %s\n", class_getName(cls), name);
+			return;
+		}
+	}
+	method = class_getInstanceMethod(owner, sel_registerName(name));
+	if (method == NULL) {
+		return;
+	}
+	if (original != NULL) {
+		*original = method_getImplementation(method);
+	}
+	method_setImplementation(method, replacement);
+	say("hakios-prefs: hooked %s%s%s\n", class_getName(cls), owner == cls ? "-" : "+", name);
+}
+
+static id
+pm_settings_class_name_fn(id self, SEL _cmd)
+{
+	id answer = pm_settings_class_name != NULL ?
+	    ((id (*)(id, SEL))pm_settings_class_name)(self, _cmd) : nil;
+
+	say("hakios-prefs: bundle settingsClassName -> %s\n", pm_text(answer));
+	return answer;
+}
+
+static id
+pm_bundle_specifiers_fn(id self, SEL _cmd, id parent)
+{
+	id list = pm_bundle_specifiers != NULL ?
+	    ((id (*)(id, SEL, id))pm_bundle_specifiers)(self, _cmd, parent) : nil;
+
+	say("hakios-prefs: bundle specifiersWithSpecifier -> %lu\n", pm_count(list));
+	return list;
+}
+
+static id
+pm_init_fn(id self, SEL _cmd, id nib, id bundle)
+{
+	id answer = pm_init != NULL ? ((id (*)(id, SEL, id, id))pm_init)(self, _cmd, nib, bundle) : nil;
+
+	say("hakios-prefs: Messages controller init -> %s (class %s)\n",
+	    answer != nil ? "ok" : "nil", class_name_of(self));
+	return answer;
+}
+
+static void
+pm_load_view_fn(id self, SEL _cmd)
+{
+	say("hakios-prefs: Messages controller loadView\n");
+	if (pm_load_view != NULL) {
+		((void (*)(id, SEL))pm_load_view)(self, _cmd);
+	}
+}
+
+static void
+pm_view_did_load_fn(id self, SEL _cmd)
+{
+	say("hakios-prefs: Messages controller viewDidLoad\n");
+	if (pm_view_did_load != NULL) {
+		((void (*)(id, SEL))pm_view_did_load)(self, _cmd);
+	}
+}
+
+static void
+pm_view_will_appear_fn(id self, SEL _cmd, BOOL animated)
+{
+	say("hakios-prefs: Messages controller viewWillAppear\n");
+	if (pm_view_will_appear != NULL && pm_view_will_appear != (IMP)pm_view_will_appear_fn) {
+		((void (*)(id, SEL, BOOL))pm_view_will_appear)(self, _cmd, animated);
+	}
+}
+
+static void
+pm_view_did_appear_fn(id self, SEL _cmd, BOOL animated)
+{
+	id list;
+
+	if (pm_view_did_appear != NULL && pm_view_did_appear != (IMP)pm_view_did_appear_fn) {
+		((void (*)(id, SEL, BOOL))pm_view_did_appear)(self, _cmd, animated);
+	}
+	list = pm_specifiers != NULL ? ((id (*)(id, SEL))pm_specifiers)(self, sel_registerName("specifiers")) : nil;
+	if (list == NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"),
+	    sel_registerName("specifiers"))) {
+		list = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("specifiers"));
+	}
+	say("hakios-prefs: Messages controller appeared: %lu specifiers\n", pm_count(list));
+}
+
+static void
+pm_dump_specifiers(id list)
+{
+	unsigned long i, count = pm_count(list);
+
+	for (i = 0; i < count && i < 32; i++) {
+		id specifier = ((id (*)(id, SEL, unsigned long))objc_msgSend)(list,
+		    sel_registerName("objectAtIndex:"), i);
+		id ident = ((id (*)(id, SEL, id))objc_msgSend)(specifier,
+		    sel_registerName("propertyForKey:"), (id)CFSTR("id"));
+		id name = ((id (*)(id, SEL))objc_msgSend)(specifier, sel_registerName("name"));
+
+		say("hakios-prefs:   [%lu] %s = %s\n", i, pm_text(ident), pm_text(name));
+	}
+}
+
+static id
+pm_specifiers_fn(id self, SEL _cmd)
+{
+	id list = (pm_specifiers != NULL && pm_specifiers != (IMP)pm_specifiers_fn) ?
+	    ((id (*)(id, SEL))pm_specifiers)(self, _cmd) : nil;
+	static int said;
+
+	if (said < 2) {
+		said++;
+		say("hakios-prefs: Messages controller specifiers -> %lu after %d build(s)\n", pm_count(list), said);
+		pm_dump_specifiers(list);
+	}
+	return list;
+}
+
+static BOOL
+pm_daemon_block_fn(id self, SEL _cmd)
+{
+	BOOL answer = pm_daemon_block != NULL ? ((BOOL (*)(id, SEL))pm_daemon_block)(self, _cmd) : NO;
+	static int said;
+
+	if (said < 4) {
+		said++;
+		say("hakios-prefs: IM daemon blockUntilConnected -> %d\n", (int)answer);
+	}
+	return answer;
+}
+
+static IMP pm_messages_tapped, pm_bundle_tapped, pm_controller_for_spec;
+static IMP pm_ps_bundle_tapped, pm_push_controller, pm_set_detail_class;
+
+static void pm_log_methods(Class cls);
+static id pm_settings_class_name_fn(id self, SEL _cmd);
+static void pm_messages_tapped_fn(id self, SEL _cmd, id specifier);
+static void pm_ps_bundle_tapped_fn(id self, SEL _cmd, id specifier);
+static void pm_view_will_appear_fn(id self, SEL _cmd, BOOL animated);
+static void pm_view_did_appear_fn(id self, SEL _cmd, BOOL animated);
+static id pm_specifiers_fn(id self, SEL _cmd);
+
+static Class
+pm_owner(Class start, const char *name)
+{
+	Method mine = class_getInstanceMethod(start, sel_registerName(name));
+	Class walker = start;
+
+	if (mine == NULL) {
+		return NULL;
+	}
+	while (walker != NULL) {
+		Class super = class_getSuperclass(walker);
+
+		if (super == NULL || class_getInstanceMethod(super, sel_registerName(name)) != mine) {
+			return walker;
+		}
+		walker = super;
+	}
+	return NULL;
+}
+
+static void
+pm_hook_any(Class start, const char *name, IMP replacement, IMP *original)
+{
+	Class owner = pm_owner(start, name);
+	Method method;
+
+	if (owner == NULL) {
+		say("hakios-prefs: no %s anywhere up from %s\n", name,
+		    start != NULL ? class_getName(start) : "(null)");
+		return;
+	}
+	method = class_getInstanceMethod(owner, sel_registerName(name));
+	if (method == NULL) {
+		return;
+	}
+	if (original != NULL) {
+		*original = method_getImplementation(method);
+	}
+	method_setImplementation(method, replacement);
+	say("hakios-prefs: hooked %s-%s (owner %s)\n", class_getName(start), name, class_getName(owner));
+}
+
+static IMP pm_lazy_load;
+
+static void
+pm_lazy_load_fn(id self, SEL _cmd, id specifier)
+{
+	id bundle = ((id (*)(id, SEL, id))objc_msgSend)(specifier,
+	    sel_registerName("propertyForKey:"), (id)CFSTR("bundle"));
+
+	if (pm_lazy_load != NULL) {
+		((void (*)(id, SEL, id))pm_lazy_load)(self, _cmd, specifier);
+	}
+	if (bundle != NULL && strcmp(pm_text(bundle), "SMSPreferences") == 0) {
+		say("hakios-prefs: lazyLoad MESSAGES -> detail=%s controllerClass=%s\n",
+		    pm_text(((id (*)(id, SEL, id))objc_msgSend)(specifier,
+		    sel_registerName("propertyForKey:"), (id)CFSTR("detailControllerClass"))),
+		    pm_text(((id (*)(id, SEL, id))objc_msgSend)(specifier,
+		    sel_registerName("propertyForKey:"), (id)CFSTR("controllerClass"))));
+	}
+}
+
+static void
+pm_preload(void)
+{
+	void *handle = dlopen("/System/Library/PreferenceBundles/SMSPreferences.bundle/SMSPreferences",
+	    RTLD_NOW | RTLD_GLOBAL);
+	Class bundle = objc_getClass("CKMessagesSettingsBundleController");
+	Class controller = objc_getClass("CKSettingsMessagesController");
+
+	say("hakios-prefs: early SMSPreferences %s (class %s)\n",
+	    handle != NULL ? "loaded" : "dlopen FAILED", bundle != NULL ? "present" : "missing");
+	if (bundle != NULL) {
+		pm_log_methods(bundle);
+		pm_hook(bundle, "settingsClassName", (IMP)pm_settings_class_name_fn, &pm_settings_class_name);
+		pm_hook(bundle, "messagesTappedWithSpecifier:", (IMP)pm_messages_tapped_fn, &pm_messages_tapped);
+		pm_hook_any(bundle, "bundleTappedWithSpecifier:", (IMP)pm_ps_bundle_tapped_fn, &pm_ps_bundle_tapped);
+		pm_bundle_done = 1;
+	}
+	if (controller == NULL) {
+		dlopen("/System/Library/PrivateFrameworks/CommunicationsSetupUI.framework/CommunicationsSetupUI",
+		    RTLD_NOW);
+		controller = objc_getClass("CKSettingsMessagesController");
+	}
+	if (controller != NULL) {
+		pm_hook(controller, "viewWillAppear:", (IMP)pm_view_will_appear_fn, &pm_view_will_appear);
+		pm_hook(controller, "viewDidAppear:", (IMP)pm_view_did_appear_fn, &pm_view_did_appear);
+		pm_hook(controller, "specifiers", (IMP)pm_specifiers_fn, &pm_specifiers);
+		pm_controller_done = 1;
+	}
+	pm_hook_any(objc_getClass("PSUIPrefsListController"), "lazyLoadSpecialBundleForSpecifier:",
+	    (IMP)pm_lazy_load_fn, &pm_lazy_load);
+}
+
+static void
+pm_log_methods(Class cls)
+{
+	unsigned int count = 0, i;
+	Method *list = class_copyMethodList(cls, &count);
+	char buffer[420];
+	size_t used = 0;
+
+	buffer[0] = 0;
+	for (i = 0; list != NULL && i < count && i < 24; i++) {
+		const char *name = sel_getName(method_getName(list[i]));
+		size_t length = strlen(name);
+
+		if (used + length + 2 >= sizeof(buffer)) {
+			break;
+		}
+		memcpy(buffer + used, name, length);
+		used += length;
+		buffer[used++] = ' ';
+		buffer[used] = 0;
+	}
+	free(list);
+	say("hakios-prefs: %s methods: %s\n", class_getName(cls), buffer);
+}
+
+static void
+pm_messages_tapped_fn(id self, SEL _cmd, id specifier)
+{
+	Class walker = object_getClass(self);
+	int depth = 0;
+
+	while (walker != NULL && depth < 8) {
+		if (pm_owns(walker, "bundleTappedWithSpecifier:")) {
+			say("hakios-prefs: bundleTappedWithSpecifier implemented by %s\n", class_getName(walker));
+			break;
+		}
+		walker = class_getSuperclass(walker);
+		depth++;
+	}
+	say("hakios-prefs: messagesTappedWithSpecifier entered\n");
+	if (pm_messages_tapped != NULL) {
+		((void (*)(id, SEL, id))pm_messages_tapped)(self, _cmd, specifier);
+	}
+	say("hakios-prefs: messagesTappedWithSpecifier left\n");
+}
+
+static void
+pm_bundle_tapped_fn(id self, SEL _cmd, id specifier)
+{
+	say("hakios-prefs: bundleTappedWithSpecifier entered\n");
+	if (pm_bundle_tapped != NULL) {
+		((void (*)(id, SEL, id))pm_bundle_tapped)(self, _cmd, specifier);
+	}
+}
+
+static id
+pm_controller_for_spec_fn(id self, SEL _cmd, id specifier)
+{
+	id bundle = ((id (*)(id, SEL, id))objc_msgSend)(specifier,
+	    sel_registerName("propertyForKey:"), (id)CFSTR("bundle"));
+	id answer;
+
+	say("hakios-prefs: controllerForSpecifier id=%s bundle=%s class=%s\n",
+	    pm_text(((id (*)(id, SEL, id))objc_msgSend)(specifier,
+	    sel_registerName("propertyForKey:"), (id)CFSTR("id"))),
+	    pm_text(bundle), class_name_of(self));
+	answer = pm_controller_for_spec != NULL ?
+	    ((id (*)(id, SEL, id))pm_controller_for_spec)(self, _cmd, specifier) : nil;
+	say("hakios-prefs: controllerForSpecifier -> %s\n", class_name_of(answer));
+	if (bundle != NULL && strcmp(pm_text(bundle), "SMSPreferences") == 0) {
+		Class cls = objc_getClass("CKSettingsMessagesController");
+		id made = nil;
+
+		if (cls != NULL) {
+			made = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(cls,
+			    sel_registerName("alloc")), sel_registerName("init"));
+		}
+		if (made != nil) {
+			say("hakios-prefs: substituted CKSettingsMessagesController for the Messages row\n");
+			return made;
+		}
+		say("hakios-prefs: CKSettingsMessagesController substitution failed\n");
+	}
+	return answer;
+}
+
+
+static void
+pm_ps_bundle_tapped_fn(id self, SEL _cmd, id specifier)
+{
+	say("hakios-prefs: PSBundleController bundleTapped spec=%s bundle=%s\n",
+	    pm_text(((id (*)(id, SEL, id))objc_msgSend)(specifier, sel_registerName("propertyForKey:"),
+	    (id)CFSTR("id"))),
+	    pm_text(((id (*)(id, SEL, id))objc_msgSend)(specifier, sel_registerName("propertyForKey:"),
+	    (id)CFSTR("bundle"))));
+	if (pm_ps_bundle_tapped != NULL) {
+		((void (*)(id, SEL, id))pm_ps_bundle_tapped)(self, _cmd, specifier);
+	}
+	say("hakios-prefs: PSBundleController bundleTapped left, detail=%s controller=%s\n",
+	    pm_text(((id (*)(id, SEL, id))objc_msgSend)(specifier, sel_registerName("propertyForKey:"),
+	    (id)CFSTR("detailControllerClass"))),
+	    pm_text(((id (*)(id, SEL, id))objc_msgSend)(specifier, sel_registerName("propertyForKey:"),
+	    (id)CFSTR("controllerClass"))));
+}
+
+static void
+pm_push_controller_fn(id self, SEL _cmd, id controller, BOOL animated)
+{
+	say("hakios-prefs: pushController %s (from %s)\n", class_name_of(controller), class_name_of(self));
+	if (pm_push_controller != NULL) {
+		((void (*)(id, SEL, id, BOOL))pm_push_controller)(self, _cmd, controller, animated);
+	}
+}
+
+static void
+pm_set_detail_class_fn(id self, SEL _cmd, id cls)
+{
+	say("hakios-prefs: setDetailControllerClass %s on %s\n", pm_text(cls), class_name_of(self));
+	if (pm_set_detail_class != NULL) {
+		((void (*)(id, SEL, id))pm_set_detail_class)(self, _cmd, cls);
+	}
+}
+
+static id
+pm_send0(id obj, const char *sel)
+{
+	return ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName(sel));
+}
+
+static BOOL
+pm_send_bool(id obj, const char *sel)
+{
+	return ((BOOL (*)(id, SEL))objc_msgSend)(obj, sel_registerName(sel));
+}
+
+static BOOL
+pm_responds(id obj, const char *sel)
+{
+	if (obj == nil) {
+		return NO;
+	}
+	return ((BOOL (*)(id, SEL, SEL))objc_msgSend)(obj, sel_registerName("respondsToSelector:"),
+	    sel_registerName(sel));
+}
+
+static void
+pm_cap_probe(void)
+{
+	static int done;
+	Class cache, accounts_cls, provider_cls;
+
+	if (done) {
+		return;
+	}
+	done = 1;
+	dlopen("/System/Library/PrivateFrameworks/CoreTelephony.framework/CoreTelephony", RTLD_NOW);
+	dlopen("/System/Library/PrivateFrameworks/IMFoundation.framework/IMFoundation", RTLD_NOW);
+	dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_NOW);
+
+	cache = objc_getClass("PSSimStatusCache");
+	if (cache != NULL) {
+		pm_log_methods(cache);
+		if (pm_responds((id)cache, "sharedInstance")) {
+			id shared = pm_send0((id)cache, "sharedInstance");
+
+			if (pm_responds(shared, "isDualSimCapable")) {
+				say("hakios-prefs: PSSimStatusCache isDualSimCapable=%d\n",
+				    (int)pm_send_bool(shared, "isDualSimCapable"));
+			}
+			if (pm_responds(shared, "dualSimCapability")) {
+				say("hakios-prefs: PSSimStatusCache dualSimCapability=%d\n",
+				    (int)pm_send_bool(shared, "dualSimCapability"));
+			}
+		}
+	}
+
+	accounts_cls = objc_getClass("IMAccountController");
+	say("hakios-prefs: IMAccountController %s\n", accounts_cls != NULL ? "present" : "missing");
+	if (accounts_cls != NULL && pm_responds((id)accounts_cls, "sharedInstance")) {
+		id shared = pm_send0((id)accounts_cls, "sharedInstance");
+		id list = pm_responds(shared, "accounts") ? pm_send0(shared, "accounts") : nil;
+		unsigned long i, count = pm_count(list);
+
+		say("hakios-prefs: IM accounts count=%lu\n", count);
+		for (i = 0; i < count && i < 8; i++) {
+			id account = ((id (*)(id, SEL, unsigned long))objc_msgSend)(list,
+			    sel_registerName("objectAtIndex:"), i);
+			id service = pm_send0(account, "service");
+			id name = service != nil ? pm_send0(service, "name") : nil;
+
+			say("hakios-prefs:   acct[%lu] svc=%s id=%s\n", i, pm_text(name),
+			    pm_text(pm_send0(account, "uniqueID")));
+		}
+	}
+
+	provider_cls = objc_getClass("STTelephonyStateProvider");
+	say("hakios-prefs: STTelephonyStateProvider %s\n", provider_cls != NULL ? "present" : "missing");
+	if (provider_cls != NULL && pm_responds((id)provider_cls, "sharedInstance")) {
+		id shared = pm_send0((id)provider_cls, "sharedInstance");
+
+		if (pm_responds(shared, "isDualSIMEnabled")) {
+			say("hakios-prefs: STTelephony isDualSIMEnabled=%d\n",
+			    (int)pm_send_bool(shared, "isDualSIMEnabled"));
+		}
+		if (pm_responds(shared, "subscriptionInfo")) {
+			id info = pm_send0(shared, "subscriptionInfo");
+
+			say("hakios-prefs: STTelephony subscriptionInfo=%s\n", pm_text(info));
+		}
+	}
+}
+
+static void
+pm_poll(void)
+{
+	pm_cap_probe();
+	Class bundle = objc_getClass("CKMessagesSettingsBundleController");
+	Class controller = objc_getClass("CKSettingsMessagesController");
+	Class daemon = objc_getClass("IMDaemonController");
+
+	if (bundle == NULL) {
+		void *handle = dlopen("/System/Library/PreferenceBundles/SMSPreferences.bundle/SMSPreferences",
+		    RTLD_NOW | RTLD_GLOBAL);
+		bundle = objc_getClass("CKMessagesSettingsBundleController");
+		if (bundle != NULL) {
+			say("hakios-prefs: preloaded SMSPreferences (%s)\n", handle != NULL ? "ok" : "dlopen failed");
+			pm_log_methods(bundle);
+		}
+	}
+	if (bundle != NULL && !pm_bundle_done) {
+		pm_bundle_done = 1;
+		pm_hook(bundle, "settingsClassName", (IMP)pm_settings_class_name_fn, &pm_settings_class_name);
+		pm_hook(bundle, "messagesTappedWithSpecifier:", (IMP)pm_messages_tapped_fn, &pm_messages_tapped);
+		pm_hook(bundle, "bundleTappedWithSpecifier:", (IMP)pm_bundle_tapped_fn, &pm_bundle_tapped);
+	}
+	if (controller != NULL && !pm_controller_done) {
+		pm_controller_done = 1;
+		pm_hook(controller, "initWithNibName:bundle:", (IMP)pm_init_fn, &pm_init);
+		pm_hook(controller, "loadView", (IMP)pm_load_view_fn, &pm_load_view);
+		pm_hook(controller, "viewDidLoad", (IMP)pm_view_did_load_fn, &pm_view_did_load);
+		pm_hook(controller, "viewWillAppear:", (IMP)pm_view_will_appear_fn, &pm_view_will_appear);
+		pm_hook(controller, "viewDidAppear:", (IMP)pm_view_did_appear_fn, &pm_view_did_appear);
+		pm_hook(controller, "specifiers", (IMP)pm_specifiers_fn, &pm_specifiers);
+	}
+	if (daemon != NULL && !pm_daemon_done) {
+		pm_daemon_done = 1;
+		pm_hook(daemon, "blockUntilConnected", (IMP)pm_daemon_block_fn, &pm_daemon_block);
+	}
+	if (!(pm_bundle_done && pm_controller_done && pm_daemon_done) && pm_polls++ < 1200) {
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
+		    dispatch_get_main_queue(), ^{ pm_poll(); });
+	}
+}
+
 __attribute__((constructor)) static void
 prefs_init(void)
 {
 	Class cls = objc_getClass("PSListController");
 	Method method;
 
+	pm_preload();
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
+	    dispatch_get_main_queue(), ^{ pm_poll(); });
 	ensure_capability_override();
 	ensure_tap_to_wake_capability();
+	probe_messages_bundle();
 	if (cls == NULL) {
 		return;
 	}
@@ -257,5 +884,11 @@ prefs_init(void)
 	if (method != NULL) {
 		original_reloadSpecifiers = method_setImplementation(method, (IMP)prefs_reloadSpecifiers);
 	}
+	pm_hook(cls, "controllerForSpecifier:", (IMP)pm_controller_for_spec_fn, &pm_controller_for_spec);
+	pm_hook(cls, "pushController:animated:", (IMP)pm_push_controller_fn, &pm_push_controller);
+	pm_hook(objc_getClass("PSBundleController"), "bundleTappedWithSpecifier:",
+	    (IMP)pm_ps_bundle_tapped_fn, &pm_ps_bundle_tapped);
+	pm_hook(objc_getClass("PSSpecifier"), "setDetailControllerClass:", (IMP)pm_set_detail_class_fn,
+	    &pm_set_detail_class);
 	say("hakios-prefs: hooked PSListController\n");
 }

@@ -1,1 +1,1 @@
-bootcpu=7 cpus=7 adsp=1 adsp_umi=1 sound=4 gpu=1 fb_threads=4 fb_filter=0 cpufreq=1 wifi=1 umi_bt=1 cam=5 torch=3 usb=3
+bootcpu=7 cpus=7 adsp=1 adsp_umi=1 sound=4 gpu=1 fb_threads=4 fb_filter=0 cpufreq=1 wifi=1 umi_bt=1 cam=5 torch=3 usb=3 dt_baseband=1 mdm_step=6 mdm_msi=1 mdm_irq=1 mdm_cc=1

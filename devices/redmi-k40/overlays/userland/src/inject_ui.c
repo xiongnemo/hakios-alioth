@@ -25,6 +25,7 @@
  * Metal, for the applications the owner allows and no others (metal_for_allowed(), boot-arg metal_apps=): the port's
  * Metal driver registered in the application before its own code runs.
  */
+#include <CoreGraphics/CoreGraphics.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <Block.h>
@@ -2132,10 +2133,390 @@ mrui_no_backdrop(void)
 	    "container's and %u view callbacks replaced)\n", others, replaced);
 }
 
+
+/* Messages: what governs the "From:" line selector of the compose screen (MobileSMS only). */
+
+static Class
+sms_owner(Class start, const char *name)
+{
+	Method mine = class_getInstanceMethod(start, sel_registerName(name));
+	Class walker = start;
+
+	if (mine == NULL) {
+		return Nil;
+	}
+	while (walker != Nil) {
+		Class super = class_getSuperclass(walker);
+
+		if (super == Nil || class_getInstanceMethod(super, sel_registerName(name)) != mine) {
+			return walker;
+		}
+		walker = super;
+	}
+	return Nil;
+}
+
+static void
+sms_hook_self(Class cls, const char *name, IMP replacement, IMP *original)
+{
+	Method method;
+
+	if (cls == Nil || name == NULL || sms_owner(cls, name) != cls) {
+		say("sms: -%s is not %s's own: left alone\n", name != NULL ? name : "?", class_getName(cls));
+		return;
+	}
+	method = class_getInstanceMethod(cls, sel_registerName(name));
+	if (original != NULL) {
+		*original = method_getImplementation(method);
+	}
+	method_setImplementation(method, replacement);
+	say("sms: hooked %s-%s\n", class_getName(cls), name);
+}
+
+static void
+sms_methods(Class cls, const char *filter)
+{
+	unsigned int count = 0, i;
+	Method *list;
+	char buffer[700];
+	size_t used = 0;
+
+	if (cls == Nil) {
+		say("sms: no class for filter %s\n", filter != NULL ? filter : "(all)");
+		return;
+	}
+	list = class_copyMethodList(cls, &count);
+	buffer[0] = 0;
+	for (i = 0; list != NULL && i < count; i++) {
+		const char *name = sel_getName(method_getName(list[i]));
+		size_t length;
+
+		if (filter != NULL && strstr(name, filter) == NULL) {
+			continue;
+		}
+		length = strlen(name);
+		if (used + length + 2 >= sizeof(buffer)) {
+			break;
+		}
+		memcpy(buffer + used, name, length);
+		used += length;
+		buffer[used++] = ' ';
+		buffer[used] = 0;
+	}
+	free(list);
+	say("sms: %s %s: %s\n", class_getName(cls), filter != NULL ? filter : "(all)", buffer);
+}
+
+static IMP sms_hidden, sms_alpha, sms_init;
+
+static void
+sms_hidden_fn(id self, SEL _cmd, BOOL hidden)
+{
+	if (sms_hidden != NULL && sms_hidden != (IMP)sms_hidden_fn) {
+		((void (*)(id, SEL, BOOL))sms_hidden)(self, _cmd, hidden);
+	}
+	say("sms: selector button setHidden:%d\n", (int)hidden);
+}
+
+static void
+sms_alpha_fn(id self, SEL _cmd, double alpha)
+{
+	if (sms_alpha != NULL && sms_alpha != (IMP)sms_alpha_fn) {
+		((void (*)(id, SEL, double))sms_alpha)(self, _cmd, alpha);
+	}
+	say("sms: selector button setAlpha:%g\n", alpha);
+}
+
+static id
+sms_init_fn(id self, SEL _cmd, CGRect frame)
+{
+	id made;
+
+	made = sms_init != NULL && sms_init != (IMP)sms_init_fn ?
+	    ((id (*)(id, SEL, CGRect))sms_init)(self, _cmd, frame) : self;
+	say("sms: selector button created (%g x %g)\n", frame.size.width, frame.size.height);
+	return made;
+}
+
+static void
+sms_state(void)
+{
+	Class provider = objc_getClass("STTelephonyStateProvider");
+	id shared = nil;
+
+	if (provider != Nil &&
+	    ((BOOL (*)(id, SEL, SEL))objc_msgSend)((id)provider, sel_registerName("respondsToSelector:"),
+	    sel_registerName("sharedInstance"))) {
+		shared = ((id (*)(id, SEL))objc_msgSend)((id)provider, sel_registerName("sharedInstance"));
+	}
+	say("sms: STTelephonyStateProvider %s\n", provider != Nil ? (shared != nil ? "shared" : "present") : "missing");
+	if (shared != nil &&
+	    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(shared, sel_registerName("respondsToSelector:"),
+	    sel_registerName("isDualSIMEnabled"))) {
+		say("sms: isDualSIMEnabled=%d\n",
+		    (int)((BOOL (*)(id, SEL))objc_msgSend)(shared, sel_registerName("isDualSIMEnabled")));
+	}
+}
+
+static const char *
+sms_text(id object)
+{
+	id text;
+
+	if (object == Nil) {
+		return "(nil)";
+	}
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, sel_registerName("respondsToSelector:"),
+	    sel_registerName("UTF8String"))) {
+		const char *utf8 = ((const char *(*)(id, SEL))objc_msgSend)(object, sel_registerName("UTF8String"));
+
+		return utf8 != NULL ? utf8 : "(?)";
+	}
+	text = ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName("description"));
+	return text != Nil ? sms_text(text) : "(?)";
+}
+
+static void
+sms_context(const char *what, id context)
+{
+	const char *sim = "(?)";
+
+	if (context == Nil) {
+		say("sms: %s (nil)\n", what);
+		return;
+	}
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(context, sel_registerName("respondsToSelector:"),
+	    sel_registerName("simID"))) {
+		sim = sms_text(((id (*)(id, SEL))objc_msgSend)(context, sel_registerName("simID")));
+	}
+	say("sms: %s %s simID=%s\n", what, class_getName(object_getClass(context)), sim);
+}
+
+static IMP sms_multi, sms_dev_multi, sms_default_ctx, sms_configure;
+
+static BOOL
+sms_multi_fn(id self, SEL _cmd)
+{
+	BOOL answer = sms_multi != NULL && sms_multi != (IMP)sms_multi_fn ?
+	    ((BOOL (*)(id, SEL))sms_multi)(self, _cmd) : NO;
+
+	say("sms: -_deviceHasMultipleActiveSubscriptions -> %d\n", (int)answer);
+	return answer;
+}
+
+static BOOL
+sms_dev_multi_fn(id self, SEL _cmd)
+{
+	BOOL answer = sms_dev_multi != NULL && sms_dev_multi != (IMP)sms_dev_multi_fn ?
+	    ((BOOL (*)(id, SEL))sms_dev_multi)(self, _cmd) : NO;
+
+	say("sms: -deviceHasMultipleSubscriptions -> %d\n", (int)answer);
+	return answer;
+}
+
+static id
+sms_default_ctx_fn(id self, SEL _cmd)
+{
+	id answer = sms_default_ctx != NULL && sms_default_ctx != (IMP)sms_default_ctx_fn ?
+	    ((id (*)(id, SEL))sms_default_ctx)(self, _cmd) : nil;
+
+	sms_context("default subscription context", answer);
+	return answer;
+}
+
+static void
+sms_configure_fn(id self, SEL _cmd, id recipients)
+{
+	unsigned long count = recipients != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(recipients,
+	    sel_registerName("respondsToSelector:"), sel_registerName("count")) ?
+	    ((unsigned long (*)(id, SEL))objc_msgSend)(recipients, sel_registerName("count")) : 0;
+
+	say("sms: configureSubscriptionContextForRecipients count=%lu\n", count);
+	if (sms_configure != NULL && sms_configure != (IMP)sms_configure_fn) {
+		((void (*)(id, SEL, id))sms_configure)(self, _cmd, recipients);
+	}
+}
+
+static IMP sms_btn_init, sms_btn_contents, sms_btn_tap;
+
+static id
+sms_btn_init_fn(id self, SEL _cmd)
+{
+	id made = sms_btn_init != NULL && sms_btn_init != (IMP)sms_btn_init_fn ?
+	    ((id (*)(id, SEL))sms_btn_init)(self, _cmd) : self;
+
+	say("sms: selector button -init\n");
+	return made;
+}
+
+static void
+sms_btn_contents_fn(id self, SEL _cmd, id title, id badge, id theme)
+{
+	say("sms: selector button title=\"%s\" badge=\"%s\"\n", sms_text(title), sms_text(badge));
+	if (sms_btn_contents != NULL && sms_btn_contents != (IMP)sms_btn_contents_fn) {
+		((void (*)(id, SEL, id, id, id))sms_btn_contents)(self, _cmd, title, badge, theme);
+	}
+}
+
+static void
+sms_btn_tap_fn(id self, SEL _cmd)
+{
+	say("sms: selector button tapped\n");
+	if (sms_btn_tap != NULL && sms_btn_tap != (IMP)sms_btn_tap_fn) {
+		((void (*)(id, SEL))sms_btn_tap)(self, _cmd);
+	}
+}
+
+static IMP sms_set_sim;
+
+static void
+sms_set_sim_fn(id self, SEL _cmd, id sim)
+{
+	say("sms: chat setLastAddressedSIMID=%s\n", sms_text(sim));
+	if (sms_set_sim != NULL && sms_set_sim != (IMP)sms_set_sim_fn) {
+		((void (*)(id, SEL, id))sms_set_sim)(self, _cmd, sim);
+	}
+}
+
+static id
+sms_value(id object, const char *name)
+{
+	if (object == nil || !((BOOL (*)(id, SEL, SEL))objc_msgSend)(object,
+	    sel_registerName("respondsToSelector:"), sel_registerName(name))) {
+		return nil;
+	}
+	return ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName(name));
+}
+
+static void
+sms_chats(void)
+{
+	Class list_cls = objc_getClass("CKConversationList");
+	id list = nil, array = nil;
+	unsigned long count = 0, i;
+
+	if (list_cls != Nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)((id)list_cls,
+	    sel_registerName("respondsToSelector:"), sel_registerName("sharedConversationList"))) {
+		list = ((id (*)(id, SEL))objc_msgSend)((id)list_cls, sel_registerName("sharedConversationList"));
+	}
+	if (list == nil) {
+		say("sms: no conversation list\n");
+		return;
+	}
+	array = ((id (*)(id, SEL))objc_msgSend)(list, sel_registerName("conversations"));
+	if (array != nil) {
+		count = ((unsigned long (*)(id, SEL))objc_msgSend)(array, sel_registerName("count"));
+	}
+	say("sms: conversations=%lu\n", count);
+	for (i = 0; i < count && i < 6; i++) {
+		id conversation = ((id (*)(id, SEL, unsigned long))objc_msgSend)(array,
+		    sel_registerName("objectAtIndex:"), i);
+		id chat = ((id (*)(id, SEL))objc_msgSend)(conversation, sel_registerName("chat"));
+		id sim = nil, chat_sim = nil;
+
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(conversation, sel_registerName("respondsToSelector:"),
+		    sel_registerName("lastAddressedSIMID"))) {
+			sim = ((id (*)(id, SEL))objc_msgSend)(conversation, sel_registerName("lastAddressedSIMID"));
+		}
+		if (chat != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(chat, sel_registerName("respondsToSelector:"),
+		    sel_registerName("lastAddressedSIMID"))) {
+			chat_sim = ((id (*)(id, SEL))objc_msgSend)(chat, sel_registerName("lastAddressedSIMID"));
+		}
+		say("sms: conv[%lu] sim=%s chat.sim=%s label=%s/%s chat.label=%s/%s\n", i,
+		    sms_text(sim), sms_text(chat_sim),
+		    sms_text(sms_value(conversation, "simLabelID")), sms_text(sms_value(conversation, "simLabel")),
+		    sms_text(sms_value(chat, "simLabelID")), sms_text(sms_value(chat, "simLabel")));
+	}
+}
+
+static void
+sms_chats_later(void)
+{
+	static int rounds;
+
+	if (rounds++ < 12) {
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)),
+		    dispatch_get_main_queue(), ^{
+			sms_chats();
+			sms_chats_later();
+		});
+	}
+}
+
+static void
+sms_probe(void);
+
+static void
+sms_later(void)
+{
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)),
+	    dispatch_get_main_queue(), ^{ sms_probe(); });
+}
+
+static void
+sms_probe(void)
+{
+	static int attempt;
+	Class button = objc_getClass("CKComposeSubscriptionSelectorButton");
+
+	if (button == Nil) {
+		if (attempt++ < 6) {
+			sms_later();
+		} else {
+			say("sms: ChatKit's subscription selector button never loaded\n");
+		}
+		return;
+	}
+	say("sms: ChatKit subscription selector present\n");
+	sms_state();
+	sms_methods(button, NULL);
+	sms_hook_self(button, "initWithFrame:", (IMP)sms_init_fn, &sms_init);
+	sms_hook_self(button, "setHidden:", (IMP)sms_hidden_fn, &sms_hidden);
+	sms_hook_self(button, "setAlpha:", (IMP)sms_alpha_fn, &sms_alpha);
+	sms_methods(objc_getClass("CKComposeChatController"), "ubscription");
+	sms_methods(objc_getClass("CKComposeRecipientSelectionController"), "ubscription");
+	sms_methods(objc_getClass("CKChatController"), "ubscription");
+	sms_methods(objc_getClass("CKConversation"), "ubscription");
+	sms_hook_self(objc_getClass("CKComposeChatController"), "_deviceHasMultipleActiveSubscriptions",
+	    (IMP)sms_multi_fn, &sms_multi);
+	sms_hook_self(objc_getClass("CKComposeRecipientSelectionController"), "deviceHasMultipleSubscriptions",
+	    (IMP)sms_dev_multi_fn, &sms_dev_multi);
+	sms_hook_self(objc_getClass("CKComposeRecipientSelectionController"), "_defaultSubscriptionContext",
+	    (IMP)sms_default_ctx_fn, &sms_default_ctx);
+	sms_hook_self(objc_getClass("CKComposeRecipientSelectionController"),
+	    "configureSubscriptionContextForRecipients:", (IMP)sms_configure_fn, &sms_configure);
+	sms_hook_self(objc_getClass("CKComposeSubscriptionSelectorButton"), "init",
+	    (IMP)sms_btn_init_fn, &sms_btn_init);
+	sms_hook_self(objc_getClass("CKComposeSubscriptionSelectorButton"), "updateContentsWithTitle:badgeText:theme:",
+	    (IMP)sms_btn_contents_fn, &sms_btn_contents);
+	sms_hook_self(objc_getClass("CKComposeSubscriptionSelectorButton"), "handleTap:",
+	    (IMP)sms_btn_tap_fn, &sms_btn_tap);
+	sms_methods(objc_getClass("CKComposeRecipientView"), "ubscription");
+	sms_methods(objc_getClass("CKComposeNavbarManager"), "ubscription");
+	sms_methods(objc_getClass("CKComposeNavbarCanvasViewController"), "ubscription");
+	sms_methods(objc_getClass("CKChatController"), "SubscriptionSelector");
+	sms_hook_self(objc_getClass("IMChat"), "setLastAddressedSIMID:", (IMP)sms_set_sim_fn, &sms_set_sim);
+	sms_chats_later();
+}
+
+static void
+sms_line_probe(void)
+{
+	const char *program = getprogname();
+
+	if (program == NULL ||
+	    (strcmp(program, "MobileSMS") != 0 && strcmp(program, "MessagesViewService") != 0)) {
+		return;
+	}
+	say("sms: probing %s\n", program);
+	sms_probe();
+}
+
 __attribute__((constructor))
 static void
 hakios_ui_init(void)
 {
+	sms_line_probe();
 	size_t length = 0;
 	const void *cache = _dyld_get_shared_cache_range(&length);
 	Class cls;
