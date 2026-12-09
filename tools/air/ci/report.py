@@ -256,11 +256,17 @@ def simd32_section(C, t_ok, tree_failed, gates, headline):
     lost, gained = sorted(t_ok - s_ok), sorted(s_ok - t_ok)
     m = re.search(r'identical=(\d+) differ=(\d+) gained=(\d+) lost=(\d+) runfail=(\d+)', nd[-1] if nd else '')
     same, differ, _, nlost, runfail = map(int, m.groups()) if m else (0, 0, 0, 0, 0)
+    ig = re.search(r'ignored=(\d+)', nd[-1] if nd else '')
     changed = sorted({(l.split('\t')[0][len('DIFFERS '):], re.sub(r' #\d+$', '', l.split('\t', 1)[1])
                        .replace('interface ', '', 1)) for l in nd[:-1] if l.startswith('DIFFERS ') and '\t' in l})
     R.append('translated: off %d, **on %d**; gained %d, **LOST %d**; NIR + interface blocks: %d identical, %d differ '
              '(%d functions), %d only off, air2nir deaths with it only: %d' % (
                  len(t_ok), len(s_ok), len(gained), len(lost), same, differ, len(changed), nlost, runfail))
+    if ig:
+        R.append('')
+        R.append('kernels whose interface gains `simd_width=32` (threadExecutionWidth 32) and nothing else: %s of %d '
+                 'kernels translated' % (ig.group(1), sum(1 for f in s_fns.values() if f.get('translate') == 'ok' and
+                                                          f.get('stage') == 'kernel')))
     R.append('')
     for k in lost[:20]:
         R.append('- LOST with it `%s` `%s`' % k)
@@ -276,13 +282,15 @@ def simd32_section(C, t_ok, tree_failed, gates, headline):
     for k in bad[:20]:
         R.append('- rc %s `%s` `%s`: %s' % (on[k][0], k[0], k[1], on[k][1]))
     rows, deltas = [], []
-    for k in sorted(on):
+    for k in on:
         a, b = instr(off.get(k, ('', '', ''))[2]), instr(on[k][2])
         if a is not None and b is not None:
             deltas.append(b - a)
-        rows.append(('`%s`' % os.path.basename(os.path.dirname(k[0]) or k[0]), '`%s`' % k[1],
-                     off.get(k, ('', '', '-'))[2] or '-', on[k][2] or '-',
-                     '%+d' % (b - a) if a is not None and b is not None else '-'))
+        rows.append((-abs(b - a) if a is not None and b is not None else 0, k,
+                     ('`%s`' % os.path.basename(os.path.dirname(k[0]) or k[0]), '`%s`' % k[1],
+                      off.get(k, ('', '', '-'))[2] or '-', on[k][2] or '-',
+                      '%+d' % (b - a) if a is not None and b is not None else '-')))
+    rows = [r[2] for r in sorted(rows)]   # (the biggest changes first)
     if deltas:
         deltas.sort()
         R.append('')
