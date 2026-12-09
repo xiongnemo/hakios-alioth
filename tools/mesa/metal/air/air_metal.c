@@ -1569,6 +1569,17 @@ llvmpipe_finalize(nir_shader *nir, struct pipe_screen *screen)
          }
       }
    }
+   /* (W10 P3.2) and is_helper_invocation, which llvmpipe has no case for either (it has load_helper_invocation):
+    * a fragment quad vote's helper lanes (air_intrinsics.c quad_vote; CoreRE's fsOverdrawDebug) -- NIR's own
+    * lowering, a variable demotes clear, into SSA again */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      bool helpers = false;
+      NIR_PASS(helpers, nir, nir_lower_is_helper_invocation);
+      if (helpers) {
+         NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
    /* (W10 P3.2) the translator's block-end markers (air_to_nir.c: a nop where a block's phi stores go), which
     * llvmpipe's visit_intrinsic has no case for: CoreRE's fsOverdrawDebug, a fragment function of one block whose
     * quad vote is its only work, kept one to here ("Unsupported intrinsic: @nop" in the sweep) */

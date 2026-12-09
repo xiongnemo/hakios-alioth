@@ -750,11 +750,17 @@ def simd_matrix(rng):
                                                                                     for k in range(8)) + 0.5)):
                     bad.append("H H + 0.5 [%d][%d] = %r, not %r" % (i, j, Hout[64 + 8 * i + j], ref))
         return bad
+    def coverage(inp, out):
+        """every element of every stored matrix written, on any renderer (the layout covers the 8x8, which a
+        narrower SIMD-group does not stop)"""
+        d, h = words("I", out[3]), words("H", out[4])
+        n = sum(1 for x in d if x == 0xFFFFFFFF) + sum(1 for x in h[64:] if x == 0xFFFF)
+        return ["%d matrix elements never stored" % n] if n else []
     flat = lambda M: [x for row in M for x in row]  # noqa: E731
     return [dict(what="one 32-lane SIMD-group", grid=((1, 1, 1), (32, 1, 1)), nocpu=True, renderer="llvmpipe",
                  buf={0: pack("f", flat(A)), 1: pack("f", flat(B)), 2: pack("f", flat(C)), 3: blank(4 * 128),
                       4: pack("e", flat(H)) + blank(2 * 64)},
-                 props=props, model=matrix_model, exact_on=["ir3"], checked="a 32-lane matrix",
+                 props=props, model=matrix_model, fatal=coverage, exact_on=["ir3"], checked="a 32-lane matrix",
                  why_not="its SIMD-group is narrower than Metal's 32 lanes")]
 
 

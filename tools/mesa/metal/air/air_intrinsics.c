@@ -2654,9 +2654,14 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
  *
  * The other 62 elements of the container are undefined (only elements 0 and 1 are kept: air_simd32_lanes).
  */
+/* a lane's place in its 32-lane group: in a kernel the threadgroup's own index (ir3's waves are consecutive threads,
+ * so on the GPU this is the wave's lane & 31; on a software screen whose SIMD-group is narrower the layout at least
+ * covers the matrix), elsewhere the wave's lane */
 static nir_def *
 mx_lane32(nir_builder *b)
 {
+   if (b->shader->info.stage == MESA_SHADER_COMPUTE || b->shader->info.stage == MESA_SHADER_KERNEL)
+      return nir_iand_imm(b, nir_load_local_invocation_index(b), 31);
    return nir_iand_imm(b, nir_load_subgroup_invocation(b), 31);
 }
 
