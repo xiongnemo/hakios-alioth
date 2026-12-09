@@ -5009,7 +5009,7 @@ translate_body(struct air_ctx *c)
                   return false;
                if (v->kind != AIR_VAL_AGG)
                   return air_error(c, "instruction: a phi operand of a %u-lane vector that is not its lanes",
-                                   in->base.type->count);
+                                   (unsigned)in->base.type->count);
                nir_def **regs = re->data;
                unsigned bits = air_nir_bit_size(c, in->base.type->elem);
                for (unsigned l = 0; l < air_simd32_lanes(c, in->base.type); l++)
