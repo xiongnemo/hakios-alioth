@@ -1190,23 +1190,29 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
    /* (W10 P3.3) in a simd32 module (air_ctx.simd32) the SIMD-group is Metal's 32 lanes: a 32-aligned cluster of
     * ir3's 64- or 128-lane wave (a wave is consecutive threads: ir3_nir_lower_subgroup_id_cs forces linear
     * dispatch), its lane the low 5 bits of the wave's, its index the clusters before it */
+   /* (W10 P3.5) and in a kernel with metal_simd32=1 (air_ctx.simd_lanes: the cluster's width K, 32 on the phone) the
+    * same at K: a vertex or fragment shader keeps the implementation's group then (air_simd32_stage_note) */
    case AIR_SV_SIMD_LANE:
-      if (c->simd32 && c->nir->info.stage == MESA_SHADER_COMPUTE)   /* (= the wave's lane & 31 on ir3) */
-         return nir_iand_imm(&c->b, nir_load_local_invocation_index(&c->b), 31);
-      if (c->simd32)
-         return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 31);
+      if (c->simd_lanes && c->nir->info.stage == MESA_SHADER_COMPUTE)   /* (= the wave's lane & 31 on ir3) */
+         return nir_iand_imm(&c->b, nir_load_local_invocation_index(&c->b), c->simd_lanes - 1);
+      if (c->simd_lanes)
+         return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), c->simd_lanes - 1);
+      air_simd32_stage_note(c);
       return nir_load_subgroup_invocation(&c->b);
    case AIR_SV_SIMD_INDEX:
-      if (c->simd32 && c->nir->info.stage == MESA_SHADER_COMPUTE)
-         return nir_ushr_imm(&c->b, nir_load_local_invocation_index(&c->b), 5);
-      if (c->simd32)
+      if (c->simd_lanes && c->nir->info.stage == MESA_SHADER_COMPUTE)
+         return nir_ushr_imm(&c->b, nir_load_local_invocation_index(&c->b), util_logbase2(c->simd_lanes));
+      if (c->simd_lanes)
          return nir_iadd(&c->b, nir_imul(&c->b, nir_load_subgroup_id(&c->b),
-                                         nir_ushr_imm(&c->b, nir_load_subgroup_size(&c->b), 5)),
-                         nir_ushr_imm(&c->b, nir_load_subgroup_invocation(&c->b), 5));
+                                         nir_ushr_imm(&c->b, nir_load_subgroup_size(&c->b),
+                                                      util_logbase2(c->simd_lanes))),
+                         nir_ushr_imm(&c->b, nir_load_subgroup_invocation(&c->b), util_logbase2(c->simd_lanes)));
+      air_simd32_stage_note(c);
       return nir_load_subgroup_id(&c->b);
    case AIR_SV_SIMD_WIDTH:
-      if (c->simd32)
-         return nir_imm_int(&c->b, 32);
+      if (c->simd_lanes)
+         return nir_imm_int(&c->b, c->simd_lanes);
+      air_simd32_stage_note(c);
       return nir_load_subgroup_size(&c->b);
    /* ir3 has this one and computes it rather than reading a register:
     * ir3_nir_lower_subgroup_id_cs turns load_num_subgroups into
@@ -1214,12 +1220,13 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
     * to a constant whenever the workgroup size is one (ir3_nir.c).
     */
    case AIR_SV_SIMDS_PER_TG:
-      if (c->simd32) {   /* (W10 P3.3) the threadgroup's 32-lane groups, the last maybe partly empty */
+      if (c->simd_lanes) {   /* (W10 P3.3) the threadgroup's 32-lane groups, the last maybe partly empty */
          nir_def *size = nir_load_workgroup_size(&c->b);
          nir_def *threads = nir_imul(&c->b, nir_imul(&c->b, nir_channel(&c->b, size, 0), nir_channel(&c->b, size, 1)),
                                      nir_channel(&c->b, size, 2));
-         return nir_ushr_imm(&c->b, nir_iadd_imm(&c->b, threads, 31), 5);
+         return nir_ushr_imm(&c->b, nir_iadd_imm(&c->b, threads, c->simd_lanes - 1), util_logbase2(c->simd_lanes));
       }
+      air_simd32_stage_note(c);
       return nir_load_num_subgroups(&c->b);
    /* (the K40's, 11-17) the lane's place in its quad, the quad's in the threadgroup, and the threadgroup's quads
     * (rounded up: the last may be partly empty) -- iOS 16.5's VideoProcessing kernels read the first */
@@ -2099,6 +2106,36 @@ air_fc_locations_enabled(void)
 #endif
    }
    return on != 0;
+}
+
+/*
+ * (W10 P3.5) Boot-arg metal_simd32=1 (HAKIOS_AIR_SIMD32=1 in a host build), off by default: METAL'S 32-LANE
+ * SIMD-GROUP IN EVERY KERNEL, exactly -- the group a 32-lane cluster of the Adreno's 64- or 128-lane wave, every
+ * SIMD-group function taken over that cluster (air_intrinsics.c "metal_simd32"), so that a kernel with 32 written
+ * into it (Core Image's _ci_writeSIMD_420, ACT's icp_pass_*: tools/air/ci/simd-audit.py) is right, and
+ * threadExecutionWidth says 32 and is true. Off, a kernel's SIMD-group is the wave (air.get_simd_width reads 64 or
+ * 128). HAKIOS_AIR_SIMD32_LANES=4, 8 or 16 (tests) makes the cluster that wide: llvmpipe's SIMD-group is 4 to 16
+ * lanes, and the model's arithmetic is the same at any power of two (tools/air/kernelchecks.py runs it at 4 inside
+ * llvmpipe's 8). The cluster's width, 0 when off. Asked once.
+ */
+unsigned
+air_simd32_width(void)
+{
+   static int width = -1;
+   if (width < 0) {
+      const char *e = getenv("HAKIOS_AIR_SIMD32");
+      bool on = e != NULL && e[0] == '1';
+#ifdef __APPLE__
+      char args[1100] = "";
+      size_t len = sizeof(args) - 1;
+      if (!on && sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0)
+         on = strstr(args, "metal_simd32=1") != NULL;
+#endif
+      const char *l = getenv("HAKIOS_AIR_SIMD32_LANES");
+      unsigned w = l && (!strcmp(l, "4") || !strcmp(l, "8") || !strcmp(l, "16")) ? (unsigned)atoi(l) : 32;
+      width = on ? (int)w : 0;
+   }
+   return (unsigned)width;
 }
 
 static int function_constant_index(struct air_ctx *c, const struct air_global *g);
@@ -5534,6 +5571,16 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       if (c.m->functions[i]->is_declaration && nm &&
           (!strncmp(nm, "air.simdgroup_matrix_8x8_", 25) || !strncmp(nm, "air.simdgroup_async_copy_", 25)))
          c.simd32 = true;
+   }
+   /* (W10 P3.5) metal_simd32=1: a kernel on Metal's 32-lane SIMD-group, every SIMD-group function clustered to it
+    * (air_intrinsics.c "metal_simd32"); a simd32 module's group is 32 lanes either way. The width is the info's
+    * (simd_width), which the pipeline's threadExecutionWidth reports. */
+   if (air_simd32_width() && stage == MESA_SHADER_COMPUTE) {
+      c.simd_lanes = c.simd32 ? 32 : air_simd32_width();
+      c.simd_clustered = true;
+      c.info->simd_width = c.simd_lanes;
+   } else if (c.simd32) {
+      c.simd_lanes = 32;
    }
    /* ... and one with more copies than a shader can carry is refused by name: each copy is a loop of its own here
     * (air_intrinsics.c async_copy_op), and MPSMatrix's MatrixMultiplyNNA14_M32_N128_singlebuffer_all_types --

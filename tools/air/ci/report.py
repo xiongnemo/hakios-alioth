@@ -13,6 +13,10 @@ The gates (.github/workflows/metal-check.yml):
              change of its translation)
   ir3        the debug ir3_compiler compiles every function the tree gained
   reader     upstream's reader check passes against the tree's reader
+  simd32     (W10 P3.5) with boot-arg metal_simd32=1's model (HAKIOS_AIR_SIMD32=1) the tree loses no function it
+             translates without it, no air2nir run dies with it only, and the debug ir3_compiler compiles every
+             function it changes or gains (one failing without it too is listed, not counted); what it changes is
+             informational (section 3b: the functions, the instructions with it and without)
   sweep      no function died in the sweep but of a renderer limit known-limits.tsv lists, or as
              known-failures.tsv lists that function (a front-end bug found and not yet fixed)
   kernelref  no kernel differs from LLVM's answer -- where that varies with the order of the threads, from every
@@ -220,6 +224,99 @@ def corpus(path):
     return fns, failed
 
 
+# --- (W10 P3.5) boot-arg metal_simd32=1 against the switch off -------------------------------------------------------
+
+def ir3_rows(path):
+    """{(library, function): (rc, message, stats)} of an ir3-debug.sh table"""
+    out = {}
+    for l in lines(path) or []:
+        c = l.split('\t') + [''] * 6
+        if l:
+            out[(c[1], c[2])] = (c[0], c[4], c[5])
+    return out
+
+
+def instr(stats):
+    m = re.match(r'(\d+) instr', stats or '')
+    return int(m.group(1)) if m else None
+
+
+def simd32_section(C, t_ok, tree_failed, gates, headline):
+    """report lines for check.sh's metal_simd32 part (corpus-simd32.txt, nirdiff-simd32.txt, ir3-simd32-on/off.tsv):
+    the tree with the model against the tree without, function by function; its gate appended to GATES"""
+    R = ['## 3b. Boot-arg metal_simd32=1 (off by default): the tree with Metal\'s 32-lane model against the tree '
+         'without it', '']
+    s_fns, s_failed = corpus(os.path.join(C, 'corpus-simd32.txt'))
+    s_failed = [f for f in s_failed if f[0] not in {g[0] for g in tree_failed}]   # (died with it only)
+    nd = lines(os.path.join(C, 'nirdiff-simd32.txt'))
+    if not s_fns or nd is None:
+        gates.append((False, 'simd32', 'no corpus-simd32.txt / nirdiff-simd32.txt'))
+        return R + ['(no metal_simd32 part in this run)', '']
+    s_ok = {k for k, f in s_fns.items() if f.get('translate') == 'ok'}
+    lost, gained = sorted(t_ok - s_ok), sorted(s_ok - t_ok)
+    m = re.search(r'identical=(\d+) differ=(\d+) gained=(\d+) lost=(\d+) runfail=(\d+)', nd[-1] if nd else '')
+    same, differ, _, nlost, runfail = map(int, m.groups()) if m else (0, 0, 0, 0, 0)
+    changed = sorted({(l.split('\t')[0][len('DIFFERS '):], re.sub(r' #\d+$', '', l.split('\t', 1)[1])
+                       .replace('interface ', '', 1)) for l in nd[:-1] if l.startswith('DIFFERS ') and '\t' in l})
+    R.append('translated: off %d, **on %d**; gained %d, **LOST %d**; NIR + interface blocks: %d identical, %d differ '
+             '(%d functions), %d only off, air2nir deaths with it only: %d' % (
+                 len(t_ok), len(s_ok), len(gained), len(lost), same, differ, len(changed), nlost, runfail))
+    R.append('')
+    for k in lost[:20]:
+        R.append('- LOST with it `%s` `%s`' % k)
+    for k in gained[:20]:
+        R.append('- gained with it `%s` `%s`' % k)
+    on, off = ir3_rows(os.path.join(C, 'ir3-simd32-on.tsv')), ir3_rows(os.path.join(C, 'ir3-simd32-off.tsv'))
+    bad = sorted(k for k, v in on.items() if v[0] != '0' and off.get(k, ('1',))[0] == '0')
+    both = sorted(k for k, v in on.items() if v[0] != '0' and off.get(k, ('0',))[0] != '0' and k not in bad)
+    R.append('')
+    R.append('Debug ir3 (Adreno 650) over the %d functions it changes or gains: %d compiled with it, **%d fail with it '
+             'only**, %d fail without it too' % (len(on), sum(1 for v in on.values() if v[0] == '0'), len(bad),
+                                                   len(both)))
+    for k in bad[:20]:
+        R.append('- rc %s `%s` `%s`: %s' % (on[k][0], k[0], k[1], on[k][1]))
+    rows, deltas = [], []
+    for k in sorted(on):
+        a, b = instr(off.get(k, ('', '', ''))[2]), instr(on[k][2])
+        if a is not None and b is not None:
+            deltas.append(b - a)
+        rows.append(('`%s`' % os.path.basename(os.path.dirname(k[0]) or k[0]), '`%s`' % k[1],
+                     off.get(k, ('', '', '-'))[2] or '-', on[k][2] or '-',
+                     '%+d' % (b - a) if a is not None and b is not None else '-'))
+    if deltas:
+        deltas.sort()
+        R.append('')
+        R.append('instructions, with it minus without (the last variant ir3 printed): median %+d, range %+d .. %+d '
+                 'over %d functions' % (deltas[len(deltas) // 2], deltas[0], deltas[-1], len(deltas)))
+    R.append('')
+    R += table(rows[:120], ['library', 'function', 'debug ir3 off', 'debug ir3 with metal_simd32=1', 'instr'])
+    if len(rows) > 120:
+        R.append('(%d more in ir3-simd32-on.tsv)' % (len(rows) - 120))
+    R.append('')
+    # what each operation costs (simd32-cost.py: a kernel an operation, minus the baseline kernel "-")
+    cost = [l.split('\t') for l in lines(os.path.join(C, 'simd32-cost.tsv')) or [] if l.count('\t') == 4]
+    base = next((c for c in cost if c[0] == '-'), None)
+    if base and base[1].isdigit() and base[2].isdigit():
+        R.append('### Each SIMD-group function in the debug ir3 (simd32-cost.py: its kernel minus a kernel without one; '
+                 'static instructions, and loops: a loop runs once per distinct lane distance or per lane)')
+        R.append('')
+        d = lambda x, b: '%+d' % (int(x) - int(b)) if x.isdigit() else '-'  # noqa: E731
+        extra = lambda c: '%+d' % ((int(c[2]) - int(base[2])) - (int(c[1]) - int(base[1]))) \
+            if c[1].isdigit() and c[2].isdigit() else '-'  # noqa: E731
+        R += table([('`%s`' % c[0], d(c[1], base[1]), d(c[2], base[2]), extra(c), c[3], c[4])
+                    for c in cost if c[0] != '-'],
+                   ['operation', 'off', 'metal_simd32=1', 'extra', 'loops off', 'loops on'])
+        R.append('')
+    headline.append('metal_simd32=1 (off by default): %d functions changed, %d gained, %d lost; debug ir3 %d fail '
+                    'with it only%s' % (len(changed), len(gained), len(lost), len(bad),
+                                        '; instructions median %+d' % deltas[len(deltas) // 2] if deltas else ''))
+    gates.append((not lost and not nlost and not runfail and not bad and not s_failed, 'simd32',
+                  'metal_simd32=1: %d changed, %d gained, %d lost (%d NIR blocks only off), %d air2nir deaths, %d '
+                  'debug ir3 failures with it only' % (len(changed), len(gained), len(lost), nlost,
+                                                        runfail + len(s_failed), len(bad))))
+    return R
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--check')
@@ -363,6 +460,8 @@ def main():
                              for r in badall], norm_death, 25)
             R += class_lines(cl, n, 'failure')
         R.append('')
+
+        R += simd32_section(C, t_ok, tree_failed, gates, headline)
 
         R.append('## 4. Reader check (upstream readercheck.c, ASan + UBSan)')
         R.append('')

@@ -246,6 +246,13 @@ struct air_ctx {
     * are elements 0 and 1 (air_simd32_lanes) */
    bool simd32;
 
+   /* (W10 P3.5) the SIMD-group width the shader sees ([[threads_per_simdgroup]], [[thread_index_in_simdgroup]] ...):
+    * 32 in a simd32 module, the cluster's width (air_simd32_width) in a kernel with metal_simd32=1, 0 = the
+    * implementation's. simd_clustered: metal_simd32=1 in a kernel -- every SIMD-group function is taken over that
+    * cluster of the wave (air_intrinsics.c "metal_simd32"); without it a simd32 module refuses them. */
+   unsigned simd_lanes;
+   bool simd_clustered;
+
    char error[256];
 };
 
@@ -256,6 +263,10 @@ air_simd32_lanes(const struct air_ctx *c, const struct air_type *t)
 {
    return c->simd32 && t->kind == AIR_TYPE_VECTOR && t->count == 64 ? 2 : t->count;
 }
+
+/* (W10 P3.5) the note a vertex or fragment shader's SIMD-group function or value leaves when metal_simd32=1, which
+ * reaches kernels only (air_intrinsics.c) */
+void air_simd32_stage_note(struct air_ctx *c);
 
 bool air_error(struct air_ctx *c, const char *fmt, ...) PRINTFLIKE(2, 3);
 /* (11-27, HAKIOS_AIR_PTR_SLOTS=1) a memcpy of BYTES out of a texture array into a local: its handles kept in slots */

@@ -4759,6 +4759,10 @@ rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
     * screen keeps its own: llvmpipe's vector width is the SIMD-group there.) */
    if (!device->software && compute->nir->info.subgroup_size == SUBGROUP_SIZE_REQUIRE_64)
       compute->caps.thread_execution_width = 64;
+   /* (W10 P3.5) a kernel translated on Metal's 32-lane SIMD-group (boot-arg metal_simd32=1: every SIMD-group function
+    * clustered to 32 lanes of the wave, air_intrinsics.c) reports that width, which is then the truth */
+   if (compute->info.simd_width)
+      compute->caps.thread_execution_width = compute->info.simd_width;
    /* And which of those buffer indices are sets rather than arguments, so that a driver
     * knows which of its bound buffers to pass as rwa_dispatch_buffers' array.
     */
@@ -8378,6 +8382,10 @@ translate_disk(struct rwa_device *device, void *mem_ctx, const void *bitcode, si
          _mesa_sha1_update(&sha, "ptr-slots", 9);
       if (air_fc_locations_enabled())    /* (12-06, metal_fc_locations=1: the same) */
          _mesa_sha1_update(&sha, "fc-locations", 12);
+      if (air_simd32_width()) {          /* (W10 P3.5, metal_simd32=1: the same, with the cluster's width) */
+         char k[16];
+         _mesa_sha1_update(&sha, k, (size_t)snprintf(k, sizeof(k), "simd32-%u", air_simd32_width()));
+      }
       if (!opts->module_constants && opts->num_constants)
          _mesa_sha1_update(&sha, opts->constants, opts->num_constants * sizeof(*opts->constants));
       _mesa_sha1_final(&sha, digest);
@@ -8537,6 +8545,18 @@ translate_cached(struct rwa_device *device, void *mem_ctx, const void *bitcode, 
    }
    pthread_mutex_unlock(&device->xlat_lock);
    return nir;
+}
+
+/* (W10 P3.5) boot-arg metal_simd32=1 reaches kernels only: the first vertex or fragment shader of a process whose
+ * SIMD-group functions keep the implementation's group (air_simd32_stage_note's note) says so on the console, once */
+static void
+simd32_stage_log(const struct air_shader_info *info)
+{
+   static int said;
+   for (unsigned i = 0; air_simd32_width() && i < info->num_notes; i++)
+      if (info->notes[i] && !strncmp(info->notes[i], "metal_simd32=1", 14) &&
+          !__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+         fprintf(stderr, "hakiosmetal: %s: %s\n", info->entry_point ? info->entry_point : "a shader", info->notes[i]);
 }
 
 /* (the K40's, 11-17) one stage module of a render pipeline, counted once (rwa_device.seen_*); nothing for a stage
@@ -8770,6 +8790,7 @@ rwa_render_create(struct rwa_device *device,
          say(why, why_size, "%s", error ? error : "the fragment module could not be translated");
          goto fail;
       }
+      simd32_stage_log(&render->finfo);
    }
    if (render->finfo.stage != MESA_SHADER_FRAGMENT) {
       say(why, why_size, "%s is a %s shader, and this makes render pipelines with a "
@@ -8821,6 +8842,7 @@ rwa_render_create(struct rwa_device *device,
          say(why, why_size, "%s", error ? error : "the vertex module could not be translated");
          goto fail;
       }
+      simd32_stage_log(&render->vinfo);
       if (render->vinfo.stage != MESA_SHADER_VERTEX) {
          say(why, why_size, "%s is a %s shader, and the vertex stage of a render pipeline "
                             "takes a vertex function",

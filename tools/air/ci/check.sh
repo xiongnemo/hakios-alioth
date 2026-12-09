@@ -9,6 +9,8 @@
 #   base.txt                           which revision the base is
 #   nir-changes.txt                    the lines BASE..HEAD adds to nir-changes.tsv (deliberate NIR changes)
 #   simd-audit.tsv                     every function using a SIMD-group feature: operations, width read, signs of 32
+#   corpus-simd32.txt, nirdiff-simd32.txt, simd32-changed.keys, ir3-simd32-on.tsv, ir3-simd32-off.tsv, simd32-cost.tsv
+#                                      (W10 P3.5) boot-arg metal_simd32=1 against the switch off (below)
 # usage: check.sh BASEREV
 set -uo pipefail
 . "$(dirname "$(readlink -f "$0")")/env.sh"
@@ -49,6 +51,29 @@ step "SIMD-group audit"
 python3 -I "$HERE/simd-audit.py" "$MC_CORPUS/libs.txt" "$MC_CORPUS" > "$O/simd-audit.tsv" 2> "$O/simd-audit.log" || \
 	echo "simd-audit.py rc $?" >> "$O/simd-audit.log"
 cat "$O/simd-audit.log"
+
+# (W10 P3.5) boot-arg metal_simd32=1 (HAKIOS_AIR_SIMD32=1: every kernel on Metal's 32-lane SIMD-group, off by default):
+# the tree's air2nir with it against the tree's own without it -- what it changes, function by function, and the
+# debug ir3 over those both ways (report.py's section 3b and its simd32 gate: nothing lost, no air2nir death, every
+# function it changes or gains compiles). Writes corpus-simd32.txt, nirdiff-simd32.txt, simd32-changed.keys (the
+# changed and the gained), ir3-simd32-on.tsv, ir3-simd32-off.tsv.
+step "metal_simd32=1: the corpus and its NIR against the switch off"
+S32=$MC_WORK/air2nir-simd32
+printf '#!/bin/bash\nHAKIOS_AIR_SIMD32=1 exec %q "$@"\n' "$AIR2NIR_REL" > "$S32"
+chmod +x "$S32"
+bash "$HERE/corpus-report.sh" "$S32" "$O/corpus-simd32.txt"
+bash "$HERE/nirdiff.sh" "$AIR2NIR_REL" "$S32" "$O/nirdiff-simd32.txt"
+key "$O/corpus-simd32.txt" > "$MC_WORK/s32.keys"
+{
+	LC_ALL=C comm -13 "$MC_WORK/tree.keys" "$MC_WORK/s32.keys"
+	sed -n 's/^DIFFERS \([^\t]*\)\t\(interface \)\{0,1\}\(.*\)$/\1\t\3/p' "$O/nirdiff-simd32.txt" | sed 's/ #[0-9]*$//'
+} | LC_ALL=C sort -u > "$O/simd32-changed.keys"
+step "metal_simd32=1: debug ir3 over the $(wc -l < "$O/simd32-changed.keys") functions it changes or gains, on and off"
+HAKIOS_AIR_SIMD32=1 bash "$HERE/ir3-debug.sh" "$O/simd32-changed.keys" "$O/ir3-simd32-on.tsv"
+bash "$HERE/ir3-debug.sh" "$O/simd32-changed.keys" "$O/ir3-simd32-off.tsv"
+step "metal_simd32=1: each SIMD-group function's instructions in the debug ir3, off and on (simd32-cost.tsv)"
+python3 -I "$HERE/simd32-cost.py" "$IR3_DEBUG" > "$O/simd32-cost.tsv" 2> "$O/simd32-cost.log" || \
+	echo "simd32-cost.py rc $?" >> "$O/simd32-cost.log"
 
 if [ "${IR3_ALL:-1}" = 1 ]; then
 	step "debug ir3 over all $(wc -l < "$MC_WORK/tree.keys") translated (budget ${IR3_BUDGET:-2400} s)"

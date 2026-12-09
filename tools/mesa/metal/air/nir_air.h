@@ -349,6 +349,12 @@ struct air_shader_info {
     * threadgroups: rwa_dispatch_base) would give each piece wrongly. thread_position_in_grid is right in a piece.
     */
    bool reads_group_grid;
+
+   /* (W10 P3.5) The SIMD-group width a kernel was translated for, when it is not the implementation's: 32 with
+    * boot-arg metal_simd32=1 (air_simd32_width), every SIMD-group function clustered to it -- what the pipeline's
+    * threadExecutionWidth then reports. 0: the implementation's SIMD-group (the switch off, or not a kernel).
+    */
+   unsigned simd_width;
 };
 
 /* The word, field by field. A runtime that holds only `sampler_state` can call
@@ -480,6 +486,12 @@ bool air_pointer_slots_enabled(void);
  * from function constants is worked out (air_to_nir.c fc_location; the idea of oosexgang/hakios-xnu-kernel common
  * 80dfcc2e); off, such a resource is refused by name. Read once a process. */
 bool air_fc_locations_enabled(void);
+
+/* (W10 P3.5) boot-arg metal_simd32=1 (HAKIOS_AIR_SIMD32=1 in a host build): every kernel on Metal's exact 32-lane
+ * SIMD-group, a 32-lane cluster of the hardware wave (air_intrinsics.c "metal_simd32"). The cluster's width, 0 when
+ * off; HAKIOS_AIR_SIMD32_LANES=4, 8 or 16 makes the cluster narrower (tests on a software screen, whose SIMD-group is
+ * 4 to 16 lanes). Read once a process; part of the translation cache's key (air_metal.c translate_disk). */
+unsigned air_simd32_width(void);
 
 #ifdef __cplusplus
 }
