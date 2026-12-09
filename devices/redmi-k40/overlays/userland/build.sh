@@ -365,8 +365,9 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		# dual-physical-SIM personality. Inside CommCenter only, and with mdm_cc=1 dualsim=1 only, it interposes
 		# RegionInfo -> CH/A (dual physical SIM policy) and patches GsmRadioPersonality::create to hardware
 		# configuration 28 (D53gAP, SDX55M: supportsGemini=1, supports5G=1). Built always (CI compiles it),
-		# injected by MODEM=1's INJECT line only.
-		$DYN -dynamiclib -install_name /redwood/lib/libhakios.commcenter.dylib -framework CoreFoundation \
+		# injected by MODEM=1's INJECT line only. (-lMobileGestalt: its interposer names MGCopyAnswer -- without it
+		# CI's link stopped at "_MGCopyAnswer" undefined, run 48339431717)
+		$DYN -dynamiclib -install_name /redwood/lib/libhakios.commcenter.dylib -framework CoreFoundation -lMobileGestalt \
 			-o obj/libhakios.commcenter.dylib src/inject_commcenter.c
 		# ... the tweak loader of the package manager's prefix (src/inject_tweaks.c): it goes into a
 		# program either as the one library the kernel inserts or opened by a library of ours
