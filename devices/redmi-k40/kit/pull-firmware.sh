@@ -122,6 +122,17 @@ run 'for f in /sys/devices/soc0/*; do [ -f "$f" ] && echo "${f##*/} = $(cat "$f"
 	done
 [ -d "$S/vendor/etc/sensors" ] || need "/vendor/etc/sensors"
 
+# (2026-12-10, W10 P6.3) the compute DSP (cDSP), for cdsp=1 only (not run on a phone yet; first boots with the owner):
+# its image and the unsigned process's shell, from the same Qualcomm build (bsd/dev/hakios.cdsp.c). Not required: a
+# phone without them still gets everything else. Our skel (devices/redmi-k40/dsp) is not the phone's: build.sh adds it.
+echo "pull-firmware: compute DSP (for cdsp=1)"
+if grab "$OUT/fw-cdsp" "find /vendor/firmware_mnt/image -maxdepth 1 -name 'cdsp.*'"; then
+	grab "$OUT/fw-cdsp" "find /vendor/dsp/cdsp -maxdepth 1 -name fastrpc_shell_unsigned_3" ||
+		echo "pull-firmware: no /vendor/dsp/cdsp/fastrpc_shell_unsigned_3: cdsp=1 stops at its check 3" >&2
+else
+	echo "pull-firmware: no cdsp.* (compute DSP) in /vendor/firmware_mnt/image: cdsp=1 will not find its image" >&2
+fi
+
 # (2026-11-20, issue #1) The phone's device tree as its firmware left it: XBL sizes removed_region by itself, and the
 # regions the GPU's zap shader and the audio and sensor DSPs are loaded into move with it from one firmware to the next.
 # assemble.sh takes them from here (tools/dt-regions.py -> board_pil_* boot-args).
