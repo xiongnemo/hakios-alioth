@@ -256,6 +256,12 @@ struct rwa_device {
    /* (2026-12-09, W10 P2b) HAKIOS_METAL_UBO_RANGE=1: a constant buffer served by a copy is copied only up to the
     * stage's last read of it (ubo_read_ends), where the stage's loads say how far that is (device_switches) */
    bool ubo_range;
+
+   /* (2026-12-09, W10 P2c) HAKIOS_METAL_BIND_FILTER=1: a draw's constant, shader and vertex buffer binds that are the
+    * same as what the context holds (rwa_device.held) are not made again -- each made freedreno mark its state dirty,
+    * re-emit it and track the buffer in the batch again (fd_set_constant_buffer, fd_set_shader_buffers,
+    * fd_set_vertex_buffers). The views and samplers are filtered already (rwa_device.kept, 11-16). */
+   bool bind_filter;
 };
 
 /* (2026-12-09, W10 P0.3) every entry of rwa_device.held unknown: the next bind of each slot is made, and not the same */
@@ -1629,7 +1635,7 @@ sw_bind_constant_data(struct rwa_device *device, enum pipe_shader_type stage, co
  * test (work/out/w10/pix-ubo-offsets.md). A diagnostic: it only ever lowers the screen's number, never below 16
  * (Metal's 4 would put a binding inside a vec4).
  *
- * HAKIOS_METAL_UBO_RANGE=1: rwa_device.ubo_range.
+ * HAKIOS_METAL_UBO_RANGE=1: rwa_device.ubo_range. HAKIOS_METAL_BIND_FILTER=1: rwa_device.bind_filter (P2c).
  */
 static void
 device_switches(struct rwa_device *device)
@@ -1644,6 +1650,8 @@ device_switches(struct rwa_device *device)
    }
    e = getenv("HAKIOS_METAL_UBO_RANGE");
    device->ubo_range = e && e[0] == '1';
+   e = getenv("HAKIOS_METAL_BIND_FILTER");   /* (W10 P2c: rwa_device.bind_filter) */
+   device->bind_filter = e && e[0] == '1';
 }
 
 struct rwa_device *
@@ -5570,8 +5578,17 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
          if (k >= 0) {
             struct rwa_held_cb *h = &device->held[k].cb[r->index];
 
-            if (cb.buffer && h->res == cb.buffer && h->offset == cb.buffer_offset && h->size == cb.buffer_size)
+            if (cb.buffer && h->res == cb.buffer && h->offset == cb.buffer_offset && h->size == cb.buffer_size) {
                device->bind_counts[RWA_BC_CB_SAME]++;
+               /* (2026-12-09, W10 P2c) metal_bind_filter=1: the slot holds exactly this -- the same resource at the
+                * same offset and size; an offset-only change is not the same. Only a resource, never a copy (its
+                * bytes are taken now). The GPU reads the buffer when the batch runs either way, so nothing about
+                * what it reads changes; and a new batch tracks every binding again by itself. */
+               if (device->bind_filter) {
+                  device->bind_counts[RWA_BC_CB_SKIPPED]++;
+                  break;
+               }
+            }
             h->res = cb.buffer;     /* (NULL for a copy: never the same) */
             h->offset = cb.buffer_offset;
             h->size = cb.buffer_size;
@@ -5734,10 +5751,11 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
    if (num_ssbo) {
       /* (2026-12-09, W10 P0.3) a draw's stage: whether the context holds these shader buffers already, the same
        * resources at the same offsets and sizes, written the same (rwa_device.held) */
-      if (k >= 0) {
-         bool same = device->held[k].sb_known && device->held[k].num_ssbo == num_ssbo &&
-                     device->held[k].sb_writable == writable;
+      bool same = false;
 
+      if (k >= 0) {
+         same = device->held[k].sb_known && device->held[k].num_ssbo == num_ssbo &&
+                device->held[k].sb_writable == writable;
          for (unsigned i = 0; same && i < num_ssbo; i++)
             same = device->held[k].sb[i].buffer == sb[i].buffer &&
                    device->held[k].sb[i].buffer_offset == sb[i].buffer_offset &&
@@ -5750,7 +5768,14 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
          device->held[k].sb_writable = writable;
          device->held[k].sb_known = true;
       }
-      pipe->set_shader_buffers(pipe, stage, 0, num_ssbo, sb, writable);
+      /* (2026-12-09, W10 P2c) metal_bind_filter=1: not bound again when the same. A write by an earlier draw of this
+       * batch is ordered by the GPU's own order in the batch; a write by another batch (a blit, a dispatch) flushes
+       * the batch that reads it first (fd_batch_resource_write, fd_batch_flush), and the next draw starts a new batch,
+       * which tracks every binding again (fd_context_batch: fd_context_all_dirty) */
+      if (same && device->bind_filter)
+         device->bind_counts[RWA_BC_SB_SKIPPED]++;
+      else
+         pipe->set_shader_buffers(pipe, stage, 0, num_ssbo, sb, writable);
    }
    if (num_images)
       pipe->set_shader_images(pipe, stage, 0, num_images, 0, images);
@@ -6020,6 +6045,13 @@ dispatch_from(struct rwa_compute *compute, const struct rwa_bindings *bindings,
       grid.input = input;
    }
    pipe->launch_grid(pipe, &grid);
+   /* (2026-12-09, W10 P2c) freedreno runs a dispatch in a batch of its own that is NOT flushed now
+    * (fd_launch_grid: fd_context_batch_nondraw), ordered AFTER the draw batch that reads what it writes
+    * (fd_batch_resource_write: a dependency). A later draw of that batch whose bindings are filtered away would be
+    * tracked no further and run before the dispatch it follows; one that binds again reads the buffer, finds the
+    * dispatch's write and flushes both in order (fd_batch_resource_read_slowpath, fd_draw_vbo's batch->flushed loop).
+    * So after a dispatch every draw binding is made again once (rwa_device.held). */
+   held_forget(device);
 
    /* Waited for here, and not left to rwa_finish, because this is the call that can
     * say which dispatch did not come back -- and because the buffers are mapped the
@@ -9897,10 +9929,20 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    device->bind_counts[RWA_BC_VB]++;
    if (vb_same)
       device->bind_counts[RWA_BC_VB_SAME]++;
-   memcpy(device->held_vb, vbs, nvb * sizeof(vbs[0]));   /* (pointers only: the context holds the references) */
-   device->held_nvb = nvb;
-   device->held_vb_known = true;
-   pipe->set_vertex_buffers(pipe, nvb, vbs);
+   /* (2026-12-09, W10 P2c) metal_bind_filter=1: the same streams are not bound again -- the references taken for
+    * them above, which set_vertex_buffers would have taken over, let go here instead. Never when the elements were
+    * bound just now: p_context.h wants set_vertex_buffers after every bind_vertex_elements_state. */
+   if (vb_same && device->bind_filter) {
+      device->bind_counts[RWA_BC_VB_SKIPPED]++;
+      for (unsigned v = 0; v < nvb; v++)
+         if (!vbs[v].is_user_buffer)
+            pipe_resource_reference(&vbs[v].buffer.resource, NULL);
+   } else {
+      memcpy(device->held_vb, vbs, nvb * sizeof(vbs[0]));   /* (pointers only: the context holds the references) */
+      device->held_nvb = nvb;
+      device->held_vb_known = true;
+      pipe->set_vertex_buffers(pipe, nvb, vbs);
+   }
 
    struct rwa_bound fbound = { 0 }, vbound = { 0 };
    struct pipe_sampler_view *sw_fetch[8] = { 0 };   /* (12-09: softpipe's framebuffer fetch, below) */

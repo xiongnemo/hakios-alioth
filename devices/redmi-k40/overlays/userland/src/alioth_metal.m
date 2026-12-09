@@ -1600,6 +1600,15 @@ mesa_available(void)
 			setenv("HAKIOS_METAL_UBO_RANGE", "1", 0);
 			rw_print("metal_ubo_range=1: a constant buffer's copy no further than its shader reads\n");
 		}
+		/* (2026-12-09, W10 P2c) metal_bind_filter=1: a draw's constant, shader and vertex buffers that the context
+		 * holds already, the same buffers at the same offsets, not bound again (air_metal.c rwa_device.bind_filter,
+		 * HAKIOS_METAL_BIND_FILTER) */
+		if ((at = strstr(args, "metal_bind_filter=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_METAL_BIND_FILTER") == NULL) {
+			setenv("HAKIOS_METAL_BIND_FILTER", "1", 0);
+			rw_print("metal_bind_filter=1: buffers a draw binds as the context holds them already are not bound "
+			    "again\n");
+		}
 		/* (11-21) metal_upload=1: -replaceRegion:'s copy outside the library's lock (locked_texture_write) */
 		if ((at = strstr(args, "metal_upload=1")) != NULL && (at == args || at[-1] == ' ')) {
 			metal_upload_split = true;
