@@ -2196,6 +2196,8 @@ struct gem_close { uint32_t handle, pad; };
 - (id)aliothUpload:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
 /* (the K40's, 11-16) the number of the next render pass made on it, for its visibility results */
 - (unsigned)aliothNextPass;
+/* (12-10, W10 P4.3) metal_nocopy=1: a resource an encoder of it names with -useResource:usage: (AliothMirror) */
+- (void)aliothMirrorUse:(id)resource usage:(NSUInteger)usage;
 @end
 
 @interface AliothMetalComputeEncoder : _MTLCommandEncoder
@@ -2652,6 +2654,12 @@ alioth_keep_release(struct alioth_keep *k)
 - (void)aliothMirrorSettleTextures;     /* under alioth_mirror_lock: the textures over it copied back if they must be */
 @end
 
+@interface AliothMetalTexture (AliothMirrorSync)
+/* (12-10, W10 P4.2) inside a run, under alioth_mirror_lock: this texture over a no-copy buffer and the buffer's GPU
+ * copy brought into step -- `into`: its texels into the buffer's copy; else the buffer's copy into its texels */
+- (BOOL)aliothMirrorSync:(BOOL)into;
+@end
+
 /*
  * (12-09, W9 A3.2) Boot-arg metal_nocopy=1: memory the CALLER allocated, served as Metal promises it -- a MIRROR.
  *
@@ -2677,9 +2685,23 @@ alioth_keep_release(struct alioth_keep *k)
  *
  * Metal's rules are kept: page-aligned address and length (refused by name otherwise), shared or managed storage only,
  * the deallocator called when the buffer goes. The cost is two copies of what is used a command buffer, which Apple's
- * unified memory does not pay: right before fast. What a command buffer reaches only through an argument buffer
- * (-useResource:) is not seen, and a buffer and a texture over it written in ONE command buffer each keep their own
- * copy until it is done. Without the boot-arg: nil, as before (and said).
+ * unified memory does not pay: right before fast. Without the boot-arg: nil, as before (and said).
+ *
+ * (12-10, W10 P4.3) What a command buffer reaches only through an argument buffer takes part too: a resource an encoder
+ * names with -useResource: / -useResources: is filled before the run and, when the usage has MTLResourceUsageWrite,
+ * copied back after it; a mirror encoded into an argument buffer (an MTLArgumentEncoder's -setBuffer: / -setTexture:)
+ * is filled whenever a work binds that argument buffer (alioth_arg_holders). Not seen: a mirror inside an argument
+ * buffer that is itself inside an argument buffer and not named by -useResource:. (-useHeap: names none: a heap's
+ * allocations are its own, and no no-copy buffer comes from a heap.)
+ *
+ * (12-10, W10 P4.2) A no-copy buffer and a texture over it -- or two textures over it -- used in ONE command buffer:
+ * each still has a GPU copy of its own, and the buffer's is the one the others are kept in step with between works
+ * (-[AliothMetalCommandBuffer aliothMirrorStep:]): before a work that names one of them, a texture another work wrote
+ * since is copied into the buffer's GPU copy, and a texture the work names that lacks what the buffer's copy was
+ * given since is copied from it -- the processor's road for a blit between a buffer and a texture (the buffer's GPU
+ * work waited for, the texture's by the library's own read and write). After the run only what holds the last writes
+ * is copied back: the buffer, then a texture written after the buffer was last given its texels. The library has no
+ * texture over a buffer's memory (only over an IOSurface), so this is two copies kept in step, not one.
  */
 @protocol AliothMirror
 - (uint64_t *)aliothMirrorSerials;      /* [0]: the last command buffer run that may write it; [1]: copied back up to */
@@ -2698,6 +2720,96 @@ static unsigned alioth_mirrors;         /* mirrored buffers and textures alive (
 static uint64_t alioth_mirror_serial;   /* under alioth_mirror_lock: the last command buffer run that used one */
 static __thread unsigned alioth_running;        /* this thread runs a command buffer's work (-aliothRun) */
 static NSUInteger alioth_texel_bytes(NSUInteger format);
+
+/*
+ * (12-10, W10 P4.3) The mirrors encoded into each argument buffer of ours (an MTLArgumentEncoder's destination): the
+ * argument buffer -> a set of mirrors, neither retained -- a mirror takes itself out of every set as it goes, an
+ * argument buffer its own set -- and everything under alioth_mirror_lock, where a command buffer's run reads a set
+ * (-aliothMirrorHeldBy:) and takes what it finds with -_tryRetain (one going already is passed over).
+ */
+static CFMutableDictionaryRef alioth_arg_holders;
+static unsigned alioth_arg_holders_n;           /* how many it holds (__atomic_*): none, none looked for */
+
+static void
+alioth_arg_mirror_add(id holder, id m)
+{
+	CFMutableSetRef set;
+
+	if (holder == nil || m == nil) {
+		return;
+	}
+	pthread_mutex_lock(&alioth_mirror_lock);
+	if (alioth_arg_holders == NULL) {
+		alioth_arg_holders = CFDictionaryCreateMutable(NULL, 0, NULL, &kCFTypeDictionaryValueCallBacks);
+	}
+	set = alioth_arg_holders == NULL ? NULL : (CFMutableSetRef)CFDictionaryGetValue(alioth_arg_holders, (const void *)holder);
+	if (set == NULL && alioth_arg_holders != NULL && (set = CFSetCreateMutable(NULL, 0, NULL)) != NULL) {
+		CFDictionarySetValue(alioth_arg_holders, (const void *)holder, set);
+		CFRelease(set);         /* (the dictionary holds it) */
+		__atomic_store_n(&alioth_arg_holders_n, (unsigned)CFDictionaryGetCount(alioth_arg_holders), __ATOMIC_RELAXED);
+	}
+	if (set != NULL) {
+		CFSetAddValue(set, (const void *)m);
+	}
+	pthread_mutex_unlock(&alioth_mirror_lock);
+}
+
+static void
+alioth_arg_forget_in(const void *key, const void *value, void *m)
+{
+	(void)key;
+	CFSetRemoveValue((CFMutableSetRef)value, m);
+}
+
+/* a mirror going: out of every argument buffer's set */
+static void
+alioth_arg_forget_mirror(id m)
+{
+	if (__atomic_load_n(&alioth_arg_holders_n, __ATOMIC_RELAXED) == 0) {
+		return;
+	}
+	pthread_mutex_lock(&alioth_mirror_lock);
+	if (alioth_arg_holders != NULL) {
+		CFDictionaryApplyFunction(alioth_arg_holders, alioth_arg_forget_in, (void *)m);
+	}
+	pthread_mutex_unlock(&alioth_mirror_lock);
+}
+
+/* an argument buffer going: its set */
+static void
+alioth_arg_forget_holder(id holder)
+{
+	if (__atomic_load_n(&alioth_arg_holders_n, __ATOMIC_RELAXED) == 0) {
+		return;
+	}
+	pthread_mutex_lock(&alioth_mirror_lock);
+	if (alioth_arg_holders != NULL) {
+		CFDictionaryRemoveValue(alioth_arg_holders, (const void *)holder);
+		__atomic_store_n(&alioth_arg_holders_n, (unsigned)CFDictionaryGetCount(alioth_arg_holders), __ATOMIC_RELAXED);
+	}
+	pthread_mutex_unlock(&alioth_mirror_lock);
+}
+
+/* NSObject's own (objc4): a retain that fails, instead of resurrecting, for an object whose last release is under way */
+@interface NSObject (AliothTryRetain)
+- (BOOL)_tryRetain;
+@end
+
+static BOOL
+alioth_try_retain(id m)
+{
+	static int has = -1;
+
+	if (has < 0) {
+		has = [NSObject instancesRespondToSelector:@selector(_tryRetain)] ? 1 : 0;
+	}
+	if (!has) {
+		RW_ONCE("metal_nocopy: this runtime's NSObject has no -_tryRetain; mirrors reached only through an argument "
+			"buffer are not filled (name them with -useResource:)\n");
+		return NO;
+	}
+	return [m _tryRetain];
+}
 
 static BOOL
 alioth_nocopy_on(void)
@@ -4970,6 +5082,12 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 
 - (void)dealloc
 {
+	/* (12-10, W10 P4.3) out of the argument buffers' sets before anything of it goes: an argument buffer's own set, a
+	 * mirror out of every set (a command buffer's run may be looking through them) */
+	alioth_arg_forget_holder(self);
+	if (_caller != NULL) {
+		alioth_arg_forget_mirror(self);
+	}
 	if (_mesa != NULL) {
 		mesa.buffer_destroy(_mesa);
 		if (_caller != NULL) {
@@ -5467,6 +5585,9 @@ alioth_present_after_gpu(void)
 	/* (12-09, metal_nocopy=1) out of its no-copy buffer's set before anything of it goes: another thread's command buffer
 	 * may be looking through that set (alioth_mirror_settle) */
 	[_mirrorBuffer aliothMirrorRemove:self];
+	if (_mirrorBytes != NULL) {
+		alioth_arg_forget_mirror(self);         /* (12-10, W10 P4.3: and out of every argument buffer's set) */
+	}
 	[_attachmentViews release];
 	if (_texture != NULL) {
 		mesa.texture_destroy(_texture);
@@ -5558,6 +5679,37 @@ alioth_present_after_gpu(void)
 	} else if (_mirrorBytes != NULL) {
 		alioth_mirror_count(4, (uint64_t)size[0] * _mirrorTexel * size[1]);
 	}
+}
+
+/* (12-10, W10 P4.2) a blit between this texture and its no-copy buffer's GPU copy, by the processor's road
+ * (-runBlit:): the buffer's own GPU work waited for -- everything on it before it is written, its writes before it is
+ * read -- and the texture's by the library's read (which waits for its writes) or write (ordered after its use) */
+- (BOOL)aliothMirrorSync:(BOOL)into
+{
+	char why[256] = { 0 };
+	const unsigned origin[3] = { 0, 0, 0 }, size[3] = { _shape.width, MAX(_shape.height, 1u), 1 };
+	AliothMetalBuffer *b = _mirrorBuffer;
+	struct rwa_buffer *mb = [b mesaBuffer];
+	char *there = (char *)[b aliothGPUContents];
+	int rc;
+
+	if (_mirrorBytes == NULL || mb == NULL || there == NULL) {
+		return NO;
+	}
+	there += _mirrorOffset;
+	if (mesa.buffer_wait != NULL && mesa.buffer_wait(mb, into ? 1 : 0, why, sizeof(why)) != 0) {
+		RW_AGAIN("metal_nocopy: a no-copy buffer's GPU work could not be waited for (%s); its texture kept in step "
+			 "anyway\n", why);
+		why[0] = 0;
+	}
+	rc = into ? mesa.texture_read([self mesaTexture], 0, 0, origin, size, there, _mirrorRow, why, sizeof(why)) :
+	    mesa.texture_write([self mesaTexture], 0, 0, origin, size, there, _mirrorRow, why, sizeof(why));
+	if (rc != 0) {
+		RW_AGAIN("metal_nocopy: a texture over a no-copy buffer was not kept in step with the buffer's GPU copy (%s): "
+			 "%s\n", into ? "its texels into the buffer's" : "the buffer's into its texels", why);
+		return NO;
+	}
+	return YES;
 }
 
 /*
@@ -7937,6 +8089,12 @@ static void alioth_ca_metal_hung(void) __attribute__((noreturn));
 	BOOL *_mirrorWrites;
 	unsigned _mirrorCount, _mirrorRoom;
 	uint64_t _mirrorRun;
+	/* (12-10, W10 P4.2) when a no-copy buffer and a texture over it (or two textures over it) are among them
+	 * (_mirrorSync): each entry's family -- the index of its buffer's entry, -1 for none -- and its ALIOTH_MS_* state
+	 * through the run (-aliothMirrorStep:); _mirrorStepping: -aliothMirrorNote: marks instead of noting */
+	int *_mirrorFamily;
+	unsigned char *_mirrorState;
+	BOOL _mirrorSync, _mirrorStepping;
 }
 
 - (unsigned)aliothNextPass
@@ -8172,6 +8330,8 @@ static void alioth_ca_metal_hung(void) __attribute__((noreturn));
 	}
 	free(_mirrorUses);
 	free(_mirrorWrites);
+	free(_mirrorFamily);
+	free(_mirrorState);
 	[_error release];
 	[_scheduled release];
 	[_completed release];
@@ -8639,9 +8799,21 @@ alioth_half_texels(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t *
 	}
 }
 
+/* (12-10, W10 P4.2) _mirrorState's bits: a texture's copy has a work's writes its buffer's copy was not given (DIRTY), a
+ * texture's copy lacks what its buffer's copy was given since it was filled (STALE), the buffer's copy was given a
+ * texture's writes (GIVEN: it is copied back); the work being stepped names it (NAMED) and may write it (WRITTEN) */
+enum { ALIOTH_MS_DIRTY = 1, ALIOTH_MS_STALE = 2, ALIOTH_MS_GIVEN = 4, ALIOTH_MS_NAMED = 8, ALIOTH_MS_WRITTEN = 16 };
+
 /* (12-09, W9 A3.2: metal_nocopy=1) one thing a work names, noted if it is a mirror (a no-copy buffer, a texture over
- * caller memory, or a view of one: its root), once, with whether the work may write it */
+ * caller memory, or a view of one: its root), once, with whether the work may write it. (12-10, W10 P4.2) While
+ * stepping through a run: the entry marked for -aliothMirrorStep: instead. (12-10, W10 P4.3) `taken`: found in an
+ * argument buffer's set, which retains nothing -- taken with -_tryRetain, passed over if it is going already. */
 - (void)aliothMirrorNote:(id)object written:(BOOL)written
+{
+	[self aliothMirrorNote:object written:written taken:NO];
+}
+
+- (void)aliothMirrorNote:(id)object written:(BOOL)written taken:(BOOL)taken
 {
 	id m = nil;
 
@@ -8658,9 +8830,16 @@ alioth_half_texels(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t *
 	}
 	for (unsigned i = 0; i < _mirrorCount; i++) {
 		if (_mirrorUses[i] == m) {
+			if (_mirrorStepping) {
+				_mirrorState[i] |= ALIOTH_MS_NAMED | (written ? ALIOTH_MS_WRITTEN : 0);
+				return;
+			}
 			_mirrorWrites[i] |= written;
 			return;
 		}
+	}
+	if (_mirrorStepping) {
+		return;         /* (not among the ones its run began with: nothing to keep in step) */
 	}
 	if (_mirrorCount == _mirrorRoom) {
 		unsigned room = _mirrorRoom != 0 ? _mirrorRoom * 2 : 8;
@@ -8677,8 +8856,279 @@ alioth_half_texels(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t *
 		_mirrorWrites = writes;
 		_mirrorRoom = room;
 	}
-	_mirrorUses[_mirrorCount] = [m retain];
+	if (!taken) {
+		[m retain];
+	} else if (!alioth_try_retain(m)) {
+		return;
+	}
+	_mirrorUses[_mirrorCount] = m;
 	_mirrorWrites[_mirrorCount++] = written;
+}
+
+/* (12-10, W10 P4.3) the mirrors an MTLArgumentEncoder encoded into `buffer`, if it is an argument buffer of ours:
+ * noted as read (what says written is -useResource:'s MTLResourceUsageWrite). Under alioth_mirror_lock; not while
+ * stepping through a run. */
+- (void)aliothMirrorHeldBy:(id)buffer
+{
+	CFSetRef set;
+
+	if (_mirrorStepping || buffer == nil || __atomic_load_n(&alioth_arg_holders_n, __ATOMIC_RELAXED) == 0 ||
+	    alioth_arg_holders == NULL || (set = CFDictionaryGetValue(alioth_arg_holders, (const void *)buffer)) == NULL) {
+		return;
+	}
+	CFIndex n = CFSetGetCount(set);
+	const void *small[16], **all = n <= 16 ? small : malloc((size_t)n * sizeof(void *));
+
+	if (n == 0 || all == NULL) {
+		return;
+	}
+	CFSetGetValues(set, all);
+	for (CFIndex i = 0; i < n; i++) {
+		[self aliothMirrorNote:(id)all[i] written:NO taken:YES];
+	}
+	if (all != small) {
+		free(all);
+	}
+}
+
+/* (12-10, W10 P4.3) -useResource:usage: and its kin, from any encoder of this buffer before it is committed (a parallel
+ * encoder's on several threads: under alioth_mirror_lock): the resource's mirror noted for its whole run, written when
+ * the usage has MTLResourceUsageWrite. Nothing while no mirror lives (without metal_nocopy=1, never). */
+- (void)aliothMirrorUse:(id)resource usage:(NSUInteger)usage
+{
+	if (resource == nil || __atomic_load_n(&alioth_mirrors, __ATOMIC_RELAXED) == 0) {
+		return;
+	}
+	pthread_mutex_lock(&alioth_mirror_lock);
+	[self aliothMirrorNote:resource written:(usage & 2) != 0];     /* (MTLResourceUsageWrite) */
+	pthread_mutex_unlock(&alioth_mirror_lock);
+}
+
+/* (12-09, W9 A3.2; 12-10: one item, for -aliothMirrorsIn and -aliothMirrorStep:) what a work or a blit names: each
+ * bound object written where its pipeline stage stores to that slot (its reflection), as a render pass's attachment or
+ * a blit's destination; read anywhere else -- and (W10 P4.3) the mirrors encoded into the buffers it binds */
+- (void)aliothMirrorNoteItem:(id)item
+{
+	if (object_getClass(item) == [AliothMetalWork class]) {
+		AliothMetalWork *w = item;
+
+		if (w->pipeline != nil) {
+			uint64_t wb = [w->pipeline aliothWrittenSlots:0 textures:NO];
+			uint64_t wt = [w->pipeline aliothWrittenSlots:0 textures:YES];
+
+			for (unsigned i = 0; i < w->count && i < RW_MAX_BUFFERS; i++) {
+				[self aliothMirrorNote:w->buffers[i] written:(wb >> i) & 1];
+				[self aliothMirrorHeldBy:w->buffers[i]];
+			}
+			for (unsigned i = 0; i < w->textureCount && i < RW_MAX_BUFFERS; i++) {
+				[self aliothMirrorNote:w->textures[i] written:(wt >> i) & 1];
+			}
+			[self aliothMirrorNote:w->indirectBuffer written:NO];
+			return;
+		}
+		if (w->render != nil) {
+			uint64_t vb = [w->render aliothWrittenSlots:0 textures:NO], fb = [w->render aliothWrittenSlots:1 textures:NO];
+			uint64_t vt = [w->render aliothWrittenSlots:0 textures:YES], ft = [w->render aliothWrittenSlots:1 textures:YES];
+
+			for (unsigned i = 0; i < w->vertexBufferCount && i < RW_MAX_BUFFERS; i++) {
+				[self aliothMirrorNote:w->vertexBuffers[i] written:(vb >> i) & 1];
+				[self aliothMirrorHeldBy:w->vertexBuffers[i]];
+			}
+			for (unsigned i = 0; i < w->count && i < RW_MAX_BUFFERS; i++) {
+				[self aliothMirrorNote:w->buffers[i] written:(fb >> i) & 1];
+				[self aliothMirrorHeldBy:w->buffers[i]];
+			}
+			for (unsigned i = 0; i < w->vertexTextureCount && i < RW_MAX_BUFFERS; i++) {
+				[self aliothMirrorNote:w->vertexTextures[i] written:(vt >> i) & 1];
+			}
+			for (unsigned i = 0; i < w->textureCount && i < RW_MAX_BUFFERS; i++) {
+				[self aliothMirrorNote:w->textures[i] written:(ft >> i) & 1];
+			}
+			[self aliothMirrorNote:w->indexBuffer written:NO];
+			[self aliothMirrorNote:w->indirectBuffer written:NO];
+		}
+		/* (a pass's attachments, a clear-only pass's too) */
+		for (unsigned i = 0; i < w->colorCount && i < 8; i++) {
+			[self aliothMirrorNote:w->color[i] written:YES];
+		}
+		[self aliothMirrorNote:w->depth written:YES];
+	} else if ([item isKindOfClass:[AliothMetalBlit class]]) {
+		[self aliothMirrorNote:((AliothMetalBlit *)item)->source written:NO];
+		[self aliothMirrorNote:((AliothMetalBlit *)item)->destination written:YES];
+	}
+}
+
+/*
+ * (12-10, W10 P4.2; under alioth_mirror_lock, once every mirror is noted) A no-copy buffer and a texture over it, or
+ * two textures over one buffer, among them: the buffer noted too (read) where only its textures are named -- its GPU
+ * copy is what the others are kept in step through -- and each one's family set for -aliothMirrorStep:.
+ */
+- (void)aliothMirrorFamilies
+{
+	Class bc = [AliothMetalBuffer class];
+	const unsigned n = _mirrorCount;
+	BOOL any = NO;
+
+	for (unsigned i = 0; i < n; i++) {
+		id b = [_mirrorUses[i] isKindOfClass:bc] ? nil : [_mirrorUses[i] aliothMirrorBuffer];
+		BOOL shared = NO;
+
+		for (unsigned j = 0; b != nil && j < n && !shared; j++) {
+			shared = j != i && (_mirrorUses[j] == b || (![_mirrorUses[j] isKindOfClass:bc] &&
+			    [_mirrorUses[j] aliothMirrorBuffer] == b));
+		}
+		if (shared) {
+			[self aliothMirrorNote:b written:NO];   /* (nothing when it is there already) */
+			any = YES;
+		}
+	}
+	if (!any) {
+		return;
+	}
+	free(_mirrorFamily);
+	free(_mirrorState);
+	_mirrorFamily = malloc(_mirrorCount * sizeof(int));
+	_mirrorState = calloc(_mirrorCount, 1);
+	if (_mirrorFamily == NULL || _mirrorState == NULL) {
+		RW_AGAIN("metal_nocopy: no memory to keep a no-copy buffer and the textures over it in step in one command "
+			 "buffer; each keeps its own copy until it is done\n");
+		return;
+	}
+	for (unsigned i = 0; i < _mirrorCount; i++) {
+		_mirrorFamily[i] = -1;
+	}
+	for (unsigned i = 0; i < _mirrorCount; i++) {
+		id b = [_mirrorUses[i] isKindOfClass:bc] ? nil : [_mirrorUses[i] aliothMirrorBuffer];
+
+		for (unsigned j = 0; b != nil && j < _mirrorCount; j++) {
+			if (_mirrorUses[j] == b) {
+				_mirrorFamily[i] = (int)j;
+				_mirrorFamily[j] = (int)j;
+				break;
+			}
+		}
+	}
+	_mirrorSync = YES;
+}
+
+/*
+ * (12-10, W10 P4.2) Before each work or blit of a run with families (-aliothMirrorFamilies): for each family the item
+ * names -- a no-copy buffer at f and the textures over it --
+ *   - when it names a member other than a texture whose copy has another work's writes (DIRTY), or names a texture
+ *     whose copy lacks what the buffer's was given (STALE): every DIRTY texture's texels into the buffer's copy (which is
+ *     then GIVEN, and every other texture STALE), then each STALE texture it names filled from the buffer's copy;
+ *   - then what it may write: the buffer -> every texture STALE; a texture -> DIRTY.
+ * A texture written by one work and read by the next through itself costs nothing; through the buffer, one copy.
+ */
+- (void)aliothMirrorStep:(id)item
+{
+	BOOL locked = NO;
+
+	_mirrorStepping = YES;
+	[self aliothMirrorNoteItem:item];
+	_mirrorStepping = NO;
+	for (unsigned f = 0; f < _mirrorCount; f++) {
+		unsigned named = 0;
+		BOOL need = NO;
+
+		if (_mirrorFamily[f] != (int)f) {
+			continue;
+		}
+		for (unsigned i = 0; i < _mirrorCount; i++) {
+			if (_mirrorFamily[i] == (int)f && (_mirrorState[i] & ALIOTH_MS_NAMED) != 0) {
+				named++;
+				need |= (_mirrorState[i] & ALIOTH_MS_STALE) != 0;
+			}
+		}
+		if (named == 0) {
+			continue;
+		}
+		for (unsigned i = 0; i < _mirrorCount && !need; i++) {
+			need = i != f && _mirrorFamily[i] == (int)f && (_mirrorState[i] & ALIOTH_MS_DIRTY) != 0 &&
+			    named > ((_mirrorState[i] & ALIOTH_MS_NAMED) != 0 ? 1u : 0u);
+		}
+		if (need) {
+			if (!locked) {
+				pthread_mutex_lock(&alioth_mirror_lock);
+				locked = YES;
+			}
+			RW_AGAIN("metal_nocopy: a no-copy buffer and a texture over it used in one command buffer: their GPU copies "
+				 "kept in step between its works\n");
+			for (unsigned i = 0; i < _mirrorCount; i++) {
+				if (i == f || _mirrorFamily[i] != (int)f || (_mirrorState[i] & ALIOTH_MS_DIRTY) == 0) {
+					continue;
+				}
+				[(AliothMetalTexture *)_mirrorUses[i] aliothMirrorSync:YES];
+				_mirrorState[i] &= (unsigned char)~ALIOTH_MS_DIRTY;
+				_mirrorState[f] |= ALIOTH_MS_GIVEN;
+				for (unsigned k = 0; k < _mirrorCount; k++) {
+					if (k != f && k != i && _mirrorFamily[k] == (int)f) {
+						_mirrorState[k] |= ALIOTH_MS_STALE;
+					}
+				}
+			}
+			for (unsigned i = 0; i < _mirrorCount; i++) {
+				if (i != f && _mirrorFamily[i] == (int)f &&
+				    (_mirrorState[i] & (ALIOTH_MS_NAMED | ALIOTH_MS_STALE)) == (ALIOTH_MS_NAMED | ALIOTH_MS_STALE)) {
+					[(AliothMetalTexture *)_mirrorUses[i] aliothMirrorSync:NO];
+					_mirrorState[i] &= (unsigned char)~ALIOTH_MS_STALE;
+				}
+			}
+		}
+		for (unsigned i = 0; i < _mirrorCount; i++) {
+			if (_mirrorFamily[i] != (int)f) {
+				continue;
+			}
+			if (i == f && (_mirrorState[i] & ALIOTH_MS_WRITTEN) != 0) {
+				for (unsigned k = 0; k < _mirrorCount; k++) {
+					if (k != f && _mirrorFamily[k] == (int)f) {
+						_mirrorState[k] |= ALIOTH_MS_STALE;
+					}
+				}
+			} else if (i != f && (_mirrorState[i] & ALIOTH_MS_WRITTEN) != 0) {
+				_mirrorState[i] |= ALIOTH_MS_DIRTY;
+			}
+		}
+		for (unsigned i = 0; i < _mirrorCount; i++) {
+			if (_mirrorFamily[i] == (int)f) {
+				_mirrorState[i] &= (unsigned char)~(ALIOTH_MS_NAMED | ALIOTH_MS_WRITTEN);
+			}
+		}
+	}
+	if (locked) {
+		pthread_mutex_unlock(&alioth_mirror_lock);
+	}
+}
+
+/*
+ * (12-10, W10 P4.2) After the run's last work: of each family, what is copied back once the GPU is done is what holds
+ * the last writes -- the buffer when it was written or GIVEN a texture's writes, and after it a texture still DIRTY --
+ * and not a texture whose writes the buffer's copy holds (its copy may be older than the buffer's there). Serials as
+ * -aliothMirrorsIn would have set them for that.
+ */
+- (void)aliothMirrorSyncEnd
+{
+	pthread_mutex_lock(&alioth_mirror_lock);
+	for (unsigned i = 0; i < _mirrorCount; i++) {
+		uint64_t *s;
+
+		if (_mirrorFamily[i] < 0) {
+			continue;
+		}
+		s = [_mirrorUses[i] aliothMirrorSerials];
+		if (_mirrorFamily[i] == (int)i) {
+			if ((_mirrorState[i] & ALIOTH_MS_GIVEN) != 0 && !_mirrorWrites[i]) {
+				_mirrorWrites[i] = YES;
+				s[0] = _mirrorRun;
+			}
+		} else if (_mirrorWrites[i] && (_mirrorState[i] & ALIOTH_MS_DIRTY) == 0) {
+			_mirrorWrites[i] = NO;
+			if (s[0] == _mirrorRun) {
+				s[0] = s[1];
+			}
+		}
+	}
+	pthread_mutex_unlock(&alioth_mirror_lock);
 }
 
 /*
@@ -8689,58 +9139,16 @@ alioth_half_texels(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t *
  */
 - (void)aliothMirrorsIn
 {
-	Class work_class = [AliothMetalWork class], blit_class = [AliothMetalBlit class];
-
+	/* (12-10, W10 P4.3: under the lock from the start -- the argument buffers' sets are read under it) */
+	pthread_mutex_lock(&alioth_mirror_lock);
 	for (id item in _work) {
-		if (object_getClass(item) == work_class) {
-			AliothMetalWork *w = item;
-
-			if (w->pipeline != nil) {
-				uint64_t wb = [w->pipeline aliothWrittenSlots:0 textures:NO];
-				uint64_t wt = [w->pipeline aliothWrittenSlots:0 textures:YES];
-
-				for (unsigned i = 0; i < w->count && i < RW_MAX_BUFFERS; i++) {
-					[self aliothMirrorNote:w->buffers[i] written:(wb >> i) & 1];
-				}
-				for (unsigned i = 0; i < w->textureCount && i < RW_MAX_BUFFERS; i++) {
-					[self aliothMirrorNote:w->textures[i] written:(wt >> i) & 1];
-				}
-				[self aliothMirrorNote:w->indirectBuffer written:NO];
-				continue;
-			}
-			if (w->render != nil) {
-				uint64_t vb = [w->render aliothWrittenSlots:0 textures:NO], fb = [w->render aliothWrittenSlots:1 textures:NO];
-				uint64_t vt = [w->render aliothWrittenSlots:0 textures:YES], ft = [w->render aliothWrittenSlots:1 textures:YES];
-
-				for (unsigned i = 0; i < w->vertexBufferCount && i < RW_MAX_BUFFERS; i++) {
-					[self aliothMirrorNote:w->vertexBuffers[i] written:(vb >> i) & 1];
-				}
-				for (unsigned i = 0; i < w->count && i < RW_MAX_BUFFERS; i++) {
-					[self aliothMirrorNote:w->buffers[i] written:(fb >> i) & 1];
-				}
-				for (unsigned i = 0; i < w->vertexTextureCount && i < RW_MAX_BUFFERS; i++) {
-					[self aliothMirrorNote:w->vertexTextures[i] written:(vt >> i) & 1];
-				}
-				for (unsigned i = 0; i < w->textureCount && i < RW_MAX_BUFFERS; i++) {
-					[self aliothMirrorNote:w->textures[i] written:(ft >> i) & 1];
-				}
-				[self aliothMirrorNote:w->indexBuffer written:NO];
-				[self aliothMirrorNote:w->indirectBuffer written:NO];
-			}
-			/* (a pass's attachments, a clear-only pass's too) */
-			for (unsigned i = 0; i < w->colorCount && i < 8; i++) {
-				[self aliothMirrorNote:w->color[i] written:YES];
-			}
-			[self aliothMirrorNote:w->depth written:YES];
-		} else if ([item isKindOfClass:blit_class]) {
-			[self aliothMirrorNote:((AliothMetalBlit *)item)->source written:NO];
-			[self aliothMirrorNote:((AliothMetalBlit *)item)->destination written:YES];
-		}
+		[self aliothMirrorNoteItem:item];
 	}
 	if (_mirrorCount == 0) {
+		pthread_mutex_unlock(&alioth_mirror_lock);
 		return;
 	}
-	pthread_mutex_lock(&alioth_mirror_lock);
+	[self aliothMirrorFamilies];         /* (12-10, W10 P4.2) */
 	_mirrorRun = ++alioth_mirror_serial;
 	for (unsigned i = 0; i < _mirrorCount; i++) {
 		alioth_mirror_settle(_mirrorUses[i]);
@@ -8924,6 +9332,10 @@ alioth_strict(void)
 	for (id item in _work) {
 		AliothMetalWork *work = item;
 
+		/* (12-10, W10 P4.2, metal_nocopy=1) a no-copy buffer and a texture over it among its mirrors: kept in step */
+		if (_mirrorSync) {
+			[self aliothMirrorStep:item];
+		}
 		if (object_getClass(item) == work_class) {
 			goto a_work;
 		}
@@ -9116,6 +9528,9 @@ alioth_strict(void)
 	_status = RW_CB_SCHEDULED;   /* submitted; the fence below is what makes it completed */
 done:
 	alioth_running--;
+	if (_mirrorSync) {
+		[self aliothMirrorSyncEnd];     /* (12-10, W10 P4.2: what is copied back, before anyone can) */
+	}
 	if (_activeQuery != nil) {
 		[self aliothQueryStep:nil];     /* (a pass left with its query running: ended with the buffer's work) */
 	}
@@ -11009,28 +11424,37 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
  * there is no third state for residency to be about. What the application still owes is
  * what Metal makes it owe: keeping the resource alive, and this driver turns a resource
  * destroyed after it was encoded into a sentence rather than a read of freed memory.
+ *
+ * (12-10, W10 P4.3) One thing they do say here, with metal_nocopy=1: a mirror (a no-copy
+ * buffer, a texture over caller memory) named is filled from the caller's memory for the
+ * command buffer and, when the usage has MTLResourceUsageWrite, copied back after it --
+ * what an argument buffer reaches is otherwise not among what its draws bind.
  */
 - (void)useResource:(id)resource usage:(NSUInteger)usage stages:(NSUInteger)stages
 {
-	(void)resource; (void)usage; (void)stages;
+	(void)stages;
+	[_commandBuffer aliothMirrorUse:resource usage:usage];
 }
 - (void)useResource:(id)resource usage:(NSUInteger)usage
 {
-	(void)resource; (void)usage;
 	RW_ONCE("-useResource: is a no-op here: every member of an argument "
 		"buffer is bound explicitly from what the encoder recorded, so there is no "
 		"residency to arrange and no handle for the GPU to follow\n");
+	[_commandBuffer aliothMirrorUse:resource usage:usage];
 }
 - (void)useResources:(const id *)resources count:(NSUInteger)count usage:(NSUInteger)usage
 {
-	(void)resources; (void)count; (void)usage;
+	for (NSUInteger i = 0; resources != NULL && i < count; i++) {
+		[_commandBuffer aliothMirrorUse:resources[i] usage:usage];
+	}
 }
 - (void)useResources:(const id *)resources
 	       count:(NSUInteger)count
 	       usage:(NSUInteger)usage
 	      stages:(NSUInteger)stages
 {
-	(void)resources; (void)count; (void)usage; (void)stages;
+	(void)stages;
+	[self useResources:resources count:count usage:usage];
 }
 - (void)useHeap:(id)heap
 {
@@ -12596,10 +13020,17 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 	[self dispatchThreadgroups:groups threadsPerThreadgroup:size];
 }
 
-- (void)useResource:(id)resource usage:(NSUInteger)usage { (void)resource; (void)usage; }
+/* (12-10, W10 P4.3) residency is nothing to arrange here (the render encoder's -useResource: says why); with
+ * metal_nocopy=1 a mirror it names is filled for the command buffer and, for MTLResourceUsageWrite, copied back */
+- (void)useResource:(id)resource usage:(NSUInteger)usage
+{
+	[_commandBuffer aliothMirrorUse:resource usage:usage];
+}
 - (void)useResources:(const id *)resources count:(NSUInteger)count usage:(NSUInteger)usage
 {
-	(void)resources; (void)count; (void)usage;
+	for (NSUInteger i = 0; resources != NULL && i < count; i++) {
+		[_commandBuffer aliothMirrorUse:resources[i] usage:usage];
+	}
 }
 - (void)memoryBarrierWithScope:(NSUInteger)scope { (void)scope; }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index
@@ -12983,6 +13414,9 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 	if (mesa.argbuf_encode_buffer([_destination mesaBuffer], _offset, (unsigned)index,
 				      [buffer mesaBuffer], offset, why, sizeof(why)) != 0) {
 		rw_print("%s\n", why);
+	} else if (buffer != nil && [(AliothMetalBuffer *)buffer aliothIsMirror]) {
+		/* (12-10, W10 P4.3, metal_nocopy=1) a mirror: filled whenever a work binds this argument buffer */
+		alioth_arg_mirror_add(_destination, buffer);
 	}
 }
 
@@ -13012,6 +13446,9 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 	if (mesa.argbuf_encode_texture([_destination mesaBuffer], _offset, (unsigned)index,
 				       [texture mesaTexture], why, sizeof(why)) != 0) {
 		rw_print("%s\n", why);
+	} else if (texture != nil && [(AliothMetalTexture *)texture aliothMirrorRoot] != nil) {
+		/* (12-10, W10 P4.3, metal_nocopy=1) a mirror (or a view of one): filled whenever a work binds this buffer */
+		alioth_arg_mirror_add(_destination, [(AliothMetalTexture *)texture aliothMirrorRoot]);
 	}
 }
 
