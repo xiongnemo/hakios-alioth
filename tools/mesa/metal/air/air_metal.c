@@ -4730,6 +4730,12 @@ rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
    compute->caps.static_shared_bytes = compute->info.threadgroup_bytes;
    compute->caps.max_threads_per_group = device->max_threads_per_group;
    compute->caps.thread_execution_width = device->thread_execution_width;
+   /* (W10 P3.2) a kernel that takes a 64-bit SIMD-group vote (simd_ballot, simd_active_threads_mask) is held to
+    * one 64-lane wave (air_intrinsics.c ballot64: SUBGROUP_SIZE_REQUIRE_64, tools/mesa/metal/ir3-wavesize-require.patch
+    * -> IR3_SINGLE_ONLY), and on the GPU that is its width -- what it reports, not the screen's 32. (A software
+    * screen keeps its own: llvmpipe's vector width is the SIMD-group there.) */
+   if (!device->software && compute->nir->info.subgroup_size == SUBGROUP_SIZE_REQUIRE_64)
+      compute->caps.thread_execution_width = 64;
    /* And which of those buffer indices are sets rather than arguments, so that a driver
     * knows which of its bound buffers to pass as rwa_dispatch_buffers' array.
     */
