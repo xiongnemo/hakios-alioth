@@ -224,7 +224,45 @@ struct rwa_device {
     * construction: a buffer joins only when something is encoded into it.
     */
    struct rwa_buffer *encoded;
+
+   /* (2026-12-09, W10 P0.3) what draws and dispatches bound, RWA_BC_* (air_metal.h rwa_device_bind_counts) */
+   uint64_t bind_counts[RWA_BIND_COUNTS];
+
+   /* (2026-12-09, W10 P0.3) WHAT THE CONTEXT HOLDS for a draw's fragment [0] and vertex [1] stage, as this library
+    * last bound it: each constant buffer slot's resource, offset and size (res NULL: not known, or a copy -- a copy is
+    * never the same twice), the shader buffers, and the vertex buffers. A bind can then be told to be the same as
+    * what is there: counted (bind_counts), and with HAKIOS_METAL_BIND_FILTER=1 not made again (P2c).
+    *
+    * Why a pointer here cannot be a NEW resource at an old one's address: Gallium holds a reference on whatever is
+    * bound (util_copy_constant_buffer, fd_set_shader_buffers, util_set_vertex_buffers_mask), and this library never
+    * unbinds a buffer slot after a draw (struct rwa_bound), so a resource named here is alive for as long as it is
+    * named. Forgotten -- every entry unknown again -- wherever anything else binds or unbinds those slots
+    * (held_forget: a pipeline destroyed, a software screen's constant data, the device closed). freedreno's own
+    * blitter puts back what it saved (fd_blitter_pipe_end), and a new batch makes freedreno track every binding
+    * again by itself (fd_context_batch: fd_context_all_dirty), so neither leaves this record wrong. */
+   struct {
+      struct rwa_held_cb {
+         struct pipe_resource *res;
+         unsigned offset, size;
+      } cb[PIPE_MAX_CONSTANT_BUFFERS];
+      struct pipe_shader_buffer sb[PIPE_MAX_SHADER_BUFFERS];
+      unsigned num_ssbo, sb_writable;
+      bool sb_known;
+   } held[2];
+   struct pipe_vertex_buffer held_vb[PIPE_MAX_ATTRIBS];
+   unsigned held_nvb;
+   bool held_vb_known;
 };
+
+/* (2026-12-09, W10 P0.3) every entry of rwa_device.held unknown: the next bind of each slot is made, and not the same */
+static void
+held_forget(struct rwa_device *device)
+{
+   memset(device->held, 0, sizeof(device->held));
+   memset(device->held_vb, 0, sizeof(device->held_vb));
+   device->held_nvb = 0;
+   device->held_vb_known = false;
+}
 
 /*
  * WHAT AN MTLArgumentEncoder LEAVES BEHIND, which is a record and not bytes.
@@ -1544,14 +1582,23 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen, bool base_grou
 
 /* the shader's constant data where constant_data_to_ubo made it read from (software screens) */
 static void
-sw_bind_constant_data(struct pipe_context *pipe, enum pipe_shader_type stage, const nir_shader *nir)
+sw_bind_constant_data(struct rwa_device *device, enum pipe_shader_type stage, const nir_shader *nir)
 {
+   struct pipe_context *pipe = device->pipe;
+
    if (!nir || !nir->constant_data_size)
       return;
    struct pipe_constant_buffer cdata = {
       .user_buffer = nir->constant_data, .buffer_size = nir->constant_data_size,
    };
-   pipe->set_constant_buffer(pipe, stage, sw_constant_ubo(pipe->screen, nir), false, &cdata);
+   unsigned slot = sw_constant_ubo(pipe->screen, nir);
+   pipe->set_constant_buffer(pipe, stage, slot, false, &cdata);
+   /* (2026-12-09, W10 P0.3) a copy of another kind (rwa_device.bind_counts), and the slot no longer what it held */
+   device->bind_counts[RWA_BC_COPY_OTHER]++;
+   device->bind_counts[RWA_BC_COPY_OTHER_BYTES] += nir->constant_data_size;
+   int k = stage == PIPE_SHADER_FRAGMENT ? 0 : stage == PIPE_SHADER_VERTEX ? 1 : -1;
+   if (k >= 0 && slot < PIPE_MAX_CONSTANT_BUFFERS)
+      device->held[k].cb[slot].res = NULL;
 }
 
 struct rwa_device *
@@ -5436,11 +5483,30 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
          if (boffset % device->ubo_offset_align == 0) {
             cb.buffer = b->res;
          } else {
-            size_t want = r->size && r->size <= left ? r->size : left;
+            bool rest = !(r->size && r->size <= left);
+            size_t want = rest ? left : r->size;
 
             cb.user_buffer = (const char *)b->map + boffset;
             cb.buffer_offset = 0;
             cb.buffer_size = (unsigned)want;
+            /* (2026-12-09, W10 P0.3) a copy for its offset, and whether it took the rest of the buffer */
+            device->bind_counts[RWA_BC_COPY_OFFSET]++;
+            device->bind_counts[RWA_BC_COPY_OFFSET_BYTES] += want;
+            if (rest) {
+               device->bind_counts[RWA_BC_COPY_REST]++;
+               device->bind_counts[RWA_BC_COPY_REST_BYTES] += want;
+            }
+         }
+         /* (2026-12-09, W10 P0.3) a draw's stage: whether its slot holds this already (rwa_device.held) */
+         device->bind_counts[RWA_BC_CB]++;
+         if (k >= 0) {
+            struct rwa_held_cb *h = &device->held[k].cb[r->index];
+
+            if (cb.buffer && h->res == cb.buffer && h->offset == cb.buffer_offset && h->size == cb.buffer_size)
+               device->bind_counts[RWA_BC_CB_SAME]++;
+            h->res = cb.buffer;     /* (NULL for a copy: never the same) */
+            h->offset = cb.buffer_offset;
+            h->size = cb.buffer_size;
          }
          pipe->set_constant_buffer(pipe, stage, r->index, false, &cb);
          break;
@@ -5597,8 +5663,27 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       num_samplers = MAX2(num_samplers, i + 1);
    }
 
-   if (num_ssbo)
+   if (num_ssbo) {
+      /* (2026-12-09, W10 P0.3) a draw's stage: whether the context holds these shader buffers already, the same
+       * resources at the same offsets and sizes, written the same (rwa_device.held) */
+      if (k >= 0) {
+         bool same = device->held[k].sb_known && device->held[k].num_ssbo == num_ssbo &&
+                     device->held[k].sb_writable == writable;
+
+         for (unsigned i = 0; same && i < num_ssbo; i++)
+            same = device->held[k].sb[i].buffer == sb[i].buffer &&
+                   device->held[k].sb[i].buffer_offset == sb[i].buffer_offset &&
+                   device->held[k].sb[i].buffer_size == sb[i].buffer_size;
+         device->bind_counts[RWA_BC_SB]++;
+         if (same)
+            device->bind_counts[RWA_BC_SB_SAME]++;
+         memcpy(device->held[k].sb, sb, num_ssbo * sizeof(sb[0]));
+         device->held[k].num_ssbo = num_ssbo;
+         device->held[k].sb_writable = writable;
+         device->held[k].sb_known = true;
+      }
       pipe->set_shader_buffers(pipe, stage, 0, num_ssbo, sb, writable);
+   }
    if (num_images)
       pipe->set_shader_images(pipe, stage, 0, num_images, 0, images);
    if (k >= 0 && keep) {
@@ -5608,17 +5693,25 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
 
       /* the same views at the same slots, none more and none fewer: nothing to bind; else these, and the slots the
        * last draw had beyond them let go */
+      if (num_views || had_views)
+         d->bind_counts[RWA_BC_VIEWS]++;   /* (2026-12-09, W10 P0.3: and below, the same as kept) */
       if (num_views != had_views || memcmp(views, d->kept[k].views, num_views * sizeof(views[0])) != 0) {
          pipe->set_sampler_views(pipe, stage, 0, num_views, had_views > num_views ? had_views - num_views : 0, false,
                                  views);
          memcpy(d->kept[k].views, views, sizeof(d->kept[k].views));
          d->kept[k].num_views = num_views;
+      } else if (num_views) {
+         d->bind_counts[RWA_BC_VIEWS_SAME]++;
       }
       /* (samplers[] is zero past num_samplers, so binding ns of them clears what the last draw had beyond) */
+      if (num_samplers || had_samplers)
+         d->bind_counts[RWA_BC_SAMPLERS]++;
       if (num_samplers != had_samplers || memcmp(samplers, d->kept[k].samplers, ns * sizeof(samplers[0])) != 0) {
          pipe->bind_sampler_states(pipe, stage, 0, ns, samplers);
          memcpy(d->kept[k].samplers, samplers, sizeof(d->kept[k].samplers));
          d->kept[k].num_samplers = num_samplers;
+      } else if (num_samplers) {
+         d->bind_counts[RWA_BC_SAMPLERS_SAME]++;
       }
       bound->num_views = bound->num_samplers = 0;   /* (left bound: nothing for unbind_stage to take back) */
    } else {
@@ -5834,7 +5927,7 @@ dispatch_from(struct rwa_compute *compute, const struct rwa_bindings *bindings,
                   bindings, table, table_count, name, &bound, false, why, why_size) != 0)
       return -1;
    if (device->software)
-      sw_bind_constant_data(pipe, PIPE_SHADER_COMPUTE, compute->nir);   /* (12-09: constant_data_to_ubo) */
+      sw_bind_constant_data(device, PIPE_SHADER_COMPUTE, compute->nir);   /* (12-09: constant_data_to_ubo) */
 
    struct pipe_grid_info grid = {
       .work_dim = 3,
@@ -8866,6 +8959,17 @@ rwa_device_pipeline_times(struct rwa_device *device, uint64_t out[4])
       out[i] = device ? __atomic_exchange_n(&device->pipeline_times[i], 0, __ATOMIC_RELAXED) : 0;
 }
 
+/* (2026-12-09, W10 P0.3) air_metal.h; counted under the caller's lock, so read under it for exact numbers */
+unsigned
+rwa_device_bind_counts(struct rwa_device *device, uint64_t *out, unsigned n)
+{
+   unsigned filled = MIN2(n, (unsigned)RWA_BIND_COUNTS);
+
+   for (unsigned i = 0; i < filled; i++)
+      out[i] = device ? __atomic_exchange_n(&device->bind_counts[i], 0, __ATOMIC_RELAXED) : 0;
+   return filled;
+}
+
 /* (the K40's, 11-16) the caller's lock (air_metal.h) */
 void
 rwa_device_set_lock(struct rwa_device *device, void (*lock)(void *), void (*unlock)(void *), void *context)
@@ -8886,6 +8990,7 @@ rwa_render_destroy(struct rwa_render *render)
 
    memset(&render->device->bound, 0, sizeof(render->device->bound));   /* (the K40's: rwa_device.bound says why) */
    kept_drop(render->device);   /* (the K40's, 11-16: its own samplers may be what is kept bound, rwa_device.kept) */
+   held_forget(render->device); /* (2026-12-09, W10: its vertex buffers are unbound below; rwa_device.held) */
    /* Unbound before deleted, each of them, for the reason delete_compute_state and
     * rwa_sampler_destroy give: a Gallium context holds a pointer to the state bound in
     * it, and softpipe's delete is a plain FREE, so a state deleted while bound leaves
@@ -9641,10 +9746,26 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * set_vertex_buffers rather than in draw_vbo. Neither driver here does, so the
     * other order worked; it worked by permission and not by contract.
     */
+   bool velem_bound = false;   /* (2026-12-09, W10: the elements bound now, so the buffers must be too, below) */
    if (device->bound.velem != render->velem) {
       pipe->bind_vertex_elements_state(pipe, render->velem);
       device->bound.velem = render->velem;
+      velem_bound = true;
    }
+   /* (2026-12-09, W10 P0.3) whether the context holds these vertex buffers already: the same resources at the same
+    * offsets in the same number of slots, the elements not bound again (rwa_device.held) */
+   bool vb_same = !velem_bound && device->held_vb_known && device->held_nvb == nvb;
+   for (unsigned v = 0; vb_same && v < nvb; v++)
+      vb_same = device->held_vb[v].buffer.resource == vbs[v].buffer.resource &&
+                device->held_vb[v].buffer_offset == vbs[v].buffer_offset &&
+                device->held_vb[v].is_user_buffer == vbs[v].is_user_buffer;
+   device->bind_counts[RWA_BC_DRAWS]++;
+   device->bind_counts[RWA_BC_VB]++;
+   if (vb_same)
+      device->bind_counts[RWA_BC_VB_SAME]++;
+   memcpy(device->held_vb, vbs, nvb * sizeof(vbs[0]));   /* (pointers only: the context holds the references) */
+   device->held_nvb = nvb;
+   device->held_vb_known = true;
    pipe->set_vertex_buffers(pipe, nvb, vbs);
 
    struct rwa_bound fbound = { 0 }, vbound = { 0 };
@@ -9665,9 +9786,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       goto unbind;
    if (device->software) {
       /* (12-09) the stages' constant data where constant_data_to_ubo made them read it */
-      sw_bind_constant_data(pipe, PIPE_SHADER_FRAGMENT, render->sw_fs);
+      sw_bind_constant_data(device, PIPE_SHADER_FRAGMENT, render->sw_fs);
       if (!render->generated_vertex)
-         sw_bind_constant_data(pipe, PIPE_SHADER_VERTEX, render->sw_vs);
+         sw_bind_constant_data(device, PIPE_SHADER_VERTEX, render->sw_vs);
    }
 
    /* clear_color NULL is MTLLoadActionLoad: keep what the attachment holds. A pointer

@@ -747,6 +747,26 @@ static uint64_t alioth_memoryless_counts[2];
 /* (the K40's, 11-17) works in the window: taken from the pool, made fresh because it was empty (+[AliothMetalWork
  * allocWithZone:]) -- the run thread keeps more buffers in flight, so more works alive at once */
 static uint64_t alioth_work_counts[2];
+/* (2026-12-09, W10 P0.3) bytes zeroed for works taken from the pool (+allocWithZone:'s memset, or metal_work_lazy's
+ * clear at recycle) -- counted whatever metal_stats says, said in its window */
+static uint64_t alioth_work_zeroed;
+/* (2026-12-09, W10 P0.3) metal_nocopy=1's mirrors in the window: [0] buffers and [1] textures made mirrors, [2] fills of
+ * a GPU copy from the caller's memory and [3] their bytes, [4] copies back and [5] their bytes */
+static uint64_t alioth_mirror_counts[6];
+/* (2026-12-09, W10 P0.3) what the library bound (rwa_device_bind_counts; looked up, not required), its RWA_BC_* as
+ * air_metal.h has them */
+static unsigned (*alioth_bind_counts)(struct rwa_device *, uint64_t *, unsigned);
+enum { BC_DRAWS, BC_CB, BC_CB_SAME, BC_CB_SKIPPED, BC_COPY_OFFSET, BC_COPY_OFFSET_BYTES, BC_COPY_REST, BC_COPY_REST_BYTES,
+	BC_COPY_OTHER, BC_COPY_OTHER_BYTES, BC_COPY_TRIMMED_BYTES, BC_SB, BC_SB_SAME, BC_SB_SKIPPED, BC_VB, BC_VB_SAME,
+	BC_VB_SKIPPED, BC_VIEWS, BC_VIEWS_SAME, BC_SAMPLERS, BC_SAMPLERS_SAME, BC_N };
+
+/* (2026-12-09, W10 P0.3) a mirror's copy counted: `which` 2 a fill from the caller's memory, 4 a copy back */
+static void
+alioth_mirror_count(unsigned which, uint64_t bytes)
+{
+	__atomic_fetch_add(&alioth_mirror_counts[which], 1, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&alioth_mirror_counts[which + 1], bytes, __ATOMIC_RELAXED);
+}
 
 /* (the K40's, 11-16) boot-arg metal_lazy_memoryless=0: memoryless textures get their memory when made, as before */
 static BOOL
@@ -917,6 +937,49 @@ alioth_stats_commit(void)
 	if (reused + fresh != 0) {
 		rw_print("stats: works: %llu from the pool, %llu made fresh (it was empty)\n", (unsigned long long)reused,
 		    (unsigned long long)fresh);
+	}
+	/* (2026-12-09, W10 P0.3) what clearing the pooled works cost, the mirrors' copies, and what the library bound */
+	uint64_t zeroed = __atomic_exchange_n(&alioth_work_zeroed, 0, __ATOMIC_RELAXED);
+
+	if (reused != 0) {
+		rw_print("stats: works zeroed: %llu bytes for %llu from the pool (%.0f a work)\n",
+		    (unsigned long long)zeroed, (unsigned long long)reused, (double)zeroed / (double)reused);
+	}
+	uint64_t mc[6];
+
+	for (unsigned i = 0; i < 6; i++) {
+		mc[i] = __atomic_exchange_n(&alioth_mirror_counts[i], 0, __ATOMIC_RELAXED);
+	}
+	if (mc[0] + mc[1] + mc[2] + mc[4] != 0) {
+		rw_print("stats: nocopy: %llu buffers and %llu textures made mirrors; %llu fills from the caller's memory "
+		    "(%.1f KB), %llu copies back (%.1f KB)\n", (unsigned long long)mc[0], (unsigned long long)mc[1],
+		    (unsigned long long)mc[2], mc[3] / 1024.0, (unsigned long long)mc[4], mc[5] / 1024.0);
+	}
+	uint64_t bc[BC_N] = { 0 };
+
+	/* (counted under the library's lock, so read under it; when another thread has it, left for the next window
+	 * rather than waited for -- this line must not be what the window measures) */
+	if (alioth_bind_counts != NULL && alioth_stats_device != NULL && pthread_mutex_trylock(&alioth_gpu) == 0) {
+		alioth_bind_counts(alioth_stats_device, bc, BC_N);
+		pthread_mutex_unlock(&alioth_gpu);
+	}
+	if (bc[BC_DRAWS] != 0) {
+		rw_print("stats: binds in %llu draws: constant buffers %llu (%llu the same as held, %llu not bound again), "
+		    "shader buffers %llu (%llu, %llu), vertex buffers %llu (%llu, %llu), sampler views %llu (%llu kept), "
+		    "samplers %llu (%llu kept)\n", (unsigned long long)bc[BC_DRAWS], (unsigned long long)bc[BC_CB],
+		    (unsigned long long)bc[BC_CB_SAME], (unsigned long long)bc[BC_CB_SKIPPED], (unsigned long long)bc[BC_SB],
+		    (unsigned long long)bc[BC_SB_SAME], (unsigned long long)bc[BC_SB_SKIPPED], (unsigned long long)bc[BC_VB],
+		    (unsigned long long)bc[BC_VB_SAME], (unsigned long long)bc[BC_VB_SKIPPED],
+		    (unsigned long long)bc[BC_VIEWS], (unsigned long long)bc[BC_VIEWS_SAME],
+		    (unsigned long long)bc[BC_SAMPLERS], (unsigned long long)bc[BC_SAMPLERS_SAME]);
+	}
+	if (bc[BC_COPY_OFFSET] + bc[BC_COPY_OTHER] != 0) {
+		rw_print("stats: constant copies: %llu for their offset (%.1f KB), %llu of them the rest of the buffer "
+		    "(%.1f KB), %llu other (%.1f KB); %.1f KB left out past the last read\n",
+		    (unsigned long long)bc[BC_COPY_OFFSET], bc[BC_COPY_OFFSET_BYTES] / 1024.0,
+		    (unsigned long long)bc[BC_COPY_REST], bc[BC_COPY_REST_BYTES] / 1024.0,
+		    (unsigned long long)bc[BC_COPY_OTHER], bc[BC_COPY_OTHER_BYTES] / 1024.0,
+		    bc[BC_COPY_TRIMMED_BYTES] / 1024.0);
 	}
 	if (n[ST_BLIT] != 0) {
 		rw_print("stats: the processor's blits: %llu fill, %llu buffer to buffer, %llu buffer to texture, %llu texture "
@@ -1556,6 +1619,7 @@ mesa_available(void)
 	*(void **)&alioth_pipeline_modules = dlsym(mesa.handle, "rwa_device_pipeline_modules");
 	*(void **)&alioth_translation_times = dlsym(mesa.handle, "rwa_translation_times");
 	*(void **)&alioth_translation_disk = dlsym(mesa.handle, "rwa_translation_disk");
+	*(void **)&alioth_bind_counts = dlsym(mesa.handle, "rwa_device_bind_counts");   /* (2026-12-09, W10 P0.3) */
 	*(void **)&mesa.texture_write = dlsym(mesa.handle, "rwa_texture_write");
 	*(void **)&mesa.texture_write_begin = dlsym(mesa.handle, "rwa_texture_write_begin");
 	*(void **)&mesa.texture_write_copy = dlsym(mesa.handle, "rwa_texture_write_copy");
@@ -4943,6 +5007,7 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 	_dirtyTo = _length;
 	_mirrorTextures = CFSetCreateMutable(NULL, 0, NULL);
 	__atomic_fetch_add(&alioth_mirrors, 1, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&alioth_mirror_counts[0], 1, __ATOMIC_RELAXED);     /* (W10 P0.3) */
 	RW_AGAIN("metal_nocopy=1: a no-copy buffer of %lu bytes%s is mirrored (the caller's pages and the GPU's copy)\n",
 		 (unsigned long)_length, managed ? " (managed)" : "");
 	return YES;
@@ -4959,10 +5024,12 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 	}
 	if (!_managed) {
 		memcpy(_contents, _caller, _length);
+		alioth_mirror_count(2, _length);
 		return;
 	}
 	if (_dirtyTo > _dirtyFrom) {
 		memcpy((char *)_contents + _dirtyFrom, (const char *)_caller + _dirtyFrom, _dirtyTo - _dirtyFrom);
+		alioth_mirror_count(2, _dirtyTo - _dirtyFrom);
 	}
 	_dirtyFrom = _length;
 	_dirtyTo = 0;
@@ -4982,6 +5049,7 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 			 why);
 	}
 	memcpy(_caller, _contents, _length);
+	alioth_mirror_count(4, _length);
 }
 
 - (void)aliothMirrorAdd:(id)texture
@@ -5405,6 +5473,7 @@ alioth_present_after_gpu(void)
 	_mirrorFree = [deallocator copy];
 	[buffer aliothMirrorAdd:self];
 	__atomic_fetch_add(&alioth_mirrors, 1, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&alioth_mirror_counts[1], 1, __ATOMIC_RELAXED);     /* (W10 P0.3) */
 	RW_AGAIN("metal_nocopy=1: a %lux%lu texture of pixel format %lu over %s (rows of %lu bytes) is mirrored\n",
 		 (unsigned long)_shape.width, (unsigned long)_shape.height, (unsigned long)_shape.pixel_format,
 		 buffer != nil ? "a no-copy buffer" : "the caller's pages", (unsigned long)row);
@@ -5433,6 +5502,8 @@ alioth_present_after_gpu(void)
 	if (_mirrorBytes != NULL && mesa.texture_write([self mesaTexture], 0, 0, origin, size, _mirrorBytes, _mirrorRow, why,
 	    sizeof(why)) != 0) {
 		RW_AGAIN("metal_nocopy: a mirrored texture was not filled from the caller's memory: %s\n", why);
+	} else if (_mirrorBytes != NULL) {
+		alioth_mirror_count(2, (uint64_t)size[0] * _mirrorTexel * size[1]);
 	}
 }
 
@@ -5446,6 +5517,8 @@ alioth_present_after_gpu(void)
 	if (_mirrorBytes != NULL && mesa.texture_read([self mesaTexture], 0, 0, origin, size, _mirrorBytes, _mirrorRow, why,
 	    sizeof(why)) != 0) {
 		RW_AGAIN("metal_nocopy: a mirrored texture was not written back into the caller's memory: %s\n", why);
+	} else if (_mirrorBytes != NULL) {
+		alioth_mirror_count(4, (uint64_t)size[0] * _mirrorTexel * size[1]);
 	}
 }
 
@@ -6947,6 +7020,7 @@ alioth_work_pool_on(void)
 	}
 	__atomic_fetch_add(&alioth_work_counts[0], 1, __ATOMIC_RELAXED);
 	memset(bytes, 0, class_getInstanceSize(self));
+	__atomic_fetch_add(&alioth_work_zeroed, class_getInstanceSize(self), __ATOMIC_RELAXED);   /* (W10 P0.3) */
 	return objc_constructInstance(self, bytes);
 }
 
