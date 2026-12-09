@@ -16,7 +16,14 @@ one() {   # LIBRARY FUNCTION
 	timeout "${TIMEOUT:-300}" "$IR3_DEBUG" -g 650 "$MC_CORPUS/$1" "$2" > "$out" 2>&1 || rc=$?
 	msg=$(grep -a -m1 -E 'Assertion|invalid|error: [a-z]|Segmentation|Aborted' "$out" | grep -v 'error: shader:\|error: name:' | cut -c1-200 || true)
 	[ -n "$msg" ] || [ "$rc" = 0 ] || msg=$(tail -1 "$out" | cut -c1-200)
-	printf '%s\t%s\t%s\t%s\t%s\n' "$rc" "$1" "$2" "$(( $(date +%s) - t0 ))" "$msg"
+	# (W10 P3.3) what the variant came to: instructions, registers (half, full), private-memory accesses (stp/ldp:
+	# scratch and spills), loops -- the last variant the compiler printed
+	st=$(awk '/; .* prog [0-9]+\/[0-9]+: [0-9]+ instr,/ { match($0, /[0-9]+ instr/); i = substr($0, RSTART, RLENGTH) }
+		/; .* prog [0-9]+\/[0-9]+: .* half, .* full/ { match($0, /-?[0-9]+ half, -?[0-9]+ full/); h = substr($0, RSTART, RLENGTH) }
+		/; .* prog [0-9]+\/[0-9]+: .* loops/ { match($0, /-?[0-9]+ loops/); l = substr($0, RSTART, RLENGTH) }
+		/[^a-z](stp|ldp)\./ { p++ }
+		END { if (i != "") printf "%s, %s, %d stp/ldp, %s", i, h, p, l }' "$out")
+	printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$rc" "$1" "$2" "$(( $(date +%s) - t0 ))" "$msg" "$st"
 	rm -f "$out"
 }
 export -f one

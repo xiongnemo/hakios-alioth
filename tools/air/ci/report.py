@@ -345,6 +345,10 @@ def main():
             for b in bad[:40]:
                 R.append('- rc %s `%s` `%s`: %s' % (b[0], b[1], b[2], b[4] if len(b) > 4 else ''))
             gates.append((not bad, 'ir3', '%d of the %d gained failed' % (len(bad), len(ig))))
+            # (W10 P3.3) what each gained function's variant came to (ir3-debug.sh's last column)
+            for g in [l.split('\t') for l in ig if l][:40]:
+                if len(g) > 5 and g[5]:
+                    R.append('- `%s` `%s`: %s (%s s)' % (os.path.basename(os.path.dirname(g[1])), g[2], g[5], g[3]))
         ia = lines(os.path.join(C, 'ir3-all.tsv'))
         if ia is not None:
             rows = [l.split('\t') for l in ia if l]
