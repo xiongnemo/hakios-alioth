@@ -1,6 +1,8 @@
 /* The iOS 16.5 call screen expects two CoreAudio routes before it will let a
  * user switch outputs. Our cellular PCM goes directly from the DSP to the amps.
- * Connect the existing in-call control to that path for local cellular calls. */
+ * Connect the existing in-call control to that path for local cellular calls.
+ * (From Otávio Henrique's call-audio patches, issue #7: injected into InCallService only in MODEM=1 images, and it
+ * replaces nothing unless the kernel's call route answers -- boot-args voice_audio=3 voice_route_ios=1, mdm_cc=1.) */
 #import <UIKit/UIKit.h>
 #include <errno.h>
 #include <mach-o/dyld.h>
@@ -192,5 +194,14 @@ install_controls(const struct mach_header *header, intptr_t slide)
 __attribute__((constructor)) static void
 call_route_init(void)
 {
+	struct alioth_call_route route;
+
+	/*
+	 * (issue #7, merged off by default) Nothing is replaced unless the kernel answers: ENOTSUP without the boot-args
+	 * voice_audio=3 voice_route_ios=1, ENXIO without the cellular bridge (mdm_cc=1), ENOENT on a kernel without it.
+	 */
+	if (!read_route(&route)) {
+		return;
+	}
 	_dyld_register_func_for_add_image(install_controls);
 }

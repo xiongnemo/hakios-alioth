@@ -80,19 +80,26 @@ static const uint32_t event_vectors[ALIOTH_MHI_EVENT_RINGS] = { 1, 2, 3, 4, 0, 5
 static unsigned
 event_ring_count(const struct alioth_mhi *host)
 {
-	return host->use_hw_events ? ALIOTH_MHI_EVENT_RINGS : 3;
+	return host->use_hw_events ? ALIOTH_MHI_EVENT_RINGS - (host->offload_er ? 0 : 1) : 3;
 }
 
 static unsigned
 sw_event_ring_count(const struct alioth_mhi *host)
 {
-	return host->use_hw_events ? ALIOTH_MHI_EVENT_RINGS - ALIOTH_MHI_HW_EVENTS : 3;
+	return host->use_hw_events ? event_ring_count(host) - ALIOTH_MHI_HW_EVENTS : 3;
 }
 
 static bool
 is_offload_event(const struct alioth_mhi *host, unsigned r)
 {
-	return host->use_hw_events && r == ALIOTH_MHI_OFFLOAD_ER;
+	return host->use_hw_events && host->offload_er && r == ALIOTH_MHI_OFFLOAD_ER;
+}
+
+/* (issue #7) ring r's line in event_elements / event_vectors: without offload_er the offload ring's line is skipped */
+static unsigned
+event_line(const struct alioth_mhi *host, unsigned r)
+{
+	return host->use_hw_events && !host->offload_er && r >= ALIOTH_MHI_OFFLOAD_ER ? r + 1 : r;
 }
 
 static void
@@ -447,7 +454,7 @@ alioth_mhi_ready(struct alioth_mhi *host, const struct alioth_mhi_known *known, 
 		if (is_offload_event(host, i)) {
 			continue;
 		}
-		if ((error = ring_allocate(host, ring, event_elements[i])) != 0) {
+		if ((error = ring_allocate(host, ring, event_elements[event_line(host, i)])) != 0) {
 			return error;
 		}
 		/* Software event rings are armed at M0; hardware event rings (IP_HW0) wait until IP_HW0 opens. */
@@ -459,7 +466,7 @@ alioth_mhi_ready(struct alioth_mhi *host, const struct alioth_mhi_known *known, 
 			c[0] = 1u << 16;        /* intmod 1 ms */
 		}
 		c[1] = 1;                       /* a valid event ring */
-		c[2] = event_vectors[i];
+		c[2] = event_vectors[event_line(host, i)];
 		set64(c, 3, ring->dma.address);
 		set64(c, 5, ring_length(ring));
 		set64(c, 7, ring->dma.address);

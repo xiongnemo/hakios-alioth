@@ -14,8 +14,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define ALIOTH_MHI_EVENT_RINGS  7               /* 0 control, 1..3 data, 4 offload (ADSP), 5..6 hardware IP_HW0 (100/101) */
-#define ALIOTH_MHI_OFFLOAD_ER   4               /* ADSP mhi_sat managed event ring */
+/*
+ * 0 control, 1..3 data, then the hardware IP_HW0 rings (100/101): 4..5 -- or, with offload_er (issue #7, boot-arg
+ * voice_sat=1), 4 the audio DSP's offload ring (its MHI satellite manages it) and IP_HW0 on 5..6, kona's own layout
+ */
+#define ALIOTH_MHI_EVENT_RINGS  7               /* (the most: with offload_er) */
+#define ALIOTH_MHI_OFFLOAD_ER   4               /* ADSP mhi_sat managed event ring (offload_er only) */
 #define ALIOTH_MHI_HW_EVENTS    2               /* trailing hardware event rings (NER - NHWER .. NER - 1) */
 #define ALIOTH_MHI_OPEN         10              /* channels open at once */
 #define ALIOTH_MHI_CONTEXTS     256             /* channel contexts: the most MHICFG can count */
@@ -84,6 +88,7 @@ struct alioth_mhi {
 	uint32_t state, ee;                     /* as the device last said: MHI state, execution environment */
 	uint32_t ee_events, ee_event;           /* EE events seen, and the last one's environment (ee may come from BHI) */
 	bool poisoned, ready, use_hw_events, hw_events_ready;
+	bool offload_er;                        /* (with use_hw_events) ring 4 left to the audio DSP: see ALIOTH_MHI_EVENT_RINGS */
 	uint64_t command_pending;
 	int command_code;
 	uint32_t events, bandwidth_requests, sequence;

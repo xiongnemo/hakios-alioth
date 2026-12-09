@@ -1188,6 +1188,9 @@ static unsigned image_count;
 static char bhi_name[40];
 static struct alioth_mhi mhi;
 static struct alioth_mhi_io mhi_io;
+/* IP_HW0's hardware event rings (mdm_cc): 4 and 5, or 5 and 6 with the audio DSP's offload ring (issue #7, voice_sat=1) */
+#define IPHW_TX_ER              (mhi.offload_er ? 5u : 4u)
+#define IPHW_RX_ER              (mhi.offload_er ? 6u : 5u)
 
 /*
  * A piece of the modem's SMMU window for somebody else (hakios.sound.c's voice mailbox): the IOVA the modem writes
@@ -1486,11 +1489,12 @@ images_ready(void)
 static bool
 step_mhi(void)
 {
-	static const struct alioth_mhi_known known[] = {
+	/* (IP_HW0's event rings: IPHW_TX_ER / IPHW_RX_ER below, set once mhi.offload_er is known) */
+	struct alioth_mhi_known known[] = {
 		{ 2, ALIOTH_MHI_TO_DEVICE, 1 }, { 3, ALIOTH_MHI_FROM_DEVICE, 1 }, { 25, ALIOTH_MHI_FROM_DEVICE, 1 },
 		{ 10, ALIOTH_MHI_TO_DEVICE, 1 }, { 11, ALIOTH_MHI_FROM_DEVICE, 1 },
 		{ 20, ALIOTH_MHI_TO_DEVICE, 2 }, { 21, ALIOTH_MHI_FROM_DEVICE, 2 },
-		{ 100, ALIOTH_MHI_TO_DEVICE, 5 }, { 101, ALIOTH_MHI_FROM_DEVICE, 6 },
+		{ 100, ALIOTH_MHI_TO_DEVICE, 4 }, { 101, ALIOTH_MHI_FROM_DEVICE, 5 },
 	};
 	uint64_t size = sbl_size;
 	uint32_t ee = ~0u;
@@ -1524,6 +1528,18 @@ step_mhi(void)
 		                         mdm_allocate, mhi_delay, mhi_say, mdm_sync };
 	memset(&mhi, 0, sizeof(mhi));
 	mhi.use_hw_events = mdm_cc;
+	{
+		/* (issue #7, Otávio Henrique's call audio) voice_sat=1: event ring 4 is the audio DSP's MHI satellite's and
+		 * IP_HW0 moves to 5 and 6 (kona's layout); otherwise IP_HW0 stays on 4 and 5, as before */
+		uint32_t want_sat = 0;
+
+		mhi.offload_er = mdm_cc && PE_parse_boot_argn("voice_sat", &want_sat, sizeof(want_sat)) && want_sat != 0;
+		for (unsigned i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+			if (known[i].number == 100 || known[i].number == 101) {
+				known[i].event_ring = (uint8_t)(known[i].number == 100 ? IPHW_TX_ER : IPHW_RX_ER);
+			}
+		}
+	}
 	error = alioth_mhi_probe(&mhi, &mhi_io);
 	{
 		/* boot-arg mdm_bhi_probe=1 (diagnosis): BHI given an address of the window with nothing mapped behind it --
@@ -3593,8 +3609,6 @@ efs_packet(const uint8_t *p, uint32_t length)
 
 #define IPHW_TO_DEVICE          100u
 #define IPHW_FROM_DEVICE        101u
-#define IPHW_TX_ER              5u
-#define IPHW_RX_ER              6u
 #define IPHW_ELEMENTS           32u
 #define IPHW_PACKET             32768u
 

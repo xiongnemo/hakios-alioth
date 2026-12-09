@@ -162,7 +162,6 @@ INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd conta
 /redwood/lib/libhakios.sb.dylib SpringBoard
 /redwood/lib/libhakios.np.dylib SpringBoard
 /redwood/lib/libhakios.media.dylib mediaserverd
-/redwood/lib/libhakios.call-route.dylib InCallService
 /redwood/lib/libhakios.app.dylib Sileo
 /redwood/lib/libhakios.tweaks.dylib Preferences
 /redwood/lib/libhakios.prefs.dylib Preferences
@@ -177,6 +176,11 @@ INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd conta
 [ "${BLUETOOTH-0}" != 1 ] || INJECT="$INJECT
 /redwood/lib/libhakios.bluetooth.dylib bluetoothd
 /redwood/lib/libhakios.bthid.dylib BTLEServer bluetoothd"
+# (issue #7, Otávio Henrique's call audio) MODEM=1: the call screen's Speaker button follows the kernel's call route
+# (src/inject_call_route.m; it does anything only with the boot-args voice_audio=3 voice_route_ios=1). Not in images
+# without the modem: there are no cellular calls there.
+[ "${MODEM:-0}" != 1 ] || INJECT="$INJECT
+/redwood/lib/libhakios.call-route.dylib InCallService"
 # STOREFRONT=1: and a library of ours inside appstored as well (src/inject_store.c). It is not in the
 # list above because it changes what the daemon believes: AMS's account is made to answer with the
 # storefront Apple's bag server returned for this device, which is how the App Store is asked whether
@@ -414,6 +418,8 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 			-o obj/libhakios.fairplay.dylib src/inject_fairplay.c
 		# the output device of the audio server: a plug-in for CoreAudio's HAL
 		$DYN -bundle -framework CoreFoundation -o obj/HakiosAudio src/audio_plugin.c
+		# (issue #7, Otávio Henrique's call audio) the call screen's Speaker button, inside InCallService (MODEM=1's
+		# INJECT line above; inert unless the kernel's kern.hakios.call_audio_route answers: voice_audio=3 voice_route_ios=1)
 		$DYN -fobjc-arc -dynamiclib -framework Foundation -framework UIKit \
 			-I../devices/redmi-k40/overlays/xnu/files/bsd/dev -install_name /redwood/lib/libhakios.call-route.dylib \
 			-o obj/libhakios.call-route.dylib src/inject_call_route.m
@@ -565,7 +571,9 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		cp obj/HakiosAudio root/lib/HakiosAudio.driver/
 		cp src/audio_plugin.plist root/lib/HakiosAudio.driver/Info.plist
 	fi
-	[ -f obj/libhakios.call-route.dylib ] && cp obj/libhakios.call-route.dylib root/lib/
+	if [ -f obj/libhakios.call-route.dylib ]; then
+		cp obj/libhakios.call-route.dylib root/lib/
+	fi
 	if [ -n "$GL" ]; then
 		cp obj/libOSMesa.8.dylib root/lib/
 		cp obj/gl_test root/bin/

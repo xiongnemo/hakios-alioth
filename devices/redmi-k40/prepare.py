@@ -65,9 +65,6 @@ def userland():
     shutil.copytree(ROOT / 'userland', sandbox / 'userland', dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns('obj', 'root', 'sysroot', '*.apfs', '__pycache__'))
     copy_overlay(DEVICE / 'overlays/userland', sandbox / 'userland')
-    # Extend the shared HAL only in the generated Alioth userland.
-    subprocess.run(['patch', '-N', '-F0', '-p1', '-i', str(DEVICE / 'audio-receiver.patch')],
-                   cwd=sandbox / 'userland', check=True, stdout=subprocess.DEVNULL)
     for name in ('xnu-env.sh', 'xnu-deps', 'tools', 'prebuilt', 'sysimage', 'devices', 'wifi',
                  'fw-gpu', 'fw-audio', 'fw-haptic', 'fw-wifi', 'fw-bluetooth', 'fw-camera', 'fw-sensors',
                  'fw-modem', 'fw-baseband', 'apps'):

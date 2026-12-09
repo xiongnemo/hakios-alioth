@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>    /* (bzero, on Linux) */
 
 #define APR_DOMAIN_APPS 5
 #define APR_DOMAIN_ADSP 4
@@ -29,6 +30,7 @@ static unsigned apr_lock;
 #define tell(...) ((void)0)
 #define UVA_LOG(...) ((void)0)
 static int glink_send(struct test_channel *, const void *, uint32_t);
+static bool voice_enabled(void) { return true; }       /* (hakios.adsp.c: boot-arg voice_audio=N, N >= 1) */
 #include "../overlays/xnu/files/bsd/dev/umi_voice_audio_apr.inc"
 #include "../overlays/xnu/files/bsd/dev/umi_voice_audio_session.inc"
 

@@ -51,6 +51,7 @@ umi_voice_apr_events_log(void)
 static bool
 uva_apr_input(const struct apr_header *h, const uint8_t *p, uint32_t n)
 {
+ if (!voice_enabled()) return false; /* (issue #7: voice_audio absent or 0 -- every packet goes on as before) */
  bool ours = h->to_port == UVA_MAILBOX_PORT || (h->to_port < 8 &&
      (__atomic_load_n(&uva_session_ports, __ATOMIC_ACQUIRE) & (1u << h->to_port)));
  if (h->from_service < 9 || h->from_service > 11 || h->from_domain != APR_DOMAIN_ADSP ||

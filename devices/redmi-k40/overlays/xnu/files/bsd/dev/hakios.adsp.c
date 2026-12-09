@@ -194,24 +194,51 @@ tell(const char *format, ...)
  * and its HELLO/CTXT/START lines fell out of that window, while full3 armed at the call (210 s) and they showed.
  * The modem-side IOMMU lines after full4's arming prove the HELLO was sent and answered. A dozen lines a boot.
  */
+/*
+ * (issue #7, Otávio Henrique's call audio: merged off by default) What of it this file does on its own, each behind
+ * its boot-arg, so that a boot without them speaks to the DSP exactly as before:
+ *   voice_sat=1     the DSP's GLINK channel "mhi_sat" answered (it is opened by the DSP on every boot and was left
+ *                   unanswered) and the worker that bridges it to the SDX55 started (it wakes every 200 ms);
+ *   voice_audio=N   (N >= 1, the call audio's kill-switch, umi_voice_audio.h) our QMI service locator (servreg,
+ *                   service 64) announced to the DSP and answered, and the voice services' APR replies taken.
+ */
+static bool
+sat_enabled(void)
+{
+	static int on = -1;
+	uint32_t want = 0;
+
+	if (on < 0) {
+		on = PE_parse_boot_argn("voice_sat", &want, sizeof(want)) && want != 0 ? 1 : 0;
+	}
+	return on > 0;
+}
+
+static bool
+voice_enabled(void)
+{
+	static int on = -1;
+	uint32_t stage = 0;
+
+	if (on < 0) {
+		on = PE_parse_boot_argn("voice_audio", &stage, sizeof(stage)) && stage != 0 ? 1 : 0;
+	}
+	return on > 0;
+}
+
 static int
 sat_say(const char *format, ...) __printflike(1, 2);
 static int
 sat_say(const char *format, ...)
 {
-	static int aloud = -1;
 	char line[400];
 	va_list list;
 	int length;
-	uint32_t want = 0;
 
-	if (aloud < 0) {
-		aloud = PE_parse_boot_argn("voice_sat", &want, sizeof(want)) && want != 0 ? 1 : 0;
-	}
 	va_start(list, format);
 	length = vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
-	say_line(line, aloud != 0);
+	say_line(line, sat_enabled());
 	return length;
 }
 #define printf say
@@ -2300,6 +2327,10 @@ glink_pump(void)
 			glink_advance(length);
 			channel = NULL;
 			for (unsigned c = 0; c < CHANNELS; c++) {
+				/* (issue #7) "mhi_sat" only with voice_sat=1: otherwise left unanswered, as before */
+				if (c == CHANNEL_MHI_SAT && !sat_enabled()) {
+					continue;
+				}
 				if (strcmp(name, glink.channel[c].name) == 0) {
 					channel = &glink.channel[c];
 				}
@@ -2785,7 +2816,10 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		}
 		error = qrtr_out_packet(QRTR_HELLO, QRTR_CONTROL, header->from_node, QRTR_CONTROL, &hello, sizeof(hello));
 		printf("adsp: qrtr: HELLO FROM NODE %u; ours to it: %s\n", header->from_node, error == 0 ? "SENT" : "NOT SENT");
-		(void)qrtr_out_packet(QRTR_NEW_SERVER, QRTR_CONTROL, header->from_node, QRTR_CONTROL, &sr, sizeof(sr));
+		if (voice_enabled()) {
+			/* (issue #7, voice_audio=N) our service locator, for the DSP's protection domains */
+			(void)qrtr_out_packet(QRTR_NEW_SERVER, QRTR_CONTROL, header->from_node, QRTR_CONTROL, &sr, sizeof(sr));
+		}
 		break;
 	}
 	case QRTR_NEW_SERVER:
@@ -2839,7 +2873,7 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 			dsp_lookups[dsp_lookup_count].instance = control->words[1];
 		}
 		dsp_lookup_count++;
-		if (control->words[0] == 0 || control->words[0] == HAKIOS_SERVREG_SERVICE) {
+		if (voice_enabled() && (control->words[0] == 0 || control->words[0] == HAKIOS_SERVREG_SERVICE)) {
 			struct qrtr_control sr = {
 				.command = QRTR_NEW_SERVER,
 				.words = { HAKIOS_SERVREG_SERVICE, HAKIOS_SERVREG_INSTANCE, QRTR_US, HAKIOS_SERVREG_PORT },
@@ -2857,7 +2891,7 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 			(void)hakios_adsp_fwd_queue(QRTR_NEW_SERVER, QRTR_US, QRTR_CONTROL, 0, header->from_node, header->from_port, &end,
 			    sizeof(end));
 		}
-		if (qrtr_lookups++ < 16 && !hakios_qrtr_fwd_on() && control->words[0] != HAKIOS_SERVREG_SERVICE) {
+		if (qrtr_lookups++ < 16 && !hakios_qrtr_fwd_on() && (!voice_enabled() || control->words[0] != HAKIOS_SERVREG_SERVICE)) {
 			printf("adsp: qrtr: the DSP looks for service %u (%#x), instance %u: nobody here offers it\n", control->words[0],
 			    control->words[0], control->words[1]);
 		}
@@ -2943,7 +2977,7 @@ qrtr_input(const uint8_t *data, uint32_t length)
 		qrtr_control(&header, &control);
 		return;
 	}
-	if (header.to_port == HAKIOS_SERVREG_PORT) {
+	if (voice_enabled() && header.to_port == HAKIOS_SERVREG_PORT) {
 		uint8_t answer[1200];
 		char wanted[64] = "";
 		uint32_t found = 0;
@@ -3301,6 +3335,9 @@ mhi_sat_wake(void)
 void
 hakios_adsp_mhi_sat_notify(void)
 {
+	if (!sat_enabled()) {
+		return;         /* (issue #7: no satellite without voice_sat=1; the modem's stop says nothing more) */
+	}
 	sat_say("adsp: mhi_sat: notify: worker %s, channel %s (theirs %u, ack %d, glink up %d broken %d), mdm_ready %d\n",
 	    sat_runs ? "running" : "NOT RUNNING",
 	    glink.channel[CHANNEL_MHI_SAT].open ? "open" : "closed", glink.channel[CHANNEL_MHI_SAT].theirs,
@@ -3947,13 +3984,16 @@ step_link(void)
 	}
 	thread_set_thread_name(thread, "adsp:link_thread");
 	thread_deallocate(thread);
-	sat_wanted = sat_runs = true;
-	if (kernel_thread_start(mhi_sat_worker, NULL, &thread) == KERN_SUCCESS) {
-		thread_set_thread_name(thread, "adsp:mhi_sat");
-		thread_deallocate(thread);
-	} else {
-		sat_wanted = sat_runs = false;
-		printf("adsp: mhi_sat: no thread\n");
+	/* (issue #7) the MHI satellite's worker only with voice_sat=1 (it wakes every 200 ms) */
+	if (sat_enabled()) {
+		sat_wanted = sat_runs = true;
+		if (kernel_thread_start(mhi_sat_worker, NULL, &thread) == KERN_SUCCESS) {
+			thread_set_thread_name(thread, "adsp:mhi_sat");
+			thread_deallocate(thread);
+		} else {
+			sat_wanted = sat_runs = false;
+			printf("adsp: mhi_sat: no thread\n");
+		}
 	}
 	for (unsigned ms = 0; ms < 5000 && !glink.channel[CHANNEL_QRTR].open && !glink.broken; ms++) {
 		sleep_ms(1);
