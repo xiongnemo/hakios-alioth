@@ -7804,12 +7804,58 @@ blend_factor_refusal(unsigned f)
 }
 
 /*
+ * (2026-12-10, W10 P4.7) MTLBlendFactorSourceAlphaSaturated AS AN ALPHA FACTOR: what to do with it.
+ *
+ * What the two specifications say, read again (the comment in blend_factor_from_metal had Metal's half wrong):
+ *   - Metal: Apple's reference for MTLBlendFactor.sourceAlphaSaturated says "F(rgb) = min(Source.a, 1 - Dest.a)"
+ *     and "F(a) = 1" (developer.apple.com, documentation/metal/mtlblendfactor/sourcealphasaturated).
+ *   - GL (4.6, table 17.2), Vulkan (VK_BLEND_FACTOR_SRC_ALPHA_SATURATE), D3D (SRC_ALPHA_SAT) and WebGPU
+ *     ("src-alpha-saturated"): (f, f, f, 1) with f = min(As, 1 - Ad). Gallium's PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE is
+ *     GL's, and softpipe's alpha case is "multiply alpha by 1.0" (sp_quad_blend.c).
+ * So every specification agrees: the alpha factor is 1. What was never measured is the BLENDER: a6xx is given
+ * Gallium's factor as it is (fd_blend_factor -> FACTOR_SRC_ALPHA_SATURATE, 16 in adreno_common.xml, written into
+ * A6XX_RB_MRT_BLEND_CONTROL's ALPHA_SRC_FACTOR / ALPHA_DEST_FACTOR by fd6_blend.cc with no fix-up), and turnip does
+ * the same for Vulkan (tu6_blend_factor, tu_pipeline.cc) -- both conformant drivers on a6xx, whose conformance suites
+ * want 1 for the alpha factor -- while a2xx needed the fix-up (fd2_blend.c: "hardware doesn't support
+ * SRC_ALPHA_SATURATE for alpha, but it is equivalent to ONE"). Nobody has read what the A650 itself gives.
+ *
+ *   0 (the default): refused by the field's name, as before;
+ *   1 boot-arg metal_blend_probe=1 (HAKIOS_METAL_BLEND_PROBE=1 in a host build): a DIAGNOSTIC -- built with Gallium's
+ *     PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE as it is, so the A650's blender decides, and each such pipeline says so on
+ *     the console; System Check's pix.draw.blend.saturate_probe reads the alpha it gives (0.75 for Metal's reading,
+ *     0.375 for min(As, 1 - Ad): work/out/w10/pix-blend-probe.md);
+ *   2 boot-arg metal_blend_satalpha=1 (HAKIOS_METAL_BLEND_SATALPHA=1): PIPE_BLENDFACTOR_ONE, which IS Metal's
+ *     definition of the alpha factor, whatever the blender does with FACTOR_SRC_ALPHA_SATURATE. Said once a process.
+ * Both set: 2 (the probe has nothing to read then). Asked once.
+ */
+static unsigned
+blend_satalpha_mode(void)
+{
+   static int mode = -1;
+   if (mode < 0) {
+      const char *p = getenv("HAKIOS_METAL_BLEND_PROBE"), *s = getenv("HAKIOS_METAL_BLEND_SATALPHA");
+      bool probe = p != NULL && p[0] == '1', sat = s != NULL && s[0] == '1';
+#ifdef __APPLE__
+      char args[1100] = "";
+      size_t len = sizeof(args) - 1;
+      if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
+         probe = probe || strstr(args, "metal_blend_probe=1") != NULL;
+         sat = sat || strstr(args, "metal_blend_satalpha=1") != NULL;
+      }
+#endif
+      mode = sat ? 2 : probe ? 1 : 0;
+   }
+   return (unsigned)mode;
+}
+
+/*
  * MTLBlendFactor as pipe_blendfactor. The table above says what a cast would have done
- * with each row.
+ * with each row. `sat_alpha` (may be NULL): set to blend_satalpha_mode() when an alpha
+ * factor of SourceAlphaSaturated was served under one of its switches.
  */
 static bool
 blend_factor_from_metal(unsigned f, bool alpha_channel, unsigned *out, const char *what,
-                        char *why, size_t why_size)
+                        char *why, size_t why_size, unsigned *sat_alpha)
 {
    static const unsigned factor[] = {
       PIPE_BLENDFACTOR_ZERO,               /* MTLBlendFactorZero                     0 */
@@ -7843,31 +7889,31 @@ blend_factor_from_metal(unsigned f, bool alpha_channel, unsigned *out, const cha
       return false;
    }
    /*
-    * MTLBlendFactorSourceAlphaSaturated AS AN ALPHA FACTOR, and this is a narrow refusal
-    * over a narrow disagreement: for the three colour channels the factor is
-    * min(As, 1 - Ad) in Metal and in GL alike, and for the ALPHA channel GL defines it
-    * as 1. Both back ends implement GL's: softpipe's alpha cases are "multiply alpha by
-    * 1.0" and "NO-OP, leave blend_dest as-is" where its RGB cases compute the minimum
-    * (sp_quad_blend.c), and freedreno's own a2xx driver says it in a comment --
-    * "hardware doesn't support SRC_ALPHA_SATURATE for alpha, but it is equivalent to
-    * ONE" (fd2_blend.c), which is the GL reading stated as a property of Adreno
-    * hardware; a6xx passes the factor straight through with no fix-up at all
-    * (fd_blend_factor in freedreno_util.c, no special case in fd6_blend.cc).
-    *
-    * Apple's own enumeration carries no such exception and Metal writes one equation for
-    * all four channels. So the colour half is served -- the two readings agree on it --
-    * and the alpha half is refused by the field's name, because serving it would hand a
-    * Metal application GL's answer for a number the NEXT composite reads.
+    * MTLBlendFactorSourceAlphaSaturated AS AN ALPHA FACTOR, a narrow refusal by default. For the three colour
+    * channels the factor is min(As, 1 - Ad) everywhere and is served. For the ALPHA channel (corrected 2026-12-10,
+    * W10 P4.7: this comment said Metal's equation gives min(As, 1 - Ad) for all four channels, and Apple's reference
+    * says F(a) = 1) Metal, GL, Vulkan and D3D all define the factor as 1 -- softpipe implements that ("multiply alpha
+    * by 1.0", sp_quad_blend.c), and a6xx is handed FACTOR_SRC_ALPHA_SATURATE with no fix-up (fd_blend_factor,
+    * fd6_blend.cc) where freedreno's a2xx needed one (fd2_blend.c: "equivalent to ONE"). What the A650's blender
+    * gives for it has not been read on the phone, so the default still refuses rather than hand a number the next
+    * composite reads to a blender nobody measured; blend_satalpha_mode above has the probe and the fix.
     */
    if (alpha_channel && f == 10 /* MTLBlendFactorSourceAlphaSaturated */) {
-      say(why, why_size, "%s is MTLBlendFactorSourceAlphaSaturated, and the two "
-                         "specifications disagree about what that means for the ALPHA "
-                         "channel: GL (and softpipe, sp_quad_blend.c) define the alpha "
-                         "factor as 1 where Metal's own equation gives min(As, 1 - Ad) "
-                         "for all four channels. It is served for the RGB factors, where "
-                         "they agree. Nothing on this device says which the Adreno's "
-                         "blender does", what);
-      return false;
+      unsigned mode = blend_satalpha_mode();
+
+      if (mode == 0) {
+         say(why, why_size, "%s is MTLBlendFactorSourceAlphaSaturated: Metal (like GL and "
+                            "Vulkan) defines its ALPHA factor as 1, and what the A650's "
+                            "blender gives for it has not been measured -- served for the "
+                            "RGB factors only. metal_blend_satalpha=1 serves it as One "
+                            "(Metal's definition); metal_blend_probe=1 builds it as it is, "
+                            "to read the hardware", what);
+         return false;
+      }
+      if (sat_alpha)
+         *sat_alpha = mode;
+      *out = mode == 2 ? PIPE_BLENDFACTOR_ONE : PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE;
+      return true;
    }
    *out = factor[f];
    return true;
@@ -7963,9 +8009,9 @@ blend_tables_are_shaped_right(char *why, size_t why_size)
    static const unsigned pair[][2] = { { 1, 0 }, { 2, 3 }, { 4, 5 }, { 6, 7 }, { 8, 9 } };
    for (unsigned i = 0; i < ARRAY_SIZE(pair); i++) {
       if (!blend_factor_from_metal(pair[i][0], false, &plain, "", ignored,
-                                   sizeof(ignored)) ||
+                                   sizeof(ignored), NULL) ||
           !blend_factor_from_metal(pair[i][1], false, &inverted, "", ignored,
-                                   sizeof(ignored)) ||
+                                   sizeof(ignored), NULL) ||
           (plain | PIPE_BLENDFACTOR_INVERT_BIT) != inverted ||
           util_blendfactor_is_inverted((enum pipe_blendfactor)plain) ||
           !util_blendfactor_is_inverted((enum pipe_blendfactor)inverted)) {
@@ -7975,7 +8021,7 @@ blend_tables_are_shaped_right(char *why, size_t why_size)
          return false;
       }
    }
-   if (blend_factor_from_metal(19, false, &plain, "", ignored, sizeof(ignored)) ||
+   if (blend_factor_from_metal(19, false, &plain, "", ignored, sizeof(ignored), NULL) ||
        !blend_factor_name(18) || blend_factor_name(19)) {
       say(why, why_size, "the blend factor table is not nineteen values wide");
       return false;
@@ -8035,14 +8081,17 @@ rt_blend_equal(const struct pipe_rt_blend_state *a, const struct pipe_rt_blend_s
  * fragment shader and every one of air_metal_test's own designated initialisers is that
  * case, so the proven path is not merely preserved, it is the same struct.
  */
+/* (W10 P4.7) `satalpha`: bit 2i set when attachment i's sourceAlphaBlendFactor, bit 2i + 1 when its
+ * destinationAlphaBlendFactor, is SourceAlphaSaturated served under metal_blend_probe / metal_blend_satalpha */
 static bool
 blend_state_from_metal(const struct rwa_render_shape *shape, struct pipe_screen *screen,
                        struct pipe_blend_state *out, unsigned *enabled_mask,
-                       unsigned *write_masks, char *why, size_t why_size)
+                       unsigned *write_masks, unsigned *satalpha, char *why, size_t why_size)
 {
    *out = (struct pipe_blend_state){ .rt[0].colormask = PIPE_MASK_RGBA };
    *enabled_mask = 0;
    *write_masks = 0;
+   *satalpha = 0;
 
    if (shape->color_blend_count == 0) {
       /* The state every draw before now used, and the mask reported for it is the
@@ -8136,25 +8185,27 @@ blend_state_from_metal(const struct rwa_render_shape *shape, struct pipe_screen 
 
       snprintf(what, sizeof(what), "colour attachment %u's sourceRGBBlendFactor", i);
       if (!blend_factor_from_metal(b->source_rgb_blend_factor, false, &v, what, why,
-                                   why_size))
+                                   why_size, NULL))
          return false;
       rt->rgb_src_factor = v;
       snprintf(what, sizeof(what), "colour attachment %u's destinationRGBBlendFactor", i);
       if (!blend_factor_from_metal(b->destination_rgb_blend_factor, false, &v, what, why,
-                                   why_size))
+                                   why_size, NULL))
          return false;
       rt->rgb_dst_factor = v;
+      unsigned sat_src = 0, sat_dst = 0;
       snprintf(what, sizeof(what), "colour attachment %u's sourceAlphaBlendFactor", i);
       if (!blend_factor_from_metal(b->source_alpha_blend_factor, true, &v, what, why,
-                                   why_size))
+                                   why_size, &sat_src))
          return false;
       rt->alpha_src_factor = v;
       snprintf(what, sizeof(what), "colour attachment %u's destinationAlphaBlendFactor",
                i);
       if (!blend_factor_from_metal(b->destination_alpha_blend_factor, true, &v, what, why,
-                                   why_size))
+                                   why_size, &sat_dst))
          return false;
       rt->alpha_dst_factor = v;
+      *satalpha |= (sat_src ? 1u : 0u) << (2 * i) | (sat_dst ? 1u : 0u) << (2 * i + 1);
 
       /*
        * MIN AND MAX WITH A FACTOR OTHER THAN ONE, refused by name, and this is the one
@@ -8545,6 +8596,130 @@ translate_cached(struct rwa_device *device, void *mem_ctx, const void *bitcode, 
    }
    pthread_mutex_unlock(&device->xlat_lock);
    return nir;
+}
+
+/*
+ * (2026-12-10, W10 P4.7 / P7.1) A line that has to be READ on the phone: stderr, and on the device the console as
+ * well, in one write -- an application's stderr goes nowhere there (alioth_metal.m's rw_print says the same of its
+ * stdout and writes /dev/console beside it, as this does).
+ */
+static void
+console_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void
+console_line(const char *fmt, ...)
+{
+   char line[1024];
+   va_list ap;
+#ifdef __APPLE__
+   int n = snprintf(line, sizeof(line), "hakiosmetal[%s %d]: ", getprogname(), (int)getpid());
+#else
+   int n = snprintf(line, sizeof(line), "hakiosmetal: ");
+#endif
+
+   va_start(ap, fmt);
+   vsnprintf(line + n, sizeof(line) - (size_t)n, fmt, ap);
+   va_end(ap);
+   fputs(line, stderr);
+#ifdef __APPLE__
+   static int console = -2;
+   if (console == -2)
+      console = open("/dev/console", O_WRONLY | O_NOCTTY);
+   if (console >= 0 && write(console, line, strlen(line)) < 0)
+      console = -1;
+#endif
+}
+
+/* (2026-12-10, W10 P7.1) what this library refused or served short, for the process (rwa_refusal_counts) */
+static uint64_t refusal_counts[RWA_RC_N];
+
+unsigned
+rwa_refusal_counts(uint64_t *out, unsigned n)
+{
+   for (unsigned i = 0; out && i < n && i < RWA_RC_N; i++)
+      out[i] = __atomic_load_n(&refusal_counts[i], __ATOMIC_RELAXED);
+   return RWA_RC_N;
+}
+
+/* (2026-12-10, W10 P7.1) boot-arg metal_strict=1 (HAKIOS_METAL_STRICT=1 in a host build), the driver's own switch read
+ * here too: what this library serves short by default (raster order groups) it refuses instead. Asked once. */
+static bool
+air_metal_strict(void)
+{
+   static int strict = -1;
+   if (strict < 0) {
+      const char *e = getenv("HAKIOS_METAL_STRICT");
+      bool on = e != NULL && e[0] == '1';
+#ifdef __APPLE__
+      char args[1100] = "";
+      size_t len = sizeof(args) - 1;
+      if (!on && sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0)
+         on = strstr(args, "metal_strict=1") != NULL;
+#endif
+      strict = on;
+   }
+   return strict != 0;
+}
+
+/*
+ * (2026-12-10, W10 P7.1) A fragment shader with Metal's [[raster_order_group(n)]]: translated (nir_air.h says why
+ * the coarser guarantee would be a correct one), but nothing here sets the coarser guarantee either --
+ * pipe_blend_state.blend_coherent, freedreno's GRAS_SC_CNTL.SINGLE_PRIM_MODE, is never set -- so the shader runs
+ * WITHOUT the ordering it asked for, and the device answers areRasterOrderGroupsSupported NO. Counted
+ * (RWA_RC_ROG, the driver's "stats: refused:" line) and said once a process; with metal_strict=1 the pipeline is
+ * refused by name instead. false: refused (why says so).
+ */
+static bool
+raster_order_check(const struct air_shader_info *finfo, const char *entry, char *why, size_t why_size)
+{
+   static int said;
+
+   if (!finfo || finfo->raster_order_groups == 0)
+      return true;
+   bool strict = air_metal_strict();
+   __atomic_fetch_add(&refusal_counts[strict ? RWA_RC_ROG_REFUSED : RWA_RC_ROG], 1, __ATOMIC_RELAXED);
+   if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+      console_line("refused: raster order groups, first by fragment function %s (groups 0x%x): this device orders "
+                   "no fragments for them (areRasterOrderGroupsSupported is NO); %s\n", entry ? entry : "?",
+                   finfo->raster_order_groups,
+                   strict ? "metal_strict=1: the pipeline is refused"
+                          : "translated without the ordering (counted; metal_strict=1 refuses the pipeline)");
+   if (!strict)
+      return true;
+   say(why, why_size, "the fragment function %s uses [[raster_order_group]] (groups 0x%x), and this device "
+                      "orders no fragments for them (areRasterOrderGroupsSupported is NO): refused because "
+                      "metal_strict=1 is set", entry ? entry : "?", finfo->raster_order_groups);
+   return false;
+}
+
+/* (2026-12-10, W10 P4.7) a pipeline served an alpha factor of SourceAlphaSaturated under metal_blend_probe=1 (said
+ * for every such pipeline: the probe's point is to name them) or metal_blend_satalpha=1 (said once a process) */
+static void
+satalpha_log(const char *vertex_entry, const char *fragment_entry, unsigned satalpha)
+{
+   static int said_one;
+   unsigned mode = blend_satalpha_mode();
+   char where[160] = "";
+   size_t used = 0;
+
+   __atomic_fetch_add(&refusal_counts[mode == 2 ? RWA_RC_SATALPHA_ONE : RWA_RC_SATALPHA_PROBE], 1,
+                      __ATOMIC_RELAXED);
+   if (mode == 2 && __atomic_exchange_n(&said_one, 1, __ATOMIC_RELAXED))
+      return;
+   for (unsigned i = 0; i < 8 && used < sizeof(where) - 40; i++)
+      if (satalpha & (3u << (2 * i)))
+         used += (size_t)snprintf(where + used, sizeof(where) - used, "%sattachment %u %s", used ? ", " : "", i,
+                                  (satalpha >> (2 * i) & 3) == 3 ? "source+destination"
+                                  : (satalpha >> (2 * i) & 1) ? "source" : "destination");
+   if (mode == 2)
+      console_line("metal_blend_satalpha=1: an alpha factor of MTLBlendFactorSourceAlphaSaturated is served as One, "
+                   "Metal's F(a) = 1 (first: %s / %s, %s)\n", vertex_entry ? vertex_entry : "(generated)",
+                   fragment_entry ? fragment_entry : "(none)", where);
+   else
+      console_line("metal_blend_probe=1: pipeline %s / %s, %s alpha factor MTLBlendFactorSourceAlphaSaturated built "
+                   "as Gallium's SRC_ALPHA_SATURATE as it is (A6XX RB_MRT_BLEND_CONTROL ALPHA_*_FACTOR = "
+                   "FACTOR_SRC_ALPHA_SATURATE, 16): Metal's reading is a factor of 1, so the alpha drawn says which "
+                   "the A650 gives (work/out/w10/pix-blend-probe.md)\n",
+                   vertex_entry ? vertex_entry : "(generated)", fragment_entry ? fragment_entry : "(none)", where);
 }
 
 /* (W10 P3.5) boot-arg metal_simd32=1 reaches kernels only: the first vertex or fragment shader of a process whose
@@ -8983,10 +9158,20 @@ rwa_render_create(struct rwa_device *device,
     */
    if (!blend_tables_are_shaped_right(why, why_size))
       goto fail;
-   struct pipe_blend_state blend;
-   if (!blend_state_from_metal(shape, device->screen, &blend, &out.blend_enabled_mask,
-                               &out.color_write_masks, why, why_size))
+   /* (2026-12-10, W10 P7.1) raster order groups: counted and said, refused only with metal_strict=1 */
+   if (!raster_order_check(&render->finfo, fragment_entry, why, why_size))
       goto fail;
+   struct pipe_blend_state blend;
+   unsigned satalpha = 0;
+   if (!blend_state_from_metal(shape, device->screen, &blend, &out.blend_enabled_mask,
+                               &out.color_write_masks, &satalpha, why, why_size)) {
+      /* (W10 P7.1) the SourceAlphaSaturated alpha refusal counted apart: it is the one a switch serves */
+      if (strstr(why, "is MTLBlendFactorSourceAlphaSaturated:") != NULL)
+         __atomic_fetch_add(&refusal_counts[RWA_RC_SATALPHA_REFUSED], 1, __ATOMIC_RELAXED);
+      goto fail;
+   }
+   if (satalpha)
+      satalpha_log(vertex_entry, fragment_entry, satalpha);
    render->blend = device->pipe->create_blend_state(device->pipe, &blend);
    /* The pipeline's own depth/stencil state, and it is the ZEROED one on purpose: it is
     * what a draw gets when the caller passes no rwa_depth_stencil, which is Metal's
