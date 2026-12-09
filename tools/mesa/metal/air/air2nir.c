@@ -441,6 +441,8 @@ interface_module(const struct module_ref *mod)
    }
 
    printf("entry=%s\tstage=%s\n", info.entry_point, gl_shader_stage_name(info.stage));
+   if (info.simd_width)   /* (W10 P3.5, metal_simd32=1 only: every other interface stays as it was) */
+      printf("simd_width=%u\n", info.simd_width);
    printf("inputs_read=0x%" PRIx64 "\n", (uint64_t)nir->info.inputs_read);
    printf("vertex_attributes=%u\tvertex_attributes_read=0x%x\n",
           info.num_vertex_attributes, info.vertex_attributes_read);
@@ -487,10 +489,11 @@ static void
 dump_info(FILE *fp, const struct air_shader_info *i)
 {
 #define S(x) ((x) ? (x) : "(null)")
-   fprintf(fp, "stage %d entry %s res %u var %u attr %u read %#x rts %u fbf %#x rog %#x notes %u tg %u grid %d\n",
+   fprintf(fp, "stage %d entry %s res %u var %u attr %u read %#x rts %u fbf %#x rog %#x notes %u tg %u grid %d "
+           "simd %u\n",
            i->stage, S(i->entry_point), i->num_resources, i->num_varyings, i->num_vertex_attributes,
            i->vertex_attributes_read, i->num_render_targets, i->fbfetch_targets, i->raster_order_groups,
-           i->num_notes, i->threadgroup_bytes, i->reads_group_grid);
+           i->num_notes, i->threadgroup_bytes, i->reads_group_grid, i->simd_width);
    for (unsigned k = 0; k < i->num_resources; k++) {
       const struct air_resource *r = &i->resources[k];
       const struct air_sampler_state *s = &r->sampler;

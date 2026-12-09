@@ -36,7 +36,9 @@ When an answer is not one fixed set of bits (12-09, W9):
 
 SIMD-group code (W10 P3.2): the CPU here has no SIMD-group -- a lane's neighbours are not threads of the harness --
 so the fixtures that use one (simd_fill.ll, quad_mask.ll, ballot.ll) run on llvmpipe alone and are checked by their
-own math (kernelchecks.py FIXTURES), at the SIMD-group width the kernel reports.
+own math (kernelchecks.py FIXTURES), at the SIMD-group width the kernel reports. (W10 P3.5) Each runs twice: with the
+implementation's SIMD-group and with boot-arg metal_simd32=1's model (a run's env: HAKIOS_AIR_SIMD32=1 and a cluster
+of 4 lanes inside llvmpipe's 8), with simd32.ll (every family) and simd32_act.ll (ACT's xor tree) beside them.
 
 usage: kernelref.py --suite                      the built-in set (alioth-tests kernels + upstream fixtures)
        kernelref.py FILE[.metallib|.bc|.ll] FUNCTION [--grid GX,GY,GZ:TX,TY,TZ] [--tex LOC:FMT:W:H] ...
@@ -890,6 +892,8 @@ def run_one(case, tools, tol):
             env = dict(os.environ, RWA_SOFTWARE="1")
             if renderer:
                 env["GALLIUM_DRIVER"] = renderer
+            # (W10 P3.5) a run's own switches: kernelchecks.py's runs with the metal_simd32 model (SIMD32_ENV)
+            env.update((spec or {}).get("env") or {})
             env.setdefault("GALLIUM_DRIVER", "softpipe")
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=env)
         except subprocess.TimeoutExpired:
@@ -936,8 +940,10 @@ def run_one(case, tools, tol):
                     "; ".join(probs[:4]), " (%d problems)" % len(probs) if len(probs) > 4 else "")
             if all(w.endswith(" 0 words written") for w in written):
                 return "FAIL", summary + " -- nothing was written: a vacuous check"
-            return "PASS", summary + " -- the kernel's math holds (%s; no CPU reference for SIMD-group operations)" % (
-                spec.get("checked") or "kernelchecks.py")
+            # (W10 P3.5) what a run says beside its verdict (simd32_act.ll: the lanes lost without the model)
+            said = spec["summary"](inputs, outs) if spec.get("summary") else ""
+            return "PASS", summary + " -- the kernel's math holds (%s; no CPU reference for SIMD-group operations)%s" % (
+                spec.get("checked") or "kernelchecks.py", " -- " + said if said else "")
         cpu, sp = {}, {}
         for a, path, fmt, what in outputs:
             with open(path + ".cpu", "rb") as f0, open(path + ".sp", "rb") as f1:
@@ -1044,6 +1050,10 @@ def suite():
         dict(file=fx("ballot.ll"), fn="bl", fixture=True),
         # (W10 P3.3) simdgroup_matrix: the model of the translation always, the answer where 32 lanes can be exact
         dict(file=fx("simd_matrix.ll"), fn="mm", fixture=True),
+        # (W10 P3.5) every family of SIMD-group function, and ACT's xor-tree pattern -- each fixture above too -- with
+        # the implementation's SIMD-group and with boot-arg metal_simd32=1's model (kernelchecks.py with_model)
+        dict(file=fx("simd32.ll"), fn="s32", fixture=True),
+        dict(file=fx("simd32_act.ll"), fn="act", fixture=True),
     ]
 
 

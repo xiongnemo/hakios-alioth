@@ -562,6 +562,34 @@ def fixture(file, fn):
     return reg
 
 
+# (W10 P3.5) boot-arg metal_simd32=1's model as metal-check runs it: the SIMD-group a cluster of 4 lanes inside
+# llvmpipe's wave of 8 (HAKIOS_AIR_SIMD32_LANES=4; the phone's 32 inside 64 or 128, scaled -- the model's arithmetic
+# is the same at any power of two). A fixture's checks are Metal's answer at the width the kernel reports, so the same
+# checks hold; the model's run must also report the cluster's width.
+SIMD32_LANES = 4
+SIMD32_ENV = {"HAKIOS_AIR_SIMD32": "1", "HAKIOS_AIR_SIMD32_LANES": str(SIMD32_LANES)}
+
+
+def with_model(runs, stride=None, buf=0, at=1):
+    """RUNS, and each once more with the metal_simd32 model (SIMD32_ENV); with STRIDE, the model's run must report the
+    cluster's width: the word AT of each thread's STRIDE words of buffer BUF"""
+    out = list(runs)
+    for r in runs:
+        m = dict(r, env=SIMD32_ENV, what=r["what"] + ", metal_simd32=1 (a cluster of %d)" % SIMD32_LANES)
+
+        def fatal(inp, outs, f=r.get("fatal")):
+            bad = list(f(inp, outs)) if f else []
+            if stride:
+                ws = sorted(set(words("I", outs[buf])[at::stride]))
+                if ws != [SIMD32_LANES]:
+                    bad.append("the kernel reports a SIMD-group of %s under metal_simd32=1, not the cluster's %d" % (
+                        ws[:4], SIMD32_LANES))
+            return bad
+        m["fatal"] = fatal
+        out.append(m)
+    return out
+
+
 def group_of(words_, t, stride):
     """(lane, width, the group's first thread) of thread T, or a problem (str)"""
     lane, w = words_[stride * t], words_[stride * t + 1]
@@ -611,8 +639,9 @@ def simd_fill(rng):
                 if o[8 * t + k] != v:
                     bad.append("thread %d (lane %d of %d): %s = %d, Metal's is %d" % (t, lane, w, what[k], o[8 * t + k], v))
         return bad
-    return [dict(what="128 threads, 2 groups of 64", grid=SIMD_GRID, buf={0: blank(4 * 8 * n)}, nocpu=True,
-                 renderer="llvmpipe", props=props, checked="Metal's fill / rotate at the reported width")]
+    return with_model([dict(what="128 threads, 2 groups of 64", grid=SIMD_GRID, buf={0: blank(4 * 8 * n)},
+                            nocpu=True, renderer="llvmpipe", props=props,
+                            checked="Metal's fill / rotate at the reported width")], stride=8)
 
 
 @fixture("quad_mask.ll", "qm")
@@ -636,8 +665,9 @@ def quad_mask(rng):
             if got != want:
                 bad.append("thread %d: mask / ballot / is_first / broadcast_first %s, Metal's %s" % (t, got, want))
         return bad
-    return [dict(what="128 threads, about 1 in 5 out", grid=SIMD_GRID, buf={0: blank(4 * 4 * n)}, nocpu=True,
-                 renderer="llvmpipe", props=props, checked="Metal's quad votes, divergent")]
+    # (W10 P3.5: and with the metal_simd32 model, which leaves the quad functions as they are)
+    return with_model([dict(what="128 threads, about 1 in 5 out", grid=SIMD_GRID, buf={0: blank(4 * 4 * n)},
+                            nocpu=True, renderer="llvmpipe", props=props, checked="Metal's quad votes, divergent")])
 
 
 @fixture("ballot.ll", "bl")
@@ -665,8 +695,122 @@ def ballot(rng):
             if a != want:
                 bad.append("thread %d (lane %d of %d): simd_active_threads_mask %#x, Metal's %#x" % (t, lane, w, a, want))
         return bad
-    return [dict(what="128 threads, 1 in 5 out of the active mask", grid=SIMD_GRID, buf={0: blank(4 * 6 * n)},
-                 nocpu=True, renderer="llvmpipe", props=props, checked="Metal's 64-bit votes at the reported width")]
+    # (W10 P3.5: and with the metal_simd32 model, whose votes are the cluster's bits in the low bits of the vote)
+    return with_model([dict(what="128 threads, 1 in 5 out of the active mask", grid=SIMD_GRID,
+                            buf={0: blank(4 * 6 * n)}, nocpu=True, renderer="llvmpipe", props=props,
+                            checked="Metal's 64-bit votes at the reported width")], stride=6)
+
+
+# --- (W10 P3.5) boot-arg metal_simd32=1: tools/air/simd32.ll, simd32_act.ll ---------------------------------------
+
+M32 = 0xFFFFFFFF
+
+
+@fixture("simd32.ll", "s32")
+def simd32(rng):
+    """every family of SIMD-group function, some in divergent code (threads with t % 5 == 2 sit out), at the width the
+    kernel reports -- with the implementation's SIMD-group and with the metal_simd32 model"""
+    n, tg = SIMD_GRID[0][0] * SIMD_GRID[1][0], SIMD_GRID[1][0]
+    d, e, act = (lambda t: 7 * t + 3), (lambda t: (37 * t) % 101), (lambda t: t % 5 != 2)
+    what = {2: "simdgroup_index_in_threadgroup", 3: "simdgroups_per_threadgroup", 4: "simd_shuffle(3 lane + 1)",
+            5: "simd_shuffle_xor(1)", 6: "simd_shuffle_xor(w / 2)", 7: "simd_shuffle_down(3)", 8: "simd_shuffle_up(2)",
+            9: "simd_shuffle_rotate_up(1)", 10: "simd_broadcast(1)", 11: "simd_broadcast_first (divergent)",
+            12: "simd_is_first (divergent)", 13: "simd_sum", 14: "simd_max", 15: "simd_prefix_exclusive_sum",
+            16: "simd_prefix_inclusive_sum (divergent)", 17: "simd_all (divergent)", 18: "simd_any (divergent)",
+            19: "simd_ballot (low)", 20: "simd_ballot (high)", 21: "simd_active_threads_mask (divergent, low)",
+            22: "simd_active_threads_mask (divergent, high)", 23: "simd_sum (divergent)",
+            24: "simd_active_threads_mask().all()", 25: "simd_active_threads_mask().all() (divergent)",
+            26: "simd_ballot(t % 7 == 0).any()"}
+
+    def props(inp, out):
+        o, bad = words("I", out[0]), []
+        for t in range(n):
+            g = group_of(o, t, 27)
+            if isinstance(g, str):
+                bad.append(g)
+                continue
+            lane, w, base = g
+            grp = range(base, base + w)
+            on = [j for j in range(w) if act(base + j)]
+            ballot = sum(1 << j for j in range(w) if (base + j) % 3 == 0)
+            want = {2: (t % tg) // w, 3: -(-tg // w), 4: d(base + ((3 * lane + 1) & (w - 1))), 5: d(base + (lane ^ 1)),
+                    6: d(base + (lane ^ (w >> 1))), 7: d(t + 3) if lane + 3 < w else d(t),
+                    8: d(t - 2) if lane >= 2 else d(t), 9: d(base + (lane - 1) % w), 10: d(base + 1),
+                    13: sum(d(x) for x in grp) & M32, 14: max(e(x) for x in grp),
+                    15: sum(d(base + j) for j in range(lane)) & M32, 19: ballot & M32, 20: (ballot >> 32) & M32,
+                    24: 1, 26: int(any((base + j) % 7 == 0 for j in range(w)))}
+            if act(t):
+                am = sum(1 << j for j in on)
+                want.update({11: d(base + on[0]), 12: int(lane == on[0]),
+                             16: sum(d(base + j) for j in on if j <= lane) & M32,
+                             17: int(all((base + j) % 3 != 0 for j in on)), 18: int(any((base + j) % 7 == 0 for j in on)),
+                             21: am & M32, 22: (am >> 32) & M32, 23: sum(d(base + j) for j in on) & M32,
+                             25: int(len(on) == w)})
+            else:
+                want.update({k: M32 for k in (11, 12, 16, 17, 18, 21, 22, 23, 25)})
+            for k, v in sorted(want.items()):
+                if o[27 * t + k] != v:
+                    bad.append("thread %d (lane %d of %d): %s = %d, Metal's is %d" % (t, lane, w, what[k], o[27 * t + k], v))
+        return bad
+    return with_model([dict(what="128 threads, 2 groups of 64, 1 in 5 out of the divergent part", grid=SIMD_GRID,
+                            buf={0: blank(4 * 27 * n)}, nocpu=True, renderer="llvmpipe", props=props,
+                            checked="Metal's SIMD-group functions at the reported width")], stride=27)
+
+
+ACT_TREE = 4     # the lanes simd32_act.ll's xor tree (2, 1) covers: ACT's (16 ... 1) covers 32
+
+
+def act_slots(ids, n, tg):
+    """each SIMD-group of simd32_act.ll's run -- (first thread, width, the place its first lane stored at) -- or a
+    problem (str)"""
+    out = []
+    for t in range(n):
+        g = group_of(ids, t, 2)
+        if isinstance(g, str):
+            return g
+        lane, w, base = g
+        if not lane:
+            out.append((base, w, (t // tg) * -(-tg // w) + (t % tg) // w))
+    return out
+
+
+@fixture("simd32_act.ll", "act")
+def simd32_act(rng):
+    """ACT's icp_pass_* pattern, scaled: a sum by an xor tree over ACT_TREE lanes, stored by simd_is_first at the
+    SIMD-group's place. Its math at any width: the first ACT_TREE lanes' sum. Without the model the SIMD-group is
+    wider than the tree (llvmpipe's 8, the Adreno's 64 or 128) and the other lanes' values reach no sum -- ACT's bug
+    on the phone; with the metal_simd32 model at a cluster of ACT_TREE every lane's does."""
+    n, tg = SIMD_GRID[0][0] * SIMD_GRID[1][0], SIMD_GRID[1][0]
+    v = lambda t: 3 * t + 1  # noqa: E731
+
+    def props(inp, out):
+        part, groups = words("I", out[0]), act_slots(words("I", out[1]), n, tg)
+        if isinstance(groups, str):
+            return [groups]
+        bad = []
+        for base, w, slot in groups:
+            want = sum(v(base + j) for j in range(min(w, ACT_TREE)))
+            if part[slot] != want:
+                bad.append("SIMD-group of threads %d..%d stored %d at %d, the sum of its first %d lanes is %d" % (
+                    base, base + w - 1, part[slot], slot, min(w, ACT_TREE), want))
+        return bad
+
+    def lost(inp, out):
+        """the lanes whose values reach no stored sum: none with the model"""
+        groups = act_slots(words("I", out[1]), n, tg)
+        if isinstance(groups, str):
+            return [groups]
+        k = sum(max(w - ACT_TREE, 0) for _, w, _ in groups)
+        return ["%d of %d lanes' values reach no stored sum (SIMD-groups of %d, a tree over %d)" % (
+            k, n, groups[0][1], ACT_TREE)] if k else []
+    plain, model = with_model([dict(what="128 threads, 2 groups of 64", grid=SIMD_GRID,
+                                    buf={0: blank(4 * n), 1: blank(4 * 2 * n)}, nocpu=True, renderer="llvmpipe",
+                                    props=props, checked="the xor tree's sums at the reported width")], stride=2, buf=1)
+    # (the model's run: no lane lost; the plain run says how many are -- ACT's bug, which the model fixes)
+    model_fatal = model["fatal"]
+    model["fatal"] = lambda inp, out: model_fatal(inp, out) + lost(inp, out)
+    plain["summary"] = lambda inp, out: "; ".join(lost(inp, out)) or "no lane lost: this SIMD-group is the tree's width"
+    return [plain, model]
 
 
 # --- (W10 P3.3) simdgroup_matrix: tools/air/simd_matrix.ll and the model of the translation -----------------------
@@ -757,11 +901,13 @@ def simd_matrix(rng):
         n = sum(1 for x in d if x == 0xFFFFFFFF) + sum(1 for x in h[64:] if x == 0xFFFF)
         return ["%d matrix elements never stored" % n] if n else []
     flat = lambda M: [x for row in M for x in row]  # noqa: E731
-    return [dict(what="one 32-lane SIMD-group", grid=((1, 1, 1), (32, 1, 1)), nocpu=True, renderer="llvmpipe",
-                 buf={0: pack("f", flat(A)), 1: pack("f", flat(B)), 2: pack("f", flat(C)), 3: blank(4 * 128),
-                      4: pack("e", flat(H)) + blank(2 * 64)},
-                 props=props, model=matrix_model, fatal=coverage, exact_on=["ir3"], checked="a 32-lane matrix",
-                 why_not="its SIMD-group is narrower than Metal's 32 lanes")]
+    # (W10 P3.5: and with the metal_simd32 model, under which a matrix module's group stays 32 lanes)
+    return with_model([dict(what="one 32-lane SIMD-group", grid=((1, 1, 1), (32, 1, 1)), nocpu=True,
+                            renderer="llvmpipe",
+                            buf={0: pack("f", flat(A)), 1: pack("f", flat(B)), 2: pack("f", flat(C)),
+                                 3: blank(4 * 128), 4: pack("e", flat(H)) + blank(2 * 64)},
+                            props=props, model=matrix_model, fatal=coverage, exact_on=["ir3"],
+                            checked="a 32-lane matrix", why_not="its SIMD-group is narrower than Metal's 32 lanes")])
 
 
 if __name__ == "__main__":
@@ -804,6 +950,71 @@ if __name__ == "__main__":
         assert not sf({}, {0: model_sf(w)}), (w, sf({}, {0: model_sf(w)})[:3])
     assert sf({}, {0: model_sf(8, wrong=True)})
     assert not matrix_model(), matrix_model()[:3]
+
+    # (W10 P3.5) simd32.ll's check against a lane-array model of the functions (a group's lanes as lists, rotated,
+    # accumulated, masked) at widths 4, 8, 32, 64, and a wrong one (shuffle_down wrapping around) caught
+    def model_s32(w, n=128, wrong=False):
+        import itertools
+        out = [M32] * (27 * n)
+        for base in range(0, n, w):
+            ts = list(range(base, base + w))
+            D, E = [7 * t + 3 for t in ts], [(37 * t) % 101 for t in ts]
+            on = [t % 5 != 2 for t in ts]
+            Dn = [x if a else 0 for x, a in zip(D, on)]
+            bits = lambda f: sum(1 << i for i, t in enumerate(ts) if f(t))  # noqa: E731
+            cols = {0: list(range(w)), 1: [w] * w, 2: [(base % 64) // w] * w, 3: [-(-64 // w)] * w,
+                    4: [D[(3 * i + 1) % w] for i in range(w)], 5: [D[i ^ 1] for i in range(w)],
+                    6: [D[i ^ (w // 2)] for i in range(w)],
+                    7: (D[3:] + D[:3]) if wrong else (D[3:] + D[w - 3:]), 8: D[:2] + D[:-2],
+                    9: D[-1:] + D[:-1], 10: [D[1]] * w, 13: [sum(D) & M32] * w, 14: [max(E)] * w,
+                    15: [x & M32 for x in itertools.accumulate([0] + D[:-1])],
+                    19: [bits(lambda t: t % 3 == 0) & M32] * w, 20: [(bits(lambda t: t % 3 == 0) >> 32) & M32] * w,
+                    24: [1] * w, 26: [int(any(t % 7 == 0 for t in ts))] * w}
+            f = on.index(True)
+            am = sum(1 << i for i in range(w) if on[i])
+            div = {11: [D[f]] * w, 12: [int(i == f) for i in range(w)],
+                   16: [x & M32 for x in itertools.accumulate(Dn)],
+                   17: [int(all(t % 3 != 0 for t, a in zip(ts, on) if a))] * w,
+                   18: [int(any(t % 7 == 0 for t, a in zip(ts, on) if a))] * w, 21: [am & M32] * w,
+                   22: [(am >> 32) & M32] * w, 23: [sum(Dn) & M32] * w, 25: [int(all(on))] * w}
+            for i, t in enumerate(ts):
+                for k, c in cols.items():
+                    out[27 * t + k] = c[i]
+                for k, c in div.items():
+                    if on[i]:
+                        out[27 * t + k] = c[i]
+        return pack("I", out)
+    s32 = simd32(random.Random(1))[0]["props"]
+    for w in (4, 8, 32, 64):
+        assert not s32({}, {0: model_s32(w)}), (w, s32({}, {0: model_s32(w)})[:3])
+    assert s32({}, {0: model_s32(8, wrong=True)})
+
+    # (W10 P3.5) ACT's icp_pass_* on a lane-array model: its xor tree from 16, then each SIMD-group's first lane
+    # stores the sum. Without the model (the SIMD-group the whole wave: 64 or 128 lanes) the sums of lanes 32 and up
+    # are lost; with the 32-lane cluster model none are -- and simd32_act.ll's scale (a tree from 2, a cluster of 4 in
+    # llvmpipe's 8) the same; simd32_act.ll's checks hold for both answers and see what is lost
+    def act_model(wave, k, tree, n=256):
+        vals, stored = [3 * t + 1 for t in range(n)], []
+        for base in range(0, n, wave):
+            v, m = vals[base:base + wave], tree
+            while m:
+                v = [v[i] + v[(i & ~(k - 1)) | ((i ^ m) & (k - 1))] for i in range(wave)]
+                m >>= 1
+            stored += [(base + c, v[c]) for c in range(0, wave, k)]
+        return stored, sum(vals)
+    for wave, k, tree in ((64, 64, 16), (128, 128, 16), (8, 8, 2), (64, 32, 16), (128, 32, 16), (8, 4, 2)):
+        stored, total = act_model(wave, k, tree)
+        assert (sum(s for _, s in stored) == total) == (k == 2 * tree), (wave, k, tree)
+    act_runs = simd32_act(random.Random(1))
+    for k, run in ((8, act_runs[0]), (SIMD32_LANES, act_runs[1])):
+        stored, _ = act_model(8, k, 2, n=128)
+        part = [M32] * 128
+        for first, s in stored:
+            part[(first // 64) * (64 // k) + (first % 64) // k] = s
+        outs = {0: pack("I", part), 1: pack("I", [x for t in range(128) for x in (t % k, k)])}
+        assert not run["props"]({}, outs), (k, run["props"]({}, outs)[:3])
+        assert bool(run.get("summary", lambda i, o: "")({}, outs).startswith("64 of 128")) == (k == 8), k
+        assert not run["fatal"]({}, outs) if k == SIMD32_LANES else True
     for k, f in FIXTURES.items():
         runs = f(random.Random("%s:%s" % k))
         assert runs and all(r["nocpu"] and r["grid"] and r["buf"] and r["props"] for r in runs), k
