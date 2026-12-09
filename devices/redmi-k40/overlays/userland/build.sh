@@ -53,6 +53,9 @@
 #                                   kernel's adsp_step=N, bsd/dev/hakios.adsp.c, which runs before the root is
 #                                   mounted). Not beside GL=1: the two do not fit the 64 MB the loader takes with
 #                                   the kernel. adsp=1 needs none of it: the system image has the firmware in /fw.
+#                      CDSP=1       the compute DSP's firmware from ../fw-cdsp in the small image's fw/cdsp too
+#                                   (6.5 MB; bsd/dev/hakios.cdsp.c, cdsp=1). The system image has it whenever
+#                                   ../fw-cdsp is there. Never in a kit: the phone's own, pulled by kit/pull-firmware.sh.
 #                      MODEM=1      stage checked local MPSS firmware from ../fw-modem in system.apfs /fw.
 #                                   With ../fw-modem/sdx55m (the Redmi K40's external SDX55): its images and
 #                                   partition copies in /fw/sdx55m (bsd/dev/alioth_mdm.c). Never with SHARE=1.
@@ -896,6 +899,33 @@ install_adsp_firmware() {
 		install -m 0644 ../fw-audio/adsp.b0[2-9] ../fw-audio/adsp.b[1-9][0-9] "$destination/"
 	fi
 }
+# The compute DSP's (W10 P6.3, bsd/dev/hakios.cdsp.c, cdsp=1): the phone's image and its unsigned process's shell from
+# ../fw-cdsp (kit/pull-firmware.sh, work/wsl/mk-fw-cdsp.sh; never in the repository), and our skel -- devices/redmi-k40/
+# dsp, built here when clang-19 / ld.lld-19 are there, else ../fw-cdsp/libhakios_hvx_skel.so (dsp-check's artifact).
+install_cdsp() {
+	local destination=$1 skel=
+	[ -f ../fw-cdsp/cdsp.mdt ] || return 0
+	mkdir -p "$destination"
+	install -m 0644 ../fw-cdsp/cdsp.mdt ../fw-cdsp/cdsp.b[0-9][0-9] "$destination/"
+	if [ -f ../fw-cdsp/fastrpc_shell_unsigned_3 ]; then
+		install -m 0644 ../fw-cdsp/fastrpc_shell_unsigned_3 "$destination/"
+	fi
+	if [ -f ../fw-cdsp/libhakios_hvx_skel.so ]; then
+		skel=../fw-cdsp/libhakios_hvx_skel.so           # (work/wsl/mk-fw-cdsp.sh's, or dsp-check's artifact)
+	elif command -v clang-19 > /dev/null && command -v ld.lld-19 > /dev/null; then
+		# (dsp/build.sh's skel comes first; its qemu test runs only where qemu-hexagon is installed)
+		nice -n 19 bash ../devices/redmi-k40/dsp/build.sh obj/dsp > obj/dsp.log 2>&1 || true
+		if grep -q '^== qemu test' obj/dsp.log && [ -f obj/dsp/libhakios_hvx_skel.so ]; then
+			skel=obj/dsp/libhakios_hvx_skel.so
+		fi
+	fi
+	if [ -n "$skel" ]; then
+		install -m 0644 "$skel" "$destination/"
+	else
+		echo "build.sh: no libhakios_hvx_skel.so for fw/cdsp (no clang-19, none in ../fw-cdsp): cdsp=1 stops at check 4" >&2
+	fi
+	echo "  the compute DSP's firmware: $(ls "$destination" | wc -l) files, $(du -sh "$destination" | cut -f1) in ${destination#*/}"
+}
 # ... and the vibration motor's waveforms, the phone's /vendor/firmware/aw8697_haptic.bin, from ../fw-haptic
 # (bsd/dev/hakios.haptic.c, haptic=3; 3.6 KB, the vendor's and not in the repository either)
 if [ -f ../fw-haptic/aw8697_haptic.bin ]; then
@@ -957,6 +987,11 @@ done
 if [ -f ../fw-sensors/slpi.mdt ]; then
 	mkdir -p root/fw
 	cp -r ../fw-sensors/. root/fw/
+fi
+# ... and with CDSP=1 the compute DSP's (bsd/dev/hakios.cdsp.c, cdsp=1): cdsp.mdt, cdsp.bNN, fastrpc_shell_unsigned_3
+# from ../fw-cdsp and our skel, in fw/cdsp (the system image has them whenever ../fw-cdsp is there; see install_cdsp)
+if [ "${CDSP:-0}" = 1 ]; then
+	install_cdsp root/fw/cdsp
 fi
 # ... and with ADSP=1 the image of the audio DSP, from the same place into ../fw-audio (bsd/dev/hakios.adsp.c):
 # adsp.mdt and adsp.b02 to adsp.b36, 20 MB. Only when asked for: beside GL=1 the payload would be more than the 64 MB
@@ -1130,6 +1165,8 @@ elif [ -f $IOS/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 		install_adsp_firmware sysroot/fw
 	fi
 	umi_firmware sysroot/fw
+	# the compute DSP's (cdsp=1), when ../fw-cdsp is there: stored as it is (--plain fw/cdsp below), used where it lies
+	install_cdsp sysroot/fw/cdsp
 	# MPSS firmware is much too large for the small boot image. Keep it in the system APFS,
 	# only when explicitly requested, after checking every loadable segment against this DTB.
 	# This stages the files; a separate XNU MPSS driver is still required to start the modem.
@@ -1258,7 +1295,7 @@ elif [ -f $IOS/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	# TFTP where they lie, hakios.image.c -- a compressed one would be copied, and only 64 copies are kept)
 	# (MKAPFS_JOBS=N: that many compressing processes, at a low priority, for a computer that is in use; and a failure
 	# is one -- through "| tail -1" it went unnoticed, and the old image stayed, 2026-11-09)
-	nice -n 10 python3 ../tools/apfs/mkapfs.py -z --plain fw/sdx55m --plain fw/mdm -o system.apfs System=sysroot,manifest=$IOS/system.manifest | tail -1
+	nice -n 10 python3 ../tools/apfs/mkapfs.py -z --plain fw/sdx55m --plain fw/mdm --plain fw/cdsp -o system.apfs System=sysroot,manifest=$IOS/system.manifest | tail -1
 	if [ "${PIPESTATUS[0]}" -ne 0 ]; then
 		echo "build.sh: mkapfs.py failed: no system.apfs made" >&2
 		rm -f system.apfs system.apfs.spool

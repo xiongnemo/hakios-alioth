@@ -145,7 +145,7 @@ fi
 
 log "2/5 the firmware, from your phone's Android (read-only; allow root for the shell when the phone asks)"
 if [ -n "${FW_FROM:-}" ]; then
-	for d in fw-gpu fw-audio fw-wifi fw-bluetooth fw-camera fw-sensors fw-haptic fw-modem fw-baseband; do
+	for d in fw-gpu fw-audio fw-wifi fw-bluetooth fw-camera fw-sensors fw-haptic fw-modem fw-baseband fw-cdsp; do
 		[ -d "$FW_FROM/$d" ] && { rm -rf "$ROOT/$d"; cp -r "$FW_FROM/$d" "$ROOT/$d"; }
 	done
 else

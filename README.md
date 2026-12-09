@@ -424,6 +424,9 @@ off by default, `voice_audio`).
 Touch on a replacement screen with a FocalTech part: [@areltiyan](https://github.com/areltiyan), who found that its reports carry 00 00 where the
 CRC belongs and wrote the fix (`touch_crc0`, [issue #4](https://github.com/xiongnemo/hakios-alioth/issues/4)).
 
+The compute DSP's FastRPC caller (`cdsp=1`, not run on the phone yet): the upstream HakiOS kernel's `drivers/board/fastrpc.c` and `scm.h`
+(vcvkk, APSL-2.0), whose file service, apps_mem mapping and TrustZone busy retry it follows.
+
 Wi-Fi networks chosen and switched in Settings: [SunStarJ](https://github.com/SunStarJ).
 
 Reports that moved this port forward: [@Potato4096](https://github.com/Potato4096) ([issue #1](https://github.com/xiongnemo/hakios-alioth/issues/1): USB host mode, for a phone whose touch panel had died), [@Sucharek233](https://github.com/Sucharek233) ([issue #2](https://github.com/xiongnemo/hakios-alioth/issues/2): a mainline Linux port with a working modem, pointers for cellular) and [@jiesenx](https://github.com/jiesenx) ([issue #3](https://github.com/xiongnemo/hakios-alioth/issues/3): the first replacement FocalTech screen, whose logs got its touch working).
