@@ -1191,10 +1191,14 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
     * ir3's 64- or 128-lane wave (a wave is consecutive threads: ir3_nir_lower_subgroup_id_cs forces linear
     * dispatch), its lane the low 5 bits of the wave's, its index the clusters before it */
    case AIR_SV_SIMD_LANE:
+      if (c->simd32 && c->nir->info.stage == MESA_SHADER_COMPUTE)   /* (= the wave's lane & 31 on ir3) */
+         return nir_iand_imm(&c->b, nir_load_local_invocation_index(&c->b), 31);
       if (c->simd32)
          return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 31);
       return nir_load_subgroup_invocation(&c->b);
    case AIR_SV_SIMD_INDEX:
+      if (c->simd32 && c->nir->info.stage == MESA_SHADER_COMPUTE)
+         return nir_ushr_imm(&c->b, nir_load_local_invocation_index(&c->b), 5);
       if (c->simd32)
          return nir_iadd(&c->b, nir_imul(&c->b, nir_load_subgroup_id(&c->b),
                                          nir_ushr_imm(&c->b, nir_load_subgroup_size(&c->b), 5)),

@@ -924,6 +924,9 @@ def run_one(case, tools, tol):
             model = spec["model"]() if spec.get("model") else []
             if model:
                 return "FAIL", summary + " -- the model of the translation fails: " + "; ".join(model[:4])
+            fatal = spec["fatal"](inputs, outs) if spec.get("fatal") else []
+            if fatal:
+                return "FAIL", summary + " -- " + "; ".join(fatal[:4])
             if probs and spec.get("exact_on") and env["GALLIUM_DRIVER"] not in spec["exact_on"]:
                 return "SKIP", summary + " -- ran; %s cannot be exact here (%s): %d problems, e.g. %s; the model of " \
                     "the translation holds" % (spec.get("checked", "the answer"), spec.get("why_not", ""), len(probs),
