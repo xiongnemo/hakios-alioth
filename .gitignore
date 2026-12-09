@@ -35,6 +35,9 @@ __pycache__/
 *~
 *.orig
 *.rej
+# (a compile of the Metal front-end in its own directory; 017dfcb2 committed four by mistake)
+/tools/mesa/metal/air/*.o
+/tools/mesa/metal/air/*.o.d
 
 /xnuloader/*
 !/xnuloader/build.sh
