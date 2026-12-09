@@ -1,0 +1,13 @@
+# What our skels may import: names the phone's /vendor/dsp/cdsp/fastrpc_shell_unsigned_3
+# (CDSP.HT.2.3-00584-SM8250-1.418756.2.440287.1) exports in its dynamic symbol table, read with llvm-readelf on
+# 2026-12-09. Add a name only after seeing it there (bash check-skel.sh SKEL SHELL checks against the shell itself).
+HAP_debug_v2
+HAP_release_VTCM
+HAP_request_VTCM
+memcpy
+memmove
+memset
+qurt_hvx_get_mode
+qurt_hvx_get_units
+qurt_hvx_lock
+qurt_hvx_unlock

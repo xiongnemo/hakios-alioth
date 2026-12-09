@@ -1,0 +1,70 @@
+#!/bin/bash
+# The compute DSP's side (W10 P6.2), with upstream LLVM alone -- no Hexagon SDK, no QAIC, nothing of Qualcomm's:
+#   OUT/libhakios_hvx_skel.so   the skel (skel/hakios_hvx_skel.c + isp_hvx.c), checked by check-skel.sh
+#   OUT/isp_hvx_test            the same kernels and the skel's entry as a static Hexagon Linux program (qemu-hexagon)
+#   OUT/isp_ref[_arm64]         camera_isp.c on the computer (and on arm64, its NEON road), the byte reference
+# and, when qemu-hexagon is there, runs them and compares (test/compare.py).
+# usage: bash build.sh [OUT]
+#   CLANG, LLD, READELF       (clang-19, ld.lld-19, llvm-readelf-19)
+#   QEMU_HEXAGON              qemu-hexagon to run the test with (found on PATH otherwise; none: build only)
+#   HOST_CC                   the reference's compiler (cc); ARM64_CC + QEMU_AARCH64: the arm64 reference too
+#   SHELL_SO                  the phone's fastrpc_shell_unsigned_3 (local only): check the skel's imports against it
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+out=${1:-$here/out}
+mkdir -p "$out"
+CLANG=${CLANG:-clang-19}
+LLD=${LLD:-ld.lld-19}
+export READELF=${READELF:-llvm-readelf-19}
+HOST_CC=${HOST_CC:-cc}
+root=$(cd "$here/../../.." && pwd)
+ispsrc="$root/devices/redmi-k40/overlays/userland/src"
+camh="$root/userland/src"
+
+hex=(--target=hexagon -mcpu=hexagonv66 -mhvx -mhvx-length=128b -O2 -G0 -ffreestanding -fno-builtin
+	-fno-stack-protector -nostdlib -fno-strict-aliasing -std=gnu11 -Wall -Wextra -Werror)
+
+echo "== skel"
+"$CLANG" "${hex[@]}" -fPIC -fvisibility=hidden -c "$here/skel/hakios_hvx_skel.c" -o "$out/skel.o"
+"$CLANG" "${hex[@]}" -fPIC -fvisibility=hidden -c "$here/isp_hvx.c" -o "$out/isp_hvx.pic.o"
+# (the loader mprotect()s each segment: 4 KB pages, read+execute and read+write only, no RELRO; lightforge-hvx's)
+"$LLD" -shared -soname libhakios_hvx_skel.so --hash-style=sysv -z max-page-size=4096 -z norelro --no-rosegment \
+	-z separate-loadable-segments -o "$out/libhakios_hvx_skel.so" "$out/skel.o" "$out/isp_hvx.pic.o"
+bash "$here/check-skel.sh" "$out/libhakios_hvx_skel.so" ${SHELL_SO:-}
+
+echo "== qemu test"
+for f in test/isp_hvx_test.c test/qemu_crt.c skel/hakios_hvx_skel.c isp_hvx.c; do
+	"$CLANG" --target=hexagon-unknown-linux-musl "${hex[@]:1}" -DHKDSP_QEMU -c "$here/$f" -o "$out/t-$(basename "$f" .c).o"
+done
+"$LLD" -static -e _start -o "$out/isp_hvx_test" "$out"/t-*.o
+
+echo "== references"
+"$HOST_CC" -O2 -std=gnu11 -I"$ispsrc" -I"$camh" -I"$here/test" "$here/test/isp_ref.c" -lm -o "$out/isp_ref"
+if [ -n "${ARM64_CC:-}" ]; then
+	$ARM64_CC -O2 -std=gnu11 -static -I"$ispsrc" -I"$camh" -I"$here/test" "$here/test/isp_ref.c" -lm -o "$out/isp_ref_arm64"
+fi
+
+qh=${QEMU_HEXAGON:-$(command -v qemu-hexagon || command -v qemu-hexagon-static || true)}
+if [ -z "$qh" ]; then
+	echo "no qemu-hexagon: built only"
+	exit 0
+fi
+# (-cpu v66 where qemu has the model, 8.1 on; before, its one CPU is a v67, which runs v66 code. QEMU_HEXAGON_OPTS:
+# e.g. "-B 0x100000000 -R 0x8000000" on WSL 1, whose mmap cannot give qemu the low guest addresses it asks for)
+cpu=()
+"$qh" -cpu help 2>/dev/null | grep -qw v66 && cpu=(-cpu v66)
+echo "== run ($("$qh" --version | head -1), ${cpu[*]:-default CPU})"
+# shellcheck disable=SC2086
+"$qh" ${QEMU_HEXAGON_OPTS:-} "${cpu[@]}" "$out/isp_hvx_test" > "$out/dsp.bin"
+echo "HVX instructions the kernels use (each run by the test above):"
+"${READELF%readelf*}objdump${READELF##*readelf}" -d --mcpu=hexagonv66 --mattr=+hvxv66,+hvx-length128b "$out/t-isp_hvx.o" |
+	grep -oE '(v[0-9]+(:[0-9]+)?(\.[a-z]+)?|vtmp\.h|q[0-3]) *= *[a-z0-9_]+' | sed -E 's/.*= *//' | sort | uniq -c | sort -rn |
+	awk '{printf "%s(%s) ", $2, $1} END {print ""}'
+"$out/isp_ref" > "$out/ref.bin"
+refs=("$out/ref.bin")
+if [ -x "$out/isp_ref_arm64" ] && [ -n "${QEMU_AARCH64:-}" ]; then
+	"$QEMU_AARCH64" "$out/isp_ref_arm64" > "$out/ref_arm64.bin"
+	refs+=("$out/ref_arm64.bin")
+fi
+python3 -I "$here/test/compare.py" "$out/dsp.bin" "${refs[@]}" | tee "$out/compare.md"
+exit "${PIPESTATUS[0]}"
