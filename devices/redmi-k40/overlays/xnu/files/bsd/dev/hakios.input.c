@@ -104,6 +104,9 @@ orderly_return(void)
 	hakios_wifi_stop();
 	hakios_adsp_stop();
 	hakios_slpi_stop();
+	if (hakios_cdsp_active) {
+		hakios_cdsp_stop();    /* (cdsp=1 only: the compute DSP, hakios.cdsp.c) */
+	}
 	hakios_mpss_stop();
 	loader_return();
 }
@@ -814,6 +817,14 @@ hakios_input_init(void)
 	hakios_wifi_init();
 	hakios_adsp_init();
 	hakios_slpi_init();          /* (slpi=1: the sensor DSP, hakios.slpi.c) */
+	{
+		uint32_t cdsp = 0;
+
+		/* (cdsp=1: the compute DSP's checks, hakios.cdsp.c -- without it nothing of that file is called) */
+		if (PE_parse_boot_argn("cdsp", &cdsp, sizeof(cdsp)) && cdsp == 1) {
+			hakios_cdsp_init();
+		}
+	}
 	{
 		extern void alioth_mdm_init(void);
 		alioth_mdm_init();   /* (mdm_step=N: the SDX55 modem's first steps, alioth_mdm.c) */

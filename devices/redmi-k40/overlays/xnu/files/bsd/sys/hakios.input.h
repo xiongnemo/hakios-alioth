@@ -94,6 +94,10 @@ void hakios_adreno_stop(void);         /* before that, where the ending is no pa
 void hakios_adreno_minute(void);       /* once a minute: a line about how warm the GPU is, if it is in use */
 void hakios_wifi_init(void);           /* boot-arg wifi=1: the phone's Wi-Fi; wifi_step=N: the first N steps of it */
 void hakios_slpi_init(void);           /* boot-arg slpi=1: the sensor DSP started and linked (hakios.slpi.c); slpi_step=N */
+void hakios_cdsp_init(void);           /* boot-arg cdsp=1: the compute DSP's six checks (hakios.cdsp.c); cdsp_stage=N */
+void hakios_cdsp_stop(void);           /* where a run ends in order: the compute DSP, if it runs, shut down */
+void hakios_cdsp_quiesce(void);        /* on a panic's way back to the loader: the same, without locks */
+extern volatile int hakios_cdsp_active; /* cdsp=1 started: only then are the two above called */
 void hakios_adsp_init(void);           /* boot-arg adsp=1: the phone's audio DSP started and linked; adsp_step=N: the first N steps */
 void hakios_mpss_init(void);           /* boot-arg modem=1: the phone's modem started and linked; modem_step=N: the first N steps */
 void hakios_wifi_stop(void);           /* where a run ends in order: the Wi-Fi DSP, if it was started, shut down */

@@ -21,6 +21,11 @@ root=$(cd "$here/../../.." && pwd)
 ispsrc="$root/devices/redmi-k40/overlays/userland/src"
 camh="$root/userland/src"
 
+# the kernel's copy of the method table (bsd/dev/hakios.cdsp.c includes sys/hakios.cdsp_abi.h) is this one, byte for byte
+kabi="$root/devices/redmi-k40/overlays/xnu/files/bsd/sys/hakios.cdsp_abi.h"
+cmp -s "$here/hkdsp_abi.h" "$kabi" || { echo "build.sh: $kabi differs from hkdsp_abi.h: copy it over" >&2; exit 1; }
+echo "== the kernel's hakios.cdsp_abi.h = hkdsp_abi.h"
+
 hex=(--target=hexagon -mcpu=hexagonv66 -mhvx -mhvx-length=128b -O2 -G0 -ffreestanding -fno-builtin
 	-fno-stack-protector -nostdlib -fno-strict-aliasing -std=gnu11 -Wall -Wextra -Werror)
 

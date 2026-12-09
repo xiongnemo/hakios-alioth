@@ -1,6 +1,6 @@
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -112,6 +112,104 @@
+@@ -112,6 +112,105 @@
  bsd/dev/hakios.input.c		standard
  bsd/dev/hakios.virtio_input.c	standard
  bsd/dev/hakios.goodix.c	standard
@@ -102,10 +102,11 @@
 +bsd/ntfs/ntfs_vfsops.c		optional ntfs
 +bsd/ntfs/ntfs_vnops.c		optional ntfs
 +bsd/dev/hakios.slpi.c		standard
++bsd/dev/hakios.cdsp.c		standard
  bsd/dev/hakios.buttons.c	standard
  bsd/dev/hakios.battery.c	standard
  bsd/dev/hakios.ufs.c	standard
-@@ -639,3 +737,11 @@
+@@ -639,3 +738,11 @@
  bsd/skywalk/packet/pbufpool.c			optional skywalk
  bsd/skywalk/packet/pbufpool_kern.c		optional skywalk
  bsd/dev/cpu_copy_in_cksum_gen.c			optional skywalk
