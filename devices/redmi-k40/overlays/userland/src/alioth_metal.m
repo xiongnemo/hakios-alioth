@@ -4348,7 +4348,15 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 		       options:(NSUInteger)options
 		   deallocator:(void (^)(void *, NSUInteger))deallocator
 {
-	(void)bytes; (void)length; (void)options; (void)deallocator;
+	(void)bytes; (void)options; (void)deallocator;
+	/* (12-09, W9) said, because one caller does not look at the answer: CI::MetalContext::set_bitmap_destination
+	 * (CoreImage 0x194b1dd2c) wraps a -render:toBitmap: bitmap whose address and length are whole pages (and rows a
+	 * multiple of 64 bytes) with this + -newTextureWithDescriptor:offset:bytesPerRow:, keeps the nil texture as its
+	 * destination, and the bitmap is never written (System Check 1.5 pix.ci: 64x64 RGBAf outputs empty, the 8x8 and 64x1
+	 * ones drawn) */
+	RW_AGAIN("newBufferWithBytesNoCopy (%lu bytes) asked for: nil -- wrapping the caller's own pages needs the kernel to "
+		 "map them, not yet (Core Image's page-aligned -render:toBitmap: destinations stay unwritten)\n",
+		 (unsigned long)length);
 	return nil;   /* wrapping the caller's own pages needs the kernel to map them: not yet */
 }
 - (id)newIndirectCommandBufferWithDescriptor:(id)d
