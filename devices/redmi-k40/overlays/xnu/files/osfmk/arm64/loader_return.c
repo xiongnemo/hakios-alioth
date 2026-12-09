@@ -58,6 +58,9 @@ extern void hakios_adsp_stop(void);
 extern void hakios_adsp_quiesce(void);
 extern void hakios_slpi_stop(void);
 extern void hakios_slpi_quiesce(void);
+extern void hakios_cdsp_stop(void);            /* bsd/dev/hakios.cdsp.c: called only when cdsp=1 started it */
+extern void hakios_cdsp_quiesce(void);
+extern volatile int hakios_cdsp_active;
 extern void hakios_mpss_stop(void);
 extern void hakios_mpss_quiesce(void);
 extern void hakios_ddr_quiesce(void);
@@ -448,6 +451,9 @@ loader_return(void)
 	hakios_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
 	hakios_adsp_quiesce();         /* nor the audio DSP */
 	hakios_slpi_quiesce();         /* nor the sensor DSP */
+	if (hakios_cdsp_active) {
+		hakios_cdsp_quiesce();         /* nor the compute DSP (cdsp=1 only) */
+	}
 	hakios_mpss_quiesce();         /* nor the modem */
 	alioth_mdm_quiesce();          /* nor the K40's own (an SDX55 on PCIe2): held in reset, the SMMU as found */
 	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
@@ -535,6 +541,9 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 		hakios_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
 		hakios_adsp_stop();            /* and the audio DSP */
 		hakios_slpi_stop();            /* and the sensor DSP */
+		if (hakios_cdsp_active) {
+			hakios_cdsp_stop();    /* and the compute DSP (cdsp=1 only) */
+		}
 		hakios_mpss_stop();            /* and the modem */
 	}
 	if (PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu)) && cpu <= (uint32_t)ml_get_max_cpu_number() &&
@@ -606,6 +615,9 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 		hakios_wifi_stop();
 		hakios_adsp_stop();
 		hakios_slpi_stop();
+		if (hakios_cdsp_active) {
+			hakios_cdsp_stop();
+		}
 		loader_return();
 	}
 	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);

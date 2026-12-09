@@ -10,6 +10,7 @@ on:
   push:
     paths:
       - 'devices/redmi-k40/dsp/**'
+      - 'devices/redmi-k40/overlays/xnu/files/bsd/sys/hakios.cdsp_abi.h'
       - 'devices/redmi-k40/overlays/userland/src/camera_isp.*'
       - 'userland/src/hakios.camera.h'
       - '.github/workflows/dsp-check.yml'
