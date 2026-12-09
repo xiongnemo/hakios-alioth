@@ -756,6 +756,11 @@ static uint64_t alioth_mirror_counts[6];
 /* (2026-12-09, W10 P0.3) what the library bound (rwa_device_bind_counts; looked up, not required), its RWA_BC_* as
  * air_metal.h has them */
 static unsigned (*alioth_bind_counts)(struct rwa_device *, uint64_t *, unsigned);
+/* (2026-12-10, W10 P7.1) what the library refused or served short, for the process (rwa_refusal_counts; looked up, not
+ * required), its RWA_RC_* as air_metal.h has them */
+static unsigned (*alioth_refusal_counts)(uint64_t *, unsigned);
+enum { RC_ROG, RC_ROG_REFUSED, RC_SATALPHA_REFUSED, RC_SATALPHA_PROBE, RC_SATALPHA_ONE, RC_N };
+static void alioth_refused_line(void);
 enum { BC_DRAWS, BC_CB, BC_CB_SAME, BC_CB_SKIPPED, BC_COPY_OFFSET, BC_COPY_OFFSET_BYTES, BC_COPY_REST, BC_COPY_REST_BYTES,
 	BC_COPY_OTHER, BC_COPY_OTHER_BYTES, BC_COPY_TRIMMED_BYTES, BC_SB, BC_SB_SAME, BC_SB_SKIPPED, BC_VB, BC_VB_SAME,
 	BC_VB_SKIPPED, BC_VIEWS, BC_VIEWS_SAME, BC_SAMPLERS, BC_SAMPLERS_SAME, BC_N };
@@ -985,6 +990,7 @@ alioth_stats_commit(void)
 		    (unsigned long long)bc[BC_COPY_OTHER], bc[BC_COPY_OTHER_BYTES] / 1024.0,
 		    bc[BC_COPY_TRIMMED_BYTES] / 1024.0);
 	}
+	alioth_refused_line();          /* (2026-12-10, W10 P7.1) */
 	if (n[ST_BLIT] != 0) {
 		rw_print("stats: the processor's blits: %llu fill, %llu buffer to buffer, %llu buffer to texture, %llu texture "
 		         "to buffer, %llu texture to texture, %llu mipmaps\n", (unsigned long long)kinds[0],
@@ -1655,6 +1661,7 @@ mesa_available(void)
 	*(void **)&alioth_translation_times = dlsym(mesa.handle, "rwa_translation_times");
 	*(void **)&alioth_translation_disk = dlsym(mesa.handle, "rwa_translation_disk");
 	*(void **)&alioth_bind_counts = dlsym(mesa.handle, "rwa_device_bind_counts");   /* (2026-12-09, W10 P0.3) */
+	*(void **)&alioth_refusal_counts = dlsym(mesa.handle, "rwa_refusal_counts");    /* (2026-12-10, W10 P7.1) */
 	*(void **)&mesa.texture_write = dlsym(mesa.handle, "rwa_texture_write");
 	*(void **)&mesa.texture_write_begin = dlsym(mesa.handle, "rwa_texture_write_begin");
 	*(void **)&mesa.texture_write_copy = dlsym(mesa.handle, "rwa_texture_write_copy");
@@ -1848,6 +1855,142 @@ mesa_available(void)
 	} while (0)
 
 /*
+ * (2026-12-10, W10 P7.1) LOUD AND HONEST: every feature this driver refuses, or serves short, COUNTED by feature and
+ * said once a feature with the call that hit it -- where until now each site said its own sentence once (RW_ONCE)
+ * and nothing counted how often an application kept asking. metal_stats=1 says the window's counts on a
+ * "stats: refused:" line (with the compiler library's own, rwa_refusal_counts: raster order groups, an alpha factor
+ * of SourceAlphaSaturated). Nothing a call does changes by default: a refused encoder call still leaves its work
+ * out (or takes the first viewport, or draws one-pixel lines) and goes on. With the existing boot-arg
+ * metal_strict=1 a refused ENCODER call also fails its command buffer at that point, Metal's error status with the
+ * feature and the call named (AliothMetalRefusal, -aliothRun) -- loud instead of degraded; a refused device call
+ * answers nil as before, and a pipeline asking for linked functions is refused.
+ */
+enum {
+	RF_TESSELLATION, RF_ICB, RF_TILE, RF_FUNCTION_TABLES, RF_FUNCTION_POINTERS, RF_MESH, RF_AMPLIFICATION,
+	RF_VIEWPORTS, RF_LINE_WIDTH, RF_RAY_TRACING, RF_COUNTERS, RF_N
+};
+static const char *const alioth_refused_name[RF_N] = {
+	"tessellation", "indirect command buffers", "tile shading / imageblocks", "function tables",
+	"function pointers (linked functions)", "mesh / object stages", "vertex amplification",
+	"viewports / scissors past the first", "line width", "ray tracing", "counter sampling",
+};
+static uint64_t alioth_refused_all[RF_N], alioth_refused_window[RF_N];
+static BOOL alioth_strict(void);
+
+/* `feature` asked for by -[receiver call]: counted, said the first time; YES when metal_strict=1 wants the call to
+ * fail (the caller decides how: a command buffer's error, nil, a refused pipeline) */
+static BOOL
+alioth_refused(unsigned feature, id receiver, SEL call, const char *what)
+{
+	static unsigned said;
+	BOOL strict = alioth_strict();
+
+	__atomic_fetch_add(&alioth_refused_all[feature], 1, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&alioth_refused_window[feature], 1, __ATOMIC_RELAXED);
+	if ((__atomic_fetch_or(&said, 1u << feature, __ATOMIC_RELAXED) & (1u << feature)) == 0) {
+		rw_print("refused: %s, first by -[%s %s]: %s (counted, metal_stats=1 says how often; %s)\n",
+		    alioth_refused_name[feature], receiver != nil ? object_getClassName(receiver) : "?",
+		    call != NULL ? sel_getName(call) : "?", what,
+		    strict ? "metal_strict=1: the call fails" : "metal_strict=1 would fail the call");
+	}
+	return strict;
+}
+
+/* metal_stats=1's window: what was refused in it, by feature (and how many in the process), and the library's own
+ * (rwa_refusal_counts: raster order groups, an alpha factor of SourceAlphaSaturated) since the last window */
+static void
+alioth_refused_line(void)
+{
+	static uint64_t library_last[RC_N];
+	char line[900];
+	size_t used = 0;
+
+	for (unsigned i = 0; i < RF_N; i++) {
+		uint64_t w = __atomic_exchange_n(&alioth_refused_window[i], 0, __ATOMIC_RELAXED);
+
+		if (w != 0 && used < sizeof(line) - 96) {
+			used += (size_t)snprintf(line + used, sizeof(line) - used, "%s%s %llu (%llu so far)", used ? ", " : "",
+			    alioth_refused_name[i], (unsigned long long)w,
+			    (unsigned long long)__atomic_load_n(&alioth_refused_all[i], __ATOMIC_RELAXED));
+		}
+	}
+	if (alioth_refusal_counts != NULL) {
+		static const char *const library_name[RC_N] = {
+			"raster order groups (translated without the ordering)", "raster order groups (pipelines refused)",
+			"an alpha factor of SourceAlphaSaturated (pipelines refused)",
+			"an alpha factor of SourceAlphaSaturated (built as it is, metal_blend_probe=1)",
+			"an alpha factor of SourceAlphaSaturated (built as One, metal_blend_satalpha=1)",
+		};
+		uint64_t now[RC_N] = { 0 };
+
+		alioth_refusal_counts(now, RC_N);
+		for (unsigned i = 0; i < RC_N; i++) {
+			if (now[i] != library_last[i] && used < sizeof(line) - 120) {
+				used += (size_t)snprintf(line + used, sizeof(line) - used, "%s%s %llu (%llu so far)",
+				    used ? ", " : "", library_name[i], (unsigned long long)(now[i] - library_last[i]),
+				    (unsigned long long)now[i]);
+			}
+			library_last[i] = now[i];
+		}
+	}
+	if (used != 0) {
+		rw_print("stats: refused: %s\n", line);
+	}
+}
+
+/*
+ * (2026-12-10, W10 P7.1) boot-arg metal_honest_caps=1, off by default: the device's answers say what this driver
+ * does, not what a GPU family would promise or what a placeholder said. Each answer it changes is written where it is
+ * given (AliothMetalDevice, "HONEST CAPS"); work/out/w10/metal-caps.md lists every query, its answer today and with
+ * this, and System Check's metal.caps reads them on the phone. Off: every answer as before. Asked once.
+ */
+static BOOL
+alioth_honest_caps(void)
+{
+	static dispatch_once_t once;
+	static BOOL honest;
+
+	dispatch_once(&once, ^{
+		char args[1024] = "";
+		size_t len = sizeof(args) - 1;
+
+		honest = sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 && strstr(args, "metal_honest_caps=1") != NULL;
+		if (honest) {
+			rw_print("metal_honest_caps=1: families and feature sets past Apple2 / iOS_GPUFamily2_v5, tessellation, "
+			         "imageblocks, raster order groups, function pointers, dynamic libraries, ray tracing, "
+			         "barycentrics, BC textures, counters, sparse tiles and extra viewports answer NO; memory answers "
+			         "are this process's own counts\n");
+		}
+	});
+	return honest;
+}
+
+/*
+ * (2026-12-10, W10 P7.1) What this process's Metal resources hold, counted whatever any switch says: [0] buffers'
+ * bytes (their length -- a no-copy mirror's GPU copy too), [1] textures' (an ESTIMATE from the shape, as
+ * -heapTextureSizeAndAlignWithDescriptor: makes it: texel bytes over every level, face, slice and sample, 4 bytes a
+ * texel for a compressed format; the Adreno's tile and UBWC padding is not in it). A texture over an IOSurface and a
+ * view are not counted: that memory is the surface's or the parent's. metal_honest_caps=1's currentAllocatedSize.
+ */
+static uint64_t alioth_allocated[2];
+static NSUInteger alioth_texel_bytes(NSUInteger format);
+
+static uint64_t
+alioth_shape_bytes(const struct rwa_texture_shape *s)
+{
+	uint64_t texel = alioth_texel_bytes(s->pixel_format), total = 0;
+	uint64_t faces = (s->type == MTLTextureTypeCube || s->type == MTLTextureTypeCubeArray) ? 6 : 1;
+
+	if (texel == 0) {
+		texel = 4;
+	}
+	for (unsigned level = 0; level < MAX(s->mip_levels, 1u) && level < 32; level++) {
+		total += (uint64_t)MAX(s->width >> level, 1u) * MAX(s->height >> level, 1u) * MAX(s->depth >> level, 1u) * texel;
+	}
+	return total * MAX(s->array_length, 1u) * faces * MAX(s->sample_count, 1u);
+}
+
+/*
  * A BLEND LINE, deduplicated the way a repeated refusal is -- but on the CONTENT and not on
  * the call site, which is the difference between this and RW_AGAIN above.
  *
@@ -1961,6 +2104,31 @@ rw_blend_result(unsigned enabled_mask, unsigned write_masks)
 - (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes;
 - (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes;
 - (BOOL)supportsRasterOrderGroups;
+/* (2026-12-10, W10 P7.1) the getters metal_honest_caps=1 answers and otherwise sends to super: each one is in iOS 16.5's
+ * _MTLDevice (Metal.framework's symbols, 0x181a1bda8 .. 0x181aacff0), most of them forwarding to its
+ * _MTLDeviceFeatureQueries (+0x160) */
+- (BOOL)supportsFamily:(MTLGPUFamily)family;
+- (BOOL)supportsFeatureSet:(MTLFeatureSet)set;
+- (BOOL)supportsTessellation;
+- (BOOL)supportsIndirectTessellation;
+- (BOOL)supportsImageBlocks;
+- (BOOL)supportsImageBlockSampleCoverageControl;
+- (BOOL)areRasterOrderGroupsSupported;
+- (BOOL)supportsFunctionPointers;
+- (BOOL)supportsFunctionPointersFromRender;
+- (BOOL)supportsFunctionPointersFromMesh;
+- (BOOL)supportsDynamicLibraries;
+- (BOOL)supportsRenderDynamicLibraries;
+- (BOOL)supportsRaytracing;
+- (BOOL)supportsRaytracingFromRender;
+- (BOOL)supportsPrimitiveMotionBlur;
+- (BOOL)supportsShaderBarycentricCoordinates;
+- (BOOL)areBarycentricCoordsSupported;
+- (BOOL)supportsBCTextureCompression;
+- (NSUInteger)maxViewportCount;
+- (NSUInteger)sparseTileSizeInBytes;
+- (NSArray *)counterSets;
+- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)point;
 @end
 
 /* The private bases this driver stands on. Only what is used of each is declared, and
@@ -2288,6 +2456,71 @@ enum {
 }
 @end
 
+/* (2026-12-10, W10 P7.1) metal_strict=1: a feature an encoder refused (alioth_refused), recorded where the call was
+ * made; -aliothRun fails the command buffer there with this sentence (Metal's error status) */
+@interface AliothMetalRefusal : NSObject {
+@public
+	char why[400];
+}
+@end
+
+@implementation AliothMetalRefusal
+@end
+
+/* the refusal recorded into an encoder's recorder (anything answering -recordBlit:, as a visibility step is) */
+static void
+alioth_refusal_record(id recorder, unsigned feature, id receiver, SEL call)
+{
+	AliothMetalRefusal *r = [[AliothMetalRefusal alloc] init];
+
+	snprintf(r->why, sizeof(r->why), "metal_strict=1: -[%s %s] asked for %s, which this driver does not implement",
+	    receiver != nil ? object_getClassName(receiver) : "?", call != NULL ? sel_getName(call) : "?",
+	    alioth_refused_name[feature]);
+	[recorder recordBlit:r];
+	[r release];
+}
+
+/*
+ * (2026-12-10, W10 P7.1) A pipeline descriptor that LINKS FUNCTIONS -- MTLLinkedFunctions (linkedFunctions on a compute
+ * descriptor, vertexLinkedFunctions / fragmentLinkedFunctions on a render one: functions, binaryFunctions,
+ * privateFunctions) or preloadedLibraries -- for function pointers, visible function tables or dynamic libraries. No AIR
+ * this frontend translates calls through one, and until now the fields went unread: the pipeline was built without
+ * them. Counted and said (alioth_refused); YES only with metal_strict=1, and then the pipeline is refused.
+ */
+static BOOL
+alioth_linked_functions(id device, SEL call, id descriptor)
+{
+	static const char *const holders[] = { "linkedFunctions", "vertexLinkedFunctions", "fragmentLinkedFunctions" };
+	static const char *const lists[] = { "functions", "binaryFunctions", "privateFunctions" };
+	BOOL any = NO;
+
+	for (unsigned i = 0; i < 3 && !any && descriptor != nil; i++) {
+		SEL get = sel_getUid(holders[i]);
+
+		if (![descriptor respondsToSelector:get]) {
+			continue;
+		}
+		id linked = ((id (*)(id, SEL))objc_msgSend)(descriptor, get);
+
+		for (unsigned j = 0; j < 3 && !any && linked != nil; j++) {
+			SEL list = sel_getUid(lists[j]);
+
+			if ([linked respondsToSelector:list]) {
+				id functions = ((id (*)(id, SEL))objc_msgSend)(linked, list);
+
+				any = [functions respondsToSelector:@selector(count)] && [functions count] != 0;
+			}
+		}
+	}
+	if (!any && descriptor != nil && [descriptor respondsToSelector:sel_getUid("preloadedLibraries")]) {
+		id libraries = ((id (*)(id, SEL))objc_msgSend)(descriptor, sel_getUid("preloadedLibraries"));
+
+		any = [libraries respondsToSelector:@selector(count)] && [libraries count] != 0;
+	}
+	return any && alioth_refused(RF_FUNCTION_POINTERS, device, call, "a pipeline descriptor links functions or "
+	    "libraries that no translated shader can call; the pipeline is built without them");
+}
+
 /*
  * (the K40's) MTLHeap. Metal's heap is one allocation its resources are cut out of; this one gives each resource an
  * allocation of its own through the device, which is the same thing to everything but the bookkeeping -- and an engine
@@ -2299,7 +2532,10 @@ enum {
 	id device;                      /* not retained: the device outlives what it makes */
 	NSString *label;
 	NSUInteger size, used, storageMode, cpuCacheMode, hazardTrackingMode, type;
+	uint64_t live;                  /* (2026-12-10, W10 P7.1) bytes of its resources still alive (atomic) */
 }
+/* (W10 P7.1, metal_honest_caps=1) a resource made from it went: its bytes are available again */
+- (void)aliothGiveBack:(uint64_t)bytes;
 @end
 
 /* (the K40's) MTLParallelRenderCommandEncoder (its comment is at its implementation) */
@@ -2538,8 +2774,15 @@ alioth_keep_release(struct alioth_keep *k)
 	id _mirrorBuffer;
 	void (^_mirrorFree)(void *, NSUInteger);
 	uint64_t _mirrorSerial[2];
+	uint64_t _accounted;      /* (2026-12-10, W10 P7.1) its bytes (an estimate) in alioth_allocated, given back */
+	id _heap;                 /* (W10 P7.1, metal_honest_caps=1) the heap it was made from, retained; nil */
+	uint64_t _heapBytes;      /* ... and what the heap counted for it (its own measure), given back */
 }
 @property (readonly) struct rwa_texture *mesaTexture;
+/* (2026-12-10, W10 P7.1) its memory counted in the device's currentAllocatedSize (an estimate from its shape) */
+- (void)aliothAccount;
+/* (W10 P7.1, metal_honest_caps=1) made from this heap: -heap answers it, and its bytes go back to it at -dealloc */
+- (void)aliothSetHeap:(id)heap bytes:(uint64_t)bytes;
 /* (the K40's, 11-16) made with no compiler-library texture yet: memoryless, given memory at the first -mesaTexture */
 - (void)aliothSetLazy;
 /* (the K40's, 11-17) a pass resolves this memoryless depth/stencil texture: not one that lives only in the tiles */
@@ -2640,6 +2883,9 @@ alioth_keep_release(struct alioth_keep *k)
 	NSUInteger _dirtyFrom, _dirtyTo;
 	uint64_t _mirrorSerial[2];
 	CFMutableSetRef _mirrorTextures;
+	uint64_t _accounted;      /* (2026-12-10, W10 P7.1) its bytes in alioth_allocated, given back at -dealloc */
+	id _heap;                 /* (W10 P7.1, metal_honest_caps=1) the heap it was made from, retained; nil */
+	uint64_t _heapBytes;      /* ... and what the heap counted for it (its own measure), given back */
 }
 @property (readonly) struct rwa_buffer *mesaBuffer;
 - (instancetype)initWithDevice:(AliothMetalDevice *)device
@@ -2652,6 +2898,8 @@ alioth_keep_release(struct alioth_keep *k)
 - (void)aliothMirrorAdd:(id)texture;
 - (void)aliothMirrorRemove:(id)texture;
 - (void)aliothMirrorSettleTextures;     /* under alioth_mirror_lock: the textures over it copied back if they must be */
+/* (W10 P7.1, metal_honest_caps=1) made from this heap: -heap answers it, and its bytes go back to it at -dealloc */
+- (void)aliothSetHeap:(id)heap bytes:(uint64_t)bytes;
 @end
 
 @interface AliothMetalTexture (AliothMirrorSync)
@@ -3082,7 +3330,36 @@ alioth_mirror_texture(id device, MTLTextureDescriptor *d, char *base, NSUInteger
 	    strstr(info.dli_fname, "/MPSCore.framework/") != NULL) {
 		return NO;
 	}
+	/*
+	 * (2026-12-10, W10 P7.1) metal_honest_caps=1: no family past what the default profile claims, whatever
+	 * metal_profile= says -- Apple1, Apple2 and Common1 and nothing else. Every family above promises something this
+	 * driver refuses: Common2 and Apple3 tessellation, Apple4 tile shaders / imageblocks / raster order groups, Apple5
+	 * multiple viewports and layered rendering, Apple6 and up function pointers, ray tracing and sparse textures, Metal3
+	 * mesh shaders, Mac2 BC textures. Apple's feature queries are worked out from this answer (_MTLDeviceFeatureQueries
+	 * asks it), so this one line keeps all of them at profile 1's.
+	 */
+	if (alioth_honest_caps() && family != MTLGPUFamilyApple1 && family != MTLGPUFamilyApple2 &&
+	    family != MTLGPUFamilyCommon1) {
+		return NO;
+	}
 	return [super supportsFamily:family];
+}
+
+/* (2026-12-10, W10 P7.1) metal_honest_caps=1: the feature sets of iOS GPU families 1 and 2 only (A7 and A8, which
+ * profile 1's Apple1 and Apple2 are), for the reason -supportsFamily: gives -- family 3 is tessellation. Off: Apple's
+ * answer (the System Check log of 12-09 has iOS_GPUFamily1_v1 .. 2_v5 at profile 1). */
+- (BOOL)supportsFeatureSet:(MTLFeatureSet)set
+{
+	if (alioth_honest_caps()) {
+		switch ((NSUInteger)set) {
+		case 0: case 2: case 5: case 8: case 12:    /* iOS_GPUFamily1_v1 .. v5 */
+		case 1: case 3: case 6: case 9: case 13:    /* iOS_GPUFamily2_v1 .. v5 */
+			break;
+		default:
+			return NO;
+		}
+	}
+	return [super supportsFeatureSet:set];
 }
 
 - (NSUInteger)featureProfile
@@ -3150,6 +3427,11 @@ alioth_mirror_texture(id device, MTLTextureDescriptor *d, char *base, NSUInteger
 		 * there. */
 		return [self fail:error with:@"this compiler library can compute but not yet "
 					     @"draw"];
+	}
+	/* (2026-12-10, W10 P7.1) linked functions: counted; refused only with metal_strict=1 */
+	if (alioth_linked_functions(self, _cmd, descriptor)) {
+		return [self fail:error with:@"metal_strict=1: this pipeline links functions (function pointers, function "
+					     @"tables, binary functions), which this driver does not implement"];
 	}
 
 	id vertex = [descriptor vertexFunction];
@@ -3454,6 +3736,7 @@ alioth_mirror_texture(id device, MTLTextureDescriptor *d, char *base, NSUInteger
 	if (reflection != NULL) {
 		*reflection = nil;
 	}
+	(void)alioth_refused(RF_MESH, self, _cmd, "mesh pipelines are not implemented: nil and an error");
 	return [self fail:error with:@"mesh pipelines are not implemented, and the inherited "
 				     @"path would have built this one as a vertex pipeline"];
 }
@@ -3466,6 +3749,38 @@ alioth_mirror_texture(id device, MTLTextureDescriptor *d, char *base, NSUInteger
 
 	(void)[self newRenderPipelineStateWithMeshDescriptor:descriptor options:options
 						 reflection:NULL error:&error];
+	if (handler != NULL) {
+		handler(nil, nil, error);
+	}
+}
+
+/*
+ * (2026-12-10, W10 P7.1) TILE PIPELINES, the same hazard as the mesh forms: nothing here overrode them, so they went to
+ * _MTLDevice's own, which reaches the nil -compiler (the comment over -newComputePipelineStateWithDescriptor: says
+ * how) -- nil, and no reason given, and not counted. The device answers supportsTileShaders NO. Now: nil, an error
+ * that says why, and the refusal counted (alioth_refused). The answer to the caller is the same nil.
+ */
+- (id)newRenderPipelineStateWithTileDescriptor:(id)descriptor
+				       options:(NSUInteger)options
+				    reflection:(id *)reflection
+					 error:(NSError **)error
+{
+	(void)descriptor; (void)options;
+	if (reflection != NULL) {
+		*reflection = nil;
+	}
+	(void)alioth_refused(RF_TILE, self, _cmd, "tile pipelines are not implemented: nil and an error");
+	return [self fail:error with:@"tile pipelines (tile shading, imageblocks) are not implemented on this device; "
+				     @"supportsTileShaders answers NO"];
+}
+
+- (void)newRenderPipelineStateWithTileDescriptor:(id)descriptor
+					 options:(NSUInteger)options
+			       completionHandler:(void (^)(id, id, NSError *))handler
+{
+	NSError *error = nil;
+
+	(void)[self newRenderPipelineStateWithTileDescriptor:descriptor options:options reflection:NULL error:&error];
 	if (handler != NULL) {
 		handler(nil, nil, error);
 	}
@@ -3622,6 +3937,7 @@ alioth_mirror_texture(id device, MTLTextureDescriptor *d, char *base, NSUInteger
 		__atomic_fetch_add(&alioth_memoryless_counts[0], 1, __ATOMIC_RELAXED);
 		return made;
 	}
+	[made aliothAccount];   /* (2026-12-10, W10 P7.1: the device's currentAllocatedSize) */
 
 	/* (the K40's) MTLTextureDescriptor.swizzle: what sampling it reads (nil when that cannot be done: a
 	 * texture whose channels came back in another order would be found much later, by a picture) */
@@ -4087,6 +4403,11 @@ alioth_mirror_texture(id device, MTLTextureDescriptor *d, char *base, NSUInteger
 					     @"was not started (gpu=1) or libhakios.air.dylib "
 					     @"is missing"];
 	}
+	/* (2026-12-10, W10 P7.1) linked functions: counted; refused only with metal_strict=1 */
+	if (alioth_linked_functions(self, _cmd, descriptor)) {
+		return [self fail:error with:@"metal_strict=1: this pipeline links functions (function pointers, function "
+					     @"tables, dynamic libraries), which this driver does not implement"];
+	}
 	if (![function respondsToSelector:bitcode]) {
 		return [self fail:error with:@"this function does not answer bitcodeData, so its "
 					     @"AIR cannot be read"];
@@ -4169,8 +4490,34 @@ alioth_mirror_texture(id device, MTLTextureDescriptor *d, char *base, NSUInteger
  * much to allocate, so they answer a figure that is plausible for this phone rather than 0,
  * which would read as "allocate nothing". That they are not measured is the point of this
  * comment. */
-- (uint64_t)recommendedMaxWorkingSetSize { return 512ULL << 20; }
-- (uint64_t)currentAllocatedSize         { return 0; }
+/*
+ * (2026-12-10, W10 P7.1) HONEST CAPS, memory. metal_honest_caps=1:
+ *   - currentAllocatedSize: what this process's buffers and textures hold now (alioth_allocated: buffers' lengths,
+ *     textures' estimates) -- where 0 said "nothing" whatever was allocated;
+ *   - recommendedMaxWorkingSetSize: the GPU's address space, 0xe0000000 bytes (3.5 GiB: hakios.adreno.c's
+ *     GPU_ADDRESSES_SIZE, from 0x20000000 to 4 GB, the one range every buffer of every process is given its GPU
+ *     address from), or the phone's memory if that is less. It is the hard ceiling and it is shared: what the other
+ *     processes hold (backboardd's surfaces) is not visible from here, so an application gets less than that.
+ * Off: the placeholders above, as before.
+ */
+- (uint64_t)recommendedMaxWorkingSetSize
+{
+	if (alioth_honest_caps()) {
+		uint64_t memory = 0;
+		size_t len = sizeof(memory);
+
+		if (sysctlbyname("hw.memsize", &memory, &len, NULL, 0) != 0 || memory == 0) {
+			memory = UINT64_MAX;
+		}
+		return MIN(0xe0000000ULL, memory);
+	}
+	return 512ULL << 20;
+}
+- (uint64_t)currentAllocatedSize
+{
+	return alioth_honest_caps() ? __atomic_load_n(&alioth_allocated[0], __ATOMIC_RELAXED) +
+	    __atomic_load_n(&alioth_allocated[1], __ATOMIC_RELAXED) : 0;
+}
 - (uint64_t)sharedMemorySize             { return 512ULL << 20; }
 - (uint64_t)dedicatedMemorySize          { return 0; }   /* none: the memory is shared */
 - (uint64_t)maxBufferLengthInternal      { return 256ULL << 20; }
@@ -4257,8 +4604,67 @@ static BOOL alioth_ca_metal_armed;      /* (a tentative definition: the variable
 }
 - (BOOL)supportsRasterOrderGroups
 {
-	return alioth_ca_metal_armed ? NO : [super supportsRasterOrderGroups];
+	return alioth_ca_metal_armed || alioth_honest_caps() ? NO : [super supportsRasterOrderGroups];
 }
+
+/*
+ * (2026-12-10, W10 P7.1) HONEST CAPS, features. With metal_honest_caps=1 each of these answers NO (or nothing) because
+ * this driver refuses the feature -- alioth_refused counts every call that asks for one anyway -- whatever family
+ * metal_profile= claims; off, each is Apple's own (_MTLDevice -> _MTLDeviceFeatureQueries, from the families), which
+ * at the default profile 1 should already be NO for all of them (Apple3 and up, Mac2). System Check's metal.caps reads
+ * both ways (work/out/w10/metal-caps.md).
+ *   - tessellation (no tessellator: patch draws record nothing);
+ *   - imageblocks and their sample coverage (no tile pipelines; supportsTileShaders is NO at all times, above);
+ *   - raster order groups (the shader is translated, nothing orders its fragments: rwa_refusal_counts' RWA_RC_ROG);
+ *   - function pointers and dynamic libraries (linked functions and function tables are refused);
+ *   - ray tracing, primitive motion blur (no acceleration structures);
+ *   - barycentric coordinates (the frontend does not translate [[barycentric_coord]]);
+ *   - BC textures (no BC1-BC7 in the compiler library's pixel format table, though the Adreno samples them);
+ *   - counter sets and counter sampling (no counters: sampling writes nothing);
+ *   - sparse tiles (no sparse textures: resourceStateCommandEncoder is nil);
+ *   - one viewport (the encoder takes the first of several).
+ */
+- (BOOL)supportsTessellation                  { return alioth_honest_caps() ? NO : [super supportsTessellation]; }
+- (BOOL)supportsIndirectTessellation          { return alioth_honest_caps() ? NO : [super supportsIndirectTessellation]; }
+- (BOOL)supportsImageBlocks                   { return alioth_honest_caps() ? NO : [super supportsImageBlocks]; }
+- (BOOL)supportsImageBlockSampleCoverageControl
+{
+	return alioth_honest_caps() ? NO : [super supportsImageBlockSampleCoverageControl];
+}
+- (BOOL)areRasterOrderGroupsSupported
+{
+	return alioth_ca_metal_armed || alioth_honest_caps() ? NO : [super areRasterOrderGroupsSupported];
+}
+- (BOOL)supportsFunctionPointers              { return alioth_honest_caps() ? NO : [super supportsFunctionPointers]; }
+- (BOOL)supportsFunctionPointersFromRender
+{
+	return alioth_honest_caps() ? NO : [super supportsFunctionPointersFromRender];
+}
+- (BOOL)supportsFunctionPointersFromMesh
+{
+	return alioth_honest_caps() ? NO : [super supportsFunctionPointersFromMesh];
+}
+- (BOOL)supportsDynamicLibraries              { return alioth_honest_caps() ? NO : [super supportsDynamicLibraries]; }
+- (BOOL)supportsRenderDynamicLibraries
+{
+	return alioth_honest_caps() ? NO : [super supportsRenderDynamicLibraries];
+}
+- (BOOL)supportsRaytracing                    { return alioth_honest_caps() ? NO : [super supportsRaytracing]; }
+- (BOOL)supportsRaytracingFromRender          { return alioth_honest_caps() ? NO : [super supportsRaytracingFromRender]; }
+- (BOOL)supportsPrimitiveMotionBlur           { return alioth_honest_caps() ? NO : [super supportsPrimitiveMotionBlur]; }
+- (BOOL)supportsShaderBarycentricCoordinates
+{
+	return alioth_honest_caps() ? NO : [super supportsShaderBarycentricCoordinates];
+}
+- (BOOL)areBarycentricCoordsSupported         { return alioth_honest_caps() ? NO : [super areBarycentricCoordsSupported]; }
+- (BOOL)supportsBCTextureCompression          { return alioth_honest_caps() ? NO : [super supportsBCTextureCompression]; }
+- (NSArray *)counterSets                      { return alioth_honest_caps() ? @[] : [super counterSets]; }
+- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)point
+{
+	return alioth_honest_caps() ? NO : [super supportsCounterSampling:point];
+}
+- (NSUInteger)sparseTileSizeInBytes           { return alioth_honest_caps() ? 0 : [super sparseTileSizeInBytes]; }
+- (NSUInteger)maxViewportCount                { return alioth_honest_caps() ? 1 : [super maxViewportCount]; }
 
 /*
  * One sample, STILL -- and this one needs its reason written down, because it is now the
@@ -4803,11 +5209,14 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 	}
 	return buffer;
 }
+/* (2026-12-10, W10 P7.1) each nil below is counted and said once by alioth_refused; nil is the loud answer already, so
+ * metal_strict=1 changes nothing here */
 - (id)newIndirectCommandBufferWithDescriptor:(id)d
 			      maxCommandCount:(NSUInteger)count
 				      options:(NSUInteger)options
 {
 	(void)d; (void)count; (void)options;
+	(void)alioth_refused(RF_ICB, self, _cmd, "indirect command buffers are not implemented: nil");
 	return nil;
 }
 - (id)newIndirectCommandBufferWithDescriptor:(id)d
@@ -4815,13 +5224,34 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 				     options:(NSUInteger)options
 {
 	(void)d; (void)count; (void)options;
+	(void)alioth_refused(RF_ICB, self, _cmd, "indirect command buffers are not implemented: nil");
 	return nil;
 }
-- (id)newIndirectComputeCommandEncoderWithBuffer:(id)b { (void)b; return nil; }
-- (id)newIndirectRenderCommandEncoderWithBuffer:(id)b  { (void)b; return nil; }
+- (id)newIndirectComputeCommandEncoderWithBuffer:(id)b
+{
+	(void)b;
+	(void)alioth_refused(RF_ICB, self, _cmd, "indirect command buffers are not implemented: nil");
+	return nil;
+}
+- (id)newIndirectRenderCommandEncoderWithBuffer:(id)b
+{
+	(void)b;
+	(void)alioth_refused(RF_ICB, self, _cmd, "indirect command buffers are not implemented: nil");
+	return nil;
+}
 - (id)newIndirectArgumentBufferLayoutWithStructType:(id)t { (void)t; return nil; }
-- (id)newVisibleFunctionTableWithDescriptor:(id)d      { (void)d; return nil; }
-- (id)newIntersectionFunctionTableWithDescriptor:(id)d { (void)d; return nil; }
+- (id)newVisibleFunctionTableWithDescriptor:(id)d
+{
+	(void)d;
+	(void)alioth_refused(RF_FUNCTION_TABLES, self, _cmd, "function tables are not implemented: nil");
+	return nil;
+}
+- (id)newIntersectionFunctionTableWithDescriptor:(id)d
+{
+	(void)d;
+	(void)alioth_refused(RF_FUNCTION_TABLES, self, _cmd, "function tables are not implemented: nil");
+	return nil;
+}
 
 /*
  * The last paths in the chain that would still abort.
@@ -4834,20 +5264,28 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
  * last aborting paths into ordinary nil, which is what the "0 unanswered" measurement needs
  * in order to mean anything.
  */
-- (id)newAccelerationStructureWithSize:(NSUInteger)size { (void)size; return nil; }
+- (id)newAccelerationStructureWithSize:(NSUInteger)size
+{
+	(void)size;
+	(void)alioth_refused(RF_RAY_TRACING, self, _cmd, "ray tracing is not implemented: nil");
+	return nil;
+}
 - (id)newAccelerationStructureWithSize:(NSUInteger)size resourceIndex:(NSUInteger)index
 {
 	(void)size; (void)index;
+	(void)alioth_refused(RF_RAY_TRACING, self, _cmd, "ray tracing is not implemented: nil");
 	return nil;
 }
 - (id)newAccelerationStructureWithSize:(NSUInteger)size withDescriptor:(id)descriptor
 {
 	(void)size; (void)descriptor;
+	(void)alioth_refused(RF_RAY_TRACING, self, _cmd, "ray tracing is not implemented: nil");
 	return nil;
 }
 - (id)newAccelerationStructureWithBuffer:(id)buffer offset:(NSUInteger)offset
 {
 	(void)buffer; (void)offset;
+	(void)alioth_refused(RF_RAY_TRACING, self, _cmd, "ray tracing is not implemented: nil");
 	return nil;
 }
 - (id)newAccelerationStructureWithBuffer:(id)buffer
@@ -4855,6 +5293,7 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 			   resourceIndex:(NSUInteger)index
 {
 	(void)buffer; (void)offset; (void)index;
+	(void)alioth_refused(RF_RAY_TRACING, self, _cmd, "ray tracing is not implemented: nil");
 	return nil;
 }
 - (MTLSizeAndAlign)heapAccelerationStructureSizeAndAlignWithSize:(NSUInteger)size
@@ -5032,6 +5471,8 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 		_owner = device;
 		_length = length;
 		_contents = mesa.buffer_map(_mesa);
+		_accounted = length;    /* (2026-12-10, W10 P7.1: alioth_allocated, given back at -dealloc) */
+		__atomic_fetch_add(&alioth_allocated[0], _accounted, __ATOMIC_RELAXED);
 		return self;
 	}
 	if (gpu == IO_OBJECT_NULL || length == 0) {
@@ -5051,6 +5492,8 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 	_gpu = gpu;
 	_handle = request.handle;
 	_length = length;
+	_accounted = length;    /* (2026-12-10, W10 P7.1) */
+	__atomic_fetch_add(&alioth_allocated[0], _accounted, __ATOMIC_RELAXED);
 
 	/* the address the GPU will see, which is what a command stream carries */
 	struct gem_info info = { .handle = _handle, .info = MSM_INFO_GET_IOVA };
@@ -5087,6 +5530,12 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 	alioth_arg_forget_holder(self);
 	if (_caller != NULL) {
 		alioth_arg_forget_mirror(self);
+	}
+	/* (2026-12-10, W10 P7.1) its bytes out of the device's count, and back to its heap (metal_honest_caps=1) */
+	__atomic_fetch_sub(&alioth_allocated[0], _accounted, __ATOMIC_RELAXED);
+	if (_heap != nil) {
+		[_heap aliothGiveBack:_heapBytes];
+		[_heap release];
 	}
 	if (_mesa != NULL) {
 		mesa.buffer_destroy(_mesa);
@@ -5257,7 +5706,14 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
  * a path that then believes the resource was purged: see -addPurgedResource: on the command
  * buffer.) */
 - (NSUInteger)setPurgeableState:(NSUInteger)state { (void)state; return 2; }
-- (id)heap                      { return nil; }
+/* (2026-12-10, W10 P7.1) the heap it was made from: set only with metal_honest_caps=1 (AliothMetalHeap), nil otherwise
+ * as before */
+- (id)heap                      { return _heap; }
+- (void)aliothSetHeap:(id)heap bytes:(uint64_t)bytes
+{
+	_heap = [heap retain];
+	_heapBytes = bytes;
+}
 - (NSUInteger)heapOffset        { return 0; }
 - (BOOL)isAliasable             { return NO; }
 - (void)makeAliasable           { }
@@ -5589,6 +6045,12 @@ alioth_present_after_gpu(void)
 		alioth_arg_forget_mirror(self);         /* (12-10, W10 P4.3: and out of every argument buffer's set) */
 	}
 	[_attachmentViews release];
+	/* (2026-12-10, W10 P7.1) its bytes out of the device's count, and back to its heap (metal_honest_caps=1) */
+	__atomic_fetch_sub(&alioth_allocated[1], _accounted, __ATOMIC_RELAXED);
+	if (_heap != nil) {
+		[_heap aliothGiveBack:_heapBytes];
+		[_heap release];
+	}
 	if (_texture != NULL) {
 		mesa.texture_destroy(_texture);
 	}
@@ -5929,6 +6391,7 @@ alioth_tile_depth_on(void)
 				} else {
 					__atomic_store_n(&_texture, t, __ATOMIC_RELEASE);
 					__atomic_fetch_add(&alioth_memoryless_counts[1], 1, __ATOMIC_RELAXED);
+					[self aliothAccount];   /* (2026-12-10, W10 P7.1: its memory exists from now) */
 				}
 			}
 		}
@@ -5973,12 +6436,26 @@ alioth_tile_depth_on(void)
 - (NSUInteger)cpuCacheMode         { return 1; }
 - (NSUInteger)resourceOptions      { return 0; }
 - (NSUInteger)hazardTrackingMode   { return 0; }
-- (NSUInteger)allocatedSize        { return 0; }   /* not accounted for yet, and says so */
+/* (2026-12-10, W10 P7.1) metal_honest_caps=1: the estimate alioth_allocated counts for it (0 for a view, a texture over
+ * an IOSurface, a memoryless one not yet given memory); off: 0, not accounted for, as before */
+- (NSUInteger)allocatedSize        { return alioth_honest_caps() ? (NSUInteger)_accounted : 0; }
+- (void)aliothAccount
+{
+	if (_accounted == 0 && _texture != NULL) {
+		_accounted = alioth_shape_bytes(&_shape);
+		__atomic_fetch_add(&alioth_allocated[1], _accounted, __ATOMIC_RELAXED);
+	}
+}
+- (void)aliothSetHeap:(id)heap bytes:(uint64_t)bytes
+{
+	_heap = [heap retain];
+	_heapBytes = bytes;
+}
 /* MTLPurgeableStateNonVolatile, for the reason written over the buffer's own: a texture of
  * the compiler library's is held until it is destroyed, so there is no volatile state to
  * report and zero was not a state at all. */
 - (NSUInteger)setPurgeableState:(NSUInteger)state { (void)state; return 2; }
-- (id)heap                         { return nil; }
+- (id)heap                         { return _heap; }   /* (W10 P7.1: set only with metal_honest_caps=1) */
 - (NSUInteger)heapOffset           { return 0; }
 - (BOOL)isAliasable                { return NO; }
 - (void)makeAliasable              { }
@@ -8401,7 +8878,11 @@ static void alioth_ca_metal_hung(void) __attribute__((noreturn));
 }
 
 - (id)resourceStateCommandEncoder { return nil; }
-- (id)accelerationStructureCommandEncoder { return nil; }
+- (id)accelerationStructureCommandEncoder
+{
+	(void)alioth_refused(RF_RAY_TRACING, self, _cmd, "ray tracing is not implemented: no encoder (nil)");
+	return nil;
+}
 /* (the K40's) an event's signal or wait, in the command buffer's order (see AliothMetalFence) */
 - (void)recordEvent:(id)event value:(uint64_t)value wait:(BOOL)wait
 {
@@ -9384,6 +9865,12 @@ alioth_strict(void)
 			}
 			[_signals addObject:s];
 			continue;
+		}
+		/* (2026-12-10, W10 P7.1) metal_strict=1: a feature an encoder refused fails the buffer here, by name */
+		if ([item isKindOfClass:[AliothMetalRefusal class]]) {
+			rw_print("%s: the command buffer fails\n", ((AliothMetalRefusal *)item)->why);
+			[self failWith:((AliothMetalRefusal *)item)->why];
+			goto done;
 		}
 	a_work:
 		if (work->render != nil) {
@@ -11306,10 +11793,10 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
  * the next person can see at a glance what the draw ignores. */
 - (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count
 {
-	if (count > 1 && !_complained) {
-		rw_print("%lu viewports are not implemented; the first one is "
-		         "taken\n", (unsigned long)count);
-		_complained = YES;
+	/* (W10 P7.1: counted and said by alioth_refused, which replaced this encoder's own line) */
+	if (count > 1) {
+		[self aliothRefused:RF_VIEWPORTS call:_cmd what:"more than one viewport is not implemented; the first one is "
+			"taken"];
 	}
 	if (count >= 1 && viewports != NULL) {
 		[self setViewport:viewports[0]];
@@ -11317,7 +11804,12 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 }
 - (void)setScissorRects:(const MTLScissorRect *)rects count:(NSUInteger)count
 {
-	/* one viewport here, so the first rectangle (as -setViewports:count: takes the first viewport) */
+	/* one viewport here, so the first rectangle (as -setViewports:count: takes the first viewport) -- (W10 P7.1) and
+	 * the rest counted, where they went unsaid */
+	if (count > 1) {
+		[self aliothRefused:RF_VIEWPORTS call:_cmd what:"more than one scissor rectangle is not implemented; the first "
+			"one is taken"];
+	}
 	if (rects != NULL && count != 0) {
 		[self setScissorRect:rects[0]];
 	}
@@ -11382,7 +11874,12 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 }
 - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const void *)mappings
 {
-	(void)count; (void)mappings;
+	(void)mappings;
+	/* (W10 P7.1) more than one view went unsaid here: counted */
+	if (count > 1) {
+		[self aliothRefused:RF_AMPLIFICATION call:_cmd what:"vertex amplification to more than one view is not "
+			"implemented; this pass draws one"];
+	}
 }
 
 /*
@@ -11559,11 +12056,20 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
  *
  * Tessellation: the library has no tessellator, so a patch draw records nothing. Said out
  * loud because a draw that silently does nothing is the one failure this driver has already
- * paid for twice (docs/metal.md 10.21, 10.26). */
-- (void)aliothNoTessellation
+ * paid for twice (docs/metal.md 10.21, 10.26).
+ *
+ * (2026-12-10, W10 P7.1) Every one of these refusals goes through -aliothRefused:call:what: -- counted by feature,
+ * said once with the call, and with metal_strict=1 recorded so that the command buffer fails at that point. */
+- (void)aliothRefused:(unsigned)feature call:(SEL)call what:(const char *)what
 {
-	RW_ONCE("tessellation is not implemented; this patch draw records "
-		"nothing\n");
+	if (alioth_refused(feature, self, call, what)) {
+		alioth_refusal_record(_recorder, feature, self, call);
+	}
+}
+- (void)aliothNoTessellation:(SEL)call
+{
+	[self aliothRefused:RF_TESSELLATION call:call what:"the library has no tessellator; this patch draw records "
+		"nothing"];
 }
 - (void)drawPatches:(NSUInteger)controlPoints
 	 patchStart:(NSUInteger)start
@@ -11575,7 +12081,7 @@ patchIndexBufferOffset:(NSUInteger)offset
 {
 	(void)controlPoints; (void)start; (void)count; (void)indexBuffer; (void)offset;
 	(void)instances; (void)baseInstance;
-	[self aliothNoTessellation];
+	[self aliothNoTessellation:_cmd];
 }
 - (void)drawPatches:(NSUInteger)controlPoints
    patchIndexBuffer:(id)indexBuffer
@@ -11585,7 +12091,7 @@ indirectBufferOffset:(NSUInteger)indirectOffset
 {
 	(void)controlPoints; (void)indexBuffer; (void)offset; (void)indirectBuffer;
 	(void)indirectOffset;
-	[self aliothNoTessellation];
+	[self aliothNoTessellation:_cmd];
 }
 - (void)drawIndexedPatches:(NSUInteger)controlPoints
 		patchStart:(NSUInteger)start
@@ -11600,7 +12106,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 	(void)controlPoints; (void)start; (void)count; (void)indexBuffer; (void)offset;
 	(void)controlPointBuffer; (void)controlPointOffset; (void)instances;
 	(void)baseInstance;
-	[self aliothNoTessellation];
+	[self aliothNoTessellation:_cmd];
 }
 - (void)drawIndexedPatches:(NSUInteger)controlPoints
 	  patchIndexBuffer:(id)indexBuffer
@@ -11612,99 +12118,99 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 {
 	(void)controlPoints; (void)indexBuffer; (void)offset; (void)controlPointBuffer;
 	(void)controlPointOffset; (void)indirectBuffer; (void)indirectOffset;
-	[self aliothNoTessellation];
+	[self aliothNoTessellation:_cmd];
 }
 - (void)setTessellationFactorBuffer:(id)buffer
 			     offset:(NSUInteger)offset
 		     instanceStride:(NSUInteger)stride
 {
 	(void)buffer; (void)offset; (void)stride;
-	[self aliothNoTessellation];
+	[self aliothNoTessellation:_cmd];
 }
 - (void)setTessellationFactorScale:(float)scale
 {
 	(void)scale;
-	[self aliothNoTessellation];
+	[self aliothNoTessellation:_cmd];
 }
 
 /* Indirect command buffers: a buffer of commands the GPU reads for itself. The device
  * answers no to every indirect-command-buffer query, so this is a path a correct caller
  * does not take; the draws in it would be lost silently if it did. */
-- (void)aliothNoIndirectCommands
+- (void)aliothNoIndirectCommands:(SEL)call
 {
-	RW_ONCE("indirect command buffers are not implemented; the commands in "
-		"this one are not executed\n");
+	[self aliothRefused:RF_ICB call:call what:"indirect command buffers are not implemented; the commands in this "
+		"one are not executed"];
 }
 - (void)executeCommandsInBuffer:(id)buffer withRange:(NSRange)range
 {
 	(void)buffer; (void)range;
-	[self aliothNoIndirectCommands];
+	[self aliothNoIndirectCommands:_cmd];
 }
 - (void)executeCommandsInBuffer:(id)buffer
 		 indirectBuffer:(id)indirectBuffer
 	   indirectBufferOffset:(NSUInteger)offset
 {
 	(void)buffer; (void)indirectBuffer; (void)offset;
-	[self aliothNoIndirectCommands];
+	[self aliothNoIndirectCommands:_cmd];
 }
 
 /* Tile shading and imageblocks: a whole second pipeline kind (a tile function that runs over
  * the pass's imageblock), which this driver does not have. Every binding of it is refused
  * together, because one of them answering and the rest not would be worse than all of them
  * refusing: a tile dispatch would then run with half its bindings. */
-- (void)aliothNoTileShading
+- (void)aliothNoTileShading:(SEL)call
 {
-	RW_ONCE("tile shading and imageblocks are not implemented; this tile "
-		"binding or dispatch is dropped\n");
+	[self aliothRefused:RF_TILE call:call what:"tile shading and imageblocks are not implemented; this tile binding "
+		"or dispatch is dropped"];
 }
 - (void)dispatchThreadsPerTile:(MTLSize)size
 {
 	(void)size;
-	[self aliothNoTileShading];
+	[self aliothNoTileShading:_cmd];
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length
 			    offset:(NSUInteger)offset
 			   atIndex:(NSUInteger)index
 {
 	(void)length; (void)offset; (void)index;
-	[self aliothNoTileShading];
+	[self aliothNoTileShading:_cmd];
 }
 - (void)setTileBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
 	(void)buffer; (void)offset; (void)index;
-	[self aliothNoTileShading];
+	[self aliothNoTileShading:_cmd];
 }
 - (void)setTileBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
 	(void)offset; (void)index;
-	[self aliothNoTileShading];
+	[self aliothNoTileShading:_cmd];
 }
 - (void)setTileBuffers:(const id *)buffers
 	       offsets:(const NSUInteger *)offsets
 	     withRange:(NSRange)range
 {
 	(void)buffers; (void)offsets; (void)range;
-	[self aliothNoTileShading];
+	[self aliothNoTileShading:_cmd];
 }
 - (void)setTileBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
 	(void)bytes; (void)length; (void)index;
-	[self aliothNoTileShading];
+	[self aliothNoTileShading:_cmd];
 }
 - (void)setTileTexture:(id)texture atIndex:(NSUInteger)index
 {
 	(void)texture; (void)index;
-	[self aliothNoTileShading];
+	[self aliothNoTileShading:_cmd];
 }
 - (void)setTileTextures:(const id *)textures withRange:(NSRange)range
 {
 	(void)textures; (void)range;
-	[self aliothNoTileShading];
+	[self aliothNoTileShading:_cmd];
 }
 - (void)setTileSamplerState:(id)sampler atIndex:(NSUInteger)index
 {
 	(void)sampler; (void)index;
-	[self aliothNoTileShading];
+	[self aliothNoTileShading:_cmd];
 }
 - (void)setTileSamplerState:(id)sampler
 		lodMinClamp:(float)lodMin
@@ -11712,12 +12218,12 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		    atIndex:(NSUInteger)index
 {
 	(void)sampler; (void)lodMin; (void)lodMax; (void)index;
-	[self aliothNoTileShading];
+	[self aliothNoTileShading:_cmd];
 }
 - (void)setTileSamplerStates:(const id *)samplers withRange:(NSRange)range
 {
 	(void)samplers; (void)range;
-	[self aliothNoTileShading];
+	[self aliothNoTileShading:_cmd];
 }
 - (void)setTileSamplerStates:(const id *)samplers
 		lodMinClamps:(const float *)lodMin
@@ -11725,77 +12231,77 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		   withRange:(NSRange)range
 {
 	(void)samplers; (void)lodMin; (void)lodMax; (void)range;
-	[self aliothNoTileShading];
+	[self aliothNoTileShading:_cmd];
 }
 
 /* Function tables: pointers to shader functions, which an AIR module of ours never names
  * and the device answers no to (no ray tracing, no function pointers). A table bound here
  * would be a table a shader cannot call. */
-- (void)aliothNoFunctionTables
+- (void)aliothNoFunctionTables:(SEL)call
 {
-	RW_ONCE("visible and intersection function tables are not implemented; "
-		"this binding is dropped\n");
+	[self aliothRefused:RF_FUNCTION_TABLES call:call what:"visible and intersection function tables are not "
+		"implemented; this binding is dropped"];
 }
 - (void)setVertexVisibleFunctionTable:(id)table atBufferIndex:(NSUInteger)index
 {
 	(void)table; (void)index;
-	[self aliothNoFunctionTables];
+	[self aliothNoFunctionTables:_cmd];
 }
 - (void)setVertexVisibleFunctionTables:(const id *)tables withBufferRange:(NSRange)range
 {
 	(void)tables; (void)range;
-	[self aliothNoFunctionTables];
+	[self aliothNoFunctionTables:_cmd];
 }
 - (void)setFragmentVisibleFunctionTable:(id)table atBufferIndex:(NSUInteger)index
 {
 	(void)table; (void)index;
-	[self aliothNoFunctionTables];
+	[self aliothNoFunctionTables:_cmd];
 }
 - (void)setFragmentVisibleFunctionTables:(const id *)tables withBufferRange:(NSRange)range
 {
 	(void)tables; (void)range;
-	[self aliothNoFunctionTables];
+	[self aliothNoFunctionTables:_cmd];
 }
 - (void)setTileVisibleFunctionTable:(id)table atBufferIndex:(NSUInteger)index
 {
 	(void)table; (void)index;
-	[self aliothNoFunctionTables];
+	[self aliothNoFunctionTables:_cmd];
 }
 - (void)setTileVisibleFunctionTables:(const id *)tables withBufferRange:(NSRange)range
 {
 	(void)tables; (void)range;
-	[self aliothNoFunctionTables];
+	[self aliothNoFunctionTables:_cmd];
 }
 - (void)setVertexIntersectionFunctionTable:(id)table atBufferIndex:(NSUInteger)index
 {
 	(void)table; (void)index;
-	[self aliothNoFunctionTables];
+	[self aliothNoFunctionTables:_cmd];
 }
 - (void)setVertexIntersectionFunctionTables:(const id *)tables withBufferRange:(NSRange)range
 {
 	(void)tables; (void)range;
-	[self aliothNoFunctionTables];
+	[self aliothNoFunctionTables:_cmd];
 }
 - (void)setFragmentIntersectionFunctionTable:(id)table atBufferIndex:(NSUInteger)index
 {
 	(void)table; (void)index;
-	[self aliothNoFunctionTables];
+	[self aliothNoFunctionTables:_cmd];
 }
 - (void)setFragmentIntersectionFunctionTables:(const id *)tables
 			      withBufferRange:(NSRange)range
 {
 	(void)tables; (void)range;
-	[self aliothNoFunctionTables];
+	[self aliothNoFunctionTables:_cmd];
 }
 - (void)setTileIntersectionFunctionTable:(id)table atBufferIndex:(NSUInteger)index
 {
 	(void)table; (void)index;
-	[self aliothNoFunctionTables];
+	[self aliothNoFunctionTables:_cmd];
 }
 - (void)setTileIntersectionFunctionTables:(const id *)tables withBufferRange:(NSRange)range
 {
 	(void)tables; (void)range;
-	[self aliothNoFunctionTables];
+	[self aliothNoFunctionTables:_cmd];
 }
 
 /* A line width other than 1 would change the picture, so it is said; the rasterizer this
@@ -11803,8 +12309,8 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 - (void)setLineWidth:(float)width
 {
 	if (width != 1.0f) {
-		RW_ONCE("a line width of %g is not implemented; lines are one "
-			"pixel wide\n", (double)width);
+		[self aliothRefused:RF_LINE_WIDTH call:_cmd what:"a line width other than 1 is not implemented; lines are "
+			"one pixel wide"];
 	}
 }
 
@@ -11814,19 +12320,21 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 - (void)setVertexAmplificationMode:(NSUInteger)mode value:(NSUInteger)value
 {
 	if (value > 1) {
-		RW_ONCE("vertex amplification to %lu views is not implemented; "
-			"this pass draws one\n", (unsigned long)value);
+		[self aliothRefused:RF_AMPLIFICATION call:_cmd what:"vertex amplification to more than one view is not "
+			"implemented; this pass draws one"];
 	}
 	(void)mode;
 }
 
 /* Counter sampling: the device has no counter sets (every query answers nil or zero), so
- * there is no sample buffer this could write into. */
+ * there is no sample buffer this could write into. (W10 P7.1: counted, as a call that
+ * writes nothing.) */
 - (void)sampleCountersInBuffer:(id)buffer
 		  atSampleIndex:(NSUInteger)index
 		    withBarrier:(BOOL)barrier
 {
 	(void)buffer; (void)index; (void)barrier;
+	[self aliothRefused:RF_COUNTERS call:_cmd what:"the device has no counter sets; nothing is sampled"];
 }
 
 /*
@@ -11850,49 +12358,49 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
  * together for the same reason the tile bindings are: half of a stage's bindings arriving
  * would be worse than none.
  */
-- (void)aliothNoMeshStages
+- (void)aliothNoMeshStages:(SEL)call
 {
-	RW_ONCE("mesh and object shader stages are not implemented (the device "
-		"answers no to them); this binding is dropped\n");
+	[self aliothRefused:RF_MESH call:call what:"mesh and object shader stages are not implemented (the device "
+		"answers no to them); this binding is dropped"];
 }
 - (void)setObjectBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
 	(void)buffer; (void)offset; (void)index;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setObjectBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
 	(void)offset; (void)index;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setObjectBuffers:(const id *)buffers
 		 offsets:(const NSUInteger *)offsets
 	       withRange:(NSRange)range
 {
 	(void)buffers; (void)offsets; (void)range;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setObjectBytes:(const void *)bytes
 		length:(NSUInteger)length
 	       atIndex:(NSUInteger)index
 {
 	(void)bytes; (void)length; (void)index;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setObjectTexture:(id)texture atIndex:(NSUInteger)index
 {
 	(void)texture; (void)index;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setObjectTextures:(const id *)textures withRange:(NSRange)range
 {
 	(void)textures; (void)range;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setObjectSamplerState:(id)sampler atIndex:(NSUInteger)index
 {
 	(void)sampler; (void)index;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setObjectSamplerState:(id)sampler
 		  lodMinClamp:(float)lodMin
@@ -11900,12 +12408,12 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		      atIndex:(NSUInteger)index
 {
 	(void)sampler; (void)lodMin; (void)lodMax; (void)index;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setObjectSamplerStates:(const id *)samplers withRange:(NSRange)range
 {
 	(void)samplers; (void)range;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setObjectSamplerStates:(const id *)samplers
 		  lodMinClamps:(const float *)lodMin
@@ -11913,64 +12421,64 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		     withRange:(NSRange)range
 {
 	(void)samplers; (void)lodMin; (void)lodMax; (void)range;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index
 {
 	(void)length; (void)index;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setObjectVisibleFunctionTable:(id)table atBufferIndex:(NSUInteger)index
 {
 	(void)table; (void)index;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setObjectVisibleFunctionTables:(const id *)tables withBufferRange:(NSRange)range
 {
 	(void)tables; (void)range;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setObjectIntersectionFunctionTables:(const id *)tables withBufferRange:(NSRange)range
 {
 	(void)tables; (void)range;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setMeshBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
 	(void)buffer; (void)offset; (void)index;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setMeshBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
 	(void)offset; (void)index;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setMeshBuffers:(const id *)buffers
 	       offsets:(const NSUInteger *)offsets
 	     withRange:(NSRange)range
 {
 	(void)buffers; (void)offsets; (void)range;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setMeshBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
 	(void)bytes; (void)length; (void)index;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setMeshTexture:(id)texture atIndex:(NSUInteger)index
 {
 	(void)texture; (void)index;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setMeshTextures:(const id *)textures withRange:(NSRange)range
 {
 	(void)textures; (void)range;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setMeshSamplerState:(id)sampler atIndex:(NSUInteger)index
 {
 	(void)sampler; (void)index;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setMeshSamplerState:(id)sampler
 		lodMinClamp:(float)lodMin
@@ -11978,12 +12486,12 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		    atIndex:(NSUInteger)index
 {
 	(void)sampler; (void)lodMin; (void)lodMax; (void)index;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setMeshSamplerStates:(const id *)samplers withRange:(NSRange)range
 {
 	(void)samplers; (void)range;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setMeshSamplerStates:(const id *)samplers
 		lodMinClamps:(const float *)lodMin
@@ -11991,22 +12499,22 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		   withRange:(NSRange)range
 {
 	(void)samplers; (void)lodMin; (void)lodMax; (void)range;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setMeshVisibleFunctionTable:(id)table atBufferIndex:(NSUInteger)index
 {
 	(void)table; (void)index;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setMeshVisibleFunctionTables:(const id *)tables withBufferRange:(NSRange)range
 {
 	(void)tables; (void)range;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setMeshIntersectionFunctionTables:(const id *)tables withBufferRange:(NSRange)range
 {
 	(void)tables; (void)range;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 /*
  * The last four of the mesh group are OPTIONAL members of <MTLRenderCommandEncoderSPI>, and
@@ -12019,22 +12527,22 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 - (void)setMeshIntersectionFunctionTable:(id)table atBufferIndex:(NSUInteger)index
 {
 	(void)table; (void)index;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setObjectIntersectionFunctionTable:(id)table atBufferIndex:(NSUInteger)index
 {
 	(void)table; (void)index;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setMeshAccelerationStructure:(id)structure atBufferIndex:(NSUInteger)index
 {
 	(void)structure; (void)index;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 - (void)setObjectAccelerationStructure:(id)structure atBufferIndex:(NSUInteger)index
 {
 	(void)structure; (void)index;
-	[self aliothNoMeshStages];
+	[self aliothNoMeshStages:_cmd];
 }
 
 /* A split handler is called when Metal splits one render pass into several submissions,
@@ -12484,31 +12992,87 @@ alioth_listener_queue(id listener)
 }
 - (NSUInteger)size                 { return size; }
 - (NSUInteger)type                 { return type; }
-- (NSUInteger)usedSize             { return MIN(used, size); }
-- (NSUInteger)currentAllocatedSize { return size; }
+/*
+ * (2026-12-10, W10 P7.1) HONEST CAPS, heaps. With metal_honest_caps=1 a heap counts what its resources hold NOW (`live`,
+ * in Metal's own measure: -heapBufferSizeAndAlignWithLength:options: and -heapTextureSizeAndAlignWithDescriptor:,
+ * given back when the resource goes) and refuses a resource that does not fit, Metal's nil -- where `used` only grew
+ * and nothing was ever refused. -currentAllocatedSize is that count too: no memory is set aside for a heap here, each
+ * resource is an allocation of its own. Each resource answers -heap. Off: as before.
+ */
+- (NSUInteger)usedSize
+{
+	return alioth_honest_caps() ? (NSUInteger)__atomic_load_n(&live, __ATOMIC_RELAXED) : MIN(used, size);
+}
+- (NSUInteger)currentAllocatedSize
+{
+	return alioth_honest_caps() ? (NSUInteger)__atomic_load_n(&live, __ATOMIC_RELAXED) : size;
+}
 
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment
 {
 	(void)alignment;
+	if (alioth_honest_caps()) {
+		uint64_t now = __atomic_load_n(&live, __ATOMIC_RELAXED);
+
+		return size > now ? size - (NSUInteger)now : 0;
+	}
 	return size > used ? size - used : 0;
+}
+
+- (void)aliothGiveBack:(uint64_t)bytes
+{
+	__atomic_fetch_sub(&live, bytes, __ATOMIC_RELAXED);
+}
+
+/* (W10 P7.1, metal_honest_caps=1) room for `bytes`? NO: Metal's nil, said once */
+- (BOOL)aliothFits:(uint64_t)bytes
+{
+	uint64_t now = __atomic_load_n(&live, __ATOMIC_RELAXED);
+
+	if (now + bytes > size) {
+		RW_ONCE("metal_honest_caps=1: a heap of %lu bytes holding %llu has no room for %llu more: nil, as Metal\n",
+			(unsigned long)size, (unsigned long long)now, (unsigned long long)bytes);
+		return NO;
+	}
+	return YES;
 }
 
 - (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options
 {
+	BOOL honest = alioth_honest_caps();
+	uint64_t bytes = honest ? [device heapBufferSizeAndAlignWithLength:length options:options].size : length;
+
+	if (honest && ![self aliothFits:bytes]) {
+		return nil;
+	}
 	id buffer = [device newBufferWithLength:length options:options];
 
 	if (buffer != nil) {
 		used += length;
+		if (honest) {
+			__atomic_fetch_add(&live, bytes, __ATOMIC_RELAXED);
+			[buffer aliothSetHeap:self bytes:bytes];
+		}
 	}
 	return buffer;
 }
 
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
+	BOOL honest = alioth_honest_caps();
+	uint64_t bytes = [device heapTextureSizeAndAlignWithDescriptor:descriptor].size;
+
+	if (honest && ![self aliothFits:bytes]) {
+		return nil;
+	}
 	id texture = [device newTextureWithDescriptor:descriptor];
 
 	if (texture != nil) {
-		used += [device heapTextureSizeAndAlignWithDescriptor:descriptor].size;
+		used += bytes;
+		if (honest) {
+			__atomic_fetch_add(&live, bytes, __ATOMIC_RELAXED);
+			[texture aliothSetHeap:self bytes:bytes];
+		}
 	}
 	return texture;
 }
@@ -12704,21 +13268,35 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 }
 - (void)updateFence:(id)fence  { (void)fence; }
 - (void)waitForFence:(id)fence { (void)fence; }
+/* (2026-12-10, W10 P7.1) as the render encoder's: counted, said once, failing the buffer with metal_strict=1 */
+- (void)aliothRefused:(unsigned)feature call:(SEL)call what:(const char *)what
+{
+	if (alioth_refused(feature, self, call, what)) {
+		alioth_refusal_record(_commandBuffer, feature, self, call);
+	}
+}
 - (void)resetCommandsInBuffer:(id)buffer withRange:(NSRange)range
 {
 	(void)buffer; (void)range;
-	RW_ONCE("indirect command buffers are not implemented; a blit encoder's reset of one does nothing\n");
+	[self aliothRefused:RF_ICB call:_cmd what:"indirect command buffers are not implemented; a blit encoder's reset "
+		"of one does nothing"];
 }
 - (void)copyIndirectCommandBuffer:(id)source sourceRange:(NSRange)range destination:(id)destination
 		 destinationIndex:(NSUInteger)index
 {
 	(void)source; (void)range; (void)destination; (void)index;
-	RW_ONCE("indirect command buffers are not implemented; a blit encoder's copy of one does nothing\n");
+	[self aliothRefused:RF_ICB call:_cmd what:"indirect command buffers are not implemented; a blit encoder's copy "
+		"of one does nothing"];
 }
-- (void)optimizeIndirectCommandBuffer:(id)buffer withRange:(NSRange)range { (void)buffer; (void)range; }
+- (void)optimizeIndirectCommandBuffer:(id)buffer withRange:(NSRange)range
+{
+	(void)buffer; (void)range;
+	[self aliothRefused:RF_ICB call:_cmd what:"indirect command buffers are not implemented; nothing is optimized"];
+}
 - (void)sampleCountersInBuffer:(id)buffer atSampleIndex:(NSUInteger)index withBarrier:(BOOL)barrier
 {
 	(void)buffer; (void)index; (void)barrier;
+	[self aliothRefused:RF_COUNTERS call:_cmd what:"the device has no counter sets; nothing is sampled"];
 }
 - (void)resolveCounters:(id)buffer inRange:(NSRange)range destinationBuffer:(id)destination
       destinationOffset:(NSUInteger)offset
@@ -13100,11 +13678,20 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 - (void)waitForFence:(id)fence { (void)fence; }
 - (void)useHeap:(id)heap       { (void)heap; }
 - (void)useHeaps:(const id *)heaps count:(NSUInteger)count { (void)heaps; (void)count; }
+/* (2026-12-10, W10 P7.1) a refused feature: counted, said once with the call, and with metal_strict=1 recorded so the
+ * command buffer fails there (the render encoder's -aliothRefused:call:what: says the rest) */
+- (void)aliothRefused:(unsigned)feature call:(SEL)call what:(const char *)what
+{
+	if (alioth_refused(feature, self, call, what)) {
+		alioth_refusal_record(_commandBuffer, feature, self, call);
+	}
+}
 - (void)sampleCountersInBuffer:(id)buffer
 		  atSampleIndex:(NSUInteger)index
 		    withBarrier:(BOOL)barrier
 {
 	(void)buffer; (void)index; (void)barrier;   /* the device has no counter sets */
+	[self aliothRefused:RF_COUNTERS call:_cmd what:"the device has no counter sets; nothing is sampled"];
 }
 
 /* Declined: there is no debug information for a kernel of ours. nil is what Metal's own
@@ -13116,16 +13703,16 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 - (void)executeCommandsInBuffer:(id)buffer withRange:(NSRange)range
 {
 	(void)buffer; (void)range;
-	RW_ONCE("indirect command buffers are not implemented; the commands in "
-		"this one are not executed\n");
+	[self aliothRefused:RF_ICB call:_cmd what:"indirect command buffers are not implemented; the commands in this "
+		"one are not executed"];
 }
 - (void)executeCommandsInBuffer:(id)buffer
 		 indirectBuffer:(id)indirectBuffer
 	   indirectBufferOffset:(NSUInteger)offset
 {
 	(void)buffer; (void)indirectBuffer; (void)offset;
-	RW_ONCE("indirect command buffers are not implemented; the commands in "
-		"this one are not executed\n");
+	[self aliothRefused:RF_ICB call:_cmd what:"indirect command buffers are not implemented; the commands in this "
+		"one are not executed"];
 }
 /* The stage-in region is for a kernel whose arguments arrive as [[stage_in]] -- the
  * non-uniform-grid feature. Nothing in the AIR this driver compiles declares one. */
@@ -13147,9 +13734,10 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 }
 - (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height
 {
-	(void)width; (void)height;
-	RW_ONCE("imageblocks are not implemented; this kernel's imageblock "
-		"size is ignored\n");
+	if (width != 0 && height != 0) {
+		[self aliothRefused:RF_TILE call:_cmd what:"imageblocks are not implemented; this kernel's imageblock size "
+			"is ignored"];
+	}
 }
 /* An entry for this exists in _MTLCommandEncoder and it is one of Apple's abstract ones
  * (tools/metal/protometh.py --verdicts), so inheriting it is an abort rather than a
@@ -13157,30 +13745,30 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
  * library decides that for itself and there is nothing here to turn off. */
 - (void)setThreadgroupPackingDisabled:(BOOL)disabled { (void)disabled; }
 
-- (void)aliothNoFunctionTables
+- (void)aliothNoFunctionTables:(SEL)call
 {
-	RW_ONCE("visible and intersection function tables are not implemented; "
-		"this binding is dropped\n");
+	[self aliothRefused:RF_FUNCTION_TABLES call:call what:"visible and intersection function tables are not "
+		"implemented; this binding is dropped"];
 }
 - (void)setVisibleFunctionTable:(id)table atBufferIndex:(NSUInteger)index
 {
 	(void)table; (void)index;
-	[self aliothNoFunctionTables];
+	[self aliothNoFunctionTables:_cmd];
 }
 - (void)setVisibleFunctionTables:(const id *)tables withBufferRange:(NSRange)range
 {
 	(void)tables; (void)range;
-	[self aliothNoFunctionTables];
+	[self aliothNoFunctionTables:_cmd];
 }
 - (void)setIntersectionFunctionTable:(id)table atBufferIndex:(NSUInteger)index
 {
 	(void)table; (void)index;
-	[self aliothNoFunctionTables];
+	[self aliothNoFunctionTables:_cmd];
 }
 - (void)setIntersectionFunctionTables:(const id *)tables withBufferRange:(NSRange)range
 {
 	(void)tables; (void)range;
-	[self aliothNoFunctionTables];
+	[self aliothNoFunctionTables:_cmd];
 }
 
 /* The same as the render encoder's, for the same measured reason: the superclass retains the
@@ -13564,39 +14152,48 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 	(void)states;
 	[self aliothNoSuchMember:"compute pipeline states" atIndex:range.location];
 }
+/* (2026-12-10, W10 P7.1) the four features among these counted as well (alioth_refused); the encoding is dropped as
+ * before -- there is no command buffer here for metal_strict=1 to fail */
 - (void)setIndirectCommandBuffer:(id)buffer atIndex:(NSUInteger)index
 {
 	(void)buffer;
+	(void)alioth_refused(RF_ICB, self, _cmd, "an indirect command buffer in an argument buffer: dropped");
 	[self aliothNoSuchMember:"an indirect command buffer" atIndex:index];
 }
 - (void)setIndirectCommandBuffers:(const id *)buffers withRange:(NSRange)range
 {
 	(void)buffers;
+	(void)alioth_refused(RF_ICB, self, _cmd, "indirect command buffers in an argument buffer: dropped");
 	[self aliothNoSuchMember:"indirect command buffers" atIndex:range.location];
 }
 - (void)setAccelerationStructure:(id)structure atIndex:(NSUInteger)index
 {
 	(void)structure;
+	(void)alioth_refused(RF_RAY_TRACING, self, _cmd, "an acceleration structure in an argument buffer: dropped");
 	[self aliothNoSuchMember:"an acceleration structure" atIndex:index];
 }
 - (void)setVisibleFunctionTable:(id)table atIndex:(NSUInteger)index
 {
 	(void)table;
+	(void)alioth_refused(RF_FUNCTION_TABLES, self, _cmd, "a function table in an argument buffer: dropped");
 	[self aliothNoSuchMember:"a visible function table" atIndex:index];
 }
 - (void)setVisibleFunctionTables:(const id *)tables withRange:(NSRange)range
 {
 	(void)tables;
+	(void)alioth_refused(RF_FUNCTION_TABLES, self, _cmd, "function tables in an argument buffer: dropped");
 	[self aliothNoSuchMember:"visible function tables" atIndex:range.location];
 }
 - (void)setIntersectionFunctionTable:(id)table atIndex:(NSUInteger)index
 {
 	(void)table;
+	(void)alioth_refused(RF_FUNCTION_TABLES, self, _cmd, "a function table in an argument buffer: dropped");
 	[self aliothNoSuchMember:"an intersection function table" atIndex:index];
 }
 - (void)setIntersectionFunctionTables:(const id *)tables withRange:(NSRange)range
 {
 	(void)tables;
+	(void)alioth_refused(RF_FUNCTION_TABLES, self, _cmd, "function tables in an argument buffer: dropped");
 	[self aliothNoSuchMember:"intersection function tables" atIndex:range.location];
 }
 
