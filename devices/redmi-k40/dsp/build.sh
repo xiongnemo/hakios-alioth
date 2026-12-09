@@ -52,7 +52,9 @@ fi
 # (-cpu v66 where qemu has the model, 8.1 on; before, its one CPU is a v67, which runs v66 code. QEMU_HEXAGON_OPTS:
 # e.g. "-B 0x100000000 -R 0x8000000" on WSL 1, whose mmap cannot give qemu the low guest addresses it asks for)
 cpu=()
-"$qh" -cpu help 2>/dev/null | grep -qw v66 && cpu=(-cpu v66)
+# (the list read whole: grep -q would close the pipe early, and pipefail took qemu's SIGPIPE for "no v66")
+models=$("$qh" -cpu help 2>/dev/null || true)
+grep -qw v66 <<<"$models" && cpu=(-cpu v66)
 echo "== run ($("$qh" --version | head -1), ${cpu[*]:-default CPU})"
 # shellcheck disable=SC2086
 "$qh" ${QEMU_HEXAGON_OPTS:-} "${cpu[@]}" "$out/isp_hvx_test" > "$out/dsp.bin"
