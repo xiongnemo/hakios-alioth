@@ -34,6 +34,10 @@ When an answer is not one fixed set of bits (12-09, W9):
     the patterned defaults, compared with a fast-math tolerance (NaN / infinity only equal to the same class) and
     checked by their own math -- a residual, a recomputed Morton code -- on softpipe's answer and on the CPU's.
 
+SIMD-group code (W10 P3.2): the CPU here has no SIMD-group -- a lane's neighbours are not threads of the harness --
+so the fixtures that use one (simd_fill.ll, quad_mask.ll, ballot.ll) run on llvmpipe alone and are checked by their
+own math (kernelchecks.py FIXTURES), at the SIMD-group width the kernel reports.
+
 usage: kernelref.py --suite                      the built-in set (alioth-tests kernels + upstream fixtures)
        kernelref.py FILE[.metallib|.bc|.ll] FUNCTION [--grid GX,GY,GZ:TX,TY,TZ] [--tex LOC:FMT:W:H] ...
        kernelref.py --corpus LIST [--jobs N] [--out FILE.tsv]
@@ -800,10 +804,11 @@ VERDICT_ORDER = ("DIED", "FAIL", "REFUSED", "NOTRUN", "SKIP", "VACUOUS", "PASS")
 def run_case(case, tools, tol, verbose=False):
     """('PASS'|'FAIL'|'DIED'|'REFUSED'|'SKIP'|'NOTRUN'|'VACUOUS', text); --corpus: a kernel kernelchecks.py lists is
     run as it says"""
-    make = kernelchecks.CHECKS.get((case.get("label", ""), case["fn"])) if case.get("corpus") else None
+    make = kernelchecks.CHECKS.get((case.get("label", ""), case["fn"])) if case.get("corpus") else \
+        kernelchecks.FIXTURES.get((os.path.basename(case["file"]), case["fn"])) if case.get("fixture") else None
     if not make:
         return run_one(case, tools, tol)
-    runs = make(random.Random("%s:%s" % (case["label"], case["fn"])))
+    runs = make(random.Random("%s:%s" % (case.get("label") or os.path.basename(case["file"]), case["fn"])))
     verdicts, texts = [], []
     for r in runs:
         c = dict(case)
@@ -870,14 +875,21 @@ def run_one(case, tools, tol):
             elif a.role == "sampler":
                 res[a.i] = {}
                 sp_args.append("s:%d" % a.loc)
+        # (W10 P3.2) a run with no CPU side: SIMD-group operations have no definition on the CPU here (a lane's
+        # neighbours are not threads of this harness), so such a fixture is checked by its own math alone --
+        # kernelchecks.py's props, written against the SIMD-group width the kernel itself reports
+        nocpu = bool((spec or {}).get("nocpu"))
+        renderer = (spec or {}).get("renderer") or case.get("renderer")
         t0 = time.time()
-        why = run_cpu(ll, name, args, res, grid, group, work)
+        why = None if nocpu else run_cpu(ll, name, args, res, grid, group, work)
         first_seconds = time.time() - t0
         if why:
             return "SKIP", "CPU side: " + why
         cmd = [tools["kernelrun"], bc, name, "%d,%d,%d" % grid, "%d,%d,%d" % group] + sp_args
         try:
             env = dict(os.environ, RWA_SOFTWARE="1")
+            if renderer:
+                env["GALLIUM_DRIVER"] = renderer
             env.setdefault("GALLIUM_DRIVER", "softpipe")
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=env)
         except subprocess.TimeoutExpired:
@@ -896,6 +908,25 @@ def run_one(case, tools, tol):
             if case.get("corpus") and last.startswith("failed:"):
                 return "NOTRUN", "softpipe side: " + last
             return "FAIL", "softpipe side: " + last
+        if nocpu:
+            outs, written = {}, []
+            for a, path, fmt, what in outputs:
+                with open(path + ".sp", "rb") as f1:
+                    outs[a.loc] = f1.read()
+                x = inputs.get(a.loc, b"")
+                changed = sum(1 for w in range(len(x) // 4) if x[4 * w:4 * w + 4] != outs[a.loc][4 * w:4 * w + 4])
+                written.append("%s %d word%s written" % (what, changed, "" if changed == 1 else "s"))
+            n = group[0] * group[1] * group[2] * grid[0] * grid[1] * grid[2]
+            summary = "%d threads in %dx%dx%d groups of %dx%dx%d on %s; %s" % (
+                n, grid[0], grid[1], grid[2], group[0], group[1], group[2], env["GALLIUM_DRIVER"], ", ".join(written))
+            probs = spec["props"](inputs, outs) if spec.get("props") else ["no props to check by"]
+            if probs:
+                return "FAIL", summary + " -- the kernel's math fails: %s%s" % (
+                    "; ".join(probs[:4]), " (%d problems)" % len(probs) if len(probs) > 4 else "")
+            if all(w.endswith(" 0 words written") for w in written):
+                return "FAIL", summary + " -- nothing was written: a vacuous check"
+            return "PASS", summary + " -- the kernel's math holds (%s; no CPU reference for SIMD-group operations)" % (
+                spec.get("checked") or "kernelchecks.py")
         cpu, sp = {}, {}
         for a, path, fmt, what in outputs:
             with open(path + ".cpu", "rb") as f0, open(path + ".sp", "rb") as f1:
@@ -995,6 +1026,11 @@ def suite():
         dict(file=fx("threadgroup_both.ll"), fn="tg", grid=one, tg={0: 64}),
         dict(file=fx("const_table.ll"), fn="ct", grid=((1, 1, 1), (8, 1, 1))),
         dict(file=fx("ptr_loop.ll"), fn="pl", grid=((1, 1, 1), (8, 1, 1))),
+        # (W10 P3.2) SIMD-group and quad-group functions on llvmpipe, checked by their own math against the width
+        # the kernel reports (kernelchecks.py FIXTURES: no CPU reference)
+        dict(file=fx("simd_fill.ll"), fn="sf", fixture=True),
+        dict(file=fx("quad_mask.ll"), fn="qm", fixture=True),
+        dict(file=fx("ballot.ll"), fn="bl", fixture=True),
     ]
 
 

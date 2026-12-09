@@ -543,6 +543,132 @@ def perform_vertex_blend(rng):
                  tol=dict(ulps=64, abs=1e-6), props=props)]
 
 
+# --- (W10 P3.2) the SIMD-group fixtures: tools/air/simd_fill.ll, quad_mask.ll, ballot.ll --------------------------
+#
+# No CPU reference (nocpu): a SIMD-group operation reads other lanes, which are not threads of kernelref's harness.
+# Each kernel writes its lane and its SIMD-group's width beside its answers, and the check computes Metal's answer
+# for THAT width -- llvmpipe's 8 (or 4) lanes here, the Adreno's 64 or 128, Apple's 32 -- so the check is the same
+# whatever the width is. The lanes must be the threads in order (lane = thread % width): llvmpipe's and ir3's are.
+# Keyed by (fixture file name, function); kernelref.py suite() names them with fixture=True.
+
+FIXTURES = {}
+SIMD_GRID = ((2, 1, 1), (64, 1, 1))     # 128 threads: whole SIMD-groups at every width up to 64
+
+
+def fixture(file, fn):
+    def reg(f):
+        FIXTURES[(file, fn)] = f
+        return f
+    return reg
+
+
+def group_of(words_, t, stride):
+    """(lane, width, the group's first thread) of thread T, or a problem (str)"""
+    lane, w = words_[stride * t], words_[stride * t + 1]
+    if w not in (4, 8, 16, 32, 64, 128) or lane >= w or t % w != lane:
+        return "thread %d: lane %d of a SIMD-group of %d (a width that is a power of two >= 4, lanes in thread order)" % (
+            t, lane, w)
+    return lane, w, t - lane
+
+
+def fill_expect(lane, base, m, delta, down, data, fill):
+    """Metal's simd_shuffle_and_fill_down / _up at LANE of the group starting at thread BASE, vectors of M lanes"""
+    seg, pos = lane & ~(m - 1), lane & (m - 1)
+    if down:
+        i = pos + delta
+        inside, src = i < m, seg + (i % m)
+    else:
+        inside, src = pos >= delta, seg + ((pos - delta) % m)
+    return data(base + src) if inside else fill(base + src)
+
+
+def half_bits(x):
+    return struct.unpack("<H", struct.pack("<e", x))[0]
+
+
+@fixture("simd_fill.ll", "sf")
+def simd_fill(rng):
+    n = SIMD_GRID[0][0] * SIMD_GRID[1][0]
+
+    def props(inp, out):
+        o, bad = words("I", out[0]), []
+        d, f = (lambda t: 2 * t + 1), (lambda t: 1000 + t)
+        for t in range(n):
+            g = group_of(o, t, 8)
+            if isinstance(g, str):
+                bad.append(g)
+                continue
+            lane, w, base = g
+            want = {2: fill_expect(lane, base, 4, 3, True, d, f), 3: fill_expect(lane, base, 4, 1, False, d, f),
+                    5: fill_expect(lane, base, w, 2, False, d, f), 7: d(base + (lane + 3) % w)}
+            if w >= 8:      # (a modulo above the width, or a delta above the modulo, is outside Metal's definition)
+                want[4] = fill_expect(lane, base, w, 5, True, d, f)
+                want[6] = fill_expect(lane, base, 8, 2, True, lambda x: half_bits(float(x)),
+                                      lambda x: half_bits(-float(x)))
+            what = {2: "fill_down(3, modulo 4)", 3: "fill_up(1, modulo 4)", 4: "fill_down(5) over the width",
+                    5: "fill_up(2) over the width", 6: "fill_down(2, modulo 8) of halves", 7: "rotate_down(3)"}
+            for k, v in want.items():
+                if o[8 * t + k] != v:
+                    bad.append("thread %d (lane %d of %d): %s = %d, Metal's is %d" % (t, lane, w, what[k], o[8 * t + k], v))
+        return bad
+    return [dict(what="128 threads, 2 groups of 64", grid=SIMD_GRID, buf={0: blank(4 * 8 * n)}, nocpu=True,
+                 renderer="llvmpipe", props=props, checked="Metal's fill / rotate at the reported width")]
+
+
+@fixture("quad_mask.ll", "qm")
+def quad_mask(rng):
+    n = SIMD_GRID[0][0] * SIMD_GRID[1][0]
+    active = lambda t: (t * 7 + 3) % 5 != 0  # noqa: E731
+
+    def props(inp, out):
+        o, bad = words("I", out[0]), []
+        for t in range(n):
+            got = o[4 * t:4 * t + 4]
+            if not active(t):
+                if got != [0xFFFFFFFF] * 4:
+                    bad.append("thread %d stays out and wrote %s" % (t, got))
+                continue
+            q = t & ~3
+            mask = sum(1 << (x - q) for x in range(q, q + 4) if active(x))
+            ballot = sum(1 << (x - q) for x in range(q, q + 4) if active(x) and x % 3 == 0)
+            first = (mask & -mask).bit_length() - 1
+            want = [mask, ballot, int(t - q == first), q + first]
+            if got != want:
+                bad.append("thread %d: mask / ballot / is_first / broadcast_first %s, Metal's %s" % (t, got, want))
+        return bad
+    return [dict(what="128 threads, about 1 in 5 out", grid=SIMD_GRID, buf={0: blank(4 * 4 * n)}, nocpu=True,
+                 renderer="llvmpipe", props=props, checked="Metal's quad votes, divergent")]
+
+
+@fixture("ballot.ll", "bl")
+def ballot(rng):
+    n = SIMD_GRID[0][0] * SIMD_GRID[1][0]
+
+    def props(inp, out):
+        o, bad = words("I", out[0]), []
+        for t in range(n):
+            g = group_of(o, t, 6)
+            if isinstance(g, str):
+                bad.append(g)
+                continue
+            lane, w, base = g
+            v = o[6 * t + 2] | o[6 * t + 3] << 32
+            want = sum(1 << j for j in range(w) if (base + j) % 3 == 0 and j < 64)
+            if v != want:
+                bad.append("thread %d (lane %d of %d): simd_ballot %#x, Metal's %#x" % (t, lane, w, v, want))
+            a = o[6 * t + 4] | o[6 * t + 5] << 32
+            if t % 5 == 2:
+                if a != 0xFFFFFFFFFFFFFFFF:
+                    bad.append("thread %d stays out and wrote an active mask %#x" % (t, a))
+                continue
+            want = sum(1 << j for j in range(min(w, 64)) if (base + j) % 5 != 2)
+            if a != want:
+                bad.append("thread %d (lane %d of %d): simd_active_threads_mask %#x, Metal's %#x" % (t, lane, w, a, want))
+        return bad
+    return [dict(what="128 threads, 1 in 5 out of the active mask", grid=SIMD_GRID, buf={0: blank(4 * 6 * n)},
+                 nocpu=True, renderer="llvmpipe", props=props, checked="Metal's 64-bit votes at the reported width")]
+
+
 if __name__ == "__main__":
     # the helpers' own consistency: the packed layout round-trips, a zero step leaves p, the axes come apart
     import random
@@ -555,4 +681,34 @@ if __name__ == "__main__":
     for k, f in CHECKS.items():
         runs = f(random.Random("%s:%s" % k))
         assert runs and all(r.get("corpus") or (r["grid"] and r["buf"] and r["what"]) for r in runs), k
-    print("kernelchecks: %d kernels" % len(CHECKS))
+    # (W10 P3.2) the SIMD fixtures' checks against a lane-array model of Metal's functions at widths 4, 8, 32, 64 --
+    # written the other way round (each lane's vector as a list), so that the two can disagree -- and a wrong answer
+    # (the modulo ignored) is caught
+    def model_sf(w, n=128, wrong=False):
+        out = []
+        for base in range(0, n, w):
+            ts = list(range(base, base + w))
+
+            def fill(delta, m, down, dat, fil):
+                res = []
+                for s in range(0, w, m):
+                    vec, fv = [dat(t) for t in ts[s:s + m]], [fil(t) for t in ts[s:s + m]]
+                    both = vec + fv if down else fv + vec
+                    res += both[delta:delta + m] if down else both[m - delta:2 * m - delta]
+                return res
+            d, f = (lambda t: 2 * t + 1), (lambda t: 1000 + t)
+            cols = [list(range(w)), [w] * w, fill(3, w if wrong else 4, True, d, f), fill(1, 4, False, d, f),
+                    fill(5, w, True, d, f) if w >= 8 else [0] * w, fill(2, w, False, d, f),
+                    fill(2, 8, True, lambda t: half_bits(float(t)), lambda t: half_bits(-float(t))) if w >= 8
+                    else [0] * w, [d(ts[(i + 3) % w]) for i in range(w)]]
+            for i in range(w):
+                out += [c[i] for c in cols]
+        return pack("I", out)
+    sf = simd_fill(random.Random(1))[0]["props"]
+    for w in (4, 8, 32, 64):
+        assert not sf({}, {0: model_sf(w)}), (w, sf({}, {0: model_sf(w)})[:3])
+    assert sf({}, {0: model_sf(8, wrong=True)})
+    for k, f in FIXTURES.items():
+        runs = f(random.Random("%s:%s" % k))
+        assert runs and all(r["nocpu"] and r["grid"] and r["buf"] and r["props"] for r in runs), k
+    print("kernelchecks: %d kernels, %d SIMD fixtures" % (len(CHECKS), len(FIXTURES)))

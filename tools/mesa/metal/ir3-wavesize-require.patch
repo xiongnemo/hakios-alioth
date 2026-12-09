@@ -1,0 +1,71 @@
+--- a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
++++ b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
+@@ -257,6 +257,23 @@
+    shader->initial_variants_done = true;
+ }
+ 
++/* (hakios, W10 P3.2) the wave width a shader REQUIRES (shader_info.subgroup_size, VK_EXT_subgroup_size_control's
++ * values): 64 is ir3's single width, 128 its double one where the GPU has it; anything else leaves the options alone.
++ */
++static void
++ir3_shader_options_wavesize_required(struct fd_context *ctx, const nir_shader *nir,
++                                     struct ir3_shader_options *options)
++{
++   if (nir->info.subgroup_size == SUBGROUP_SIZE_REQUIRE_64) {
++      options->api_wavesize = IR3_SINGLE_ONLY;
++      options->real_wavesize = IR3_SINGLE_ONLY;
++   } else if (nir->info.subgroup_size == SUBGROUP_SIZE_REQUIRE_128 &&
++              !(ctx->screen->gen >= 6 && !ctx->screen->info->a6xx.supports_double_threadsize)) {
++      options->api_wavesize = IR3_DOUBLE_ONLY;
++      options->real_wavesize = IR3_DOUBLE_ONLY;
++   }
++}
++
+ /* a bit annoying that compute-shader and normal shader state objects
+  * aren't a bit more aligned.
+  */
+@@ -310,8 +327,16 @@
+       real_wavesize = IR3_SINGLE_ONLY;
+    }
+ 
++   /* (hakios, W10 P3.2) a shader that asks for one wave width gets it: the Metal front-end holds a shader that
++    * takes a 64-bit SIMD-group vote (simd_ballot, simd_active_threads_mask) to one 64-lane wave so that the vote
++    * holds every lane. (The two assignments above come after ir3_options was made, so upstream's own a6xx
++    * fallback never reached it; this one does.)
++    */
++   struct ir3_shader_options ir3_options_req = ir3_options;
++   ir3_shader_options_wavesize_required(ctx, nir, &ir3_options_req);
++
+    struct ir3_shader *shader =
+-      ir3_shader_from_nir(compiler, nir, &ir3_options, NULL);
++      ir3_shader_from_nir(compiler, nir, &ir3_options_req, NULL);
+    shader->cs.req_input_mem = align(cso->req_input_mem, 4) / 4;     /* byte->dword */
+    shader->cs.req_local_mem = cso->static_shared_mem;
+ 
+@@ -374,15 +399,18 @@
+    struct ir3_stream_output_info stream_output = {};
+    copy_stream_out(&stream_output, &cso->stream_output);
+ 
++   /* (hakios, W10 P3.2) and a fragment shader the same way (ir3_shader_options_wavesize_required) */
++   struct ir3_shader_options ir3_options_req = {
++      /* TODO: force to single on a6xx with legacy
++       * ballot extension that uses 64-bit masks
++       */
++      .api_wavesize = IR3_SINGLE_OR_DOUBLE,
++      .real_wavesize = IR3_SINGLE_OR_DOUBLE,
++   };
++   ir3_shader_options_wavesize_required(ctx, nir, &ir3_options_req);
++
+    hwcso->shader =
+-      ir3_shader_from_nir(compiler, nir, &(struct ir3_shader_options){
+-                              /* TODO: force to single on a6xx with legacy
+-                               * ballot extension that uses 64-bit masks
+-                               */
+-                              .api_wavesize = IR3_SINGLE_OR_DOUBLE,
+-                              .real_wavesize = IR3_SINGLE_OR_DOUBLE,
+-                          },
+-                          &stream_output);
++      ir3_shader_from_nir(compiler, nir, &ir3_options_req, &stream_output);
+ 
+    /*
+     * Create initial variants to avoid draw-time stalls.  This is
