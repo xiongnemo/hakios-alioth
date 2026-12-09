@@ -314,6 +314,18 @@ voice_mailbox_early=1 voice_servreg_fwd=1 voice_codec_diag=1 voice_route_ios=1`�
 | `voice_qrtr_fwd=1` | 1（关） | SDX55 和音频 DSP 之间的全部 QRTR 流量都转发 | 贡献者：实验性的，和一次通话信令的退步有关；他的参数里是 0 |
 | `voice_codec_diag=1` | 1（关） | 第二个 QMI 语音客户端订阅调制解调器的语音编码报告；写进日志，运行结束时在启动程序的日志里再列一遍（`voice-codec:` 开头的行） | 贡献者的参数：1 |
 
+### 双卡（社区移植，[issue #6](https://github.com/xiongnemo/hakios-alioth/issues/6)）
+
+来自 edi194 的双卡提交，双卡「机型配置」的做法来自 [printlndarling/hakios-thyme](https://github.com/printlndarling/hakios-thyme)。
+不和 `mdm_cc=1` 一起写 `dualsim` 就不起作用；CommCenter 里的那个库只在 `MODEM=1` 的包里。贡献者在插了两张实体 SIM 卡的
+POCO F3 上的报告（2026-12-09）：两张卡都注册上了，5G 也行；蜂窝数据走选中的那条线路；两条线路都能收发短信，在「信息」
+的新信息界面里选线路；「信息」里每个对话的 SIM 标记还没有。我们这边没测过（没有 SIM 卡）。他的参数：上面的蜂窝测试参数
+加 `dualsim=1`；他还开了 `abm_owns=1 sbmg=1`，这两个不在本仓库里（见 [dualsim.md](dualsim.md)）。
+
+| 参数 | 取值（默认关） | 作用 | 实测 |
+|---|---|---|---|
+| `dualsim=N` | 1/2（0） | 配合 `mdm_cc=1`：1 CommCenter 把这台手机当成双卡手机——只在 CommCenter 进程里：RegionInfo 是 CH/A，无线电配置用硬件配置 28（D53gAP，SDX55M 的那种），运营商配置包里有 D53g 覆盖项就用它、否则用 D22；ProductType 仍是 iPhone10,3，别的程序看不到任何变化——另外「设置 › 信息」能打开它的页面（原来是空白）；2 再加贡献者的探测输出到控制台：设置的各个页面和「信息」页面、「信息」里 ChatKit 的线路选择器和各个对话的 SIM | 贡献者的报告：两张卡都注册上、5G、数据、两条线路的短信；我们这边没测过 |
+
 ## 振动
 
 从 2026-11-29 起，前五个在这台手机上**默认就是开的**（主人用手指一个个比出来的）；写对应的参数可以把某一项改回以前的样子。

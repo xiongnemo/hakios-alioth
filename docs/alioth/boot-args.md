@@ -328,6 +328,20 @@ voice_mailbox_early=1 voice_servreg_fwd=1 voice_codec_diag=1 voice_route_ios=1`.
 | `voice_qrtr_fwd=1` | 1 (off) | all QRTR traffic passed between the SDX55 and the audio DSP | the contributor: experimental, linked to a call-signalling regression; his line has 0 |
 | `voice_codec_diag=1` | 1 (off) | a second QMI voice client subscribes to the modem's speech-codec reports; they are logged and repeated in the loader's log at the run's end (`voice-codec:` lines) | the contributor's line: 1 |
 
+### Dual SIM (the community port, [issue #6](https://github.com/xiongnemo/hakios-alioth/issues/6))
+
+From edi194's dual-SIM commit, with the dual-SIM personality approach of
+[printlndarling/hakios-thyme](https://github.com/printlndarling/hakios-thyme). Off unless `dualsim` is given with
+`mdm_cc=1`; the CommCenter library is in `MODEM=1` packages only. The contributor's report on a POCO F3 with two
+physical SIMs (2026-12-09): both registered, also on 5G; cellular data on the selected line; SMS sent and received on
+both lines, the line picked in Messages' compose screen; the per-conversation SIM badge in Messages still missing.
+Not tried here (no SIM). Their line: the cellular line above plus `dualsim=1`; they also ran `abm_owns=1 sbmg=1`,
+which are not in this repository ([dualsim.md](dualsim.md)).
+
+| boot-arg | values (default: off) | what it does | measured |
+|---|---|---|---|
+| `dualsim=N` | 1/2 (0) | with `mdm_cc=1`: 1 CommCenter treats the phone as a dual-SIM one -- inside CommCenter only: RegionInfo CH/A, the radio personality of hardware configuration 28 (D53gAP, the SDX55M's), a carrier bundle's D53g overrides where it has them and D22 otherwise; ProductType stays iPhone10,3 and no other program sees a change -- and Settings > Messages shows its page (it was empty); 2 that and the contributor's probes in the console: Settings' panes and the Messages page, ChatKit's line selector and the conversations' SIM in Messages | the contributor's report: two SIMs registered, 5G, data, SMS on both lines; not tried here |
+
 ## Haptics
 
 Since 2026-11-29 the first five are **on by default** on this phone (the owner picked them by feel); each boot-arg puts

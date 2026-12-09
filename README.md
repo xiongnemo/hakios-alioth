@@ -147,7 +147,10 @@ What contributors report with a SIM once the images are unpacked (the fix kit 1.
 incoming calls connect (2026-12-08), and with his call-audio patches ([issue #7](https://github.com/xiongnemo/hakios-alioth/issues/7),
 2026-12-09) he reports two-way audio on his POCO F3: loudspeaker, earpiece and the call screen's Speaker button. Those patches
 are in this repository, off by default (the `voice_*` boot-args, [Call audio](docs/alioth/boot-args.md#call-audio-the-community-port-issue-7));
-not tried here (no SIM). eSIM is answered "not supported". Before kit 1.11, iOS never opened the baseband driver (Settings: "An update is required to use
+not tried here (no SIM). Dual SIM: on [@edi194](https://github.com/edi194)'s POCO F3 with two physical SIMs (2026-12-09), both
+lines register on the stock CommCenter, also on 5G, with cellular data on the selected line and SMS on both; the
+per-conversation SIM badge in Messages is still missing. That commit is in this repository too, off by default (`dualsim=1`
+in a `MODEM=1` package, [Dual SIM](docs/alioth/dualsim.md)); not tried here (no SIM). eSIM is answered "not supported". Before kit 1.11, iOS never opened the baseband driver (Settings: "An update is required to use
 cellular data"): its updater found no images.
 
 <p>
@@ -428,4 +431,4 @@ Reports that moved this port forward: [@Potato4096](https://github.com/Potato409
 Kit assembly and vibration on another phone: [@quanliew28](https://github.com/quanliew28) ([issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)): assemble.sh stopping on `MODEM=0` and the missing `dtc` check, with the patch; the AW8697's resonance trim found by comparing every register with Android's (`haptic_trim`), and its boost short circuit flag that Android ignores (`haptic_bst_ignore`); the quiet speakers of a phone without its factory calibration; the kit's macOS / Linux scripts (`start.sh`, `dsu.sh`,
 `fetch-log.sh`, `assemble.sh` on a Mac); the first try of cellular with a SIM through the kit, and the A/B that keeps `bb_state` off.
 
-Cellular with a SIM: [@edi194](https://github.com/edi194) ([issue #6](https://github.com/xiongnemo/hakios-alioth/issues/6)), who measured where the kit's cellular path stopped, also found that iOS's baseband updater wants the Mav17 images unpacked, and was the first with LTE data and SMS on the kit (their `bootstage` / `BasebandState` patch is `bb_state`), and the screenshots with a SIM above; the port's author, Otávio (GitHub [@otaviomorais](https://github.com/otaviomorais)), the build check that stops a `MODEM=1` assembly when the Mav17 images are missing (kit 1.11).
+Cellular with a SIM: [@edi194](https://github.com/edi194) ([issue #6](https://github.com/xiongnemo/hakios-alioth/issues/6)), who measured where the kit's cellular path stopped, also found that iOS's baseband updater wants the Mav17 images unpacked, and was the first with LTE data and SMS on the kit (their `bootstage` / `BasebandState` patch is `bb_state`), and the screenshots with a SIM above; then dual SIM with 5G (2026-12-09): two physical SIMs on the stock CommCenter, data and SMS on both lines, and the empty Settings > Messages page fixed (`dualsim`), after the dual-SIM personality approach of [printlndarling/hakios-thyme](https://github.com/printlndarling/hakios-thyme), whose CommCenter library it uses; the port's author, Otávio (GitHub [@otaviomorais](https://github.com/otaviomorais)), the build check that stops a `MODEM=1` assembly when the Mav17 images are missing (kit 1.11).

@@ -133,7 +133,10 @@ kit-v1.7.2 做的移植跑出来的（移植和截图都来自 `Otávio Henrique
 LTE 数据能用，「信息」里短信能收能发（2026-12-07）；[@quanliew28](https://github.com/quanliew28) 的 POCO F3 上 LTE 数据能用（2026-12-08）；
 移植作者自己的版本里，拨出和打进的电话都能接通（2026-12-08）；加上他的通话声音补丁（[issue #7](https://github.com/xiongnemo/hakios-alioth/issues/7)，
 2026-12-09），他报告在他的 POCO F3 上通话双向有声：免提、听筒，以及通话界面的「扬声器」按钮。这些补丁已经在本仓库里，默认关闭
-（`voice_*` 开机参数，见[通话声音](docs/alioth/boot-args.zh.md#通话声音社区移植issue-7)）；我们这边没测过（没有 SIM 卡）。eSIM 回答「不支持」。
+（`voice_*` 开机参数，见[通话声音](docs/alioth/boot-args.zh.md#通话声音社区移植issue-7)）；我们这边没测过（没有 SIM 卡）。双卡：[@edi194](https://github.com/edi194)
+插了两张实体 SIM 卡的 POCO F3 上（2026-12-09），两条线路都在原版 CommCenter 上注册，5G 也行，蜂窝数据走选中的线路，两条线路都能收发短信；
+「信息」里每个对话的 SIM 标记还没有。这个提交也已经在本仓库里，默认关闭（`MODEM=1` 的包加 `dualsim=1`，见[双卡](docs/alioth/dualsim.md)）；
+我们这边没测过（没有 SIM 卡）。eSIM 回答「不支持」。
 kit 1.11 之前，iOS 始终没去打开基带驱动（设置里提示「需要更新才能使用蜂窝数据」）：它的更新程序找不到镜像。
 
 <p>
@@ -384,4 +387,4 @@ FFT-infra 的 QcomXnuUsbDebug（USB 设备驱动）和 [Mesa](https://mesa3d.org
 
 kit 组装和另一台手机上的振动：[@quanliew28](https://github.com/quanliew28)（[issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)）：assemble.sh 被 `MODEM=0` 卡住、没检查 `dtc`，附了补丁；逐个对比寄存器找出 AW8697 的谐振微调（`haptic_trim`），以及 Android 不理会的升压短路标志（`haptic_bst_ignore`）；没有出厂校准的手机喇叭很小声；kit 的 macOS / Linux 脚本（`start.sh`、`dsu.sh`、`fetch-log.sh`、Mac 上的 `assemble.sh`）；第一次通过 kit 插 SIM 卡试蜂窝网络，以及让 `bb_state` 保持关闭的对比测试。
 
-插 SIM 卡的蜂窝网络：[@edi194](https://github.com/edi194)（[issue #6](https://github.com/xiongnemo/hakios-alioth/issues/6)）：测出 kit 的蜂窝路径停在哪里，也找到了 iOS 的基带更新程序要的是解包后的 Mav17 镜像，第一个在 kit 上用上 LTE 数据和短信（`bootstage` / `BasebandState` 补丁即 `bb_state`），上面插 SIM 卡的截图也来自 edi194；移植作者 Otávio（GitHub [@otaviomorais](https://github.com/otaviomorais)）写了缺少 Mav17 镜像时让 `MODEM=1` 组装停下的检查（kit 1.11）。
+插 SIM 卡的蜂窝网络：[@edi194](https://github.com/edi194)（[issue #6](https://github.com/xiongnemo/hakios-alioth/issues/6)）：测出 kit 的蜂窝路径停在哪里，也找到了 iOS 的基带更新程序要的是解包后的 Mav17 镜像，第一个在 kit 上用上 LTE 数据和短信（`bootstage` / `BasebandState` 补丁即 `bb_state`），上面插 SIM 卡的截图也来自 edi194；随后是带 5G 的双卡（2026-12-09）：原版 CommCenter 上两张实体 SIM 卡、两条线路的数据和短信，以及修好了空白的「设置 › 信息」页面（`dualsim`），双卡「机型配置」的做法来自 [printlndarling/hakios-thyme](https://github.com/printlndarling/hakios-thyme)，用的是它的 CommCenter 库；移植作者 Otávio（GitHub [@otaviomorais](https://github.com/otaviomorais)）写了缺少 Mav17 镜像时让 `MODEM=1` 组装停下的检查（kit 1.11）。
