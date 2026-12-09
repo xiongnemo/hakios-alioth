@@ -1248,21 +1248,50 @@ lanes_mask64(struct air_ctx *c)
                    nir_isub(&c->b, nir_imm_int(&c->b, 64), nir_load_subgroup_size(&c->b)));
 }
 
-/* an OR over the four lanes of each quad, of a 32-bit value (the clustered reduce ir3 and llvmpipe both have):
- * the lanes that are not active add nothing, which is what "active" means */
+/* this lane's place in its quad. In a fragment shader from the pixel, (x & 1) | (y & 1) << 1 -- the quad's own
+ * layout, which ir3's quad swaps exchange along: the K40's Adreno 650 is an a6xx gen3 without getfiberid, and ir3
+ * asserts (has_getfiberid) on a fragment shader's subgroup invocation (metal-check's debug ir3, CoreRE's
+ * fsOverdrawDebug). The position is the system-value variable air_to_nir.c's [[position]] makes, for the same
+ * reasons (its comment there). */
 static nir_def *
-quad_or(struct air_ctx *c, nir_def *bits)
+quad_lane(struct air_ctx *c)
 {
-   return nir_reduce(&c->b, bits, .reduction_op = nir_op_ior, .cluster_size = 4);
+   nir_builder *b = &c->b;
+   if (c->nir->info.stage != MESA_SHADER_FRAGMENT)
+      return nir_iand_imm(b, nir_load_subgroup_invocation(b), 3);
+   nir_variable *var = nir_find_variable_with_location(c->nir, nir_var_system_value, SYSTEM_VALUE_FRAG_COORD);
+   if (!var) {
+      var = nir_variable_create(c->nir, nir_var_system_value, glsl_vec4_type(), "position");
+      var->data.location = SYSTEM_VALUE_FRAG_COORD;
+      var->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
+      c->nir->info.fs.origin_upper_left = true;
+      c->nir->info.fs.pixel_center_integer = false;
+      BITSET_SET(c->nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD);
+      c->nir->info.inputs_read |= VARYING_BIT_POS;
+   }
+   nir_def *pos = nir_load_var(b, var);
+   nir_def *x = nir_f2i32(b, nir_ffloor(b, nir_channel(b, pos, 0)));
+   nir_def *y = nir_f2i32(b, nir_ffloor(b, nir_channel(b, pos, 1)));
+   return nir_ior(b, nir_iand_imm(b, x, 1), nir_ishl_imm(b, nir_iand_imm(b, y, 1), 1));
 }
 
-/* this lane's bit in its quad's 4-bit vote, where COND (NULL: always) holds */
+/* the quad's 4-bit vote of COND (NULL: the lanes that are active). A compute lane's bit by its place, ORed over the
+ * quad by a clustered reduce (an inactive lane adds nothing, which is what "active" means); in a fragment shader by
+ * the quad's three swaps, a helper lane (a pixel the primitive does not cover, or one discarded) voting nothing */
 static nir_def *
-quad_bit(struct air_ctx *c, nir_def *cond)
+quad_vote(struct air_ctx *c, nir_def *cond)
 {
-   nir_def *bit = nir_ishl(&c->b, nir_imm_int(&c->b, 1),
-                           nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 3));
-   return cond ? nir_bcsel(&c->b, cond, bit, nir_imm_int(&c->b, 0)) : bit;
+   nir_builder *b = &c->b;
+   nir_def *bit = nir_ishl(b, nir_imm_int(b, 1), quad_lane(c));
+   if (c->nir->info.stage == MESA_SHADER_FRAGMENT)
+      cond = cond ? nir_iand(b, cond, nir_inot(b, nir_is_helper_invocation(b, 1)))
+                  : nir_inot(b, nir_is_helper_invocation(b, 1));
+   if (cond)
+      bit = nir_bcsel(b, cond, bit, nir_imm_int(b, 0));
+   if (c->nir->info.stage != MESA_SHADER_FRAGMENT)
+      return nir_reduce(b, bit, .reduction_op = nir_op_ior, .cluster_size = 4);
+   return nir_ior(b, nir_ior(b, bit, nir_quad_swap_horizontal(b, bit)),
+                  nir_ior(b, nir_quad_swap_vertical(b, bit), nir_quad_swap_diagonal(b, bit)));
 }
 
 /* simd_shuffle_and_fill_down / _up(data, filling_data, delta, modulo): the SIMD-group cut into vectors of MODULO
@@ -1337,6 +1366,13 @@ simd_more_op(struct air_ctx *c, const struct air_inst *in, const struct air_name
       *handled = false;
       return true;
    }
+   /* the ones that read lanes by number cannot be had in a fragment shader on the K40's Adreno 650 (a6xx gen3: no
+    * getfiberid -- ir3 makes a fragment SIMD-group one lane and asserts on its subgroup invocation); the quad votes
+    * are made of the quad swaps there (quad_vote) */
+   if (c->nir->info.stage == MESA_SHADER_FRAGMENT &&
+       (strstr(op, "shuffle") || !strncmp(op, "quad_prefix_", 12)))
+      return air_error(c, "intrinsic: air.%s in a fragment shader, which reads lanes by a number the Adreno 650's "
+                          "fragment waves do not give (ir3: no getfiberid on an a6xx gen3)", op);
    nir_def *a[4] = { a0 };
    for (unsigned i = 1; i < argc && i < 4; i++)
       if (!(a[i] = air_get_ssa(c, in->operands[1 + i])))
@@ -1369,22 +1405,30 @@ simd_more_op(struct air_ctx *c, const struct air_inst *in, const struct air_name
       nir_def *full = lanes_mask64(c), *v = nir_iand(b, nir_u2u64(b, a[0]), full);
       r = !strcmp(op, "simd_vote_all") ? nir_ieq(b, v, full) : nir_ine_imm(b, v, 0);
    } else if (!strcmp(op, "quad_active_threads_mask")) {
-      r = quad_or(c, quad_bit(c, NULL));
+      r = quad_vote(c, NULL);
    } else if (!strcmp(op, "quad_ballot") && argc >= 1) {
-      r = quad_or(c, quad_bit(c, a[0]->bit_size == 1 ? a[0] : nir_ine_imm(b, a[0], 0)));
+      r = quad_vote(c, a[0]->bit_size == 1 ? a[0] : nir_ine_imm(b, a[0], 0));
    } else if ((!strcmp(op, "quad_vote_all") || !strcmp(op, "quad_vote_any")) && argc >= 1) {
       nir_def *v = nir_iand_imm(b, nir_u2u32(b, a[0]), 0xf);
       r = !strcmp(op, "quad_vote_all") ? nir_ieq_imm(b, v, 0xf) : nir_ine_imm(b, v, 0);
    } else if ((!strcmp(op, "quad_all") || !strcmp(op, "quad_any")) && argc >= 1) {
-      nir_def *x = nir_b2i32(b, a[0]->bit_size == 1 ? a[0] : nir_ine_imm(b, a[0], 0));
-      r = nir_ine_imm(b, nir_reduce(b, x, .reduction_op = !strcmp(op, "quad_all") ? nir_op_iand : nir_op_ior,
-                                    .cluster_size = 4), 0);
+      /* every (some) active lane of the quad: its vote of COND against (not) its active lanes */
+      nir_def *v = quad_vote(c, a[0]->bit_size == 1 ? a[0] : nir_ine_imm(b, a[0], 0));
+      r = !strcmp(op, "quad_all") ? nir_ieq(b, v, quad_vote(c, NULL)) : nir_ine_imm(b, v, 0);
    } else if (!strcmp(op, "quad_is_first")) {
-      nir_def *m = quad_or(c, quad_bit(c, NULL));
-      r = nir_ieq(b, nir_iand_imm(b, nir_load_subgroup_invocation(b), 3), nir_find_lsb(b, m));
+      r = nir_ieq(b, quad_lane(c), nir_find_lsb(b, quad_vote(c, NULL)));
    } else if (!strcmp(op, "quad_broadcast_first") && argc >= 1) {
-      nir_def *m = quad_or(c, quad_bit(c, NULL));
-      r = nir_shuffle(b, a[0], nir_ior(b, nir_iand_imm(b, nir_load_subgroup_invocation(b), ~3u), nir_find_lsb(b, m)));
+      nir_def *first = nir_find_lsb(b, quad_vote(c, NULL));
+      if (c->nir->info.stage == MESA_SHADER_FRAGMENT) {
+         /* the first active lane's value, by the swap that reaches it from here (its place xor this one's) */
+         nir_def *d = nir_ixor(b, first, quad_lane(c));
+         r = nir_bcsel(b, nir_ieq_imm(b, d, 0), a[0],
+                       nir_bcsel(b, nir_ieq_imm(b, d, 1), nir_quad_swap_horizontal(b, a[0]),
+                                 nir_bcsel(b, nir_ieq_imm(b, d, 2), nir_quad_swap_vertical(b, a[0]),
+                                           nir_quad_swap_diagonal(b, a[0]))));
+      } else {
+         r = nir_shuffle(b, a[0], nir_ior(b, nir_iand_imm(b, nir_load_subgroup_invocation(b), ~3u), first));
+      }
    } else if ((!strncmp(op, "quad_prefix_inclusive_", 22) || !strncmp(op, "quad_prefix_exclusive_", 22)) &&
               argc >= 1 && (!strcmp(op + 22, "sum") || !strcmp(op + 22, "product"))) {
       nir_op sop = !strcmp(op + 22, "sum") ? (is_float ? nir_op_fadd : nir_op_iadd)

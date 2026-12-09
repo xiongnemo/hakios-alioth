@@ -3599,8 +3599,12 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       if ((!lanes && (!x || !y)) || !mv)
          return false;
       unsigned n = air_nir_components(in->base.type);
-      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
-      if (n > NIR_MAX_VEC_COMPONENTS)
+      /* (W10 P3.3) an odd-width result (odd_vector) may be wider than a NIR vector: MPSNeuralNetwork's
+       * MatrixFullyConnected kernels make a <64 x float> simdgroup_matrix container by a shufflevector */
+      nir_def *comps_vec[NIR_MAX_VEC_COMPONENTS];
+      nir_def **comps = n > NIR_MAX_VEC_COMPONENTS && odd_vector(in->base.type) ?
+                        ralloc_array(c->mem_ctx, nir_def *, n) : comps_vec;
+      if (n > NIR_MAX_VEC_COMPONENTS && !odd_vector(in->base.type))
          return air_error(c, "instruction: a shuffle of %u components", n);
       /* the mask is a constant vector, or zeroinitializer, or undef */
       const struct air_constant *mk = air_value_as_constant(in->operands[2]);
@@ -5526,6 +5530,27 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       if (c.m->functions[i]->is_declaration && nm &&
           (!strncmp(nm, "air.simdgroup_matrix_8x8_", 25) || !strncmp(nm, "air.simdgroup_async_copy_", 25)))
          c.simd32 = true;
+   }
+   /* ... and one with more copies than a shader can carry is refused by name: each copy is a loop of its own here
+    * (air_intrinsics.c async_copy_op), and MPSMatrix's MatrixMultiplyNNA14_M32_N128_singlebuffer_all_types --
+    * 3 136 copies over every type its function constants choose between -- ran past metal-check's 300 s of debug
+    * ir3 and past llvmpipe's nesting limit (LP_MAX_TGSI_NESTING) the day it first translated */
+   unsigned copies = 0;
+   for (unsigned i = 0; c.simd32 && i < c.m->num_functions; i++) {
+      const struct air_function *f = c.m->functions[i];
+      for (unsigned bi = 0; !f->is_declaration && bi < f->num_blocks; bi++)
+         for (unsigned k = 0; k < f->blocks[bi].num_insts; k++) {
+            const struct air_inst *ci = f->blocks[bi].insts[k];
+            copies += ci->op == AIR_OP_CALL && ci->num_operands && ci->operands[0]->name &&
+                      !strncmp(ci->operands[0]->name, "air.simdgroup_async_copy_", 25);
+         }
+   }
+   if (copies > 256) {
+      if (error)
+         *error = ralloc_asprintf(mem_ctx, "simd: %u simdgroup_async_copy calls, each a loop of its own here: more "
+                                  "than a shader carries (256)", copies);
+      ralloc_free(ctx);
+      return NULL;
    }
 
    c.nir = nir_shader_create(mem_ctx, stage, nir_options, NULL);
