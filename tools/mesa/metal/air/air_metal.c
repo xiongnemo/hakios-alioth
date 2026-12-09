@@ -1569,6 +1569,18 @@ llvmpipe_finalize(nir_shader *nir, struct pipe_screen *screen)
          }
       }
    }
+   /* (W10 P3.2) the translator's block-end markers (air_to_nir.c: a nop where a block's phi stores go), which
+    * llvmpipe's visit_intrinsic has no case for: CoreRE's fsOverdrawDebug, a fragment function of one block whose
+    * quad vote is its only work, kept one to here ("Unsupported intrinsic: @nop" in the sweep) */
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_nop)
+               nir_instr_remove(instr);
+         }
+      }
+   }
    if (screen->finalize_nir)
       free(screen->finalize_nir(screen, nir));
 }
