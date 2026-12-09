@@ -3273,51 +3273,51 @@ battmgr_input(const uint8_t *data, uint32_t length)
 	os_atomic_inc(&battmgr.answers, release);
 }
 
-/* ---- MHI Satellite IPC on GLINK "mhi_sat": bridges ADSP offload channels 50/51/70/71 + ER 4 to SDX55 ---- */
+/* ---- the DSP's link to the modem (MHI offload) on GLINK "mhi_sat": bridges ADSP offload channels 50/51/70/71 + ER 4 to SDX55 ---- */
 
-#define SAT_MAJOR_VERSION       1u
-#define SAT_MINOR_VERSION       0u
-#define SAT_RESERVED_SEQ_NUM    0xffffu
+#define LINK_VERSION_MAJOR      1u
+#define LINK_VERSION_MINOR      0u
+#define LINK_NO_SEQUENCE        0xffffu
 
-#define SAT_MSG_ID_ACK          0x0au
-#define SAT_MSG_ID_CMD          0x0cu
-#define SAT_MSG_ID_EVT          0x0eu
+#define LINK_KIND_ACK           0x0au
+#define LINK_KIND_REQUEST       0x0cu
+#define LINK_KIND_EVENT         0x0eu
 
-#define SAT_PKT_RESET_CHAN_CMD  0x10u
-#define SAT_PKT_STOP_CHAN_CMD   0x11u
-#define SAT_PKT_START_CHAN_CMD  0x12u
-#define SAT_PKT_STATE_EVENT     0x20u
-#define SAT_PKT_CMD_COMPLETE    0x21u
-#define SAT_PKT_EE_EVENT        0x40u
-#define SAT_PKT_CTXT_UPDATE_CMD 0x64u
-#define SAT_PKT_IOMMU_MAP_CMD   0x65u
-#define SAT_PKT_CFG_EVENT       0x6eu
-#define SAT_PKT_SYS_ERR_CMD     0xffu
+#define LINK_DO_CHANNEL_RESET   0x10u
+#define LINK_DO_CHANNEL_STOP    0x11u
+#define LINK_DO_CHANNEL_START   0x12u
+#define LINK_SAYS_STATE         0x20u
+#define LINK_SAYS_DONE          0x21u
+#define LINK_SAYS_EXEC_ENV      0x40u
+#define LINK_DO_CONTEXT_UPDATE  0x64u
+#define LINK_DO_MAP             0x65u
+#define LINK_SAYS_CONFIG        0x6eu
+#define LINK_DO_SYSTEM_ERROR    0xffu
 
-#define SAT_MHI_STATE_M0        2u
-#define SAT_MHI_STATE_SYS_ERR   4u
-#define SAT_MHI_EE_AMSS         2u
-#define SAT_EV_CC_INVALID       0u
-#define SAT_EV_CC_SUCCESS       1u
+#define LINK_MODEM_RUNNING      2u
+#define LINK_MODEM_FAILED       4u
+#define LINK_MODEM_MISSION_MODE 2u
+#define LINK_RESULT_BAD         0u
+#define LINK_RESULT_OK          1u
 
-struct __attribute__((packed)) sat_ipc_header {
-	uint16_t major_ver;
-	uint16_t minor_ver;
-	uint16_t msg_id;
-	uint16_t seq;
-	uint16_t reply_seq;
-	uint16_t payload_size;
-	uint32_t dev_id;
-	uint8_t reserved[8];
+struct __attribute__((packed)) link_header {
+	uint16_t version_major;
+	uint16_t version_minor;
+	uint16_t kind;
+	uint16_t sequence;
+	uint16_t answers;
+	uint16_t length;
+	uint32_t device;
+	uint8_t unused[8];
 };
 
-struct __attribute__((packed)) sat_ipc_tre {
-	uint64_t ptr;
-	uint32_t dword[2];
+struct __attribute__((packed)) link_element {
+	uint64_t address;
+	uint32_t word[2];
 };
 
-_Static_assert(sizeof(struct sat_ipc_header) == 24, "sat_ipc_header must be 24 bytes");
-_Static_assert(sizeof(struct sat_ipc_tre) == 16, "sat_ipc_tre must be 16 bytes");
+_Static_assert(sizeof(struct link_header) == 24, "link_header must be 24 bytes");
+_Static_assert(sizeof(struct link_element) == 16, "link_element must be 16 bytes");
 
 static LCK_MTX_DECLARE(sat_lock, &adsp_lock_group);
 static struct glink_packet *sat_rx_head, *sat_rx_tail;
@@ -3364,133 +3364,133 @@ mhi_sat_queue_rx(struct glink_packet *packet)
 }
 
 static int
-mhi_sat_send_msg(uint16_t msg_id, uint16_t reply_seq, struct sat_ipc_tre *tres, unsigned n_tres)
+mhi_sat_send_msg(uint16_t kind, uint16_t answers, struct link_element *tres, unsigned n_tres)
 {
-	uint8_t buf[sizeof(struct sat_ipc_header) + 16 * sizeof(struct sat_ipc_tre)];
-	struct sat_ipc_header *hdr = (struct sat_ipc_header *)buf;
-	uint32_t payload_size = (uint32_t)n_tres * (uint32_t)sizeof(struct sat_ipc_tre);
+	uint8_t buf[sizeof(struct link_header) + 16 * sizeof(struct link_element)];
+	struct link_header *hdr = (struct link_header *)buf;
+	uint32_t bytes = (uint32_t)n_tres * (uint32_t)sizeof(struct link_element);
 
-	if (n_tres > 16 || payload_size > sizeof(buf) - sizeof(*hdr)) {
+	if (n_tres > 16 || bytes > sizeof(buf) - sizeof(*hdr)) {
 		return EMSGSIZE;
 	}
 	sat_tx_seq++;
-	if (sat_tx_seq == SAT_RESERVED_SEQ_NUM) {
+	if (sat_tx_seq == LINK_NO_SEQUENCE) {
 		sat_tx_seq = 0;
 	}
 	memset(hdr, 0, sizeof(*hdr));
-	hdr->major_ver = SAT_MAJOR_VERSION;
-	hdr->minor_ver = SAT_MINOR_VERSION;
-	hdr->msg_id = msg_id;
-	hdr->seq = sat_tx_seq;
-	hdr->reply_seq = reply_seq;
-	hdr->payload_size = (uint16_t)payload_size;
-	hdr->dev_id = HAKIOS_MHI_SAT_DEV_ID;
-	if (payload_size != 0) {
-		memcpy(hdr + 1, tres, payload_size);
+	hdr->version_major = LINK_VERSION_MAJOR;
+	hdr->version_minor = LINK_VERSION_MINOR;
+	hdr->kind = kind;
+	hdr->sequence = sat_tx_seq;
+	hdr->answers = answers;
+	hdr->length = (uint16_t)bytes;
+	hdr->device = HAKIOS_MHI_SAT_DEV_ID;
+	if (bytes != 0) {
+		memcpy(hdr + 1, tres, bytes);
 	}
-	return glink_send(&glink.channel[CHANNEL_MHI_SAT], buf, (uint32_t)sizeof(*hdr) + payload_size);
+	return glink_send(&glink.channel[CHANNEL_MHI_SAT], buf, (uint32_t)sizeof(*hdr) + bytes);
 }
 
 static void
 mhi_sat_handle_packet(const uint8_t *data, uint32_t length, bool *hello_sent)
 {
-	const struct sat_ipc_header *hdr;
-	const struct sat_ipc_tre *in_tre;
-	struct sat_ipc_tre rsp[16];
+	const struct link_header *hdr;
+	const struct link_element *in_tre;
+	struct link_element rsp[16];
 	unsigned n_tres;
 
 	if (length < sizeof(*hdr)) {
 		sat_say("adsp: mhi_sat: short packet (%u bytes)\n", length);
 		return;
 	}
-	hdr = (const struct sat_ipc_header *)data;
-	if (hdr->major_ver != SAT_MAJOR_VERSION || hdr->minor_ver != SAT_MINOR_VERSION ||
-	    (uint32_t)hdr->payload_size != length - sizeof(*hdr) ||
-	    (hdr->payload_size % sizeof(struct sat_ipc_tre)) != 0) {
-		sat_say("adsp: mhi_sat: malformed header ver=%u.%u id=%#x len=%u payload=%u\n", hdr->major_ver, hdr->minor_ver,
-		    hdr->msg_id, length, hdr->payload_size);
+	hdr = (const struct link_header *)data;
+	if (hdr->version_major != LINK_VERSION_MAJOR || hdr->version_minor != LINK_VERSION_MINOR ||
+	    (uint32_t)hdr->length != length - sizeof(*hdr) ||
+	    (hdr->length % sizeof(struct link_element)) != 0) {
+		sat_say("adsp: mhi_sat: malformed header ver=%u.%u id=%#x len=%u payload=%u\n", hdr->version_major, hdr->version_minor,
+		    hdr->kind, length, hdr->length);
 		return;
 	}
-	if (hdr->msg_id != SAT_MSG_ID_CMD) {
-		sat_say("adsp: mhi_sat: packet id=%#x seq=%u reply=%u len=%u (not CMD)\n", hdr->msg_id, hdr->seq,
-		    hdr->reply_seq, length);
+	if (hdr->kind != LINK_KIND_REQUEST) {
+		sat_say("adsp: mhi_sat: packet id=%#x seq=%u reply=%u len=%u (not CMD)\n", hdr->kind, hdr->sequence,
+		    hdr->answers, length);
 		return;
 	}
-	n_tres = hdr->payload_size / (unsigned)sizeof(struct sat_ipc_tre);
+	n_tres = hdr->length / (unsigned)sizeof(struct link_element);
 	if (n_tres == 0 || n_tres > 16) {
 		sat_say("adsp: mhi_sat: unsupported TRE count %u\n", n_tres);
 		return;
 	}
-	in_tre = (const struct sat_ipc_tre *)(data + sizeof(*hdr));
+	in_tre = (const struct link_element *)(data + sizeof(*hdr));
 	for (unsigned i = 0; i < n_tres; i++) {
-		uint32_t type = (in_tre[i].dword[1] >> 16) & 0xffu;
-		uint32_t id = (in_tre[i].dword[1] >> 24) & 0xffu;
+		uint32_t type = (in_tre[i].word[1] >> 16) & 0xffu;
+		uint32_t id = (in_tre[i].word[1] >> 24) & 0xffu;
 		uint64_t rsp_ptr = 0;
-		uint32_t ccs = SAT_EV_CC_INVALID;
+		uint32_t ccs = LINK_RESULT_BAD;
 		int rc = EINVAL;
 
 		switch (type) {
-		case SAT_PKT_IOMMU_MAP_CMD: {
-			uint64_t phys = in_tre[i].ptr;
-			uint32_t size = in_tre[i].dword[0];
+		case LINK_DO_MAP: {
+			uint64_t phys = in_tre[i].address;
+			uint32_t size = in_tre[i].word[0];
 			uint64_t iova = 0;
 
 			rc = hakios_mdm_iommu_map(phys, size, &iova);
 			if (rc == 0) {
 				rsp_ptr = iova;
-				ccs = SAT_EV_CC_SUCCESS;
+				ccs = LINK_RESULT_OK;
 			}
 			sat_say("adsp: mhi_sat: IOMMU_MAP phys=%#llx len=%#x -> rc=%d iova=%#llx\n", phys, size, rc, rsp_ptr);
 			break;
 		}
-		case SAT_PKT_CTXT_UPDATE_CMD: {
-			bool is_er = (in_tre[i].dword[1] & 1u) != 0;
+		case LINK_DO_CONTEXT_UPDATE: {
+			bool is_er = (in_tre[i].word[1] & 1u) != 0;
 
-			rc = hakios_mdm_sat_update_ctxt(is_er, id, in_tre[i].ptr, in_tre[i].dword[0]);
+			rc = hakios_mdm_sat_update_ctxt(is_er, id, in_tre[i].address, in_tre[i].word[0]);
 			if (rc == 0) {
-				ccs = SAT_EV_CC_SUCCESS;
+				ccs = LINK_RESULT_OK;
 			}
 			sat_say("adsp: mhi_sat: CTXT_UPDATE %s %u base=%#llx size=%#x -> rc=%d\n", is_er ? "ECA" : "CCA", id,
-			    in_tre[i].ptr, in_tre[i].dword[0], rc);
+			    in_tre[i].address, in_tre[i].word[0], rc);
 			break;
 		}
-		case SAT_PKT_START_CHAN_CMD:
+		case LINK_DO_CHANNEL_START:
 			rc = hakios_mdm_sat_chan_cmd(ALIOTH_MHI_CMD_START, id);
 			if (rc == 0) {
-				ccs = SAT_EV_CC_SUCCESS;
+				ccs = LINK_RESULT_OK;
 			}
 			sat_say("adsp: mhi_sat: START_CHAN %u -> rc=%d\n", id, rc);
 			break;
-		case SAT_PKT_STOP_CHAN_CMD:
+		case LINK_DO_CHANNEL_STOP:
 			rc = hakios_mdm_sat_chan_cmd(ALIOTH_MHI_CMD_STOP, id);
 			if (rc == 0) {
-				ccs = SAT_EV_CC_SUCCESS;
+				ccs = LINK_RESULT_OK;
 			}
 			sat_say("adsp: mhi_sat: STOP_CHAN %u -> rc=%d\n", id, rc);
 			break;
-		case SAT_PKT_RESET_CHAN_CMD:
+		case LINK_DO_CHANNEL_RESET:
 			rc = hakios_mdm_sat_chan_cmd(ALIOTH_MHI_CMD_RESET, id);
 			if (rc == 0) {
-				ccs = SAT_EV_CC_SUCCESS;
+				ccs = LINK_RESULT_OK;
 			}
 			sat_say("adsp: mhi_sat: RESET_CHAN %u -> rc=%d\n", id, rc);
 			break;
-		case SAT_PKT_SYS_ERR_CMD:
+		case LINK_DO_SYSTEM_ERROR:
 			*hello_sent = false;
-			ccs = SAT_EV_CC_SUCCESS;
+			ccs = LINK_RESULT_OK;
 			sat_say("adsp: mhi_sat: SYS_ERR_CMD\n");
 			break;
 		default:
 			sat_say("adsp: mhi_sat: unknown CMD type %#x id=%u\n", type, id);
 			break;
 		}
-		rsp[i].ptr = rsp_ptr;
-		rsp[i].dword[0] = ccs << 24;
-		rsp[i].dword[1] = SAT_PKT_CMD_COMPLETE << 16;
+		rsp[i].address = rsp_ptr;
+		rsp[i].word[0] = ccs << 24;
+		rsp[i].word[1] = LINK_SAYS_DONE << 16;
 	}
-	int send_rc = mhi_sat_send_msg(SAT_MSG_ID_EVT, hdr->seq, rsp, n_tres);
+	int send_rc = mhi_sat_send_msg(LINK_KIND_EVENT, hdr->sequence, rsp, n_tres);
 	if (send_rc != 0) {
-		sat_say("adsp: mhi_sat: reply send seq=%u failed (%d)\n", hdr->seq, send_rc);
+		sat_say("adsp: mhi_sat: reply send seq=%u failed (%d)\n", hdr->sequence, send_rc);
 	}
 }
 
@@ -3510,21 +3510,21 @@ mhi_sat_worker(__unused void *arg, __unused wait_result_t wr_result)
 		if (!ch_open) {
 			hello_sent = false;
 		} else if (!hello_sent && mdm_ready && now_us() >= next_retry_us) {
-			struct sat_ipc_tre hello[3];
+			struct link_element hello[3];
 
-			hello[0].ptr = HAKIOS_MHI_SAT_BAR_PHYS;
-			hello[0].dword[0] = (HAKIOS_MHI_SAT_ER_BASE << 16) | (HAKIOS_MHI_SAT_NUM_ER & 0xffffu);
-			hello[0].dword[1] = SAT_PKT_CFG_EVENT << 16;
+			hello[0].address = HAKIOS_MHI_SAT_BAR_PHYS;
+			hello[0].word[0] = (HAKIOS_MHI_SAT_ER_BASE << 16) | (HAKIOS_MHI_SAT_NUM_ER & 0xffffu);
+			hello[0].word[1] = LINK_SAYS_CONFIG << 16;
 
-			hello[1].ptr = 0;
-			hello[1].dword[0] = SAT_MHI_STATE_M0 << 24;
-			hello[1].dword[1] = SAT_PKT_STATE_EVENT << 16;
+			hello[1].address = 0;
+			hello[1].word[0] = LINK_MODEM_RUNNING << 24;
+			hello[1].word[1] = LINK_SAYS_STATE << 16;
 
-			hello[2].ptr = 0;
-			hello[2].dword[0] = SAT_MHI_EE_AMSS << 24;
-			hello[2].dword[1] = SAT_PKT_EE_EVENT << 16;
+			hello[2].address = 0;
+			hello[2].word[0] = LINK_MODEM_MISSION_MODE << 24;
+			hello[2].word[1] = LINK_SAYS_EXEC_ENV << 16;
 
-			int rc = mhi_sat_send_msg(SAT_MSG_ID_EVT, SAT_RESERVED_SEQ_NUM, hello, 3);
+			int rc = mhi_sat_send_msg(LINK_KIND_EVENT, LINK_NO_SEQUENCE, hello, 3);
 			if (rc == 0) {
 				hello_sent = true;
 				sat_say("adsp: mhi_sat: HELLO sent (dev %#x, bar %#llx, er %u+%u)\n", HAKIOS_MHI_SAT_DEV_ID,
@@ -3534,12 +3534,12 @@ mhi_sat_worker(__unused void *arg, __unused wait_result_t wr_result)
 				next_retry_us = now_us() + 200000;
 			}
 		} else if (hello_sent && !mdm_ready) {
-			struct sat_ipc_tre err_evt;
+			struct link_element err_evt;
 
-			err_evt.ptr = 0;
-			err_evt.dword[0] = SAT_MHI_STATE_SYS_ERR << 24;
-			err_evt.dword[1] = SAT_PKT_STATE_EVENT << 16;
-			(void)mhi_sat_send_msg(SAT_MSG_ID_EVT, SAT_RESERVED_SEQ_NUM, &err_evt, 1);
+			err_evt.address = 0;
+			err_evt.word[0] = LINK_MODEM_FAILED << 24;
+			err_evt.word[1] = LINK_SAYS_STATE << 16;
+			(void)mhi_sat_send_msg(LINK_KIND_EVENT, LINK_NO_SEQUENCE, &err_evt, 1);
 			hello_sent = false;
 			sat_say("adsp: mhi_sat: SYS_ERR event sent\n");
 		}
