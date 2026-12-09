@@ -6,12 +6,22 @@ block by (entry, n-th). Prints DIFFERS / LOST / RUNFAIL / UNCOMPARED / FIXED lin
 FIXED (12-09): a library on which the base's air2nir died and the tree's does not -- a front-end fix. What the base
 printed before it died is compared as everywhere else, except its LAST block, which the death may have cut short
 (stdout is a file, buffered): that one is identical when the tree's begins with it.
+(W10 P3.5) NIRDIFF_IGNORE=REGEX: lines matching it are left out of the comparison -- check.sh's metal_simd32 part
+passes '^simd_width=', the interface line every kernel gains with the switch on -- and the summary line ends with
+ignored=N, the blocks that differed in such lines alone.
 usage: nirdiff.py DIR CORPUS"""
 import collections
 import os
+import re
 import sys
 
 D, CORPUS = sys.argv[1], sys.argv[2]
+IGNORE = re.compile(os.environ['NIRDIFF_IGNORE']) if os.environ.get('NIRDIFF_IGNORE') else None
+ignored = 0
+
+
+def kept(text):
+    return ''.join(l for l in text.splitlines(True) if not IGNORE.match(l)) if IGNORE else text
 
 
 def blocks(path):
@@ -71,6 +81,9 @@ for row in open(os.path.join(D, 'libs.tsv'), errors='replace'):
             if k in a and k in b:
                 if a[k] == b[k] or (k == last and b[k].startswith(a[k])):
                     same += 1
+                elif IGNORE and kept(a[k]) == kept(b[k]):
+                    same += 1
+                    ignored += 1
                 else:
                     differ += 1
                     print('DIFFERS %s\t%s' % (key, name))
@@ -79,5 +92,5 @@ for row in open(os.path.join(D, 'libs.tsv'), errors='replace'):
             else:
                 lost += 1
                 print('LOST    %s\t%s' % (key, name))
-print('nirdiff: identical=%d differ=%d gained=%d lost=%d runfail=%d uncompared=%d fixed=%d'
-      % (same, differ, gained, lost, runfail, uncompared, fixed))
+print('nirdiff: identical=%d differ=%d gained=%d lost=%d runfail=%d uncompared=%d fixed=%d%s'
+      % (same, differ, gained, lost, runfail, uncompared, fixed, ' ignored=%d' % ignored if IGNORE else ''))

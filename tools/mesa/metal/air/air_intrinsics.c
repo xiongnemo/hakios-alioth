@@ -141,8 +141,9 @@ simd_reduction(const char *op, bool is_float, bool is_signed, nir_op *rop, unsig
  *     distance in one instruction, where a shuffle by lane number is a loop over the distinct distances;
  *   - simd_broadcast / simd_broadcast_first: one read_invocation a cluster at a uniform lane (S32_CLUSTERS of them,
  *     the lane's own picked), not a shuffle by lane number;
- *   - reductions as NIR's clustered reduce (cluster_size K); the prefix scans one scan a cluster, each in a branch
- *     only that cluster's lanes take (NIR has no clustered scan, and a scan is over the lanes that are active);
+ *   - reductions and prefix scans: the wave's own, one a cluster, each in a branch only that cluster's lanes take
+ *     (a reduction or a scan is over the lanes that are active; NIR has no clustered scan, and its clustered reduce
+ *     costs ten times as much on the A650: s32_scan);
  *   - votes from a ballot of the wave (as 4 x 32 bits: ir3's widest wave): the cluster's K bits, shifted down --
  *     simd_ballot and simd_active_threads_mask a 32-bit mask in the low bits of the vote, as Metal's simd_vote on 32
  *     lanes; simd_all / simd_any / simd_vote's all() and any() over those bits; simd_is_first the lane whose bit is the
@@ -230,11 +231,14 @@ s32_broadcast_first(struct air_ctx *c, nir_def *x)
    return s32_read(c, x, idx);
 }
 
-/* an inclusive / exclusive scan over the lane's cluster: one scan a cluster, in a branch only that cluster's lanes
- * take (NIR has no clustered scan; a scan is over the lanes that are active) -- as blocks, the function being
- * unstructured until nir_lower_goto_ifs */
+/* a reduction (SCAN 0) or an inclusive (1) / exclusive (2) scan over the lane's cluster: the wave's own, one a
+ * cluster, each in a branch only that cluster's lanes take -- a reduction or a scan is over the lanes that are active.
+ * NIR has no clustered scan, and its clustered reduce becomes, on the A650 (no getfiberid), a lowering whose path for
+ * a wave not wholly active shuffles by lane number (loops): 677 instructions and 14 loops for a simd_sum in the debug
+ * ir3, against about 70 this way (tools/air/ci/simd32-cost.py). As blocks: the function is unstructured until
+ * nir_lower_goto_ifs. */
 static nir_def *
-s32_scan(struct air_ctx *c, nir_def *x, nir_op op, bool inclusive)
+s32_scan(struct air_ctx *c, nir_def *x, nir_op op, unsigned scan)
 {
    nir_builder *b = &c->b;
    nir_builder top = nir_builder_at(nir_before_impl(b->impl));
@@ -244,8 +248,9 @@ s32_scan(struct air_ctx *c, nir_def *x, nir_op op, bool inclusive)
       nir_block *then = new_block(c), *next = new_block(c);
       nir_goto_if(b, then, nir_ieq_imm(b, ci, k), next);
       b->cursor = nir_after_block(then);
-      nir_store_reg(b, inclusive ? nir_inclusive_scan(b, x, .reduction_op = op)
-                                 : nir_exclusive_scan(b, x, .reduction_op = op), reg);
+      nir_store_reg(b, scan == 1 ? nir_inclusive_scan(b, x, .reduction_op = op)
+                       : scan == 2 ? nir_exclusive_scan(b, x, .reduction_op = op)
+                                   : nir_reduce(b, x, .reduction_op = op), reg);
       nir_goto(b, next);
       b->cursor = nir_after_block(next);
    }
@@ -918,26 +923,27 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
        * defined order in Metal or in NIR, so nothing here could be checked
        * bit-exactly even on the phone.
        */
-      /* (W10 P3.5) with metal_simd32=1 over the lane's cluster of K (air_ctx.simd_clustered): a clustered reduce */
-      r = nir_reduce(&c->b, a[0],
-                     .reduction_op = is_float ? nir_op_fadd : nir_op_iadd,
-                     .cluster_size = c->simd_clustered ? c->simd_lanes : 0);
+      /* (W10 P3.5) with metal_simd32=1 over the lane's cluster of K (air_ctx.simd_clustered): one a cluster */
+      if (c->simd_clustered)
+         r = s32_scan(c, a[0], is_float ? nir_op_fadd : nir_op_iadd, 0);
+      else
+         r = nir_reduce(&c->b, a[0],
+                        .reduction_op = is_float ? nir_op_fadd : nir_op_iadd);
    } else if (simd_reduction(op, is_float, is_signed, &rop, &cluster, &scan)) {
       /* (the K40's, 11-16) the rest of Metal's SIMD-group and quad arithmetic, each NIR's own and ir3's (its
        * reduce_op_to_ir3 serves add, mul, min, max -- signed, unsigned, float -- and, or, xor; clustered reduces and
        * the scans are lowered by ir3 itself): simd_product/min/max/and/or/xor over the group, quad_* over the four
        * lanes of a quad (cluster 4, exact on any width), simd_prefix_{inclusive,exclusive}_{sum,product}. The group
        * is this implementation's (64 or 128 lanes), as for simd_sum. (W10 P3.5) With metal_simd32=1 the lane's
-       * cluster: a clustered reduce, and the scans one a cluster (s32_scan). */
-      if (scan && c->simd_clustered)
-         r = s32_scan(c, a[0], rop, scan == 1);
+       * cluster: the reductions and the scans one a cluster (s32_scan). */
+      if (!cluster && c->simd_clustered)
+         r = s32_scan(c, a[0], rop, scan);
       else if (scan == 1)
          r = nir_inclusive_scan(&c->b, a[0], .reduction_op = rop);
       else if (scan == 2)
          r = nir_exclusive_scan(&c->b, a[0], .reduction_op = rop);
       else
-         r = nir_reduce(&c->b, a[0], .reduction_op = rop,
-                        .cluster_size = cluster ? cluster : c->simd_clustered ? c->simd_lanes : 0);
+         r = nir_reduce(&c->b, a[0], .reduction_op = rop, .cluster_size = cluster);
    } else if (!strcmp(op, "simd_broadcast") && argc >= 2) {
       /* (the K40's, 11-16) one lane's value, the lane named by the (uniform) second argument; (W10 P3.5) with
        * metal_simd32=1 that lane of the lane's own cluster (s32_read) */

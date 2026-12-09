@@ -62,7 +62,8 @@ S32=$MC_WORK/air2nir-simd32
 printf '#!/bin/bash\nHAKIOS_AIR_SIMD32=1 exec %q "$@"\n' "$AIR2NIR_REL" > "$S32"
 chmod +x "$S32"
 bash "$HERE/corpus-report.sh" "$S32" "$O/corpus-simd32.txt"
-bash "$HERE/nirdiff.sh" "$AIR2NIR_REL" "$S32" "$O/nirdiff-simd32.txt"
+# (the interface line simd_width=32 every kernel gains -- its threadExecutionWidth -- counted apart: ignored=N)
+NIRDIFF_IGNORE='^simd_width=' bash "$HERE/nirdiff.sh" "$AIR2NIR_REL" "$S32" "$O/nirdiff-simd32.txt"
 key "$O/corpus-simd32.txt" > "$MC_WORK/s32.keys"
 {
 	LC_ALL=C comm -13 "$MC_WORK/tree.keys" "$MC_WORK/s32.keys"
