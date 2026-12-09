@@ -11,6 +11,13 @@
  * system carrier bundles from the D22 IPSW (e.g. CMCC_cn.bundle) still load their
  * overrides_D20_D21_D22.plist (IMSConfig, VoLTE, SMS), while keeping "D53g" for
  * bundles that ship D53g overrides (e.g. CBN_cn.bundle for 5G NR).
+ *
+ * (2026-12-10, issue #6) From edi194's dual-SIM commit (2ca571e5): this file as it is in printlndarling/hakios-thyme
+ * (userland/src/inject_commcenter.c, MIT, the same licence as this directory), whose dual-SIM personality approach it
+ * is. Here a MODEM=1 package puts it into CommCenter only (build.sh's INJECT), and it does nothing unless the
+ * boot-args have dualsim=1 (or 2) with mdm_cc=1: without them MGCopyAnswer passes every key through and no GOT entry
+ * is touched. All of it is inside CommCenter's process: MobileGestalt itself, its cache and every other program keep
+ * the phone's own answers (RegionInfo, ProductType iPhone10,3).
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dirent.h>
@@ -21,7 +28,9 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
 
@@ -84,12 +93,49 @@ log_once(int *flag, const char *msg)
 	}
 }
 
+/* A number boot-arg NAME=VALUE in the kernel's boot-args (a whole word), or `otherwise' (as audio_plugin.c's). */
+static long
+boot_arg(const char *args, const char *name, long otherwise)
+{
+	size_t n = strlen(name);
+
+	for (const char *p = args; (p = strstr(p, name)) != NULL; p += n) {
+		if ((p == args || p[-1] == ' ') && p[n] == '=') {
+			return strtol(p + n + 1, NULL, 0);
+		}
+	}
+	return otherwise;
+}
+
+/* (issue #6) dualsim=N with mdm_cc=1, else 0; read once (dyld may call the interposer before the constructor) */
+static int
+dualsim_level(void)
+{
+	static int level = -1;
+	int seen = __atomic_load_n(&level, __ATOMIC_RELAXED);
+
+	if (seen < 0) {
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+
+		seen = 0;
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && boot_arg(args, "mdm_cc", 0) >= 1) {
+			seen = (int)boot_arg(args, "dualsim", 0);
+		}
+		if (seen < 0) {
+			seen = 0;
+		}
+		__atomic_store_n(&level, seen, __ATOMIC_RELAXED);
+	}
+	return seen;
+}
+
 static CFTypeRef
 my_MGCopyAnswer(CFStringRef key)
 {
 	static int logged_ri;
 
-	if (key != NULL && CFEqual(key, CFSTR("RegionInfo"))) {
+	if (key != NULL && dualsim_level() >= 1 && CFEqual(key, CFSTR("RegionInfo"))) {
 		log_once(&logged_ri, "hakios.commcenter: RegionInfo -> CH/A\n");
 		return CFRetain(CFSTR("CH/A"));
 	}
@@ -255,6 +301,10 @@ hook_personality_create(void)
 {
 	const struct mach_header_64 *header = NULL;
 
+	if (dualsim_level() < 1) {
+		say_raw("hakios.commcenter: off (dualsim=1 with mdm_cc=1 turns it on)\n");
+		return;
+	}
 	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
 		const struct mach_header *cand = _dyld_get_image_header(i);
 		if (cand != NULL && cand->filetype == MH_EXECUTE) {

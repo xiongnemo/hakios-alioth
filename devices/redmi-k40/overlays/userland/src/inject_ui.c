@@ -2134,7 +2134,9 @@ mrui_no_backdrop(void)
 }
 
 
-/* Messages: what governs the "From:" line selector of the compose screen (MobileSMS only). */
+/* Messages: what governs the "From:" line selector of the compose screen (MobileSMS only).
+ * (2026-12-10, issue #6) From edi194's dual-SIM commit (2ca571e5): probes only (each hook calls the original and
+ * logs), and only with the boot-args mdm_cc=1 dualsim=2 -- see sms_line_probe(). */
 
 static Class
 sms_owner(Class start, const char *name)
@@ -2504,8 +2506,31 @@ sms_line_probe(void)
 {
 	const char *program = getprogname();
 
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	long cc = 0, level = 0;
+
 	if (program == NULL ||
 	    (strcmp(program, "MobileSMS") != 0 && strcmp(program, "MessagesViewService") != 0)) {
+		return;
+	}
+	/* (2026-12-10, issue #6) edi194's probes: only with mdm_cc=1 dualsim=2 (whole words, as audio_plugin.c's
+	 * boot_arg); without them Messages has no hooks of ours */
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
+		for (const char *p = args; (p = strstr(p, "mdm_cc=")) != NULL; p += 7) {
+			if (p == args || p[-1] == ' ') {
+				cc = strtol(p + 7, NULL, 0);
+				break;
+			}
+		}
+		for (const char *p = args; (p = strstr(p, "dualsim=")) != NULL; p += 8) {
+			if (p == args || p[-1] == ' ') {
+				level = strtol(p + 8, NULL, 0);
+				break;
+			}
+		}
+	}
+	if (cc < 1 || level < 2) {
 		return;
 	}
 	say("sms: probing %s\n", program);

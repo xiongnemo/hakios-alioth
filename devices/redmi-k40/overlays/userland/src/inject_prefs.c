@@ -10,7 +10,9 @@
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 static IMP original_viewDidLoad;
@@ -189,6 +191,42 @@ ensure_tap_to_wake_capability(void)
 	}
 }
 
+/*
+ * (2026-12-10, issue #6) From edi194's dual-SIM commit (2ca571e5). Everything below that it added is off unless the
+ * boot-args have mdm_cc=1 and dualsim=N: 1 the Settings > Messages page (controllerForSpecifier, below); 2 that and
+ * the contributor's probes (panes, specifiers, the Messages bundle and controller, the IM daemon link, the SIM
+ * status, every 250 ms for up to 5 minutes). Without them Settings is as it was before.
+ */
+static long
+boot_arg(const char *args, const char *name, long otherwise)
+{
+	size_t n = strlen(name);
+
+	for (const char *p = args; (p = strstr(p, name)) != NULL; p += n) {
+		if ((p == args || p[-1] == ' ') && p[n] == '=') {
+			return strtol(p + n + 1, NULL, 0);
+		}
+	}
+	return otherwise;
+}
+
+static int
+dualsim_level(void)
+{
+	static int level = -1;
+
+	if (level < 0) {
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+		long seen = 0;
+
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && boot_arg(args, "mdm_cc", 0) >= 1) {
+			seen = boot_arg(args, "dualsim", 0);
+		}
+		level = seen > 0 ? (int)seen : 0;
+	}
+	return level;
+}
 
 /*
  * (2026-12-09) Settings > Messages opened as an empty page while the bundle itself loads (SMSPreferences
@@ -250,7 +288,9 @@ prefs_viewDidLoad(id self, SEL _cmd)
 {
 	ensure_capability_override();
 	ensure_tap_to_wake_capability();
-	probe_messages_bundle();
+	if (dualsim_level() >= 2) {
+		probe_messages_bundle();
+	}
 	hook_cell_page(self);
 	if (original_viewDidLoad != NULL) {
 		((void (*)(id, SEL))original_viewDidLoad)(self, _cmd);
@@ -273,8 +313,10 @@ prefs_viewDidAppear(id self, SEL _cmd, BOOL animated)
 {
 	ensure_capability_override();
 	ensure_tap_to_wake_capability();
-	probe_messages_bundle();
-	log_pane_appeared(self);
+	if (dualsim_level() >= 2) {
+		probe_messages_bundle();
+		log_pane_appeared(self);
+	}
 	if (original_viewDidAppear != NULL) {
 		((void (*)(id, SEL, BOOL))original_viewDidAppear)(self, _cmd, animated);
 	}
@@ -368,6 +410,12 @@ pm_hook(Class cls, const char *name, IMP replacement, IMP *original)
 	}
 	method = class_getInstanceMethod(owner, sel_registerName(name));
 	if (method == NULL) {
+		return;
+	}
+	/* (12-10) one hook per slot: hooked twice, the slot would hold our own function (a call loop) or the wrong
+	 * class's original -- pm_preload's pm_hook_any and prefs_init both hook bundleTappedWithSpecifier: */
+	if (method_getImplementation(method) == replacement || (original != NULL && *original != NULL)) {
+		say("hakios-prefs: %s%s already hooked: left alone\n", class_getName(cls), name);
 		return;
 	}
 	if (original != NULL) {
@@ -540,6 +588,10 @@ pm_hook_any(Class start, const char *name, IMP replacement, IMP *original)
 	if (method == NULL) {
 		return;
 	}
+	if (method_getImplementation(method) == replacement || (original != NULL && *original != NULL)) {
+		say("hakios-prefs: %s-%s already hooked: left alone\n", class_getName(start), name);
+		return;
+	}
 	if (original != NULL) {
 		*original = method_getImplementation(method);
 	}
@@ -661,17 +713,33 @@ pm_controller_for_spec_fn(id self, SEL _cmd, id specifier)
 	    sel_registerName("propertyForKey:"), (id)CFSTR("bundle"));
 	id answer;
 
-	say("hakios-prefs: controllerForSpecifier id=%s bundle=%s class=%s\n",
-	    pm_text(((id (*)(id, SEL, id))objc_msgSend)(specifier,
-	    sel_registerName("propertyForKey:"), (id)CFSTR("id"))),
-	    pm_text(bundle), class_name_of(self));
+	if (dualsim_level() >= 2) {
+		say("hakios-prefs: controllerForSpecifier id=%s bundle=%s class=%s\n",
+		    pm_text(((id (*)(id, SEL, id))objc_msgSend)(specifier,
+		    sel_registerName("propertyForKey:"), (id)CFSTR("id"))),
+		    pm_text(bundle), class_name_of(self));
+	}
 	answer = pm_controller_for_spec != NULL ?
 	    ((id (*)(id, SEL, id))pm_controller_for_spec)(self, _cmd, specifier) : nil;
-	say("hakios-prefs: controllerForSpecifier -> %s\n", class_name_of(answer));
+	if (dualsim_level() >= 2) {
+		say("hakios-prefs: controllerForSpecifier -> %s\n", class_name_of(answer));
+	}
 	if (bundle != NULL && strcmp(pm_text(bundle), "SMSPreferences") == 0) {
 		Class cls = objc_getClass("CKSettingsMessagesController");
 		id made = nil;
 
+		/* (12-10) with dualsim=1 alone nothing preloads the bundle (pm_preload is dualsim=2's): load what
+		 * pm_preload loads, here, on the Messages row only */
+		if (cls == NULL) {
+			(void)dlopen("/System/Library/PreferenceBundles/SMSPreferences.bundle/SMSPreferences",
+			    RTLD_NOW | RTLD_GLOBAL);
+			cls = objc_getClass("CKSettingsMessagesController");
+		}
+		if (cls == NULL) {
+			(void)dlopen("/System/Library/PrivateFrameworks/CommunicationsSetupUI.framework/"
+			    "CommunicationsSetupUI", RTLD_NOW);
+			cls = objc_getClass("CKSettingsMessagesController");
+		}
 		if (cls != NULL) {
 			made = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(cls,
 			    sel_registerName("alloc")), sel_registerName("init"));
@@ -859,12 +927,16 @@ prefs_init(void)
 	Class cls = objc_getClass("PSListController");
 	Method method;
 
-	pm_preload();
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
-	    dispatch_get_main_queue(), ^{ pm_poll(); });
+	if (dualsim_level() >= 2) {
+		pm_preload();
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
+		    dispatch_get_main_queue(), ^{ pm_poll(); });
+	}
 	ensure_capability_override();
 	ensure_tap_to_wake_capability();
-	probe_messages_bundle();
+	if (dualsim_level() >= 2) {
+		probe_messages_bundle();
+	}
 	if (cls == NULL) {
 		return;
 	}
@@ -884,11 +956,16 @@ prefs_init(void)
 	if (method != NULL) {
 		original_reloadSpecifiers = method_setImplementation(method, (IMP)prefs_reloadSpecifiers);
 	}
-	pm_hook(cls, "controllerForSpecifier:", (IMP)pm_controller_for_spec_fn, &pm_controller_for_spec);
-	pm_hook(cls, "pushController:animated:", (IMP)pm_push_controller_fn, &pm_push_controller);
-	pm_hook(objc_getClass("PSBundleController"), "bundleTappedWithSpecifier:",
-	    (IMP)pm_ps_bundle_tapped_fn, &pm_ps_bundle_tapped);
-	pm_hook(objc_getClass("PSSpecifier"), "setDetailControllerClass:", (IMP)pm_set_detail_class_fn,
-	    &pm_set_detail_class);
+	/* (issue #6) the Messages page with dualsim=1; the probes' hooks with dualsim=2 only */
+	if (dualsim_level() >= 1) {
+		pm_hook(cls, "controllerForSpecifier:", (IMP)pm_controller_for_spec_fn, &pm_controller_for_spec);
+	}
+	if (dualsim_level() >= 2) {
+		pm_hook(cls, "pushController:animated:", (IMP)pm_push_controller_fn, &pm_push_controller);
+		pm_hook(objc_getClass("PSBundleController"), "bundleTappedWithSpecifier:",
+		    (IMP)pm_ps_bundle_tapped_fn, &pm_ps_bundle_tapped);
+		pm_hook(objc_getClass("PSSpecifier"), "setDetailControllerClass:", (IMP)pm_set_detail_class_fn,
+		    &pm_set_detail_class);
+	}
 	say("hakios-prefs: hooked PSListController\n");
 }
