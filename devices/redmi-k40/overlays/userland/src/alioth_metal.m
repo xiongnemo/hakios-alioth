@@ -113,6 +113,21 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
+/* (2026-12-10, W10 -- the owner: "默认值都丢进去") a switch the phone proved and the owner made a default: on unless
+ * the boot-args say NAME=0 (a word of its own) */
+static BOOL
+bootarg_off(const char *args, const char *name)
+{
+	size_t n = strlen(name);
+
+	for (const char *at = strstr(args, name); at != NULL; at = strstr(at + 1, name)) {
+		if ((at == args || at[-1] == ' ') && at[n] == '=' && at[n + 1] == '0' && (at[n + 2] == '\0' || at[n + 2] == ' '))
+			return YES;
+	}
+	return NO;
+}
+
+
 /* The contract with Mesa's side, copied here rather than included: this file is built by
  * userland/build.sh, which knows nothing of Mesa's tree, and the declarations are few.
  * tools/mesa/air/air_metal.h is the original and explains each call. */
@@ -1588,9 +1603,11 @@ mesa_available(void)
 		 * where it is instead of copied (air_metal.c device_switches says why freedreno's 64 is not its own code's
 		 * need; a diagnostic until System Check's pix.draw.ubo_offsets passes with it); metal_ubo_range=1: a copy no
 		 * further than the shader reads -- HAKIOS_METAL_UBO_ALIGN, HAKIOS_METAL_UBO_RANGE */
-		if ((at = strstr(args, "metal_ubo_align=")) != NULL && (at == args || at[-1] == ' ') &&
-		    getenv("HAKIOS_METAL_UBO_ALIGN") == NULL) {
-			int align = atoi(at + strlen("metal_ubo_align="));
+		/* (12-10) both are DEFAULTS now (pix.draw.ubo_offsets exact on the A650, Runner's constant copies 123687 -> 0):
+		 * metal_ubo_align=0 / metal_ubo_range=0 turn them off */
+		if (!bootarg_off(args, "metal_ubo_align") && getenv("HAKIOS_METAL_UBO_ALIGN") == NULL) {
+			int align = (at = strstr(args, "metal_ubo_align=")) != NULL && (at == args || at[-1] == ' ') ?
+			    atoi(at + strlen("metal_ubo_align=")) : 16;
 
 			if (align == 16 || align == 32) {
 				char value[8];
@@ -1598,11 +1615,10 @@ mesa_available(void)
 				snprintf(value, sizeof(value), "%d", align);
 				setenv("HAKIOS_METAL_UBO_ALIGN", value, 0);
 				rw_print("metal_ubo_align=%d: constant buffers at offsets of %d bytes bound where they are, not "
-				    "copied (a diagnostic)\n", align, align);
+				    "copied (the default; metal_ubo_align=0 turns it off)\n", align, align);
 			}
 		}
-		if ((at = strstr(args, "metal_ubo_range=1")) != NULL && (at == args || at[-1] == ' ') &&
-		    getenv("HAKIOS_METAL_UBO_RANGE") == NULL) {
+		if (!bootarg_off(args, "metal_ubo_range") && getenv("HAKIOS_METAL_UBO_RANGE") == NULL) {
 			setenv("HAKIOS_METAL_UBO_RANGE", "1", 0);
 			rw_print("metal_ubo_range=1: a constant buffer's copy no further than its shader reads\n");
 		}
@@ -1954,7 +1970,10 @@ alioth_honest_caps(void)
 		char args[1024] = "";
 		size_t len = sizeof(args) - 1;
 
-		honest = sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 && strstr(args, "metal_honest_caps=1") != NULL;
+		/* (12-10) a DEFAULT now: metal_honest_caps=0 turns it off */
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0)
+			args[0] = '\0';
+		honest = !bootarg_off(args, "metal_honest_caps");
 		if (honest) {
 			rw_print("metal_honest_caps=1: families and feature sets past Apple2 / iOS_GPUFamily2_v5, tessellation, "
 			         "imageblocks, raster order groups, function pointers, dynamic libraries, ray tracing, "
@@ -3070,8 +3089,11 @@ alioth_nocopy_on(void)
 		size_t len = sizeof(args) - 1;
 		const char *at;
 
-		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 && (at = strstr(args, "metal_nocopy=1")) != NULL &&
-		    (at == args || at[-1] == ' ')) {
+		/* (12-10) a DEFAULT now (all six pix.nocopy cases pass on the phone): metal_nocopy=0 turns it off */
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0)
+			args[0] = '\0';
+		(void)at;
+		if (!bootarg_off(args, "metal_nocopy")) {
 			on = YES;
 			rw_print("metal_nocopy=1: -newBufferWithBytesNoCopy: and textures over its buffers or over "
 			         "-newTextureWithBytesNoCopy:'s pages are served as mirrors (the GPU's copy filled before each "
