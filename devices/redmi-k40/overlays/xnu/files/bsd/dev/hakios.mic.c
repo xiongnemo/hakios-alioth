@@ -73,6 +73,7 @@
 #include <sys/hakios.input.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
+#include <sys/errno.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
@@ -84,6 +85,9 @@ static LCK_MTX_DECLARE(mic_lock, &mic_lock_group);      /* what is asked for, an
 
 static uint32_t level;
 static bool running;
+/* (Phase C stage 3, hakios.voice.inc) a call has the microphone: the DSP's voice processor reads the port itself, iOS's
+ * recordings wait; set and cleared only by the voice worker (umi_voice_mic_take/release below) */
+static bool voice_claimed;
 
 static int say(const char *format, ...) __printflike(1, 2);
 
@@ -1599,7 +1603,8 @@ listen(bool for_ios)
 			hakios_haptic_pretend(0);
 			tap = 2;
 		}
-		if ((for_ios ? (!ios_wants || stopping) : elapsed_ms >= mic_secs * 1000ull) || broken) {
+		if ((for_ios ? (!ios_wants || stopping) : elapsed_ms >= mic_secs * 1000ull) || broken ||
+		    __atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE)) {
 			break;
 		}
 		if (!(read_ready & (1u << next))) {
@@ -1718,8 +1723,9 @@ path_up(void)
 		return true;
 	}
 	/* the stream and path, the port's format and start, the codec's widgets */
-	return bolero_look() && codec_init() && dsp_path_on() && dsp_port_on() && dec1_on() && (!adc_on || adc1_on()) &&
-	       datapath_on();
+	/* (a call's: no stream or device path of ours -- the voice processor takes the port's samples itself) */
+	return bolero_look() && codec_init() && (__atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE) || dsp_path_on()) &&
+	       dsp_port_on() && dec1_on() && (!adc_on || adc1_on()) && datapath_on();
 }
 
 /*
@@ -1749,8 +1755,10 @@ for_ios(void)
 		uint64_t began, ns;
 		bool failed;
 
-		if (!ios_wants) {
-			if (mic_idle_ms != 0) {
+		if (!ios_wants || __atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE)) {
+			if (ios_wants) {
+				sleep_ms(20);   /* (a call has the microphone: iOS's recording waits for it to end) */
+			} else if (mic_idle_ms != 0) {
 				/* (an open after the look wakes it, or is seen before it blocks) */
 				assert_wait_timeout((event_t)&ios_wants, THREAD_UNINT, mic_idle_ms, NSEC_PER_MSEC);
 				if (ios_wants || stopping) {
@@ -1764,8 +1772,11 @@ for_ios(void)
 			continue;
 		}
 		lck_mtx_lock(&mic_lock);
-		if (stopping) {
+		if (stopping || __atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE)) {
 			lck_mtx_unlock(&mic_lock);
+			if (!stopping) {
+				continue;
+			}
 			break;
 		}
 		recordings++;
@@ -1786,6 +1797,9 @@ for_ios(void)
 		    ring_skipped, ring_dry);
 		undo();
 		lck_mtx_unlock(&mic_lock);
+		if (failed && __atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE)) {
+			failed = broken = false;        /* (broken off by a call: not iOS's failure) */
+		}
 		if (failed) {
 			broken = false;
 			if (++failures >= 3) {
@@ -1872,4 +1886,55 @@ hakios_mic_dsp_down(void)
 		undo();
 		lck_mtx_unlock(&mic_lock);
 	}
+}
+
+/*
+ * (Phase C stage 3) The call's microphone: the main microphone, decimator 0, the port TX_CDC_DMA_TX_3 (0xb037) set up
+ * and started as for iOS, but no stream of ours -- the DSP's voice processor (CVP, tx_port 0xb037) reads it. The
+ * claim comes first: a recording of iOS's on the way breaks off (listen()) and gives the lock back. After the Mi 10
+ * (umi) port's umi_voice_mic_take/release (xm6661885/hakios-xnu-kernel-umi-fixes, BSD-2-Clause).
+ */
+int
+umi_voice_mic_take(void)
+{
+	int error = 0;
+
+	if (!running || level != 4) {
+		return ENXIO;
+	}
+	__atomic_store_n(&voice_claimed, true, __ATOMIC_RELEASE);
+	lck_mtx_lock(&mic_lock);
+	broken = false;
+	if (!path_up()) {
+		error = EIO;
+	} else {
+		sleep_ms(200);          /* TX_MACRO_AMIC_UNMUTE_DELAY_MS */
+		if (!dec1_unmute()) {
+			error = EIO;
+		} else {
+			sleep_ms(100);  /* TX_MACRO_AMIC_HPF_DELAY_MS */
+			if (!dec1_settled()) {
+				error = EIO;
+			}
+		}
+	}
+	say("mic: the call's microphone (decimator 0, port 0xb037, no stream of ours): %s; last: %s\n",
+	    error ? "FAILED" : "up", last_write);
+	lck_mtx_unlock(&mic_lock);
+	return error;
+}
+
+int
+umi_voice_mic_release(void)
+{
+	if (!__atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE)) {
+		return 0;
+	}
+	lck_mtx_lock(&mic_lock);
+	undo();
+	broken = false;
+	say("mic: the call's microphone, given back\n");
+	lck_mtx_unlock(&mic_lock);
+	__atomic_store_n(&voice_claimed, false, __ATOMIC_RELEASE);
+	return 0;
 }

@@ -17,6 +17,8 @@ static struct {
 } voice;
 static thread_call_t voice_switch_call;
 static bool voice_switch_wanted;
+/* boot-arg mdm_voice=1: the observer runs without /var/db/hakios-voice/on (a diagnostic) */
+static bool voice_forced;
 #include "umi_voice_audio_control.inc"
 
 /* Filesystem work runs on a thread call: neither bb_lock nor the modem's
@@ -30,11 +32,17 @@ static void voice_check_switch(thread_call_param_t, thread_call_param_t)
         vnode_put(node);
     }
     IOLockLock(bb_lock);
-    voice_switch_wanted = enabled;
+    voice_switch_wanted = enabled || voice_forced;
     IOLockUnlock(bb_lock);
     uva_work();
 }
 
+/* full8: satellite just armed -- run the voice worker now so the early
+ * mailbox configure retries immediately instead of waiting for QMI traffic. */
+extern "C" void hakios_voice_early_kick(void)
+{
+    if (voice_switch_call) thread_call_enter(voice_switch_call);
+}
 static void voice_schedule_switch(void)
 {
     static uint32_t sampled;
@@ -55,6 +63,8 @@ static int voice_scalar(const uint8_t *p, uint32_t n, uint32_t type, uint32_t by
     if (!v || len != bytes) return -1;
     return bytes == 1 ? v[0] : bytes == 2 ? cbd_rd16(v) : (int)cbd_rd32(v);
 }
+
+#include "alioth_voice_codec.inc"
 
 static void voice_mask(const uint8_t *p, uint32_t n, uint32_t type, const char *name)
 {
@@ -139,17 +149,60 @@ static void voice_nas(const uint8_t *p, uint32_t n)
     }
 }
 
+/* The loader can lose the registration at boot from its console window. Keep the last
+ * VOICE Indication Register per actual QRTR port (bb_lock), including which QMUX owner
+ * sent it: the modem port may be pooled and later assigned a different CID. */
+static struct {
+    uint32_t time;
+    uint16_t txn;
+    uint8_t channel, cid;
+    int call_events, error;
+} voice_reg[CBQ_MAX_CLIENTS];
+
+static void voice_registration(const struct cbq_result &r, const uint8_t *p, uint32_t n)
+{
+    uint32_t slot = r.local_port - CBQ_PORT_BASE;
+    if (slot >= CBQ_MAX_CLIENTS) return;
+    auto &reg = voice_reg[slot];
+    uint16_t txn = cbd_rd16(p + 1);
+    if (p[0] == 0) {
+        reg = { bb_now_ms(), txn, r.channel, r.cid, voice_scalar(p, n, 0x13, 1), -1 };
+    } else if (p[0] == 2 && reg.cid == r.cid && reg.channel == r.channel && reg.txn == txn) {
+        reg.error = (int)cbd_error(p, n);
+    }
+}
+
+static void voice_report_registrations(void)
+{
+    for (unsigned slot = 0; slot < CBQ_MAX_CLIENTS; slot++) {
+        const auto &client = bb_qmux.client[slot];
+        if (!client.used || client.service != 9 || client.channel >= CBQ_CHANNELS) continue;
+        const auto &reg = voice_reg[slot];
+        if (reg.cid) {
+            VOICE_LOG("notify-reg ch %u cid %u port 0x%x: last request ch %u cid %u txn %u t %u call-events %d rsp-error %d (-1 absent)\n",
+                client.channel, client.cid, CBQ_PORT_BASE + slot, reg.channel, reg.cid, reg.txn, reg.time, reg.call_events, reg.error);
+        } else {
+            VOICE_LOG("notify-reg ch %u cid %u port 0x%x: no register request observed\n", client.channel, client.cid, CBQ_PORT_BASE + slot);
+        }
+    }
+}
+
 /* Observe only successfully queued requests / validated-source packets being
  * delivered to ABM. A malformed diagnostic never changes the delivered SDU. */
 static void voice_note(const char *direction, const struct cbq_result &r, const uint8_t *p, uint32_t n)
 {
     if ((r.service != 3 && r.service != 9) || !cbd_sdu_ok(p, n)) return;
     if (r.service == 3) { voice_nas(p, n); return; }
-    if (!voice.enabled) return;
     uint32_t message = cbd_rd16(p + 3);
+    if (r.kind == CBQ_TO_MODEM && p[0] == 0) codec_host_server(r.node, r.port);
+    if (message == 0x03 && (voice.enabled || voice_forced)) voice_registration(r, p, n);
+    if (!voice.enabled) return;
     VOICE_LOG("%s ch %u cid %u port 0x%x type %u msg 0x%x txn %u error 0x%x t %u\n",
         direction, r.channel, r.cid, r.local_port, p[0], message, cbd_rd16(p + 1),
         p[0] == 2 ? cbd_error(p, n) : 0u, bb_now_ms());
+    if (p[0] == 4 && message == 0x53) codec_speech(p, n, false);
+    if ((p[0] == 0 && (message == 0x20 || message == 0x21 || message == 0x22)) ||
+        (p[0] == 4 && message == 0x2e)) voice_report_registrations();
     if (p[0] == 0 && message == 0x20) voice.requested = true;
     if (p[0] == 2 && message == 0x20)
         VOICE_LOG("dial call-id %d error 0x%x\n", voice_scalar(p, n, 0x10, 1), cbd_error(p, n));
@@ -175,6 +228,7 @@ static void voice_note(const char *direction, const struct cbq_result &r, const 
             if (ends[1u + j * 3u] == c[0]) reason = cbd_rd16(ends + 2u + j * 3u);
         VOICE_LOG("call-id %u state %u type %u direction %u RAT %u end-reason %d (-1 absent)\n",
             c[0], c[1], c[2], c[3], c[4], reason);
+        codec_call_status(p, n, c);
         uva_call_state(c);
     }
 }

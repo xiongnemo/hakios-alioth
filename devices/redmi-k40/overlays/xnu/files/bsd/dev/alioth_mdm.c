@@ -51,6 +51,7 @@
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
 #include "umi_baseband.h"
+#include "umi_voice_audio.h"     /* (3d: voice_qrtr_fwd, diagnostics) */
 #include "hakios.uim_status.h"
 #include "alioth_pcie2_phy.h"
 
@@ -677,6 +678,26 @@ static uint64_t window_next;
 struct mdm_allocation { uint64_t iova, physical, size; };
 static struct mdm_allocation allocations[128];
 static unsigned allocation_count;
+static LCK_GRP_DECLARE(mdm_sat_group, "alioth-mdm-sat");
+static LCK_MTX_DECLARE(mdm_dma_lock, &mdm_sat_group);
+static LCK_MTX_DECLARE(mdm_sat_lock, &mdm_sat_group);
+static struct { uint64_t phys_base, size, iova_base; } sat_iommu_maps[32];
+static unsigned sat_iommu_count;
+static volatile uint32_t mdm_sat_active, mdm_sat_pending;
+/* full6 diag: which offload ids the ADSP actually touched (ctxt/start counts, last rc) */
+static struct { unsigned ctxt, start, stop, reset; int last_rc; } sat_seen[128];
+void hakios_mdm_sat_report(void) {
+	say("mdm: sat: seen:");
+	for (unsigned i = 0; i < 128; i++) if (sat_seen[i].ctxt || sat_seen[i].start || sat_seen[i].stop || sat_seen[i].reset)
+		say(" %u[ctxt=%u start=%u stop=%u reset=%u rc=%d]", i, sat_seen[i].ctxt, sat_seen[i].start, sat_seen[i].stop, sat_seen[i].reset, sat_seen[i].last_rc);
+	say("\n");
+}
+static struct {
+	bool busy, done, is_ctxt, is_er;
+	unsigned cmd, id;
+	uint64_t base, size;
+	int error;
+} mdm_sat_req;
 
 /* A free match register (none may already cover the stream) and a context no match register sends anything to,
  * switched off and without a fault. With hakios_smmu_lock held. */
@@ -877,11 +898,14 @@ mdm_allocate(__unused void *context, size_t size, struct alioth_mhi_dma *dma)
 	uint64_t physical;
 
 	size = round_page(size);
+	lck_mtx_lock(&mdm_dma_lock);
 	if (!smmu_on || window_next + size > MDM_WINDOW_SIZE - (msi_page ? 4096 : 0)) {
+		lck_mtx_unlock(&mdm_dma_lock);
 		return ENOMEM;
 	}
 	if (kmem_alloc_contig(kernel_map, &cached, size, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
 	    KERN_SUCCESS) {
+		lck_mtx_unlock(&mdm_dma_lock);
 		say("mdm: no %lu KB of memory in one piece\n", (unsigned long)(size >> 10));
 		return ENOMEM;
 	}
@@ -893,6 +917,7 @@ mdm_allocate(__unused void *context, size_t size, struct alioth_mhi_dma *dma)
 	if (dma_cached) {
 		uncached = cached;                      /* (the cached view is the one used: mdm_sync() cleans it) */
 	} else if ((uncached = ml_io_map_unmappable(physical, size, VM_WIMG_WCOMB)) == 0) {
+		lck_mtx_unlock(&mdm_dma_lock);
 		return ENOMEM;
 	}
 	for (uint64_t offset = 0; offset < size; offset += 4096) {
@@ -911,6 +936,63 @@ mdm_allocate(__unused void *context, size_t size, struct alioth_mhi_dma *dma)
 		allocations[allocation_count++] = (struct mdm_allocation){ dma->address, physical, size };
 	}
 	window_next += size;
+	lck_mtx_unlock(&mdm_dma_lock);
+	return 0;
+}
+
+/* Map an existing physical buffer/MMIO range (e.g. ADSP offload rings in 0x80b00000) into the modem's SMMU window. */
+int
+hakios_mdm_iommu_map(uint64_t phys, uint32_t size, uint64_t *iova_out)
+{
+	uint64_t page_base, page_off, map_size, pte_flags, iova_base;
+
+	if (size == 0 || iova_out == NULL) {
+		return EINVAL;
+	}
+	page_base = phys & ~0xfffull;
+	page_off = phys & 0xfffull;
+	map_size = round_page(page_off + size);
+	if (map_size == 0 || map_size > MDM_WINDOW_SIZE) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&mdm_dma_lock);
+	if (!smmu_on) {
+		lck_mtx_unlock(&mdm_dma_lock);
+		return ENODEV;
+	}
+	for (unsigned i = 0; i < sat_iommu_count; i++) {
+		if (page_base >= sat_iommu_maps[i].phys_base &&
+		    page_base + map_size <= sat_iommu_maps[i].phys_base + sat_iommu_maps[i].size) {
+			*iova_out = sat_iommu_maps[i].iova_base + (phys - sat_iommu_maps[i].phys_base);
+			lck_mtx_unlock(&mdm_dma_lock);
+			return 0;
+		}
+	}
+	if (window_next + map_size > MDM_WINDOW_SIZE - (msi_page ? 4096 : 0)) {
+		lck_mtx_unlock(&mdm_dma_lock);
+		return ENOMEM;
+	}
+	pte_flags = page_base < 0x80000000ull ? MDM_PTE_DEVICE : (dma_cached ? MDM_PTE_CACHED : MDM_PTE);
+	for (uint64_t offset = 0; offset < map_size; offset += 4096) {
+		uint64_t at = window_next + offset;
+		uint64_t *third = (uint64_t *)(tables + (2 + (at >> 21)) * 4096);
+
+		third[at >> 12 & 0x1ff] = (page_base + offset) | pte_flags;
+		__asm__ volatile ("dc civac, %0" : : "r" (&third[at >> 12 & 0x1ff]));
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	smmu_forget();
+	iova_base = MDM_WINDOW + window_next;
+	window_next += map_size;
+	if (sat_iommu_count < sizeof(sat_iommu_maps) / sizeof(sat_iommu_maps[0])) {
+		sat_iommu_maps[sat_iommu_count].phys_base = page_base;
+		sat_iommu_maps[sat_iommu_count].size = map_size;
+		sat_iommu_maps[sat_iommu_count].iova_base = iova_base;
+		sat_iommu_count++;
+	}
+	*iova_out = iova_base + page_off;
+	lck_mtx_unlock(&mdm_dma_lock);
+	say("mdm: sat: IOMMU map phys %#llx size %u -> iova %#llx\n", phys, size, *iova_out);
 	return 0;
 }
 
@@ -1074,6 +1156,11 @@ mdm_irq_mask(void)
 static void
 mdm_stop(bool leaving)
 {
+	__atomic_store_n(&mdm_sat_active, 0u, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&mdm_sat_req);
+	if (!leaving) {
+		hakios_adsp_mhi_sat_notify();
+	}
 	mdm_irq_mask();                                 /* (mdm_irq: masked only -- a detach waits for handlers) */
 	if (dma_on) {
 		wr(dbi + 4, 2);                                 /* nothing upstream through the root bridge */
@@ -1101,6 +1188,42 @@ static unsigned image_count;
 static char bhi_name[40];
 static struct alioth_mhi mhi;
 static struct alioth_mhi_io mhi_io;
+
+/*
+ * A piece of the modem's SMMU window for somebody else (hakios.sound.c's voice mailbox): the IOVA the modem writes
+ * to, our view of the same memory, and its physical address (for the DSP's page tables). One piece, physical, as
+ * mdm_allocate() gives it -- and only once the window is up, which is what the caller checks by the error.
+ */
+int
+hakios_mdm_dma_allocate(size_t size, uint64_t *iova, void **bytes, uint64_t *physical)
+{
+	struct alioth_mhi_dma dma;
+	int error;
+
+	if (iova == NULL || bytes == NULL || physical == NULL || mhi.io == NULL || mhi.io->allocate == NULL) {
+		return ENODEV;
+	}
+	memset(&dma, 0, sizeof dma);
+	error = mhi.io->allocate(mhi.io->context, size, &dma);
+	if (error != 0) {
+		return error;
+	}
+	*physical = 0;
+	for (unsigned i = 0; i < allocation_count; i++) {
+		if (allocations[i].iova == dma.address) {
+			*physical = allocations[i].physical;
+			break;
+		}
+	}
+	if (*physical == 0) {
+		return EIO;
+	}
+	*iova = dma.address;
+	*bytes = dma.bytes;
+	say("mdm: %lu KB given to the voice mailbox: the modem's %#llx, physical %#llx\n", (unsigned long)(size >> 10),
+	    *iova, *physical);
+	return 0;
+}
 
 static uint32_t
 mhi_read(__unused void *context, uint32_t offset)
@@ -1290,7 +1413,9 @@ msi_enable(void)
 		uint64_t offset = MDM_MSI_IOVA - MDM_WINDOW;
 		uint64_t *third = (uint64_t *)(tables + (2 + (offset >> 21)) * 4096);
 
+		lck_mtx_lock(&mdm_dma_lock);
 		if (window_next > offset) {
+			lck_mtx_unlock(&mdm_dma_lock);
 			say("mdm: 4: msi: the window's last page is already handed out: no MSI\n");
 			return false;
 		}
@@ -1299,6 +1424,7 @@ msi_enable(void)
 		__asm__ volatile ("dsb sy" ::: "memory");
 		smmu_forget();
 		msi_page = true;
+		lck_mtx_unlock(&mdm_dma_lock);
 		say("mdm: 4: msi: THE MODEM'S SMMU CONTEXT GETS AN ENTRY for the GIC's SETSPI register (%#llx) at %#llx, as a "
 		    "device's page\n", MDM_MSI_REGISTER, MDM_MSI_IOVA);
 	}
@@ -1364,7 +1490,7 @@ step_mhi(void)
 		{ 2, ALIOTH_MHI_TO_DEVICE, 1 }, { 3, ALIOTH_MHI_FROM_DEVICE, 1 }, { 25, ALIOTH_MHI_FROM_DEVICE, 1 },
 		{ 10, ALIOTH_MHI_TO_DEVICE, 1 }, { 11, ALIOTH_MHI_FROM_DEVICE, 1 },
 		{ 20, ALIOTH_MHI_TO_DEVICE, 2 }, { 21, ALIOTH_MHI_FROM_DEVICE, 2 },
-		{ 100, ALIOTH_MHI_TO_DEVICE, 4 }, { 101, ALIOTH_MHI_FROM_DEVICE, 5 },
+		{ 100, ALIOTH_MHI_TO_DEVICE, 5 }, { 101, ALIOTH_MHI_FROM_DEVICE, 6 },
 	};
 	uint64_t size = sbl_size;
 	uint32_t ee = ~0u;
@@ -1555,6 +1681,219 @@ ipcr_send(const uint8_t *packet, size_t length)
 }
 
 /*
+ * ---- (3d, call sound) voice_qrtr_fwd=1: the audio DSP's QRTR (hakios.adsp.c) <-> this link's, across the AP ----
+ * See hakios.adsp.c ("voice_qrtr_fwd"). Here: the DSP's datagrams for the modem's nodes are queued (from the DSP
+ * link's thread) and sent by this, the modem's service thread, alone; the modem's datagrams for the DSP's node are
+ * handed to the DSP's queue; NEW/DEL_SERVER of either side go to the other from the server's own node, and on a
+ * sync request (the modem's HELLO, the DSP coming up, every call's start) each side's whole list is announced again.
+ */
+#define MDM_FWD_QUEUE   64
+#define MDM_FWD_BYTES   2048
+static struct {
+	uint32_t type, src_node, src_port, confirm, dst_node, dst_port, size;
+	uint8_t payload[MDM_FWD_BYTES];
+} fwd_to_mdm[MDM_FWD_QUEUE];
+static volatile uint32_t fwd_to_mdm_in, fwd_to_mdm_out, fwd_sync_wanted;
+static uint32_t fwd_to_mdm_sent, fwd_to_mdm_dropped, fwd_from_mdm, fwd_from_mdm_dropped, fwd_syncs;
+static bool fwd_synced_once;
+static LCK_GRP_DECLARE(mdm_fwd_group, "alioth-mdm-fwd");
+static LCK_MTX_DECLARE(mdm_fwd_lock, &mdm_fwd_group);
+static struct { uint32_t node, service, instance; } mdm_lookups[16];
+static unsigned mdm_lookup_count;
+
+bool
+hakios_qrtr_fwd_on(void)
+{
+	static int on = -1;
+	uint32_t value = 0;
+
+	if (on < 0) {
+		on = PE_parse_boot_argn("voice_qrtr_fwd", &value, sizeof(value)) && value != 0;
+	}
+	return on > 0;
+}
+
+bool
+hakios_servreg_fwd_on(void)
+{
+	static int on = -1;
+	uint32_t value = 0;
+
+	if (on < 0) {
+		on = PE_parse_boot_argn("voice_servreg_fwd", &value, sizeof(value)) && value != 0;
+	}
+	return on > 0;
+}
+
+/* full9: is node:port a known servreg (64) server on the modem side? */
+bool
+hakios_mdm_is_servreg(uint32_t node, uint32_t port)
+{
+	for (unsigned i = 0; i < server_count; i++) {
+		if (servers[i].service == 64u && servers[i].node == node && servers[i].port == port) {
+			return true;
+		}
+	}
+	return false;
+}
+
+uint32_t
+hakios_mdm_fwd_node(void)
+{
+	return mdm_hello_heard ? mdm_modem_node : 0;
+}
+
+unsigned
+hakios_mdm_fwd_servers(uint32_t (*out)[4], unsigned room)
+{
+	unsigned n = 0;
+
+	for (unsigned i = 0; i < server_count && n < room; i++) {
+		out[n][0] = servers[i].service;
+		out[n][1] = servers[i].version | servers[i].instance << 8;
+		out[n][2] = servers[i].node;
+		out[n][3] = servers[i].port;
+		n++;
+	}
+	return n;
+}
+
+void
+hakios_mdm_fwd_sync_request(void)
+{
+	__atomic_store_n(&fwd_sync_wanted, 1u, __ATOMIC_RELEASE);
+	umi_modem_wake();
+}
+
+int
+hakios_mdm_fwd_queue(uint32_t type, uint32_t src_node, uint32_t src_port, uint32_t confirm, uint32_t dst_node,
+    uint32_t dst_port, const void *payload, uint32_t size)
+{
+	int error = 0;
+
+	if (size > MDM_FWD_BYTES || !mdm_hello_heard) {
+		fwd_to_mdm_dropped++;
+		return size > MDM_FWD_BYTES ? EMSGSIZE : ENOTCONN;
+	}
+	lck_mtx_lock(&mdm_fwd_lock);
+	if (fwd_to_mdm_in - fwd_to_mdm_out >= MDM_FWD_QUEUE) {
+		fwd_to_mdm_dropped++;
+		error = ENOBUFS;
+	} else {
+		unsigned slot = fwd_to_mdm_in % MDM_FWD_QUEUE;
+
+		fwd_to_mdm[slot].type = type;
+		fwd_to_mdm[slot].src_node = src_node;
+		fwd_to_mdm[slot].src_port = src_port;
+		fwd_to_mdm[slot].confirm = confirm;
+		fwd_to_mdm[slot].dst_node = dst_node;
+		fwd_to_mdm[slot].dst_port = dst_port;
+		fwd_to_mdm[slot].size = size;
+		memcpy(fwd_to_mdm[slot].payload, payload, size);
+		fwd_to_mdm_in++;
+	}
+	lck_mtx_unlock(&mdm_fwd_lock);
+	if (error == 0) {
+		umi_modem_wake();
+	}
+	return error;
+}
+
+/* (the modem's thread) a NEW_SERVER of each of the DSP's services to the modem, from the DSP's node */
+static void
+fwd_announce_dsp_services(uint32_t dst_node, uint32_t dst_port, uint32_t service)
+{
+	static uint8_t out[QRTR_V1_HEADER + QRTR_CONTROL_SIZE];
+	uint32_t list[64][4];
+	unsigned n = hakios_adsp_fwd_servers(list, 64);
+
+	for (unsigned i = 0; i < n; i++) {
+		if (service == 0 || service == ~0u || list[i][0] == service) {
+			const uint32_t msg[5] = { QRTR_TYPE_NEW_SERVER, list[i][0], list[i][1], list[i][2], list[i][3] };
+
+			(void)ipcr_send(out, qrtr_make(out, sizeof(out), QRTR_TYPE_NEW_SERVER, list[i][2], QRTR_PORT_CTRL, dst_node,
+			    dst_port, msg, sizeof(msg), false));
+		}
+	}
+}
+
+/* (the modem's thread) the queue to the modem; and a sync: each side's services told to the other */
+static bool
+fwd_drain_to_modem(void)
+{
+	static uint8_t out[QRTR_V1_HEADER + MDM_FWD_BYTES];
+	bool did = false;
+
+	if ((!hakios_qrtr_fwd_on() && !hakios_servreg_fwd_on()) || !mdm_hello_heard) {
+		return false;
+	}
+	if ((__atomic_load_n(&fwd_sync_wanted, __ATOMIC_ACQUIRE) || !fwd_synced_once) && hakios_adsp_fwd_node() != 0) {
+		fwd_synced_once = true;
+		uint32_t list[48][4];
+		unsigned n;
+
+		__atomic_store_n(&fwd_sync_wanted, 0u, __ATOMIC_RELEASE);
+		uint32_t only = hakios_qrtr_fwd_on() ? ~0u : 64u; /* full9: servreg only */
+
+		fwd_announce_dsp_services(2u, QRTR_PORT_CTRL, only);
+		fwd_announce_dsp_services(3u, QRTR_PORT_CTRL, only);
+		if (mdm_modem_node != 2u && mdm_modem_node != 3u) {
+			fwd_announce_dsp_services(mdm_modem_node, QRTR_PORT_CTRL, only);
+		}
+		n = hakios_mdm_fwd_servers(list, 48);
+		for (unsigned i = 0; i < n; i++) {
+			if (only != ~0u && list[i][0] != only) {
+				continue;
+			}
+			const uint32_t msg[5] = { QRTR_TYPE_NEW_SERVER, list[i][0], list[i][1], list[i][2], list[i][3] };
+
+			(void)hakios_adsp_fwd_queue(QRTR_TYPE_NEW_SERVER, list[i][2], QRTR_PORT_CTRL, 0, hakios_adsp_fwd_node(),
+			    QRTR_PORT_CTRL, msg, sizeof(msg));
+		}
+		if (fwd_syncs++ < 8) {
+			say("voice-audio: qrtr-fwd sync: %u DSP services to the modem (node %u), %u modem services to the DSP (node %u)\n",
+			    hakios_adsp_fwd_servers(list, 48), mdm_modem_node, n, hakios_adsp_fwd_node());
+		}
+		did = true;
+	}
+	while (fwd_to_mdm_out != fwd_to_mdm_in) {
+		unsigned slot = fwd_to_mdm_out % MDM_FWD_QUEUE;
+		size_t length = qrtr_make(out, sizeof(out), fwd_to_mdm[slot].type, fwd_to_mdm[slot].src_node,
+		    fwd_to_mdm[slot].src_port, fwd_to_mdm[slot].dst_node, fwd_to_mdm[slot].dst_port, fwd_to_mdm[slot].payload,
+		    fwd_to_mdm[slot].size, fwd_to_mdm[slot].confirm != 0);
+
+		if (ipcr_send(out, length) == 0) {
+			fwd_to_mdm_sent++;
+		} else {
+			fwd_to_mdm_dropped++;
+		}
+		lck_mtx_lock(&mdm_fwd_lock);
+		fwd_to_mdm_out++;
+		lck_mtx_unlock(&mdm_fwd_lock);
+		did = true;
+	}
+	return did;
+}
+
+void
+hakios_mdm_qrtr_report(void)
+{
+	char line[300];
+	size_t at = 0;
+
+	for (unsigned i = 0; i < mdm_lookup_count && i < 16; i++) {
+		at += (size_t)snprintf(line + at, sizeof(line) - at, " %u:%u:%#x", mdm_lookups[i].node, mdm_lookups[i].service,
+		    mdm_lookups[i].instance);
+	}
+	line[at] = 0;
+	say("voice-audio: diag mdm-qrtr node=%u services=%u lookups=%u (node:service:instance):%s\n",
+	    hakios_mdm_fwd_node(), server_count, mdm_lookup_count, at ? line : " none");
+	say("voice-audio: diag mdm-qrtr fwd=%s to-modem sent=%u dropped=%u from-modem=%u dropped=%u syncs=%u\n",
+	    hakios_qrtr_fwd_on() ? "on" : hakios_servreg_fwd_on() ? "servreg" : "off", fwd_to_mdm_sent, fwd_to_mdm_dropped, fwd_from_mdm, fwd_from_mdm_dropped,
+	    fwd_syncs);
+}
+
+/*
  * ---- the AP's TFTP server over QRTR (service 4096, port 0x4002), as Android's tftp_server ----
  * (2026-11-14) In mission mode the SDX55 announced 15 services and then waited, silent, for 30 s: no DMS, NAS or LOC.
  * The OnePlus 8 Pro port (dekefake/hackios-op8pro docs/research/modem-sdx55.md, "TFTP service") found its MPSS and
@@ -1653,116 +1992,25 @@ tftp_announce(void)
 	return error;
 }
 
-/* QMI Service Registry (service 64): pd-mapper domain answers from /vendor/firmware_mnt/image *.jsn */
-static const uint8_t *
-cc_qmi_req_tlv(const uint8_t *msg, uint32_t len, uint32_t type, uint32_t *size_out)
-{
-	uint32_t at = 7;
-
-	if (len < 7 || msg[0] != 0) {
-		return NULL;
-	}
-	while (at + 3 <= len) {
-		uint32_t t = msg[at], l = (uint32_t)msg[at + 1] | ((uint32_t)msg[at + 2] << 8);
-
-		if (at + 3 + l > len) {
-			break;
-		}
-		if (t == type) {
-			*size_out = l;
-			return msg + at + 3;
-		}
-		at += 3 + l;
-	}
-	return NULL;
-}
+/* The ADSP and modem links serve the same QMI service locator. */
+#include "alioth_servreg.inc"
 
 static int
 servreg_packet(const struct qrtr_packet *p)
 {
-	static const struct {
-		const char *service, *domain;
-		uint32_t instance;
-	} domains[] = {
-		{ "tms/servreg", "mdm/modem/root_pd", 165 },
-		{ "tms/pdr_enabled", "mdm/modem/root_pd", 165 },
-		{ "gps/gps_service", "mdm/modem/root_pd", 165 },
-		{ "tms/servreg", "msm/adsp/root_pd", 74 },
-		{ "tms/servreg", "msm/adsp/audio_pd", 74 },
-		{ "avs/audio", "msm/adsp/audio_pd", 74 },
-		{ "tms/servreg", "msm/cdsp/root_pd", 76 },
-		{ "tms/servreg", "msm/slpi/root_pd", 90 },
-		{ "tms/servreg", "msm/slpi/sensor_pd", 90 },
-	};
-	const uint8_t *m = p->payload, *val;
 	uint8_t answer[1200], out[QRTR_V1_HEADER + sizeof(answer)];
-	uint32_t val_len = 0, found = 0, at = 14, msg_id;
+	uint32_t found = 0, at;
 	char wanted[64] = "";
 
-	if (p->size < 7) {
+	at = hakios_servreg_build_reply(p->payload, p->size, answer, sizeof(answer), wanted, sizeof(wanted), &found);
+	if (at == 0) {
+		if (p->size >= 7) {
+			uint32_t msg_id = (uint32_t)p->payload[3] | ((uint32_t)p->payload[4] << 8);
+
+			say("mdm: cc: servreg: message %#x (%u bytes); ignored\n", msg_id, p->size);
+		}
 		return 0;
 	}
-	msg_id = (uint32_t)m[3] | ((uint32_t)m[4] << 8);
-	if (msg_id != 0x21) {
-		say("mdm: cc: servreg: message %#x (%u bytes); ignored\n", msg_id, p->size);
-		return 0;
-	}
-	val = cc_qmi_req_tlv(m, p->size, 0x01, &val_len);
-	if (val != NULL) {
-		uint32_t cp = val_len < sizeof(wanted) - 1 ? val_len : (uint32_t)(sizeof(wanted) - 1);
-
-		memcpy(wanted, val, cp);
-		wanted[cp] = 0;
-	}
-	memset(answer, 0, sizeof(answer));
-	answer[0] = 2;
-	answer[1] = m[1];
-	answer[2] = m[2];
-	answer[3] = m[3];
-	answer[4] = m[4];
-	answer[7] = 2;
-	answer[8] = 4;
-	for (unsigned i = 0; i < sizeof(domains) / sizeof(domains[0]); i++) {
-		if (strcmp(domains[i].service, wanted) == 0) {
-			found++;
-		}
-	}
-	answer[at++] = 0x10;
-	answer[at++] = 2;
-	answer[at++] = 0;
-	answer[at++] = (uint8_t)found;
-	answer[at++] = (uint8_t)(found >> 8);
-	answer[at++] = 0x11;
-	answer[at++] = 2;
-	answer[at++] = 1;
-	answer[at++] = 0;
-	if (found != 0) {
-		uint32_t list = at;
-
-		answer[at++] = 0x12;
-		at += 2;
-		answer[at++] = (uint8_t)found;
-		for (unsigned i = 0; i < sizeof(domains) / sizeof(domains[0]) && at + 64 < sizeof(answer); i++) {
-			size_t nlen;
-
-			if (strcmp(domains[i].service, wanted) != 0) {
-				continue;
-			}
-			nlen = strlen(domains[i].domain);
-			answer[at++] = (uint8_t)nlen;
-			memcpy(answer + at, domains[i].domain, nlen);
-			at += (uint32_t)nlen;
-			for (unsigned b = 0; b < 4; b++) {
-				answer[at++] = (uint8_t)(domains[i].instance >> (8 * b));
-			}
-			answer[at++] = 0;
-			at += 4;
-		}
-		answer[list + 1] = (uint8_t)(at - list - 3);
-		answer[list + 2] = (uint8_t)((at - list - 3) >> 8);
-	}
-	answer[5] = (uint8_t)(at - 7);
-	answer[6] = (uint8_t)((at - 7) >> 8);
 	say("mdm: cc: servreg: \"%s\" -> %u domains\n", wanted, found);
 	return ipcr_send(out, qrtr_make(out, sizeof(out), QRTR_TYPE_DATA, QRTR_OUR_NODE, SERVREG_PORT, p->src_node,
 	    p->src_port, answer, at, false));
@@ -3013,11 +3261,27 @@ ipcr_handle(const uint8_t *bytes, uint32_t length)
 		    length > 1 ? bytes[1] : 0, length > 2 ? bytes[2] : 0, length > 3 ? bytes[3] : 0);
 		return 0;
 	}
+	/* (3d, voice_qrtr_fwd) a datagram (or its flow control) for the audio DSP's node: across, untouched */
+	if (hakios_adsp_fwd_node() != 0 && p.dst_node == hakios_adsp_fwd_node() &&
+	    (p.type == QRTR_TYPE_DATA || p.type == QRTR_TYPE_RESUME_TX || p.type == QRTR_TYPE_DEL_CLIENT) &&
+	    (hakios_qrtr_fwd_on() || (hakios_servreg_fwd_on() && p.type == QRTR_TYPE_DATA &&
+	    (hakios_adsp_is_servreg(p.dst_node, p.dst_port) || hakios_mdm_is_servreg(p.src_node, p.src_port))))) {
+		if (hakios_adsp_fwd_queue(p.type, p.src_node, p.src_port, p.confirm_rx, p.dst_node, p.dst_port, p.payload,
+		    p.size) == 0) {
+			fwd_from_mdm++;
+		} else {
+			fwd_from_mdm_dropped++;
+		}
+		return 0;
+	}
 	switch (p.type) {
 	case QRTR_TYPE_HELLO:
 		say("mdm: 6: HELLO from node %u (QRTR version %u)\n", p.src_node, p.version);
 		mdm_modem_node = p.src_node;
 		mdm_hello_heard = true;
+		if (hakios_qrtr_fwd_on() || hakios_servreg_fwd_on()) {
+			hakios_mdm_fwd_sync_request();
+		}
 		return tftp_announce();
 	case QRTR_TYPE_NEW_SERVER:
 	case QRTR_TYPE_DEL_SERVER:
@@ -3038,6 +3302,11 @@ ipcr_handle(const uint8_t *bytes, uint32_t length)
 			}
 			say("mdm: 6: GONE: service %u (%#x) version %u instance %u at node %u port %u\n",
 			    s.service, s.service, s.version, s.instance, s.node, s.port);
+			if ((hakios_qrtr_fwd_on() || (hakios_servreg_fwd_on() && s.service == 64u)) &&
+			    hakios_adsp_fwd_node() != 0) {
+				(void)hakios_adsp_fwd_queue(QRTR_TYPE_DEL_SERVER, s.node, QRTR_PORT_CTRL, 0, hakios_adsp_fwd_node(),
+				    QRTR_PORT_CTRL, p.payload, QRTR_CONTROL_SIZE);
+			}
 			if (mdm_cc) {
 				umi_bb_del_server(s.service, s.node, s.port);
 			}
@@ -3053,6 +3322,11 @@ ipcr_handle(const uint8_t *bytes, uint32_t length)
 		say("mdm: 6: NEW service %u (%#x) version %u instance %u at node %u port %u%s\n",
 		    s.service, s.service, s.version, s.instance, s.node, s.port,
 		    s.service == QRTR_SERVICE_LOC ? ": LOCATION (QMI LOC)" : "");
+		if ((hakios_qrtr_fwd_on() || (hakios_servreg_fwd_on() && s.service == 64u)) &&
+		    hakios_adsp_fwd_node() != 0) {
+			(void)hakios_adsp_fwd_queue(QRTR_TYPE_NEW_SERVER, s.node, QRTR_PORT_CTRL, 0, hakios_adsp_fwd_node(),
+			    QRTR_PORT_CTRL, p.payload, QRTR_CONTROL_SIZE);
+		}
 		if (server_count < MDM_SERVERS) {
 			servers[server_count++] = s;
 		}
@@ -3076,6 +3350,15 @@ ipcr_handle(const uint8_t *bytes, uint32_t length)
 
 		say("mdm: 6: node %u port %u looks for service %u instance %#x\n", p.src_node, p.src_port,
 		    wanted_svc, wanted_inst);
+		if (mdm_lookup_count < 16) {
+			mdm_lookups[mdm_lookup_count].node = p.src_node;
+			mdm_lookups[mdm_lookup_count].service = wanted_svc;
+			mdm_lookups[mdm_lookup_count].instance = wanted_inst;
+		}
+		mdm_lookup_count++;
+		if (hakios_qrtr_fwd_on() || (hakios_servreg_fwd_on() && wanted_svc == 64u)) {
+			fwd_announce_dsp_services(p.src_node, p.src_port, wanted_svc);      /* (3d) the DSP's, if it has it */
+		}
 		if (mdm_cc) {
 			(void)host_announce_to(p.src_node, p.src_port, wanted_svc == 0 ? ~0u : wanted_svc);
 		}
@@ -3310,8 +3593,8 @@ efs_packet(const uint8_t *p, uint32_t length)
 
 #define IPHW_TO_DEVICE          100u
 #define IPHW_FROM_DEVICE        101u
-#define IPHW_TX_ER              4u
-#define IPHW_RX_ER              5u
+#define IPHW_TX_ER              5u
+#define IPHW_RX_ER              6u
 #define IPHW_ELEMENTS           32u
 #define IPHW_PACKET             32768u
 
@@ -3436,11 +3719,151 @@ iphw_received(__unused void *context, __unused unsigned channel, const uint8_t *
 	}
 }
 
+/* sat-diag full4: gated activation AFTER cellular ready (bridge live + IP_HW0 up + 15 s),
+ * before any call, so the ADSP voice session is created with the satellite already up.
+ * Full3 armed at conversation: HELLO/CTXT/START_CHAN 50/51 rc=0 but mailbox zero --
+ * session created before satellite. Conversation call remains fallback. voice_sat=1 only. */
+void
+hakios_mdm_sat_arm(const char *reason)
+{
+	uint32_t want = 0;
+	if (!PE_parse_boot_argn("voice_sat", &want, sizeof(want)) || want == 0) {
+		say("mdm: sat: voice_sat off, satellite not armed (%s)\n", reason);
+		return;
+	}
+	if (__atomic_load_n(&mdm_sat_active, __ATOMIC_ACQUIRE) != 0) {
+		say("mdm: sat: already armed, ignoring trigger (%s)\n", reason);
+		return;
+	}
+	say("mdm: sat: arming satellite: %s (voice_sat=1, %llu ms after reset)\n", reason, since_reset_ms());
+	__atomic_store_n(&mdm_sat_active, 1u, __ATOMIC_RELEASE);
+	say("mdm: sat: state at arm: ready %d, mhi.ready %d, poisoned %d, ee %u, quiescing %d\n",
+	    hakios_mdm_sat_ready() ? 1 : 0, mhi.ready ? 1 : 0, mhi.poisoned ? 1 : 0, mhi.ee, mdm_quiescing ? 1 : 0);
+	hakios_adsp_mhi_sat_notify();
+	hakios_voice_early_kick(); /* full8: retry early mailbox now satellite is up */
+}
+
+bool
+hakios_mdm_sat_ready(void)
+{
+	return __atomic_load_n(&mdm_sat_active, __ATOMIC_ACQUIRE) != 0 && !mdm_quiescing && mhi.ready && !mhi.poisoned &&
+	       mhi.ee == ALIOTH_MHI_EE_AMSS;
+}
+
+static int
+sat_submit_req(bool is_ctxt, bool is_er, unsigned cmd, unsigned id, uint64_t base, uint64_t size)
+{
+	int err = ENOTCONN;
+
+	lck_mtx_lock(&mdm_sat_lock);
+	while (mdm_sat_req.busy && hakios_mdm_sat_ready()) {
+		assert_wait_timeout((event_t)&mdm_sat_req, THREAD_UNINT, 20, NSEC_PER_MSEC);
+		lck_mtx_unlock(&mdm_sat_lock);
+		(void)thread_block(THREAD_CONTINUE_NULL);
+		lck_mtx_lock(&mdm_sat_lock);
+	}
+	if (!hakios_mdm_sat_ready() || mdm_sat_req.busy) {
+		lck_mtx_unlock(&mdm_sat_lock);
+		return ENOTCONN;
+	}
+	mdm_sat_req.busy = true;
+	mdm_sat_req.done = false;
+	mdm_sat_req.is_ctxt = is_ctxt;
+	mdm_sat_req.is_er = is_er;
+	mdm_sat_req.cmd = cmd;
+	mdm_sat_req.id = id;
+	mdm_sat_req.base = base;
+	mdm_sat_req.size = size;
+	mdm_sat_req.error = EIO;
+	__atomic_store_n(&mdm_sat_pending, 1u, __ATOMIC_RELEASE);
+	umi_modem_wake();
+	for (unsigned ms = 0; ms < 10000 && !mdm_sat_req.done && hakios_mdm_sat_ready(); ms += 20) {
+		assert_wait_timeout((event_t)&mdm_sat_req, THREAD_UNINT, 20, NSEC_PER_MSEC);
+		lck_mtx_unlock(&mdm_sat_lock);
+		(void)thread_block(THREAD_CONTINUE_NULL);
+		lck_mtx_lock(&mdm_sat_lock);
+	}
+	if (mdm_sat_req.done) {
+		err = mdm_sat_req.error;
+	} else {
+		__atomic_store_n(&mdm_sat_pending, 0u, __ATOMIC_RELEASE);
+		err = ETIMEDOUT;
+	}
+	mdm_sat_req.busy = false;
+	lck_mtx_unlock(&mdm_sat_lock);
+	thread_wakeup((event_t)&mdm_sat_req);
+	return err;
+}
+
+int
+hakios_mdm_sat_update_ctxt(bool is_er, unsigned id, uint64_t ctxt_base, uint64_t ctxt_size)
+{
+	return sat_submit_req(true, is_er, 0, id, ctxt_base, ctxt_size);
+}
+
+int
+hakios_mdm_sat_chan_cmd(unsigned cmd, unsigned channel)
+{
+	return sat_submit_req(false, false, cmd, channel, 0, 0);
+}
+
+/* Executed exclusively on mdm_thread so host->commands / contexts are never raced across threads. */
+static void
+sat_service(void)
+{
+	bool is_ctxt, is_er;
+	unsigned cmd, id;
+	uint64_t base, size;
+	int err;
+
+	if (!__atomic_load_n(&mdm_sat_pending, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	lck_mtx_lock(&mdm_sat_lock);
+	if (!mdm_sat_req.busy || mdm_sat_req.done) {
+		__atomic_store_n(&mdm_sat_pending, 0u, __ATOMIC_RELEASE);
+		lck_mtx_unlock(&mdm_sat_lock);
+		return;
+	}
+	is_ctxt = mdm_sat_req.is_ctxt;
+	is_er = mdm_sat_req.is_er;
+	cmd = mdm_sat_req.cmd;
+	id = mdm_sat_req.id;
+	base = mdm_sat_req.base;
+	size = mdm_sat_req.size;
+	lck_mtx_unlock(&mdm_sat_lock);
+
+	err = is_ctxt ? alioth_mhi_offload_context(&mhi, is_er, id, base, size) : alioth_mhi_offload_command(&mhi, cmd, id);
+	if (id < 128) { sat_seen[id].last_rc = err;
+		if (is_ctxt) sat_seen[id].ctxt++;
+		else if (cmd == ALIOTH_MHI_CMD_START) sat_seen[id].start++;
+		else if (cmd == ALIOTH_MHI_CMD_STOP) sat_seen[id].stop++;
+		else if (cmd == ALIOTH_MHI_CMD_RESET) sat_seen[id].reset++; }
+	if (is_ctxt) {
+		say("mdm: sat: CTXT_UPDATE %s %u base %#llx size %llu -> rc %d\n", is_er ? "ECA" : "CCA", id, base,
+		    (unsigned long long)size, err);
+	} else {
+		say("mdm: sat: %s_CHAN %u -> rc %d\n",
+		    cmd == ALIOTH_MHI_CMD_START ? "START" : cmd == ALIOTH_MHI_CMD_STOP ? "STOP" :
+		    cmd == ALIOTH_MHI_CMD_RESET ? "RESET" : "CMD", id, err);
+	}
+
+	lck_mtx_lock(&mdm_sat_lock);
+	mdm_sat_req.error = err;
+	mdm_sat_req.done = true;
+	__atomic_store_n(&mdm_sat_pending, 0u, __ATOMIC_RELEASE);
+	lck_mtx_unlock(&mdm_sat_lock);
+	thread_wakeup((event_t)&mdm_sat_req);
+}
+
 static int
 cc_service_drain(unsigned *handled_out)
 {
-	int err = alioth_mhi_poll(&mhi);
+	int err;
 	unsigned n = 0;
+
+	sat_service();
+	err = alioth_mhi_poll(&mhi);
 
 	while (err == 0 && ipcr.head != ipcr.tail) {
 		unsigned slot = ipcr.head++ % IPCR_QUEUE;
@@ -4122,6 +4545,7 @@ step_cc(void)
 	(void)alioth_mhi_open(&mhi, EFS_TO_DEVICE, ALIOTH_MHI_TO_DEVICE, EFS_EVENT_RING, EFS_ELEMENTS, EFS_SLOT, NULL, NULL);
 	efs.open = alioth_mhi_open(&mhi, EFS_FROM_DEVICE, ALIOTH_MHI_FROM_DEVICE, EFS_EVENT_RING, EFS_ELEMENTS, EFS_SLOT,
 	    efs_received, NULL) == 0;
+	/* sat-diag: satellite stays OFF here; armed late at first call conversation (voice_sat=1) */
 
 	/* Hello + wildcard lookup + early announcement */
 	for (unsigned r = 0; r < 12 && !mdm_quiescing && !mhi.poisoned && !cc_find_service(0x0bu, &uim_node, &uim_port); r++) {
@@ -4299,6 +4723,8 @@ step_cc(void)
 	    cc_uim_state.primary_gw, iphw_open ? "up" : "deferred");
 
 	uint64_t quiet_ms = since_reset_ms(), report_ms = quiet_ms + 60000;
+	uint64_t sat_arm_at_ms = quiet_ms + 15000; /* full4 */
+	bool sat_arm_tried = false;
 	cc_bb_active_ms = quiet_ms;
 	mhi.event_budget = mdm_irq_on ? IPCR_QUEUE / 2 : 0;
 
@@ -4308,6 +4734,10 @@ step_cc(void)
 		uint32_t ev_delta;
 		bool hit_budget;
 
+		if (!sat_arm_tried && iphw_open && since_reset_ms() >= sat_arm_at_ms) {
+			sat_arm_tried = true;
+			hakios_mdm_sat_arm("cellular ready: bridge live + IP_HW0 up + 15s");
+		}
 		err = cc_service_drain(&did);
 		if (err != 0) {
 			say("mdm: cc: MHI fault (%d); stopping link\n", err);
@@ -4351,6 +4781,10 @@ step_cc(void)
 		if (umi_bb_poll(cc_bb_send, cc_bb_release) != 0) {
 			cc_bb_active_ms = since_reset_ms();
 		}
+		if ((fwd_to_mdm_out != fwd_to_mdm_in || fwd_sync_wanted || (!fwd_synced_once && (hakios_qrtr_fwd_on() || hakios_servreg_fwd_on()))) &&
+		    fwd_drain_to_modem()) {
+			cc_bb_active_ms = since_reset_ms();     /* (3d, voice_qrtr_fwd) */
+		}
 		if (loc.wanted) {
 			(void)loc_tick();
 		}
@@ -4378,6 +4812,9 @@ step_cc(void)
 		}
 	}
 	mhi.event_budget = 0;
+	__atomic_store_n(&mdm_sat_active, 0u, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&mdm_sat_req);
+	hakios_adsp_mhi_sat_notify();
 	__atomic_store_n(&mdm_link_state, 2, __ATOMIC_RELEASE);
 	umi_bb_modem_lost();
 	return false;
@@ -4608,6 +5045,8 @@ void
 alioth_mdm_quiesce(void)
 {
 	mdm_quiescing = true;
+	__atomic_store_n(&mdm_sat_active, 0u, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&mdm_sat_req);
 	thread_wakeup((event_t)&mdm_irqs);
 	if (dma_on || smmu_match != ~0u) {
 		mdm_stop(true);
@@ -4632,6 +5071,8 @@ alioth_mdm_quiesce(void)
 			}
 		}
 	}
+	umi_voice_diag_replay();
+	umi_voice_codec_replay();
 }
 
 /* ---- the steps ------------------------------------------------------------------------------------------ */

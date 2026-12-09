@@ -52,6 +52,8 @@ void umi_speaker_shutdown(void);
 void umi_speaker_quiesce(void);
 void umi_speaker_abort(void);
 void umi_speaker_i2c_test(uint32_t reads);
+/* (Phase C stage 3) a call on the earpiece: the loudspeaker amplifier (@41) muted, or given back (hakios.speaker.c) */
+bool umi_speaker_voice_receiver(bool receiver);
 
 
 
@@ -139,12 +141,21 @@ void hakios_sound_quiesce(void);       /* on a panic's way out: the amplifiers o
 /* the microphones' part of the memory the DSP sees (hakios.sound.c): false if it cannot be had; given back with _put() */
 bool hakios_audio_dsp_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t *bytes);
 void hakios_audio_dsp_memory_put(void);
+/* the modem's voice mailbox (hakios.sound.c, hakios.voice.inc): our view, the DSP's address, the modem's address
+ * and the size; false if it cannot be had. One allocation, the two views of the same memory. */
+bool hakios_audio_dsp_mailbox(uintptr_t *memory, uint64_t *dsp_address, uint64_t *pcie_address, uint32_t *bytes);
+void hakios_audio_dsp_mailbox_put(void);
+/* a piece of the modem's SMMU window for somebody else (alioth_mdm.c): the IOVA, our view, the physical address */
+int hakios_mdm_dma_allocate(unsigned long size, uint64_t *iova, void **bytes, uint64_t *physical);
 /* a second handler of the DSP's events (the microphones'), asked when the first does not take one */
 void hakios_adsp_apr_events_second(hakios_apr_events_t handler);
 /* boot-arg rec_sound_mic=1: the recording (rec_sound=N) has what the microphone hears (given with hakios_audio_record_fed()) */
 bool hakios_audio_recording_mic(void);
 void hakios_mic_dsp_up(void);          /* the DSP's audio services are up (adsp=1): boot-arg mic=N begins */
 void hakios_mic_dsp_down(void);        /* before the DSP is shut down at the run's end: what the microphones' path asked for given back */
+/* (Phase C stage 3) the call's microphone, for the DSP's voice processor: 0, or an error number (hakios.mic.c) */
+int umi_voice_mic_take(void);
+int umi_voice_mic_release(void);
 #endif
 
 #endif /* _SYS_HAKIOS_AUDIO_H_ */

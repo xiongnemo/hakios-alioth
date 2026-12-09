@@ -89,11 +89,13 @@
 #include <vm/memory_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/hakios.idle.h>
+#include <sys/alioth_mhi.h>
 #include <sys/errno.h>
 #include <sys/kauth.h>
 #include <sys/stat.h>
 #include <sys/systm.h>
 #include <sys/vnode.h>
+#include "umi_voice_audio.h"     /* (3d: voice_qrtr_fwd, diagnostics) */
 #include <sys/vnode_internal.h>
 #include <vm/vm_kern.h>
 #include <sys/hakios.audio.h>
@@ -183,6 +185,33 @@ tell(const char *format, ...)
 	length = vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
 	say_line(line, true);
+	return length;
+}
+
+/*
+ * (full5) The mhi_sat lines, aloud in the loader's log when voice_sat=1. With adsp=1 quiet is on, so say() reaches
+ * only the kernel's own log, whose replay in modem-boot.log starts around 120 s: full4 armed at cellular-ready+15 s
+ * and its HELLO/CTXT/START lines fell out of that window, while full3 armed at the call (210 s) and they showed.
+ * The modem-side IOMMU lines after full4's arming prove the HELLO was sent and answered. A dozen lines a boot.
+ */
+static int
+sat_say(const char *format, ...) __printflike(1, 2);
+static int
+sat_say(const char *format, ...)
+{
+	static int aloud = -1;
+	char line[400];
+	va_list list;
+	int length;
+	uint32_t want = 0;
+
+	if (aloud < 0) {
+		aloud = PE_parse_boot_argn("voice_sat", &want, sizeof(want)) && want != 0 ? 1 : 0;
+	}
+	va_start(list, format);
+	length = vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	say_line(line, aloud != 0);
 	return length;
 }
 #define printf say
@@ -1995,7 +2024,7 @@ struct glink_packet {
  * carries APR, the audio services' own protocol (below; Android's apr_tal_rpmsg.c asks for no
  * particular intents: what the DSP sends there is a few hundred bytes, up to a few kilobytes).
  */
-enum { CHANNEL_QRTR, CHANNEL_APR, CHANNEL_PMIC, CHANNELS };
+enum { CHANNEL_QRTR, CHANNEL_APR, CHANNEL_PMIC, CHANNEL_MHI_SAT, CHANNELS };
 
 struct glink_channel {
 	const char *name;
@@ -2033,8 +2062,12 @@ static struct {
 		[CHANNEL_APR] = { .name = "apr_audio_svc", .ours = 2, .intents = { { 0x200, 8 }, { 0x1000, 4 }, { 0x2000, 2 } } },
 		/* the battery manager's (battmgr below): answers of a few dozen bytes, a name of 128 */
 		[CHANNEL_PMIC] = { .name = "PMIC_RTR_ADSP_APPS", .ours = 3, .intents = { { 0x200, 6 }, { 0x1000, 2 }, { 0, 0 } } },
+		/* ADSP <-> SDX55 MHI satellite channel (offload channels 50/51/70/71 on event ring 4) */
+		[CHANNEL_MHI_SAT] = { .name = "mhi_sat", .ours = 4, .intents = { { 0x200, 8 }, { 0x1000, 4 }, { 0, 0 } } },
 	},
 };
+
+static void mhi_sat_wake(void);
 
 static struct glink_channel *
 glink_theirs(uint32_t theirs)
@@ -2285,6 +2318,10 @@ glink_pump(void)
 			printf("adsp: glink: the DSP opens \"%s\" as its channel %u: acknowledged, and opened from our side as channel %u\n",
 			    name, message.param1, channel->ours);
 			channel->theirs = message.param1;
+			if (channel == &glink.channel[CHANNEL_MHI_SAT]) {
+				sat_say("adsp: mhi_sat: DSP opens channel (theirs %u, ours %u, ack %d)\n", channel->theirs,
+				    channel->ours, channel->acknowledged ? 1 : 0);
+			}
 			glink_say(GLINK_OPEN_ACK, channel->theirs, 0, NULL, 0);
 			if (!channel->asked) {
 				uint32_t size = (uint32_t)strlen(channel->name) + 1;
@@ -2300,6 +2337,10 @@ glink_pump(void)
 			for (unsigned c = 0; c < CHANNELS; c++) {
 				if (message.param1 == glink.channel[c].ours) {
 					glink.channel[c].acknowledged = true;
+					if (c == CHANNEL_MHI_SAT) {
+						sat_say("adsp: mhi_sat: open ack (ours %u, theirs %u)\n",
+						    glink.channel[c].ours, glink.channel[c].theirs);
+					}
 				}
 			}
 			break;
@@ -2392,6 +2433,10 @@ glink_pump(void)
 				printf("adsp: glink: THE DSP CLOSES \"%s\"\n", channel->name);
 				channel->open = false;
 				channel->theirs = 0;
+				if (channel == &glink.channel[CHANNEL_MHI_SAT]) {
+					sat_say("adsp: mhi_sat: channel closed by DSP\n");
+					mhi_sat_wake();
+				}
 			}
 			break;
 		case GLINK_CLOSE_ACK:
@@ -2414,6 +2459,10 @@ glink_pump(void)
 					for (unsigned n = 0; n < channel->intents[i].count; n++) {
 						glink_offer(channel, channel->intents[i].size);
 					}
+				}
+				if (c == CHANNEL_MHI_SAT) {
+					sat_say("adsp: mhi_sat: channel open both ways\n");
+					mhi_sat_wake();
 				}
 			}
 		}
@@ -2541,6 +2590,183 @@ qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to
 	return error;
 }
 
+/*
+ * ---- (3d, call sound) voice_qrtr_fwd=1: QRTR between the SDX55 and this DSP, across the AP ----
+ * Android's kernel on kona registers the modem's MHI link as QRTR net 3 and this DSP's GLINK link as net 2, and
+ * forwards between neighbouring nets ("net: qrtr: Add forwarding support based on net id"; kona DT "qcom,net-id"):
+ * the external modem and the audio DSP see each other's services and talk through the AP. HakiOS has two separate
+ * QRTR ends (this file and alioth_mdm.c) that never met. With the boot-arg, datagrams to the other side's nodes are
+ * queued for the other link's own thread (each link is only ever driven by its own thread), and the services of
+ * each side are announced to the other, as the AP's name service would. Off by default: nothing changes.
+ */
+#define FWD_QUEUE       64
+#define FWD_BYTES       2048
+static struct {
+	uint32_t type, src_node, src_port, confirm, dst_node, dst_port, size;
+	uint8_t payload[FWD_BYTES];
+} fwd_to_dsp[FWD_QUEUE];
+static volatile uint32_t fwd_to_dsp_in, fwd_to_dsp_out;
+static uint32_t fwd_to_dsp_sent, fwd_to_dsp_dropped, fwd_from_dsp, fwd_from_dsp_dropped;
+static LCK_MTX_DECLARE(fwd_lock, &adsp_lock_group);
+static struct { uint32_t service, instance; } dsp_lookups[16];
+static unsigned dsp_lookup_count;
+
+/* (any thread) one datagram for the DSP, sent by the link's thread */
+int
+hakios_adsp_fwd_queue(uint32_t type, uint32_t src_node, uint32_t src_port, uint32_t confirm, uint32_t dst_node,
+    uint32_t dst_port, const void *payload, uint32_t size)
+{
+	int error = 0;
+
+	if (size > FWD_BYTES || qrtr_peer == 0) {
+		fwd_to_dsp_dropped++;
+		return size > FWD_BYTES ? EMSGSIZE : ENOTCONN;
+	}
+	lck_mtx_lock(&fwd_lock);
+	if (fwd_to_dsp_in - fwd_to_dsp_out >= FWD_QUEUE) {
+		fwd_to_dsp_dropped++;
+		error = ENOBUFS;
+	} else {
+		unsigned slot = fwd_to_dsp_in % FWD_QUEUE;
+
+		fwd_to_dsp[slot].type = type;
+		fwd_to_dsp[slot].src_node = src_node;
+		fwd_to_dsp[slot].src_port = src_port;
+		fwd_to_dsp[slot].confirm = confirm;
+		fwd_to_dsp[slot].dst_node = dst_node;
+		fwd_to_dsp[slot].dst_port = dst_port;
+		fwd_to_dsp[slot].size = size;
+		memcpy(fwd_to_dsp[slot].payload, payload, size);
+		fwd_to_dsp_in++;
+	}
+	lck_mtx_unlock(&fwd_lock);
+	if (error == 0) {
+		link_wake();
+	}
+	return error;
+}
+
+/* (the link's thread) what is queued for the DSP, with its own header (the other side's node and port) */
+static bool
+fwd_drain(void)
+{
+	bool did = false;
+
+	while (fwd_to_dsp_out != fwd_to_dsp_in) {
+		unsigned slot = fwd_to_dsp_out % FWD_QUEUE;
+		uint32_t padded = (fwd_to_dsp[slot].size + 3) & ~3u;
+		struct qrtr_header *packet = kalloc_data(sizeof(*packet) + padded, Z_WAITOK | Z_ZERO);
+
+		if (packet != NULL) {
+			packet->version = 1;
+			packet->type = fwd_to_dsp[slot].type;
+			packet->from_node = fwd_to_dsp[slot].src_node;
+			packet->from_port = fwd_to_dsp[slot].src_port;
+			packet->confirm = fwd_to_dsp[slot].confirm;
+			packet->size = fwd_to_dsp[slot].size;
+			packet->to_node = fwd_to_dsp[slot].dst_node;
+			packet->to_port = fwd_to_dsp[slot].dst_port;
+			memcpy(packet + 1, fwd_to_dsp[slot].payload, fwd_to_dsp[slot].size);
+			if (glink_send(&glink.channel[CHANNEL_QRTR], packet, (uint32_t)sizeof(*packet) + padded) == 0) {
+				fwd_to_dsp_sent++;
+				qrtr_out++;
+			} else {
+				fwd_to_dsp_dropped++;
+			}
+			kfree_data(packet, sizeof(*packet) + padded);
+		} else {
+			fwd_to_dsp_dropped++;
+		}
+		lck_mtx_lock(&fwd_lock);
+		fwd_to_dsp_out++;
+		lck_mtx_unlock(&fwd_lock);
+		did = true;
+	}
+	return did;
+}
+
+uint32_t
+hakios_adsp_fwd_node(void)
+{
+	return qrtr_peer;
+}
+
+unsigned
+hakios_adsp_fwd_servers(uint32_t (*out)[4], unsigned room)
+{
+	unsigned n = 0;
+
+	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]) && n < room; i++) {
+		if (qrtr_servers[i].there) {
+			out[n][0] = qrtr_servers[i].service;
+			out[n][1] = qrtr_servers[i].instance;
+			out[n][2] = qrtr_servers[i].node;
+			out[n][3] = qrtr_servers[i].port;
+			n++;
+		}
+	}
+	return n;
+}
+
+/* full9: is node:port a known servreg (64) server on the DSP side? */
+bool
+hakios_adsp_is_servreg(uint32_t node, uint32_t port)
+{
+	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+		if (qrtr_servers[i].there && qrtr_servers[i].service == HAKIOS_SERVREG_SERVICE &&
+		    qrtr_servers[i].node == node && qrtr_servers[i].port == port) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* (the link's thread) a NEW_SERVER of the modem's services to the DSP, as the AP's name service, to `node':`port' */
+static void
+fwd_announce_modem_services(uint32_t node, uint32_t port, uint32_t service)
+{
+	uint32_t list[48][4];
+	unsigned n = hakios_mdm_fwd_servers(list, 48);
+
+	for (unsigned i = 0; i < n; i++) {
+		if ((service == 0 || list[i][0] == service) &&
+		    (!hakios_servreg_fwd_on() || hakios_qrtr_fwd_on() || list[i][0] == HAKIOS_SERVREG_SERVICE)) {
+			/* (from the server's own node: the DSP learns that node is reached through us) */
+			struct qrtr_control c = { .command = QRTR_NEW_SERVER, .words = { list[i][0], list[i][1], list[i][2], list[i][3] } };
+
+			(void)hakios_adsp_fwd_queue(QRTR_NEW_SERVER, list[i][2], QRTR_CONTROL, 0, node, port, &c, sizeof(c));
+		}
+	}
+}
+
+void
+hakios_adsp_qrtr_report(void)
+{
+	char line[300];
+	size_t at = 0;
+	unsigned services = 0;
+
+	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+		if (qrtr_servers[i].there) {
+			services++;
+			if (at < sizeof(line) - 24) {
+				at += (size_t)snprintf(line + at, sizeof(line) - at, " %u:%u@%u", qrtr_servers[i].service,
+				    qrtr_servers[i].instance >> 8, qrtr_servers[i].port);
+			}
+		}
+	}
+	line[at] = 0;
+	tell("voice-audio: diag dsp-qrtr node=%u services=%u:%s\n", qrtr_peer, services, at ? line : " none");
+	at = 0;
+	for (unsigned i = 0; i < dsp_lookup_count && i < 16; i++) {
+		at += (size_t)snprintf(line + at, sizeof(line) - at, " %u:%u", dsp_lookups[i].service, dsp_lookups[i].instance);
+	}
+	line[at] = 0;
+	tell("voice-audio: diag dsp-qrtr lookups=%u:%s fwd=%s to-dsp sent=%u dropped=%u from-dsp=%u dropped=%u\n",
+	    dsp_lookup_count, at ? line : " none", hakios_qrtr_fwd_on() ? "on" : hakios_servreg_fwd_on() ? "servreg" : "off", fwd_to_dsp_sent, fwd_to_dsp_dropped,
+	    fwd_from_dsp, fwd_from_dsp_dropped);
+}
+
 static void
 qrtr_control(const struct qrtr_header *header, const struct qrtr_control *control)
 {
@@ -2548,13 +2774,20 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 	int found = -1, error;
 
 	switch (control->command) {
-	case QRTR_HELLO:
+	case QRTR_HELLO: {
+		struct qrtr_control sr = {
+			.command = QRTR_NEW_SERVER,
+			.words = { HAKIOS_SERVREG_SERVICE, HAKIOS_SERVREG_INSTANCE, QRTR_US, HAKIOS_SERVREG_PORT },
+		};
+
 		if (qrtr_hellos++ != 0) {
 			break;
 		}
 		error = qrtr_out_packet(QRTR_HELLO, QRTR_CONTROL, header->from_node, QRTR_CONTROL, &hello, sizeof(hello));
 		printf("adsp: qrtr: HELLO FROM NODE %u; ours to it: %s\n", header->from_node, error == 0 ? "SENT" : "NOT SENT");
+		(void)qrtr_out_packet(QRTR_NEW_SERVER, QRTR_CONTROL, header->from_node, QRTR_CONTROL, &sr, sizeof(sr));
 		break;
+	}
 	case QRTR_NEW_SERVER:
 		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 			if (qrtr_servers[i].there && qrtr_servers[i].node == control->words[2] && qrtr_servers[i].port == control->words[3]) {
@@ -2574,9 +2807,25 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		}
 		printf("adsp: qrtr: a service: %u (%#x), version %u, instance %u, at node %u port %u\n", control->words[0],
 		    control->words[0], control->words[1] & 0xff, control->words[1] >> 8, control->words[2], control->words[3]);
+		if ((hakios_qrtr_fwd_on() ||
+		    (hakios_servreg_fwd_on() && control->words[0] == HAKIOS_SERVREG_SERVICE)) &&
+		    hakios_mdm_fwd_node() != 0) {
+			uint32_t c[5] = { QRTR_NEW_SERVER, control->words[0], control->words[1], control->words[2], control->words[3] };
+
+			fwd_from_dsp += hakios_mdm_fwd_queue(QRTR_NEW_SERVER, control->words[2], QRTR_CONTROL, 0, hakios_mdm_fwd_node(),
+			    QRTR_CONTROL, c, sizeof(c)) == 0;
+		}
 		break;
 	case QRTR_DEL_SERVER:
 		printf("adsp: qrtr: service %u at node %u port %u has gone\n", control->words[0], control->words[2], control->words[3]);
+		if ((hakios_qrtr_fwd_on() ||
+		    (hakios_servreg_fwd_on() && control->words[0] == HAKIOS_SERVREG_SERVICE)) &&
+		    hakios_mdm_fwd_node() != 0) {
+			uint32_t c[5] = { QRTR_DEL_SERVER, control->words[0], control->words[1], control->words[2], control->words[3] };
+
+			fwd_from_dsp += hakios_mdm_fwd_queue(QRTR_DEL_SERVER, control->words[2], QRTR_CONTROL, 0, hakios_mdm_fwd_node(),
+			    QRTR_CONTROL, c, sizeof(c)) == 0;
+		}
 		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 			if (qrtr_servers[i].there && qrtr_servers[i].node == control->words[2] && qrtr_servers[i].port == control->words[3]) {
 				qrtr_servers[i].there = false;
@@ -2584,10 +2833,41 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		}
 		break;
 	case QRTR_NEW_LOOKUP:
-		/* the DSP looks for a service of ours (a protection domain's locator, say): there are none yet */
-		if (qrtr_lookups++ < 16) {
+		/* the DSP looks for a service of ours (a protection domain's locator, or forwarded modem services) */
+		if (dsp_lookup_count < 16) {
+			dsp_lookups[dsp_lookup_count].service = control->words[0];
+			dsp_lookups[dsp_lookup_count].instance = control->words[1];
+		}
+		dsp_lookup_count++;
+		if (control->words[0] == 0 || control->words[0] == HAKIOS_SERVREG_SERVICE) {
+			struct qrtr_control sr = {
+				.command = QRTR_NEW_SERVER,
+				.words = { HAKIOS_SERVREG_SERVICE, HAKIOS_SERVREG_INSTANCE, QRTR_US, HAKIOS_SERVREG_PORT },
+			};
+
+			(void)hakios_adsp_fwd_queue(QRTR_NEW_SERVER, QRTR_US, QRTR_CONTROL, 0, header->from_node, header->from_port,
+			    &sr, sizeof(sr));
+		}
+		if (hakios_qrtr_fwd_on() ||
+		    (hakios_servreg_fwd_on() && control->words[0] == HAKIOS_SERVREG_SERVICE)) {
+			/* (3d) the modem's services, then the end of the list, as the AP's name service answers a lookup */
+			struct qrtr_control end = { .command = QRTR_NEW_SERVER };
+
+			fwd_announce_modem_services(header->from_node, header->from_port, control->words[0]);
+			(void)hakios_adsp_fwd_queue(QRTR_NEW_SERVER, QRTR_US, QRTR_CONTROL, 0, header->from_node, header->from_port, &end,
+			    sizeof(end));
+		}
+		if (qrtr_lookups++ < 16 && !hakios_qrtr_fwd_on() && control->words[0] != HAKIOS_SERVREG_SERVICE) {
 			printf("adsp: qrtr: the DSP looks for service %u (%#x), instance %u: nobody here offers it\n", control->words[0],
 			    control->words[0], control->words[1]);
+		}
+		break;
+	case QRTR_DEL_CLIENT:
+		if (hakios_qrtr_fwd_on() && hakios_mdm_fwd_node() != 0) {
+			uint32_t c[5] = { QRTR_DEL_CLIENT, control->words[0], control->words[1], 0, 0 };
+
+			(void)hakios_mdm_fwd_queue(QRTR_DEL_CLIENT, control->words[0], QRTR_CONTROL, 0, hakios_mdm_fwd_node(), QRTR_CONTROL, c,
+			    sizeof(c));
 		}
 		break;
 	case QRTR_BYE:
@@ -2633,6 +2913,20 @@ qrtr_input(const uint8_t *data, uint32_t length)
 	if (qrtr_peer == 0) {
 		qrtr_peer = header.from_node;
 	}
+	/* (3d) a datagram (or its flow control) for a node of the modem's: across to the MHI link, untouched */
+	if (header.to_node != QRTR_US && header.to_node != qrtr_peer && header.to_node != 0xffffffffu &&
+	    header.to_node != 0 && (header.type == QRTR_DATA || header.type == QRTR_RESUME_TX || header.type == QRTR_DEL_CLIENT) &&
+	    (hakios_qrtr_fwd_on() || (hakios_servreg_fwd_on() && header.type == QRTR_DATA &&
+	    (hakios_mdm_is_servreg(header.to_node, header.to_port) ||
+	    hakios_adsp_is_servreg(header.from_node, header.from_port))))) {
+		if (hakios_mdm_fwd_queue(header.type, header.from_node, header.from_port, header.confirm, header.to_node,
+		    header.to_port, data + at, header.size) == 0) {
+			fwd_from_dsp++;
+		} else {
+			fwd_from_dsp_dropped++;
+		}
+		return;
+	}
 	if (header.type == QRTR_RESUME_TX) {
 		return;
 	}
@@ -2647,6 +2941,19 @@ qrtr_input(const uint8_t *data, uint32_t length)
 
 		memcpy(&control, data + at, header.size < sizeof(control) ? header.size : sizeof(control));
 		qrtr_control(&header, &control);
+		return;
+	}
+	if (header.to_port == HAKIOS_SERVREG_PORT) {
+		uint8_t answer[1200];
+		char wanted[64] = "";
+		uint32_t found = 0;
+		uint32_t ans_len = hakios_servreg_build_reply(data + at, header.size, answer, sizeof(answer), wanted, sizeof(wanted),
+		    &found);
+
+		if (ans_len != 0) {
+			tell("adsp: servreg: \"%s\" -> %u domains (for %u:%u)\n", wanted, found, header.from_node, header.from_port);
+			(void)qrtr_out_packet(QRTR_DATA, HAKIOS_SERVREG_PORT, header.from_node, header.from_port, answer, ans_len);
+		}
 		return;
 	}
 	printf("adsp: qrtr: a datagram of %u bytes from node %u port %u to our port %u: nobody here listens there\n", header.size,
@@ -2696,6 +3003,8 @@ static hakios_apr_events_t apr_events; /* the sound's (hakios.sound.c): what nob
 static hakios_apr_events_t apr_events_second;  /* the microphones' (hakios.mic.c) */
 static LCK_MTX_DECLARE(apr_lock, &adsp_lock_group);     /* one question at a time */
 
+#include "umi_voice_audio_apr.inc"      /* (Phase C stage 2: the call's voice services) */
+
 /* A packet from the DSP's audio services. From the link's thread. */
 static void
 apr_input(const uint8_t *data, uint32_t length)
@@ -2720,6 +3029,9 @@ apr_input(const uint8_t *data, uint32_t length)
 		return;
 	}
 	payload = (header.size < length ? header.size : length) - header_length;
+	if (uva_apr_input(&header, data + header_length, payload)) {
+		return;         /* mailbox and passive voice session clients: umi_voice_audio_apr.inc */
+	}
 	apr_in++;
 	if (header.token != apr_waited_for || apr_waited_for == 0) {
 		hakios_apr_events_t events = apr_events;
@@ -2925,6 +3237,315 @@ battmgr_input(const uint8_t *data, uint32_t length)
 	battmgr.result = m.words[2];
 	battmgr.length = length;
 	os_atomic_inc(&battmgr.answers, release);
+}
+
+/* ---- MHI Satellite IPC on GLINK "mhi_sat": bridges ADSP offload channels 50/51/70/71 + ER 4 to SDX55 ---- */
+
+#define SAT_MAJOR_VERSION       1u
+#define SAT_MINOR_VERSION       0u
+#define SAT_RESERVED_SEQ_NUM    0xffffu
+
+#define SAT_MSG_ID_ACK          0x0au
+#define SAT_MSG_ID_CMD          0x0cu
+#define SAT_MSG_ID_EVT          0x0eu
+
+#define SAT_PKT_RESET_CHAN_CMD  0x10u
+#define SAT_PKT_STOP_CHAN_CMD   0x11u
+#define SAT_PKT_START_CHAN_CMD  0x12u
+#define SAT_PKT_STATE_EVENT     0x20u
+#define SAT_PKT_CMD_COMPLETE    0x21u
+#define SAT_PKT_EE_EVENT        0x40u
+#define SAT_PKT_CTXT_UPDATE_CMD 0x64u
+#define SAT_PKT_IOMMU_MAP_CMD   0x65u
+#define SAT_PKT_CFG_EVENT       0x6eu
+#define SAT_PKT_SYS_ERR_CMD     0xffu
+
+#define SAT_MHI_STATE_M0        2u
+#define SAT_MHI_STATE_SYS_ERR   4u
+#define SAT_MHI_EE_AMSS         2u
+#define SAT_EV_CC_INVALID       0u
+#define SAT_EV_CC_SUCCESS       1u
+
+struct __attribute__((packed)) sat_ipc_header {
+	uint16_t major_ver;
+	uint16_t minor_ver;
+	uint16_t msg_id;
+	uint16_t seq;
+	uint16_t reply_seq;
+	uint16_t payload_size;
+	uint32_t dev_id;
+	uint8_t reserved[8];
+};
+
+struct __attribute__((packed)) sat_ipc_tre {
+	uint64_t ptr;
+	uint32_t dword[2];
+};
+
+_Static_assert(sizeof(struct sat_ipc_header) == 24, "sat_ipc_header must be 24 bytes");
+_Static_assert(sizeof(struct sat_ipc_tre) == 16, "sat_ipc_tre must be 16 bytes");
+
+static LCK_MTX_DECLARE(sat_lock, &adsp_lock_group);
+static struct glink_packet *sat_rx_head, *sat_rx_tail;
+static volatile uint32_t sat_wake_seq;
+static volatile bool sat_wanted, sat_runs;
+static uint16_t sat_tx_seq;
+
+static void
+mhi_sat_wake(void)
+{
+	os_atomic_inc(&sat_wake_seq, relaxed);
+	thread_wakeup((event_t)&sat_wake_seq);
+}
+
+void
+hakios_adsp_mhi_sat_notify(void)
+{
+	sat_say("adsp: mhi_sat: notify: worker %s, channel %s (theirs %u, ack %d, glink up %d broken %d), mdm_ready %d\n",
+	    sat_runs ? "running" : "NOT RUNNING",
+	    glink.channel[CHANNEL_MHI_SAT].open ? "open" : "closed", glink.channel[CHANNEL_MHI_SAT].theirs,
+	    glink.channel[CHANNEL_MHI_SAT].acknowledged ? 1 : 0, glink.up ? 1 : 0, glink.broken ? 1 : 0,
+	    hakios_mdm_sat_ready() ? 1 : 0);
+	if (sat_runs) {
+		mhi_sat_wake();
+	}
+}
+
+static void
+mhi_sat_queue_rx(struct glink_packet *packet)
+{
+	packet->next = NULL;
+	lck_mtx_lock(&sat_lock);
+	if (sat_rx_tail != NULL) {
+		sat_rx_tail->next = packet;
+	} else {
+		sat_rx_head = packet;
+	}
+	sat_rx_tail = packet;
+	lck_mtx_unlock(&sat_lock);
+	mhi_sat_wake();
+}
+
+static int
+mhi_sat_send_msg(uint16_t msg_id, uint16_t reply_seq, struct sat_ipc_tre *tres, unsigned n_tres)
+{
+	uint8_t buf[sizeof(struct sat_ipc_header) + 16 * sizeof(struct sat_ipc_tre)];
+	struct sat_ipc_header *hdr = (struct sat_ipc_header *)buf;
+	uint32_t payload_size = (uint32_t)n_tres * (uint32_t)sizeof(struct sat_ipc_tre);
+
+	if (n_tres > 16 || payload_size > sizeof(buf) - sizeof(*hdr)) {
+		return EMSGSIZE;
+	}
+	sat_tx_seq++;
+	if (sat_tx_seq == SAT_RESERVED_SEQ_NUM) {
+		sat_tx_seq = 0;
+	}
+	memset(hdr, 0, sizeof(*hdr));
+	hdr->major_ver = SAT_MAJOR_VERSION;
+	hdr->minor_ver = SAT_MINOR_VERSION;
+	hdr->msg_id = msg_id;
+	hdr->seq = sat_tx_seq;
+	hdr->reply_seq = reply_seq;
+	hdr->payload_size = (uint16_t)payload_size;
+	hdr->dev_id = HAKIOS_MHI_SAT_DEV_ID;
+	if (payload_size != 0) {
+		memcpy(hdr + 1, tres, payload_size);
+	}
+	return glink_send(&glink.channel[CHANNEL_MHI_SAT], buf, (uint32_t)sizeof(*hdr) + payload_size);
+}
+
+static void
+mhi_sat_handle_packet(const uint8_t *data, uint32_t length, bool *hello_sent)
+{
+	const struct sat_ipc_header *hdr;
+	const struct sat_ipc_tre *in_tre;
+	struct sat_ipc_tre rsp[16];
+	unsigned n_tres;
+
+	if (length < sizeof(*hdr)) {
+		sat_say("adsp: mhi_sat: short packet (%u bytes)\n", length);
+		return;
+	}
+	hdr = (const struct sat_ipc_header *)data;
+	if (hdr->major_ver != SAT_MAJOR_VERSION || hdr->minor_ver != SAT_MINOR_VERSION ||
+	    (uint32_t)hdr->payload_size != length - sizeof(*hdr) ||
+	    (hdr->payload_size % sizeof(struct sat_ipc_tre)) != 0) {
+		sat_say("adsp: mhi_sat: malformed header ver=%u.%u id=%#x len=%u payload=%u\n", hdr->major_ver, hdr->minor_ver,
+		    hdr->msg_id, length, hdr->payload_size);
+		return;
+	}
+	if (hdr->msg_id != SAT_MSG_ID_CMD) {
+		sat_say("adsp: mhi_sat: packet id=%#x seq=%u reply=%u len=%u (not CMD)\n", hdr->msg_id, hdr->seq,
+		    hdr->reply_seq, length);
+		return;
+	}
+	n_tres = hdr->payload_size / (unsigned)sizeof(struct sat_ipc_tre);
+	if (n_tres == 0 || n_tres > 16) {
+		sat_say("adsp: mhi_sat: unsupported TRE count %u\n", n_tres);
+		return;
+	}
+	in_tre = (const struct sat_ipc_tre *)(data + sizeof(*hdr));
+	for (unsigned i = 0; i < n_tres; i++) {
+		uint32_t type = (in_tre[i].dword[1] >> 16) & 0xffu;
+		uint32_t id = (in_tre[i].dword[1] >> 24) & 0xffu;
+		uint64_t rsp_ptr = 0;
+		uint32_t ccs = SAT_EV_CC_INVALID;
+		int rc = EINVAL;
+
+		switch (type) {
+		case SAT_PKT_IOMMU_MAP_CMD: {
+			uint64_t phys = in_tre[i].ptr;
+			uint32_t size = in_tre[i].dword[0];
+			uint64_t iova = 0;
+
+			rc = hakios_mdm_iommu_map(phys, size, &iova);
+			if (rc == 0) {
+				rsp_ptr = iova;
+				ccs = SAT_EV_CC_SUCCESS;
+			}
+			sat_say("adsp: mhi_sat: IOMMU_MAP phys=%#llx len=%#x -> rc=%d iova=%#llx\n", phys, size, rc, rsp_ptr);
+			break;
+		}
+		case SAT_PKT_CTXT_UPDATE_CMD: {
+			bool is_er = (in_tre[i].dword[1] & 1u) != 0;
+
+			rc = hakios_mdm_sat_update_ctxt(is_er, id, in_tre[i].ptr, in_tre[i].dword[0]);
+			if (rc == 0) {
+				ccs = SAT_EV_CC_SUCCESS;
+			}
+			sat_say("adsp: mhi_sat: CTXT_UPDATE %s %u base=%#llx size=%#x -> rc=%d\n", is_er ? "ECA" : "CCA", id,
+			    in_tre[i].ptr, in_tre[i].dword[0], rc);
+			break;
+		}
+		case SAT_PKT_START_CHAN_CMD:
+			rc = hakios_mdm_sat_chan_cmd(ALIOTH_MHI_CMD_START, id);
+			if (rc == 0) {
+				ccs = SAT_EV_CC_SUCCESS;
+			}
+			sat_say("adsp: mhi_sat: START_CHAN %u -> rc=%d\n", id, rc);
+			break;
+		case SAT_PKT_STOP_CHAN_CMD:
+			rc = hakios_mdm_sat_chan_cmd(ALIOTH_MHI_CMD_STOP, id);
+			if (rc == 0) {
+				ccs = SAT_EV_CC_SUCCESS;
+			}
+			sat_say("adsp: mhi_sat: STOP_CHAN %u -> rc=%d\n", id, rc);
+			break;
+		case SAT_PKT_RESET_CHAN_CMD:
+			rc = hakios_mdm_sat_chan_cmd(ALIOTH_MHI_CMD_RESET, id);
+			if (rc == 0) {
+				ccs = SAT_EV_CC_SUCCESS;
+			}
+			sat_say("adsp: mhi_sat: RESET_CHAN %u -> rc=%d\n", id, rc);
+			break;
+		case SAT_PKT_SYS_ERR_CMD:
+			*hello_sent = false;
+			ccs = SAT_EV_CC_SUCCESS;
+			sat_say("adsp: mhi_sat: SYS_ERR_CMD\n");
+			break;
+		default:
+			sat_say("adsp: mhi_sat: unknown CMD type %#x id=%u\n", type, id);
+			break;
+		}
+		rsp[i].ptr = rsp_ptr;
+		rsp[i].dword[0] = ccs << 24;
+		rsp[i].dword[1] = SAT_PKT_CMD_COMPLETE << 16;
+	}
+	int send_rc = mhi_sat_send_msg(SAT_MSG_ID_EVT, hdr->seq, rsp, n_tres);
+	if (send_rc != 0) {
+		sat_say("adsp: mhi_sat: reply send seq=%u failed (%d)\n", hdr->seq, send_rc);
+	}
+}
+
+static void
+mhi_sat_worker(__unused void *arg, __unused wait_result_t wr_result)
+{
+	bool hello_sent = false;
+	uint64_t next_retry_us = 0;
+
+	sat_tx_seq = 0;
+	while (sat_wanted) {
+		struct glink_packet *packet = NULL;
+		bool ch_open = glink.up && !glink.broken && glink.channel[CHANNEL_MHI_SAT].open;
+		bool mdm_ready = hakios_mdm_sat_ready();
+		uint32_t wake_before = os_atomic_load(&sat_wake_seq, relaxed);
+
+		if (!ch_open) {
+			hello_sent = false;
+		} else if (!hello_sent && mdm_ready && now_us() >= next_retry_us) {
+			struct sat_ipc_tre hello[3];
+
+			hello[0].ptr = HAKIOS_MHI_SAT_BAR_PHYS;
+			hello[0].dword[0] = (HAKIOS_MHI_SAT_ER_BASE << 16) | (HAKIOS_MHI_SAT_NUM_ER & 0xffffu);
+			hello[0].dword[1] = SAT_PKT_CFG_EVENT << 16;
+
+			hello[1].ptr = 0;
+			hello[1].dword[0] = SAT_MHI_STATE_M0 << 24;
+			hello[1].dword[1] = SAT_PKT_STATE_EVENT << 16;
+
+			hello[2].ptr = 0;
+			hello[2].dword[0] = SAT_MHI_EE_AMSS << 24;
+			hello[2].dword[1] = SAT_PKT_EE_EVENT << 16;
+
+			int rc = mhi_sat_send_msg(SAT_MSG_ID_EVT, SAT_RESERVED_SEQ_NUM, hello, 3);
+			if (rc == 0) {
+				hello_sent = true;
+				sat_say("adsp: mhi_sat: HELLO sent (dev %#x, bar %#llx, er %u+%u)\n", HAKIOS_MHI_SAT_DEV_ID,
+				    HAKIOS_MHI_SAT_BAR_PHYS, HAKIOS_MHI_SAT_ER_BASE, HAKIOS_MHI_SAT_NUM_ER);
+			} else {
+				sat_say("adsp: mhi_sat: HELLO send failed (%d); retrying\n", rc);
+				next_retry_us = now_us() + 200000;
+			}
+		} else if (hello_sent && !mdm_ready) {
+			struct sat_ipc_tre err_evt;
+
+			err_evt.ptr = 0;
+			err_evt.dword[0] = SAT_MHI_STATE_SYS_ERR << 24;
+			err_evt.dword[1] = SAT_PKT_STATE_EVENT << 16;
+			(void)mhi_sat_send_msg(SAT_MSG_ID_EVT, SAT_RESERVED_SEQ_NUM, &err_evt, 1);
+			hello_sent = false;
+			sat_say("adsp: mhi_sat: SYS_ERR event sent\n");
+		}
+
+		for (;;) {
+			lck_mtx_lock(&sat_lock);
+			if ((packet = sat_rx_head) != NULL) {
+				sat_rx_head = packet->next;
+				if (sat_rx_head == NULL) {
+					sat_rx_tail = NULL;
+				}
+			}
+			lck_mtx_unlock(&sat_lock);
+			if (packet == NULL) {
+				break;
+			}
+			mhi_sat_handle_packet(packet->data, packet->length, &hello_sent);
+			kfree_data(packet, sizeof(*packet) + packet->length);
+		}
+
+		lck_mtx_lock(&sat_lock);
+		bool more = sat_rx_head != NULL;
+		lck_mtx_unlock(&sat_lock);
+		if (more || !sat_wanted) {
+			continue;
+		}
+		assert_wait_timeout((event_t)&sat_wake_seq, THREAD_UNINT, 200, NSEC_PER_MSEC);
+		if (os_atomic_load(&sat_wake_seq, relaxed) != wake_before || !sat_wanted) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		} else {
+			(void)thread_block(THREAD_CONTINUE_NULL);
+		}
+	}
+	lck_mtx_lock(&sat_lock);
+	while (sat_rx_head != NULL) {
+		struct glink_packet *packet = sat_rx_head;
+		sat_rx_head = packet->next;
+		kfree_data(packet, sizeof(*packet) + packet->length);
+	}
+	sat_rx_tail = NULL;
+	lck_mtx_unlock(&sat_lock);
+	sat_runs = false;
+	thread_terminate(current_thread());
 }
 
 /* One property asked for and its answer waited for (a second at most); one thread asks at a time (battmgr_thread). */
@@ -3185,12 +3806,19 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			busy = true;
 			if (from == CHANNEL_QRTR) {
 				qrtr_input(packet->data, packet->length);
+				kfree_data(packet, sizeof(*packet) + packet->length);
 			} else if (from == CHANNEL_PMIC) {
 				battmgr_input(packet->data, packet->length);
+				kfree_data(packet, sizeof(*packet) + packet->length);
+			} else if (from == CHANNEL_MHI_SAT) {
+				mhi_sat_queue_rx(packet);
 			} else {
 				apr_input(packet->data, packet->length);
+				kfree_data(packet, sizeof(*packet) + packet->length);
 			}
-			kfree_data(packet, sizeof(*packet) + packet->length);
+		}
+		if (fwd_to_dsp_out != fwd_to_dsp_in && fwd_drain()) {
+			busy = true;    /* (3d, voice_qrtr_fwd) the modem's datagrams for the DSP */
 		}
 		/* (glink_follow: the DSP's own traffic leaves at least `follow' quick looks, and never shortens a window of ours) */
 		quiet = !busy ? quiet + 1 : (follow != 0 && !ours) ? MIN(quiet, LINK_QUIET - follow) : 0;
@@ -3204,6 +3832,13 @@ link_stop(void)
 {
 	struct glink_packet *packet;
 
+	if (sat_runs) {
+		sat_wanted = false;
+		mhi_sat_wake();
+		for (unsigned ms = 0; ms < 2000 && sat_runs; ms++) {
+			sleep_ms(1);
+		}
+	}
 	if (link_runs) {
 		link_wanted = false;
 		link_kick++;
@@ -3312,6 +3947,14 @@ step_link(void)
 	}
 	thread_set_thread_name(thread, "adsp:link_thread");
 	thread_deallocate(thread);
+	sat_wanted = sat_runs = true;
+	if (kernel_thread_start(mhi_sat_worker, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "adsp:mhi_sat");
+		thread_deallocate(thread);
+	} else {
+		sat_wanted = sat_runs = false;
+		printf("adsp: mhi_sat: no thread\n");
+	}
 	for (unsigned ms = 0; ms < 5000 && !glink.channel[CHANNEL_QRTR].open && !glink.broken; ms++) {
 		sleep_ms(1);
 	}

@@ -49,6 +49,7 @@
 
 #define TYPE_TRANSFER           0x02
 #define TYPE_RESET_CHANNEL      0x10
+#define TYPE_STOP_CHANNEL       0x11
 #define TYPE_START_CHANNEL      0x12
 #define TYPE_STATE              0x20
 #define TYPE_COMMAND_DONE       0x21
@@ -73,8 +74,8 @@
 #define CHANNEL_BURST_ON        (3u << 8)
 #define COMMAND_MS              5000    /* kona-mhi.dtsi: mhi,timeout (IP_HW0 may take >2s) */
 
-static const uint32_t event_elements[ALIOTH_MHI_EVENT_RINGS] = { 32, 256, 256, 32, 1024, 2048 };
-static const uint32_t event_vectors[ALIOTH_MHI_EVENT_RINGS] = { 1, 2, 3, 4, 5, 6 };       /* mhi,msi (polled all the same) */
+static const uint32_t event_elements[ALIOTH_MHI_EVENT_RINGS] = { 32, 256, 256, 32, 0, 1024, 2048 };
+static const uint32_t event_vectors[ALIOTH_MHI_EVENT_RINGS] = { 1, 2, 3, 4, 0, 5, 6 };       /* mhi,msi (polled all the same) */
 
 static unsigned
 event_ring_count(const struct alioth_mhi *host)
@@ -86,6 +87,12 @@ static unsigned
 sw_event_ring_count(const struct alioth_mhi *host)
 {
 	return host->use_hw_events ? ALIOTH_MHI_EVENT_RINGS - ALIOTH_MHI_HW_EVENTS : 3;
+}
+
+static bool
+is_offload_event(const struct alioth_mhi *host, unsigned r)
+{
+	return host->use_hw_events && r == ALIOTH_MHI_OFFLOAD_ER;
 }
 
 static void
@@ -437,6 +444,9 @@ alioth_mhi_ready(struct alioth_mhi *host, const struct alioth_mhi_known *known, 
 		struct alioth_mhi_ring *ring = &host->event[i];
 		volatile uint32_t *c = context_of(&host->event_contexts, i);
 
+		if (is_offload_event(host, i)) {
+			continue;
+		}
 		if ((error = ring_allocate(host, ring, event_elements[i])) != 0) {
 			return error;
 		}
@@ -480,7 +490,9 @@ alioth_mhi_ready(struct alioth_mhi *host, const struct alioth_mhi_known *known, 
 	wr64(host, MHIDATALIMIT, host->io->window_last);
 	write_barrier();
 	for (unsigned i = 0; i < sw_event_ring_count(host); i++) {
-		wr64(host, host->event_db + i * 8, host->event[i].wp);
+		if (!is_offload_event(host, i)) {
+			wr64(host, host->event_db + i * 8, host->event[i].wp);
+		}
 	}
 	host->ready = true;
 	wr(host, MHICTRL, (control & ~0xff00u) | STATE_M0 << 8);
@@ -728,7 +740,7 @@ alioth_mhi_poll(struct alioth_mhi *host)
 	}
 	for (unsigned r = 0; r < event_ring_count(host); r++) {
 		int error;
-		if (r >= sw_event_ring_count(host) && !host->hw_events_ready) {
+		if (is_offload_event(host, r) || (r >= sw_event_ring_count(host) && !host->hw_events_ready)) {
 			continue;
 		}
 		error = service(host, r);
@@ -758,6 +770,7 @@ command(struct alioth_mhi *host, unsigned type, unsigned number)
 	set64(host->command_context.bytes, 9, after);
 	sync(host, &host->commands.dma);
 	sync(host, &host->command_context);
+	sync(host, &host->event_contexts);
 	sync(host, &host->channel_contexts);    /* (START/RESET read the channel's context) */
 	write_barrier();
 	wr64(host, CRDB, after);
@@ -786,8 +799,9 @@ command(struct alioth_mhi *host, unsigned type, unsigned number)
 	uint32_t st = rd(host, MHISTATUS);
 	say(host, "MHI: A COMMAND WAS NOT ANSWERED: type, channel, status", type, number, st);
 	/* Deferrable IP_HW0 channel startup should not poison a live M0 AMSS link if it timed out. */
-	if (type == TYPE_START_CHANNEL && number >= 100 && st != UINT32_MAX && !(st & STATUS_SYSERR) &&
-	    STATE_OF(st) == STATE_M0) {
+	if (((type == TYPE_START_CHANNEL && number >= 100) ||
+	    number == 50 || number == 51 || number == 70 || number == 71 || number == 80 || number == 81) &&
+	    st != UINT32_MAX && !(st & STATUS_SYSERR) && STATE_OF(st) == STATE_M0) {
 		host->commands.rp = after;
 		host->command_pending = UINT64_MAX;
 	} else {
@@ -899,6 +913,62 @@ alioth_mhi_close(struct alioth_mhi *host, unsigned number)
 	error = command(host, TYPE_RESET_CHANNEL, number);
 	channel_forget(host, number);
 	return error;
+}
+
+int
+alioth_mhi_offload_context(struct alioth_mhi *host, bool is_er, unsigned id, uint64_t base, uint64_t size)
+{
+	volatile uint32_t *c;
+	struct alioth_mhi_dma *table;
+
+	if (host == NULL || host->io == NULL) {
+		return EINVAL;
+	}
+	if (host->poisoned) {
+		return EIO;
+	}
+	if (!host->ready) {
+		return EBUSY;
+	}
+	if (is_er) {
+		if (!is_offload_event(host, id) || id >= event_ring_count(host)) {
+			return EINVAL;
+		}
+		table = &host->event_contexts;
+	} else {
+		if (id >= ALIOTH_MHI_CONTEXTS || id >= host->channels || channel_of(host, id) != NULL) {
+			return EINVAL;
+		}
+		table = &host->channel_contexts;
+	}
+	c = context_of(table, id);
+	for (unsigned i = 0; i < CONTEXT_WORDS; i++) {
+		c[i] = 0;
+	}
+	/* MHI_CTXT_TYPE_GENERIC (0xA) matches Linux mhi_satellite's mhi_generic_ctxt layout. */
+	c[1] = 0xau;
+	set64(c, 3, base);
+	set64(c, 5, size);
+	sync(host, table);
+	write_barrier();
+	return 0;
+}
+
+int
+alioth_mhi_offload_command(struct alioth_mhi *host, unsigned cmd, unsigned channel)
+{
+	if (host == NULL || host->io == NULL || channel >= ALIOTH_MHI_CONTEXTS || channel >= host->channels ||
+	    channel_of(host, channel) != NULL ||
+	    (cmd != TYPE_RESET_CHANNEL && cmd != TYPE_STOP_CHANNEL && cmd != TYPE_START_CHANNEL)) {
+		return EINVAL;
+	}
+	if (host->poisoned) {
+		return EIO;
+	}
+	if (!host->ready) {
+		return EBUSY;
+	}
+	return command(host, cmd, channel);
 }
 
 int

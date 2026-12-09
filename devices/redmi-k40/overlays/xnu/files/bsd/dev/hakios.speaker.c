@@ -2328,3 +2328,24 @@ hakios_speaker_init(void)
 		thread_deallocate(thread);
 	}
 }
+
+/*
+ * (Phase C stage 3, hakios.voice.inc) A call on the earpiece: the loudspeaker amplifier (@41, bottom/right, slot 1)
+ * muted -- its analog output mute, as umi_speaker_start() keeps it while power comes up -- and the earpiece
+ * amplifier (@40 "RCV", top/left, slot 0) left as it is; false gives the loudspeaker back. Both amplifiers keep
+ * running, so the protection DSPs, the shared port and the health looks are as for iOS's sound.
+ */
+bool
+umi_speaker_voice_receiver(bool receiver)
+{
+	if (!umi_output_ready || !umi_output_on || umi_reset_asserted) {
+		return !receiver;       /* (nothing playing: nothing to mute; muting asked for fails) */
+	}
+	if (!umi_cs35l41_update(UMI_AMP_SPK_ADDR, 0x2024, 0x10, receiver ? 0x10 : 0)) {
+		say("umi-audio: amp %#x: the call's %s did not take\n", UMI_AMP_SPK_ADDR, receiver ? "mute" : "unmute");
+		return false;
+	}
+	say("umi-audio: amp %#x %s (the call: %s)\n", UMI_AMP_SPK_ADDR, receiver ? "muted" : "unmuted",
+	    receiver ? "earpiece @40 only" : "both");
+	return true;
+}

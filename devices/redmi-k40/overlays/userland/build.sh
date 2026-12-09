@@ -162,6 +162,7 @@ INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd conta
 /redwood/lib/libhakios.sb.dylib SpringBoard
 /redwood/lib/libhakios.np.dylib SpringBoard
 /redwood/lib/libhakios.media.dylib mediaserverd
+/redwood/lib/libhakios.call-route.dylib InCallService
 /redwood/lib/libhakios.app.dylib Sileo
 /redwood/lib/libhakios.tweaks.dylib Preferences
 /redwood/lib/libhakios.prefs.dylib Preferences
@@ -413,6 +414,9 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 			-o obj/libhakios.fairplay.dylib src/inject_fairplay.c
 		# the output device of the audio server: a plug-in for CoreAudio's HAL
 		$DYN -bundle -framework CoreFoundation -o obj/HakiosAudio src/audio_plugin.c
+		$DYN -fobjc-arc -dynamiclib -framework Foundation -framework UIKit \
+			-I../devices/redmi-k40/overlays/xnu/files/bsd/dev -install_name /redwood/lib/libhakios.call-route.dylib \
+			-o obj/libhakios.call-route.dylib src/inject_call_route.m
 		if [ -n "$GL" ]; then
 			GL_PRE=${PREBUILT_GL_DIR:-../prebuilt/userland}
 			if [ "${PREBUILT_GL-0}" = 1 ] && [ -f "$GL_PRE/libOSMesa.8.dylib" ] && [ -f "$GL_PRE/libhakios.gl.dylib" ]; then
@@ -561,6 +565,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		cp obj/HakiosAudio root/lib/HakiosAudio.driver/
 		cp src/audio_plugin.plist root/lib/HakiosAudio.driver/Info.plist
 	fi
+	[ -f obj/libhakios.call-route.dylib ] && cp obj/libhakios.call-route.dylib root/lib/
 	if [ -n "$GL" ]; then
 		cp obj/libOSMesa.8.dylib root/lib/
 		cp obj/gl_test root/bin/

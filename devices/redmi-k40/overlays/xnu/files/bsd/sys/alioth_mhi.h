@@ -14,7 +14,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define ALIOTH_MHI_EVENT_RINGS  6               /* 0 control, 1..3 data, 4..5 hardware IP_HW0 (100/101) */
+#define ALIOTH_MHI_EVENT_RINGS  7               /* 0 control, 1..3 data, 4 offload (ADSP), 5..6 hardware IP_HW0 (100/101) */
+#define ALIOTH_MHI_OFFLOAD_ER   4               /* ADSP mhi_sat managed event ring */
 #define ALIOTH_MHI_HW_EVENTS    2               /* trailing hardware event rings (NER - NHWER .. NER - 1) */
 #define ALIOTH_MHI_OPEN         10              /* channels open at once */
 #define ALIOTH_MHI_CONTEXTS     256             /* channel contexts: the most MHICFG can count */
@@ -111,6 +112,12 @@ int alioth_mhi_enable_hw_events(struct alioth_mhi *);
 uint32_t alioth_mhi_tx_room(const struct alioth_mhi *, unsigned channel);
 int alioth_mhi_poll(struct alioth_mhi *);
 int alioth_mhi_wait_ee(struct alioth_mhi *, uint32_t ee, unsigned timeout_ms);
+/* Offload channel/event helpers for ADSP mhi_sat (generic context + START/STOP/RESET channel commands). */
+#define ALIOTH_MHI_CMD_RESET    0x10u
+#define ALIOTH_MHI_CMD_STOP     0x11u
+#define ALIOTH_MHI_CMD_START    0x12u
+int alioth_mhi_offload_context(struct alioth_mhi *, bool is_er, unsigned id, uint64_t base, uint64_t size);
+int alioth_mhi_offload_command(struct alioth_mhi *, unsigned cmd, unsigned channel);
 
 /*
  * The SBL's images, over SAHARA (channels 2 to the device and 3 from it, event ring 1): asked for by id, served

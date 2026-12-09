@@ -102,6 +102,9 @@ static uint32_t guard_as = UINT32_MAX;  /* boot-arg sound_guard_as=N: the guard 
 /* UMI uses tertiary MI2S and Cirrus protection; level 3 is a capped tone test. */
 static bool umi_profile;
 static uint16_t active_port = 0x9000;
+/* (Phase C stage 3, hakios.voice.inc) the call owns the playback AFE port and the amplifiers: the feeder and the
+ * watcher park, iOS's writes are taken and let go; set and cleared only by the voice worker */
+static bool voice_claimed;
 static char last_write[96] = "nothing written";
 
 /* ---- what is said: to the loader's log as well, as it happens ---------------------------------------- */
@@ -597,6 +600,18 @@ static struct {
 static vm_offset_t buffer;              /* BUFFER_BYTES of ours, the periods (and MIC_BYTES behind them: the microphones') */
 static uint64_t buffer_address;         /* as the DSP is to know it */
 
+/*
+ * The modem's voice mailbox (hakios.voice.inc). The modem writes a call's downlink into it over PCIe and reads the
+ * uplink from it; the DSP sees the same memory at MAILBOX_ADDRESS of its own view. 128 KB, as the vendor's
+ * reserved-memory node has it (mailbox_region: size 0x20000, alignment 0x400000). It sits a megabyte above the
+ * periods, in third-level entries of its own, so it never moves the sound's or the microphones' addresses.
+ */
+#define MAILBOX_BYTES           (32 * 4096)
+#define MAILBOX_ADDRESS         (AUDIO_ADDRESSES + 0x100000ull)
+static vm_offset_t mailbox;             /* the memory itself (the modem's allocator: one piece, physical) */
+static uint64_t mailbox_physical;       /* (Phase C stage 2) its physical address, as the allocator gave it */
+static uint64_t mailbox_address;        /* as the DSP is to know it */
+
 static void
 space_context_save(void)
 {
@@ -778,6 +793,12 @@ space_on(void)
 	for (unsigned page = 0; page < SHARED_BYTES / 4096; page++) {
 		third[(AUDIO_ADDRESSES >> 12 & 0x1ff) + page] = kvtophys(buffer + 4096 * page) | AUDIO_PTE;
 	}
+	if (mailbox != 0) {
+		/* the voice mailbox's own entries, a megabyte above the periods (hakios_voice_mailbox_map) */
+		for (unsigned page = 0; page < MAILBOX_BYTES / 4096; page++) {
+			third[(MAILBOX_ADDRESS >> 12 & 0x1ff) + page] = (mailbox_physical + 4096 * page) | AUDIO_PTE;
+		}
+	}
 	for (vm_offset_t line = space.tables; line < space.tables + 3 * 4096; line += 64) {
 		__asm__ volatile ("dc civac, %0" : : "r" (line));
 	}
@@ -911,6 +932,86 @@ hakios_audio_dsp_memory_put(void)
 {
 	lck_mtx_lock(&hakios_smmu_lock);
 	shared_put(1);
+	lck_mtx_unlock(&hakios_smmu_lock);
+}
+
+/*
+ * The modem's voice mailbox in the DSP's view (hakios.voice.inc): 128 KB at MAILBOX_ADDRESS, in entries of the
+ * audio context's third-level table that nothing else uses. The memory comes from the modem's allocator, so it is
+ * one piece of physical memory and the modem's SMMU maps the same piece. With hakios_smmu_lock held by this.
+ */
+bool
+hakios_audio_dsp_mailbox(uintptr_t *memory, uint64_t *dsp_address, uint64_t *pcie_address, uint32_t *bytes)
+{
+	uint64_t pcie = 0, physical = 0;
+	void *ours = NULL;
+	bool ok;
+
+	if (memory == NULL || dsp_address == NULL || pcie_address == NULL || bytes == NULL) {
+		return false;
+	}
+	lck_mtx_lock(&hakios_smmu_lock);
+	ok = shared_get(2);
+	if (ok && mailbox == 0) {
+		if (hakios_mdm_dma_allocate(MAILBOX_BYTES, &pcie, &ours, &physical) != 0 || ours == NULL) {
+			say("sound: the modem has no room for the voice mailbox\n");
+			ok = false;
+		} else {
+			mailbox = (vm_offset_t)ours;
+			/*
+			 * (Phase C stage 2) `ours' may be the allocator's write-combined I/O view (ml_io_map_unmappable),
+			 * whose kvtophys() is not something to count on: the allocator's own physical address is used. It is
+			 * one piece (kmem_alloc_contig), so page N is physical + N * 4096.
+			 */
+			mailbox_physical = physical;
+		}
+	}
+	if (ok && !space.passed) {
+		uint64_t *third = (uint64_t *)(space.tables + 8192);
+
+		if (!space.on) {
+			say("sound: the voice mailbox needs the audio context, and it is not up\n");
+			ok = false;
+		} else {
+			for (unsigned page = 0; page < MAILBOX_BYTES / 4096; page++) {
+				third[(MAILBOX_ADDRESS >> 12 & 0x1ff) + page] = (mailbox_physical + 4096 * page) | AUDIO_PTE;
+			}
+			for (vm_offset_t line = space.tables + 8192; line < space.tables + 3 * 4096; line += 64) {
+				__asm__ volatile ("dc civac, %0" : : "r" (line));
+			}
+			__asm__ volatile ("dsb sy");
+			put(&apps_smmu_context, "tlbiasid", SMMU_CB_TLBIASID, space.context);
+			put(&apps_smmu_context, "tlbsync", SMMU_CB_TLBSYNC, 1);
+			for (unsigned ms = 0; rd(apps_smmu_context.base + SMMU_CB_TLBSTATUS) & 1; ms++) {
+				if (ms == 100) {
+					say("sound: the SMMU does not finish forgetting before the mailbox is mapped\n");
+					break;
+				}
+				sleep_ms(1);
+			}
+			mailbox_address = MAILBOX_ADDRESS | AUDIO_STREAM_BITS;
+		}
+	} else if (ok && space.passed) {
+		mailbox_address = mailbox_physical | AUDIO_STREAM_BITS;
+	}
+	lck_mtx_unlock(&hakios_smmu_lock);
+	if (!ok) {
+		return false;
+	}
+	*memory = mailbox;
+	*dsp_address = mailbox_address;
+	*pcie_address = pcie;
+	*bytes = MAILBOX_BYTES;
+	say("sound: the voice mailbox is the DSP's at %#llx (%u KB, third-level entries %u to %u)\n", mailbox_address,
+	    MAILBOX_BYTES / 1024, MAILBOX_ADDRESS >> 12 & 0x1ff, (MAILBOX_ADDRESS >> 12 & 0x1ff) + MAILBOX_BYTES / 4096 - 1);
+	return true;
+}
+
+void
+hakios_audio_dsp_mailbox_put(void)
+{
+	lck_mtx_lock(&hakios_smmu_lock);
+	shared_put(2);
 	lck_mtx_unlock(&hakios_smmu_lock);
 }
 
@@ -1237,6 +1338,7 @@ static int16_t ring[RING_FRAMES * 2];
 static volatile uint32_t ring_head, ring_tail;  /* frames: written by the sink, taken by the feeder */
 static volatile uint64_t last_sound_us;         /* when the latest write that was not silence came */
 static volatile bool feeder_runs, watcher_runs;
+static bool voice_feeder_parked, voice_watcher_parked;  /* (hakios.voice.inc) parked while voice_claimed */
 static uint64_t fed_frames, silent_frames, ios_frames;
 static volatile uint32_t ios_peak;              /* the largest sample since the amplifiers last started */
 /* boot-arg sound_idle=N (E8, 11-22): the watcher, amplifiers off, naps up to N ms; the sink's sound wakes it */
@@ -1258,6 +1360,9 @@ static uint32_t lag_frames, held_periods, dropped_silence;
 static uint32_t
 ios_sink(const int16_t *frames, uint32_t count)
 {
+	if (__atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE)) {
+		return count;            /* (a call owns the port: iOS's silence is taken and let go) */
+	}
 	uint32_t head = ring_head, room = RING_FRAMES - (head - ring_tail), taken = count < room ? count : room;
 	bool sound = false;
 
@@ -1406,6 +1511,22 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 		sent += period_write(p);
 	}
 	while (!stopping) {
+		if (__atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE)) {
+			/* (hakios.voice.inc) a call owns the port: parked until it gives it back, then the periods again */
+			__atomic_store_n(&voice_feeder_parked, true, __ATOMIC_RELEASE);
+			while (__atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE) && !stopping) {
+				sleep_ms(2);
+			}
+			__atomic_store_n(&voice_feeder_parked, false, __ATOMIC_RELEASE);
+			if (stopping) {
+				break;
+			}
+			returned = 0;
+			for (unsigned p = 0; p < PERIODS; p++) {
+				period_fill_ios(p);
+				sent += period_write(p);
+			}
+		}
 		uint32_t back = returned;
 		static bool was_on;
 
@@ -1560,6 +1681,24 @@ watch(void)
 	}
 
 	while (!stopping) {
+		if (__atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE)) {
+			/* (hakios.voice.inc) a call owns the amplifiers: they are its until it gives them back */
+			guard_off(true);
+			if (on) {
+				speaker_stop();
+				on = false;
+			}
+			__atomic_store_n(&voice_watcher_parked, true, __ATOMIC_RELEASE);
+			while (__atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE) && !stopping) {
+				sleep_ms(2);
+			}
+			__atomic_store_n(&voice_watcher_parked, false, __ATOMIC_RELEASE);
+			generation = 0;         /* (iOS's volume, read again) */
+			if (stopping) {
+				break;
+			}
+			continue;
+		}
 		uint64_t now = now_us(), sounded = last_sound_us;
 		uint32_t extra_now, generation_now;
 		bool muted_now;
@@ -1973,3 +2112,5 @@ hakios_sound_quiesce(void)
 	if (umi_profile) umi_speaker_quiesce();
 	else hakios_speaker_quiesce();
 }
+
+#include "hakios.voice.inc"

@@ -33,6 +33,7 @@ int umi_bb_data_input(uint32_t mux, const uint8_t *ip, uint32_t length);
 /* The next uplink IP packet (at most `room` bytes) and its mux, or 0. */
 uint32_t umi_bb_data_take(uint8_t *mux, uint8_t *ip, uint32_t room);
 void umi_bb_report(unsigned second);
+void umi_voice_codec_replay(void); /* optional codec observer's metadata, on return to the loader */
 
 /* umi_modem.c: wake the service thread (callable from any thread). */
 void umi_modem_wake(void);

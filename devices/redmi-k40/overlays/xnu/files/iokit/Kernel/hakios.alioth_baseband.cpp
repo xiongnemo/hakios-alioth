@@ -2033,6 +2033,11 @@ extern "C" void umi_bb_publish(void)
   ims_dad_hold_call = thread_call_allocate(ims_dad_hold_fire, nullptr);
   ims_rtp_trip_call = thread_call_allocate(ims_rtp_trip_fire, nullptr);   /* IMSRTP 0x28: one round trip */
   if (!voice_switch_call) VOICE_LOG("switch worker unavailable; voice diagnostics disabled\n");
+  int vforce = 0;
+  voice_forced = PE_parse_boot_argn("mdm_voice", &vforce, sizeof vforce) && vforce != 0;
+  int codec_diag = 0;
+  voice_codec_enabled = PE_parse_boot_argn("voice_codec_diag", &codec_diag, sizeof codec_diag) && codec_diag == 1;
+  if (voice_forced) VOICE_LOG("voice observer forced on by mdm_voice=1 (call diagnostics)\n");
   if (!ims_switch_call) IMS_LOG("switch worker unavailable; IMS bearer changes disabled\n");
   if (!ims_dad_call) IMS_LOG("DAD indication worker unavailable; synthesized DAD complete disabled\n");
   if (!ims_dad_hold_call) IMS_LOG("DAD hold timer unavailable; the modem poll releases held replies\n");
@@ -2125,6 +2130,8 @@ extern "C" void umi_bb_modem_lost(void)
   ims_imss_chain = 0;   /* the 0x2a control-point registration died with the modem: redo the preamble */
   cellinfo_finish(3); cellinfo.pending = false; cellinfo.port = 0; cellinfo.sampled = false; cellinfo.release = false;
   voice.node = voice.port = 0; voice.pending = 0;
+  bzero(voice_reg, sizeof voice_reg);
+  codec_forget(false);
   IOLockUnlock(bb_lock);
   bb_set_bootstage(0, true);   /* PBL: to ABM the baseband is down again */
   bb_set_baseband_state(0);
@@ -2148,6 +2155,7 @@ extern "C" void umi_bb_del_server(uint32_t service, uint32_t node, uint32_t port
   if (!bb_published) return;
   IOLockLock(bb_lock);
   cbq_server_del(&bb_qmux, service, node, port);
+  if (service == 9 && codec_client.node == node && codec_client.port == port) codec_forget(true);
   if (service == UMI_IMS_IMSA && ims_audit.node == node && ims_audit.port == port) {
     ims_audit.registration = -1; ims_audit.pending = false; ims_audit.bound = false; ims_audit.indications = 0;
     ims_audit.release = true; ims_audit.port = 0;
@@ -2194,10 +2202,11 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
     }
     return 0;
   }
-  if (dst_port == VOICE_PORT) {
+  if (dst_port == VOICE_PORT || (voice_codec_enabled && dst_port == VOICE_CODEC_PORT)) {
     if (bb_published) {
       IOLockLock(bb_lock);
-      voice_receive(src_node, src_port, static_cast<const uint8_t *>(body), size);
+      if (dst_port == VOICE_CODEC_PORT) codec_receive(src_node, src_port, static_cast<const uint8_t *>(body), size);
+      else voice_receive(src_node, src_port, static_cast<const uint8_t *>(body), size);
       IOLockUnlock(bb_lock);
     }
     return 1;
@@ -2311,6 +2320,9 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
   uint8_t voice_packet[7];
   uint32_t voice_node = 0, voice_port = 0;
   bool voice_release;
+  uint8_t codec_packet[VOICE_CODEC_REG_BYTES];
+  uint32_t codec_node = 0, codec_port = 0;
+  bool codec_release;
   bb_tx batch[16];
   uint32_t n = 0, released[16], r = 0, port;
   uint8_t loc[32];
@@ -2355,6 +2367,8 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
   const bool cell_release = cellinfo.release;
   cellinfo.release = false;
   const uint32_t voice_len = voice_poll(voice_switch_wanted, voice_packet, &voice_node, &voice_port, &voice_release);
+  const unsigned codec_len = codec_poll(voice_switch_wanted && bb_modem_ready && bb_link_ok,
+      codec_packet, &codec_node, &codec_port, &codec_release);
   const uint32_t loc_len = gnss_poll(loc, &loc_node, &loc_port);
   while (bb_tx_count && n < 16) {
     batch[n++] = bb_txq[bb_tx_head];
@@ -2380,6 +2394,8 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
   for (uint32_t i = 0; i < r; i++) release(released[i]);
   if (voice_release) release(VOICE_PORT);
   if (voice_len) send(VOICE_PORT, voice_node, voice_port, voice_packet, voice_len);
+  if (codec_release) release(VOICE_CODEC_PORT);
+  if (codec_len) send(VOICE_CODEC_PORT, codec_node, codec_port, codec_packet, codec_len);
   if (loc_len) send(UGL_PORT, loc_node, loc_port, loc, loc_len);
   if (cell_release) release(UCI_PORT);
   if (cell_len) send(UCI_PORT, cell_node, cell_port, cell, cell_len);
@@ -2390,7 +2406,7 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
   if (dcm_announce) umi_bb_announce(dcm_service, dcm_version, dcm_instance, dcm_local);
   if (dcm_len) send(dcm_reply_local, dcm_node, dcm_port, dcm_packet, dcm_len);
   bb_pdp_update();
-  return n + r + !!loc_len + !!voice_len + voice_release + !!cell_len + cell_release + !!ims_len + ims_release +
+  return n + r + !!loc_len + !!voice_len + voice_release + !!codec_len + codec_release + !!cell_len + cell_release + !!ims_len + ims_release +
          !!imss_len + imss_release + !!dcm_len + dcm_announce;
 }
 

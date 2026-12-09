@@ -303,6 +303,12 @@ Not tried here (no SIM); the test line is `dt_baseband=1 mdm_step=6 mdm_msi=1 md
 | `mdm_step=N` | 1–6 (off) | how far the kernel takes the modem without `mdm_cc`: power, link, firmware, ... (6: all of it; GPS uses it) | 11-14: GNSS fix through it |
 | `mdm_msi=1`, `mdm_irq=1` | 1 (off) | the modem link's interrupts: MSI on the PCIe link, and the SPI line for them | in the port's test line |
 | `sbx=N` | 0–2 (0) | the kernel's sandbox state tracking (`kern_minimac`): 0 nobody sandboxed, as before; 1 daemons get their seatbelt profiles at exec; 2 daemons and apps (container profile). The cellular port's own build had it always on; BlastDoor, which parses SMS, refuses to run unsandboxed | not run here |
+| `mdm_voice=1` | 1 (off) | the voice-call observer runs without `/var/db/hakios-voice/on`; required with `voice_audio` below | call diagnostics in the community port |
+| `voice_audio=N` | 1–3 (0) | call audio stages: 1 the modem/DSP mailbox only, 2 plus passive ADSP voice sessions, 3 plus route, microphone and START_VOICE | stage 3 reached START_VOICE; modem mailbox writes not yet observed |
+| `voice_route=N` | 0–1 (0) | call-audio route: 0 earpiece, 1 loudspeaker | community-port test line uses 1 |
+| `voice_volume=N` | 0–100 (70) | requested call-audio volume percent | community-port test line uses 100 |
+| `voice_below=N` | 96–816 (240) | call-audio amplifier attenuation in eighths of a dB | community-port test line uses 144 (-18 dB) |
+| `voice_qrtr_fwd=N` | 0–1 (0) | forward QRTR service announcements between the SDX55 and audio DSP; keep 0 for the known call-signalling baseline | 1 is experimental and was implicated in a signalling regression |
 
 ## Haptics
 
