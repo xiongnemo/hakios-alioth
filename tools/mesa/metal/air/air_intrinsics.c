@@ -725,7 +725,8 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
               !strcmp(op, "get_simdgroup_size")) {
       /* (W10 P3.2) and get_simdgroup_size -- what the plain simd_shuffle_and_fill_down / _up pass as their modulo
        * (metal_simdgroup: `__metal_get_simdgroup_size(ushort())`), an i16: the width at the call's own */
-      r = nir_load_subgroup_size(&c->b);
+      /* (W10 P3.3) a simd32 module's group is 32 lanes (air_ctx.simd32) */
+      r = c->simd32 ? nir_imm_int(&c->b, 32) : nir_load_subgroup_size(&c->b);
       if (air_nir_bit_size(c, in->base.type) != r->bit_size)
          r = nir_u2uN(&c->b, r, air_nir_bit_size(c, in->base.type));
    } else if (!strcmp(op, "all")) {
@@ -1470,6 +1471,14 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
       return true;
    }
    *handled = true;
+
+   /* (W10 P3.3) in a simd32 module (air_ctx.simd32: it uses simdgroup_matrix / simdgroup_async_copy) the SIMD-group
+    * is a 32-lane cluster of ir3's wave; the simd_* functions here are taken over the whole wave and are not
+    * clustered to 32 lanes yet -- refused by name rather than answered over the wrong lanes (the quad ones are
+    * four lanes either way). None of the corpus's matrix kernels calls one. */
+   if (c->simd32 && !strncmp(op, "simd_", 5) && strcmp(op, "simd_is_helper_thread"))
+      return air_error(c, "intrinsic: air.%s in a module on Metal's 32-lane SIMD-group (it uses simdgroup_matrix "
+                          "or simdgroup_async_copy), which this does not cluster to 32 lanes yet", op);
 
    if (!strcmp(op, "simd_is_helper_thread")) {
       /* Exact, and width-independent: a helper thread is one whose results
@@ -2575,6 +2584,296 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    return true;
 }
 
+/* -- simdgroup_matrix and simdgroup_async_copy (W10 P3.3) ---------------- */
+
+/*
+ * APPLE'S 8x8 SIMD-GROUP MATRIX IS SPREAD OVER 32 LANES, TWO ELEMENTS EACH. The AIR type of one is a <64 x T> per
+ * thread (metal_simdgroup_matrix: storage_type is vec<T, 64>), but a lane's own elements are the first two of it:
+ * MPSMatrix's MatrixMultiplyA14X fills a matrix by `insertelement ... i32 0` / `i32 1` from addresses it computes from
+ * [[thread_index_in_simdgroup]], and reads its results back the same way. The layout is the one those addresses
+ * encode (and metal-flash-attention's morton_order describes): lane l of the group holds row
+ *     ((l >> 1) & 3) | ((l >> 2) & 4)
+ * and the columns c, c + 1 for
+ *     c = (((l >> 2) & 2) | (l & 1)) << 1,
+ * so lane bits 1, 2, 4 are the row and bits 0, 3 the column pair. That layout is 32 lanes wide by definition, and
+ * is why a module that uses one is translated on a 32-lane SIMD-group (air_ctx.simd32): the group is a 32-aligned
+ * cluster of ir3's wave, and the matrix functions read the other lanes of their cluster by shuffles.
+ *
+ *  - init_diag(v) / init_filled(v): a lane's two elements of v I / of v everywhere.
+ *  - load / store(ptr, elements_per_row, origin, transpose): each lane its own two elements, element (r, c) at
+ *    (origin.y + r) * elements_per_row + origin.x + c, transposed (origin.y + c) * elements_per_row + origin.x + r
+ *    (the 8x8 block at the origin, transposed). Every element has one owner, so a store needs no election and no
+ *    barrier: what another lane reads afterwards is ordered by the program's own barrier, as on Apple's GPU.
+ *  - multiply_accumulate(a, b, c) = a b + c: a lane needs row r of a (four lanes, both elements) and columns c, c + 1
+ *    of b (eight lanes): 24 shuffles inside the cluster, and an fma chain over k in order, at the widest of the
+ *    operands' precisions, rounded to the result's.
+ *
+ * The other 62 elements of the container are undefined (only elements 0 and 1 are kept: air_simd32_lanes).
+ */
+static nir_def *
+mx_lane32(nir_builder *b)
+{
+   return nir_iand_imm(b, nir_load_subgroup_invocation(b), 31);
+}
+
+static nir_def *
+mx_row(nir_builder *b, nir_def *l)
+{
+   return nir_ior(b, nir_iand_imm(b, nir_ushr_imm(b, l, 1), 3), nir_iand_imm(b, nir_ushr_imm(b, l, 2), 4));
+}
+
+static nir_def *
+mx_col(nir_builder *b, nir_def *l)
+{
+   return nir_ishl_imm(b, nir_ior(b, nir_iand_imm(b, nir_ushr_imm(b, l, 2), 2), nir_iand_imm(b, l, 1)), 1);
+}
+
+/* a lane's element K (0 or 1) of a matrix value */
+static nir_def *
+mx_elem(struct air_ctx *c, const struct air_value *v, unsigned k, unsigned *bits)
+{
+   struct air_val *m = air_get(c, v);
+   if (!m)
+      return NULL;
+   if (v->type->kind != AIR_TYPE_VECTOR || v->type->count != 64 || m->kind != AIR_VAL_AGG) {
+      air_error(c, "intrinsic: a simdgroup_matrix operand that is not a <64 x T>");
+      return NULL;
+   }
+   *bits = air_nir_bit_size(c, v->type->elem);
+   if (!m->elems[k] || m->elems[k]->kind != AIR_VAL_SSA)
+      return nir_undef(&c->b, 1, *bits);
+   return m->elems[k]->def;
+}
+
+static void
+mx_result(struct air_ctx *c, const struct air_inst *in, nir_def *e0, nir_def *e1)
+{
+   struct air_val *r = air_val_agg(c, 64);
+   r->elems[0] = air_val_ssa(c, e0);
+   r->elems[1] = air_val_ssa(c, e1);
+   air_set(c, &in->base, r);
+}
+
+/* the element offset of a lane's element K for a load or store at ELEMENTS_PER_ROW, ORIGIN, TRANSPOSE (32-bit) */
+static nir_def *
+mx_index(nir_builder *b, nir_def *epr, nir_def *origin, nir_def *tr, unsigned k)
+{
+   nir_def *l = mx_lane32(b), *r = mx_row(b, l), *col = nir_iadd_imm(b, mx_col(b, l), k);
+   nir_def *ox = nir_u2u32(b, nir_channel(b, origin, 0)), *oy = nir_u2u32(b, nir_channel(b, origin, 1));
+   nir_def *plain = nir_iadd(b, nir_imul(b, nir_iadd(b, oy, r), epr), nir_iadd(b, ox, col));
+   nir_def *trans = nir_iadd(b, nir_imul(b, nir_iadd(b, oy, col), epr), nir_iadd(b, ox, r));
+   return nir_bcsel(b, tr, trans, plain);
+}
+
+/* a new block of the function being built (the translation is unstructured until nir_lower_goto_ifs) */
+static nir_block *
+new_block(struct air_ctx *c)
+{
+   nir_block *n = nir_block_create(c->nir);
+   exec_list_push_tail(&c->b.impl->body, &n->cf_node.node);
+   n->cf_node.parent = &c->b.impl->cf_node;
+   return n;
+}
+
+static const struct air_type mx_int_types[4] = {
+   { .kind = AIR_TYPE_INT, .bits = 8 }, { .kind = AIR_TYPE_INT, .bits = 16 },
+   { .kind = AIR_TYPE_INT, .bits = 32 }, { .kind = AIR_TYPE_INT, .bits = 64 },
+};
+
+/*
+ * air.simdgroup_async_copy_2d.p3i8.p1i8(elem_size, elem_align, dst, dst_elements_per_row, dst_element_stride,
+ * dst_tile, src, src_elements_per_row, src_element_stride, src_tile, src_origin, clamp_mode) -- a 2D tile from device
+ * memory into threadgroup memory, by the SIMD-group (the iOS 16.5 header has no declaration of it; MPS's kernels
+ * are its users, and metal-flash-attention's metal_simdgroup_event wraps it the same way). What the arguments mean
+ * is read off MPSMatrix's own calls: src is the matrix's base, src_tile its extent (columns, rows), src_origin the
+ * tile's place in it (signed: the edge kernels start before the matrix), and the dst tile is filled whole --
+ * an element whose source falls outside the extent gets zero (clamp_mode 0) or the nearest edge element (1).
+ *
+ * Done at once, not asynchronously: each of the 32 lanes copies every 32nd element of the tile, then a SIMD-group
+ * barrier over threadgroup memory makes the copy whole for the group, and the event handed back (a 64-bit 1; a null
+ * event is 0) has nothing left to wait for -- air.wait_simdgroup_events is that barrier again.
+ */
+static bool
+async_copy_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
+{
+   nir_builder *b = &c->b;
+   if (strcmp(n->part[0], "simdgroup_async_copy_2d") || n->num < 3 || strcmp(n->part[1], "p3i8") ||
+       strcmp(n->part[2], "p1i8") || in->num_operands != 13)
+      return air_error(c, "intrinsic: air.%s.%s%s%s -- only the 2D copy from device into threadgroup memory "
+                          "(MPS's) is translated", n->part[0], n->num > 1 ? n->part[1] : "", n->num > 2 ? "." : "",
+                       n->num > 2 ? n->part[2] : "");
+   uint64_t esz = 0;
+   if (!air_const_uint(in->operands[1], &esz) || (esz != 1 && esz != 2 && esz != 4 && esz != 8))
+      return air_error(c, "intrinsic: air.simdgroup_async_copy_2d of elements of a size that is not 1, 2, 4 or 8");
+   struct air_val *dv = air_get(c, in->operands[3]), *sv = air_get(c, in->operands[7]);
+   if (!dv || !sv)
+      return false;
+   if (dv->kind != AIR_VAL_PTR || dv->ptr.class != AIR_PTR_SHARED || sv->kind != AIR_VAL_PTR ||
+       (sv->ptr.class != AIR_PTR_SSBO && sv->ptr.class != AIR_PTR_UBO))
+      return air_error(c, "intrinsic: air.simdgroup_async_copy_2d whose destination is not threadgroup memory or "
+                          "whose source is not a buffer");
+   nir_def *a[13] = { 0 };
+   for (unsigned i = 4; i <= 12; i++)
+      if (i != 7 && !(a[i] = air_get_ssa(c, in->operands[i])))
+         return false;
+   const struct air_type *et = &mx_int_types[util_logbase2(esz)];
+   nir_def *depr = nir_u2u32(b, a[4]), *dstr = nir_u2u32(b, a[5]);
+   nir_def *dtx = nir_u2u32(b, nir_channel(b, a[6], 0)), *dty = nir_u2u32(b, nir_channel(b, a[6], 1));
+   nir_def *sepr = nir_u2u32(b, a[8]), *sstr = nir_u2u32(b, a[9]);
+   nir_def *stx = nir_u2u32(b, nir_channel(b, a[10], 0)), *sty = nir_u2u32(b, nir_channel(b, a[10], 1));
+   nir_def *ox = nir_u2u32(b, nir_channel(b, a[11], 0)), *oy = nir_u2u32(b, nir_channel(b, a[11], 1));
+   nir_def *edge = nir_ine_imm(b, a[12], 0);
+   nir_def *total = nir_imul(b, dtx, dty);
+
+   /* for (i = lane; i < total; i += 32), as blocks: the function is unstructured until nir_lower_goto_ifs */
+   nir_builder top = nir_builder_at(nir_before_impl(b->impl));
+   nir_def *reg = nir_decl_reg(&top, 1, 32, 0);
+   nir_store_reg(b, mx_lane32(b), reg);
+   nir_block *head = new_block(c), *body = new_block(c), *exit = new_block(c);
+   nir_goto(b, head);
+   b->cursor = nir_after_block(head);
+   nir_def *i = nir_load_reg(b, reg);
+   nir_goto_if(b, body, nir_ult(b, i, total), exit);
+   b->cursor = nir_after_block(body);
+   nir_def *x = nir_umod(b, i, dtx), *y = nir_udiv(b, i, dtx);
+   nir_def *sx = nir_iadd(b, ox, x), *sy = nir_iadd(b, oy, y);
+   /* signed: an origin before the matrix is a negative coordinate */
+   nir_def *inside = nir_iand(b, nir_iand(b, nir_ige_imm(b, sx, 0), nir_ilt(b, sx, stx)),
+                              nir_iand(b, nir_ige_imm(b, sy, 0), nir_ilt(b, sy, sty)));
+   nir_def *cx = nir_imax(b, nir_imin(b, sx, nir_iadd_imm(b, stx, -1)), nir_imm_int(b, 0));
+   nir_def *cy = nir_imax(b, nir_imin(b, sy, nir_iadd_imm(b, sty, -1)), nir_imm_int(b, 0));
+   nir_def *src_el = nir_iadd(b, nir_imul(b, cy, sepr), nir_imul(b, cx, sstr));
+   nir_def *val = air_load_ptr(c, air_ptr_add(c, sv->ptr, nir_imul_imm(b, src_el, esz)), et, esz);
+   if (!val)
+      return false;
+   val = nir_bcsel(b, nir_ior(b, inside, edge), val, nir_imm_intN_t(b, 0, val->bit_size));
+   nir_def *dst_el = nir_iadd(b, nir_imul(b, y, depr), nir_imul(b, x, dstr));
+   if (!air_store_ptr(c, air_ptr_add(c, dv->ptr, nir_imul_imm(b, dst_el, esz)), val, esz))
+      return false;
+   nir_store_reg(b, nir_iadd_imm(b, i, 32), reg);
+   nir_goto(b, head);
+   b->cursor = nir_after_block(exit);
+   nir_barrier(b, .execution_scope = SCOPE_SUBGROUP, .memory_scope = SCOPE_SUBGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+   air_set(c, &in->base, air_val_ssa(c, nir_imm_int64(b, 1)));
+   return true;
+}
+
+static bool
+simdgroup_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
+{
+   nir_builder *b = &c->b;
+   const char *op = n->part[0];
+
+   if (!strncmp(op, "simdgroup_async_copy", 20))
+      return async_copy_op(c, in, n);
+   if (!strcmp(op, "get_null_simdgroup_event")) {
+      air_set(c, &in->base, air_val_ssa(c, nir_imm_int64(b, 0)));
+      return true;
+   }
+   if (!strcmp(op, "is_null_simdgroup_event")) {
+      struct air_val *e = air_get(c, in->operands[1]);
+      if (!e)
+         return false;
+      /* a copy's event is a 64-bit 1 and a null one 0 (async_copy_op); a pointer constant -- null -- is null */
+      air_set(c, &in->base, air_val_ssa(c, e->kind == AIR_VAL_SSA ? nir_ieq_imm(b, nir_u2u64(b, e->def), 0)
+                                                                 : nir_imm_true(b)));
+      return true;
+   }
+   if (!strcmp(op, "wait_simdgroup_events")) {
+      nir_barrier(b, .execution_scope = SCOPE_SUBGROUP, .memory_scope = SCOPE_SUBGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+      return true;
+   }
+
+   if (!c->simd32)
+      return air_error(c, "intrinsic: air.%s outside a simd32 module", op);
+   const char *what = op + strlen("simdgroup_matrix_8x8_");
+   unsigned bits = 0;
+   if (!strcmp(what, "init_diag") || !strcmp(what, "init_filled")) {
+      nir_def *v = air_get_ssa(c, in->operands[1]);
+      if (!v)
+         return false;
+      if (!strcmp(what, "init_filled")) {
+         mx_result(c, in, v, v);
+         return true;
+      }
+      nir_def *l = mx_lane32(b), *r = mx_row(b, l), *col = mx_col(b, l);
+      nir_def *zero = nir_imm_intN_t(b, 0, v->bit_size);
+      mx_result(c, in, nir_bcsel(b, nir_ieq(b, r, col), v, zero),
+                nir_bcsel(b, nir_ieq(b, r, nir_iadd_imm(b, col, 1)), v, zero));
+      return true;
+   }
+   if (!strcmp(what, "load") || !strcmp(what, "store")) {
+      bool store = !strcmp(what, "store");
+      unsigned at = store ? 2 : 1;
+      if (in->num_operands < at + 4)
+         return air_error(c, "intrinsic: air.%s with %u operands", op, in->num_operands - 1);
+      struct air_val *p = air_get(c, in->operands[at]);
+      nir_def *epr = air_get_ssa(c, in->operands[at + 1]), *origin = air_get_ssa(c, in->operands[at + 2]);
+      nir_def *tr = air_get_ssa(c, in->operands[at + 3]);
+      if (!p || !epr || !origin || !tr)
+         return false;
+      if (p->kind != AIR_VAL_PTR || origin->num_components != 2)
+         return air_error(c, "intrinsic: air.%s through something that is not a pointer", op);
+      if (tr->bit_size != 1)
+         tr = nir_ine_imm(b, tr, 0);
+      epr = nir_u2u32(b, epr);
+      const struct air_type *mt = store ? in->operands[1]->type : in->base.type;
+      if (mt->kind != AIR_TYPE_VECTOR || mt->count != 64)
+         return air_error(c, "intrinsic: air.%s of a matrix that is not a <64 x T>", op);
+      unsigned esz = DIV_ROUND_UP(air_type_bit_size(mt->elem), 8);
+      nir_def *e[2];
+      for (unsigned k = 0; k < 2; k++) {
+         struct air_ptr at_k = air_ptr_add(c, p->ptr, nir_imul_imm(b, mx_index(b, epr, origin, tr, k), esz));
+         if (store) {
+            if (!(e[k] = mx_elem(c, in->operands[1], k, &bits)))
+               return false;
+            if (!air_store_ptr(c, at_k, e[k], esz))
+               return false;
+         } else if (!(e[k] = air_load_ptr(c, at_k, mt->elem, esz))) {
+            return false;
+         }
+      }
+      if (!store)
+         mx_result(c, in, e[0], e[1]);
+      return true;
+   }
+   if (!strcmp(what, "multiply_accumulate") && in->num_operands >= 4) {
+      nir_def *av[2], *bv[2], *cv[2];
+      unsigned ab = 0, bb = 0, cb = 0;
+      for (unsigned k = 0; k < 2; k++)
+         if (!(av[k] = mx_elem(c, in->operands[1], k, &ab)) || !(bv[k] = mx_elem(c, in->operands[2], k, &bb)) ||
+             !(cv[k] = mx_elem(c, in->operands[3], k, &cb)))
+            return false;
+      unsigned rb = air_nir_bit_size(c, in->base.type->elem);
+      unsigned wb = MAX2(MAX2(ab, bb), MAX2(cb, rb));
+      nir_def *l = mx_lane32(b), *base = nir_iand_imm(b, nir_load_subgroup_invocation(b), ~31u);
+      nir_def *arow = nir_ior(b, base, nir_iand_imm(b, l, 0x16)), *bcol = nir_ior(b, base, nir_iand_imm(b, l, 0x09));
+      nir_def *ak[8], *bk[8][2];
+      for (unsigned p = 0; p < 4; p++) {
+         nir_def *src = nir_ior_imm(b, arow, (p & 1) | ((p & 2) << 2));
+         for (unsigned s = 0; s < 2; s++)
+            ak[2 * p + s] = nir_f2fN(b, nir_shuffle(b, av[s], src), wb);
+      }
+      for (unsigned k = 0; k < 8; k++) {
+         nir_def *src = nir_ior_imm(b, bcol, ((k & 1) << 1) | ((k & 2) << 1) | ((k & 4) << 2));
+         for (unsigned s = 0; s < 2; s++)
+            bk[k][s] = nir_f2fN(b, nir_shuffle(b, bv[s], src), wb);
+      }
+      nir_def *d[2];
+      for (unsigned s = 0; s < 2; s++) {
+         d[s] = nir_f2fN(b, cv[s], wb);
+         for (unsigned k = 0; k < 8; k++)
+            d[s] = nir_ffma(b, ak[k], bk[k][s], d[s]);
+         d[s] = nir_f2fN(b, d[s], rb);
+      }
+      mx_result(c, in, d[0], d[1]);
+      return true;
+   }
+   return air_error(c, "intrinsic: air.%s", op);
+}
+
 /* -- the dispatcher ----------------------------------------------------- */
 
 bool
@@ -2600,6 +2899,11 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return atomic_op(c, in, &n);
    if (!strcmp(n.part[0], "discard_fragment"))
       return discard_op(c, in);
+   /* (W10 P3.3) simdgroup_matrix, simdgroup_async_copy and its events */
+   if (!strncmp(n.part[0], "simdgroup_matrix_8x8_", 21) || !strncmp(n.part[0], "simdgroup_async_copy", 20) ||
+       !strcmp(n.part[0], "wait_simdgroup_events") || !strcmp(n.part[0], "get_null_simdgroup_event") ||
+       !strcmp(n.part[0], "is_null_simdgroup_event"))
+      return simdgroup_op(c, in, &n);
 
    bool handled = false;
    /* before math_op, which resolves every argument as a number: these take a
