@@ -920,6 +920,14 @@ def run_one(case, tools, tol):
             summary = "%d threads in %dx%dx%d groups of %dx%dx%d on %s; %s" % (
                 n, grid[0], grid[1], grid[2], group[0], group[1], group[2], env["GALLIUM_DRIVER"], ", ".join(written))
             probs = spec["props"](inputs, outs) if spec.get("props") else ["no props to check by"]
+            # (W10 P3.3) a model of the translation's own arithmetic (kernelchecks.py), checked whatever the renderer
+            model = spec["model"]() if spec.get("model") else []
+            if model:
+                return "FAIL", summary + " -- the model of the translation fails: " + "; ".join(model[:4])
+            if probs and spec.get("exact_on") and env["GALLIUM_DRIVER"] not in spec["exact_on"]:
+                return "SKIP", summary + " -- ran; %s cannot be exact here (%s): %d problems, e.g. %s; the model of " \
+                    "the translation holds" % (spec.get("checked", "the answer"), spec.get("why_not", ""), len(probs),
+                                               probs[0])
             if probs:
                 return "FAIL", summary + " -- the kernel's math fails: %s%s" % (
                     "; ".join(probs[:4]), " (%d problems)" % len(probs) if len(probs) > 4 else "")
@@ -1031,6 +1039,8 @@ def suite():
         dict(file=fx("simd_fill.ll"), fn="sf", fixture=True),
         dict(file=fx("quad_mask.ll"), fn="qm", fixture=True),
         dict(file=fx("ballot.ll"), fn="bl", fixture=True),
+        # (W10 P3.3) simdgroup_matrix: the model of the translation always, the answer where 32 lanes can be exact
+        dict(file=fx("simd_matrix.ll"), fn="mm", fixture=True),
     ]
 
 

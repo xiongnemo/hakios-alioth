@@ -239,8 +239,23 @@ struct air_ctx {
    bool fc_evaluated, fc_failed;
    struct air_fc_global { bool known, poisoned; uint64_t v; } *fc_globals;
 
+   /* (W10 P3.3) a module that uses simdgroup_matrix or simdgroup_async_copy is translated on METAL'S 32-LANE
+    * SIMD-group (air_to_nir.c simd32_module): Apple's 8x8 matrices live two elements a lane on 32 lanes and the
+    * kernels address them by [[thread_index_in_simdgroup]], so the group the shader sees is 32 lanes -- a 32-aligned
+    * cluster inside ir3's 64- or 128-lane wave -- and a <64 x T> is such a matrix's container, of which a lane's own
+    * are elements 0 and 1 (air_simd32_lanes) */
+   bool simd32;
+
    char error[256];
 };
+
+/* (W10 P3.3) how many lanes of a value of type T are kept: all of them, but for a <64 x T> in a simd32 module (a
+ * simdgroup_matrix's container, of which only elements 0 and 1 are the lane's: the rest is undefined) */
+static inline unsigned
+air_simd32_lanes(const struct air_ctx *c, const struct air_type *t)
+{
+   return c->simd32 && t->kind == AIR_TYPE_VECTOR && t->count == 64 ? 2 : t->count;
+}
 
 bool air_error(struct air_ctx *c, const char *fmt, ...) PRINTFLIKE(2, 3);
 /* (11-27, HAKIOS_AIR_PTR_SLOTS=1) a memcpy of BYTES out of a texture array into a local: its handles kept in slots */
@@ -249,6 +264,8 @@ bool air_keep_texture_handles(struct air_ctx *c, struct air_ptr dst, struct air_
 /* value bookkeeping */
 struct air_val *air_val_ssa(struct air_ctx *c, nir_def *def);
 struct air_val *air_val_ptr(struct air_ctx *c, struct air_ptr ptr);
+/* (W10 P3.3) an aggregate of N members, each NULL until set (air_intrinsics.c's simdgroup_matrix values) */
+struct air_val *air_val_agg(struct air_ctx *c, unsigned n);
 struct air_val *air_get(struct air_ctx *c, const struct air_value *v);
 void air_set(struct air_ctx *c, const struct air_value *v, struct air_val *val);
 

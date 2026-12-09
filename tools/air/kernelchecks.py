@@ -669,6 +669,95 @@ def ballot(rng):
                  nocpu=True, renderer="llvmpipe", props=props, checked="Metal's 64-bit votes at the reported width")]
 
 
+# --- (W10 P3.3) simdgroup_matrix: tools/air/simd_matrix.ll and the model of the translation -----------------------
+
+def mx_row(l):
+    return ((l >> 1) & 3) | ((l >> 2) & 4)
+
+
+def mx_col(l):
+    return (((l >> 2) & 2) | (l & 1)) << 1
+
+
+def f16(x):
+    return struct.unpack("<e", struct.pack("<e", x))[0]
+
+
+def matrix_model():
+    """air_intrinsics.c's simdgroup_matrix arithmetic, modelled lane by lane: the layout is a one-to-one map of the
+    32 lanes onto (row, column pair); a lane's multiply_accumulate from the shuffle sources the translation computes
+    (row r of a from lanes (l & 0x16) | p bits, columns c, c + 1 of b from lanes (l & 0x09) | k bits) is a b + c
+    within an fma chain's bound, in float and in half; load / store's indexing, plain and transposed, is the block at
+    the origin and its transpose. [problem] (empty: it holds)"""
+    import random
+    bad, rng = [], random.Random(7)
+    if sorted((mx_row(l), mx_col(l)) for l in range(32)) != sorted((r, 2 * p) for r in range(8) for p in range(4)):
+        bad.append("the lane layout is not one lane per (row, column pair)")
+    for name, rnd, eps in (("float", f32, 2.0 ** -24), ("half", f16, 2.0 ** -11)):
+        X = [[rnd(rng.uniform(-2, 2)) for _ in range(8)] for _ in range(8)]
+        Y = [[rnd(rng.uniform(-2, 2)) for _ in range(8)] for _ in range(8)]
+        Z = [[rnd(rng.uniform(-2, 2)) for _ in range(8)] for _ in range(8)]
+        own = lambda M, l: (M[mx_row(l)][mx_col(l)], M[mx_row(l)][mx_col(l) + 1])  # noqa: E731
+        for l in range(32):
+            r, c0 = mx_row(l), mx_col(l)
+            ak = []
+            for p in range(4):
+                s = (l & 0x16) | (p & 1) | ((p & 2) << 2)
+                ak += list(own(X, s))
+            bk = [own(Y, (l & 0x09) | ((k & 1) << 1) | ((k & 2) << 1) | ((k & 4) << 2)) for k in range(8)]
+            for j in range(2):
+                d = own(Z, l)[j]
+                for k in range(8):
+                    d = rnd(ak[k] * bk[k][j] + d)       # an fma: one rounding (the product is exact in a double)
+                exact = sum(X[r][k] * Y[k][c0 + j] for k in range(8)) + Z[r][c0 + j]
+                bound = 9 * eps * (sum(abs(X[r][k] * Y[k][c0 + j]) for k in range(8)) + abs(Z[r][c0 + j]))
+                if abs(d - exact) > bound:
+                    bad.append("%s lane %d (%d, %d): %r, a b + c is %r" % (name, l, r, c0 + j, d, exact))
+    mem = [float(i) for i in range(12 * 12)]
+    ox, oy, epr = 1, 2, 12
+    for tr in (False, True):
+        for l in range(32):
+            for k in range(2):
+                r, c = mx_row(l), mx_col(l) + k
+                got = mem[(oy + c) * epr + ox + r] if tr else mem[(oy + r) * epr + ox + c]
+                want = mem[(oy + (c if tr else r)) * epr + ox + (r if tr else c)]
+                if got != want:
+                    bad.append("load%s lane %d element %d" % (" transposed" if tr else "", l, k))
+    return bad
+
+
+@fixture("simd_matrix.ll", "mm")
+def simd_matrix(rng):
+    A = [[f32(rng.uniform(-2, 2)) for _ in range(8)] for _ in range(8)]
+    B = [[f32(rng.uniform(-2, 2)) for _ in range(8)] for _ in range(8)]
+    C = [[f32(rng.uniform(-2, 2)) for _ in range(8)] for _ in range(8)]
+    H = [[f16(rng.uniform(-1, 1)) for _ in range(8)] for _ in range(8)]
+
+    def props(inp, out):
+        bad = []
+        D, Hout = words("f", out[3]), words("e", out[4])
+        for i in range(8):
+            for j in range(8):
+                ref = sum(A[i][k] * B[j][k] for k in range(8)) + C[i][j]          # A B^T + C (B loaded transposed)
+                if not close(D[8 * i + j], ref, 0.0, 9 * 2.0 ** -24 * (sum(abs(A[i][k] * B[j][k]) for k in range(8)) +
+                                                                       abs(C[i][j]))):
+                    bad.append("D[%d][%d] = %r, A B^T + C is %r" % (i, j, D[8 * i + j], ref))
+                ref = 2 * A[i][j] + C[i][j]
+                if not close(D[64 + 8 * i + j], ref, 2.0 ** -23):
+                    bad.append("(2 I) A + C [%d][%d] = %r, not %r" % (i, j, D[64 + 8 * i + j], ref))
+                ref = sum(H[i][k] * H[k][j] for k in range(8)) + 0.5
+                if not close(Hout[64 + 8 * i + j], ref, 0.0, 9 * 2.0 ** -11 * (sum(abs(H[i][k] * H[k][j])
+                                                                                    for k in range(8)) + 0.5)):
+                    bad.append("H H + 0.5 [%d][%d] = %r, not %r" % (i, j, Hout[64 + 8 * i + j], ref))
+        return bad
+    flat = lambda M: [x for row in M for x in row]  # noqa: E731
+    return [dict(what="one 32-lane SIMD-group", grid=((1, 1, 1), (32, 1, 1)), nocpu=True, renderer="llvmpipe",
+                 buf={0: pack("f", flat(A)), 1: pack("f", flat(B)), 2: pack("f", flat(C)), 3: blank(4 * 128),
+                      4: pack("e", flat(H)) + blank(2 * 64)},
+                 props=props, model=matrix_model, exact_on=["ir3"], checked="a 32-lane matrix",
+                 why_not="its SIMD-group is narrower than Metal's 32 lanes")]
+
+
 if __name__ == "__main__":
     # the helpers' own consistency: the packed layout round-trips, a zero step leaves p, the axes come apart
     import random
@@ -708,6 +797,7 @@ if __name__ == "__main__":
     for w in (4, 8, 32, 64):
         assert not sf({}, {0: model_sf(w)}), (w, sf({}, {0: model_sf(w)})[:3])
     assert sf({}, {0: model_sf(8, wrong=True)})
+    assert not matrix_model(), matrix_model()[:3]
     for k, f in FIXTURES.items():
         runs = f(random.Random("%s:%s" % k))
         assert runs and all(r["nocpu"] and r["grid"] and r["buf"] and r["props"] for r in runs), k
