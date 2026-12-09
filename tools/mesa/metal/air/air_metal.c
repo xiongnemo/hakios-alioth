@@ -5555,7 +5555,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
             /* (2026-12-09, W10 P2b) HAKIOS_METAL_UBO_RANGE=1: no further than the stage reads, in whole vec4s,
              * where its loads say how far that is -- a 48-byte block of a megabyte copies 48, not the megabyte */
             if (device->ubo_range && ubo_end && ubo_end[r->index]) {
-               size_t reads = ALIGN((size_t)ubo_end[r->index], 16);
+               size_t reads = ALIGN_POT((size_t)ubo_end[r->index], 16);
 
                if (reads < want) {
                   device->bind_counts[RWA_BC_COPY_TRIMMED_BYTES] += want - reads;
@@ -7450,7 +7450,7 @@ ubo_read_ends(nir_shader *nir, unsigned end[PIPE_MAX_CONSTANT_BUFFERS])
                   continue;
                }
                last = (nir_src_as_uint(intr->src[1]) + nir_intrinsic_base(intr)) * 16 +
-                      ALIGN(nir_intrinsic_component(intr) * MAX2(intr->def.bit_size / 8, 1) + bytes, 16);
+                      ALIGN_POT((uint64_t)(nir_intrinsic_component(intr) * MAX2(intr->def.bit_size / 8, 1) + bytes), 16);
             } else if (nir_src_is_const(intr->src[1])) {
                last = nir_src_as_uint(intr->src[1]) + bytes;
             } else if (nir_intrinsic_range(intr) != ~0u) {
