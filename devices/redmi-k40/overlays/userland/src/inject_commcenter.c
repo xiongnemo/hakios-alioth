@@ -25,6 +25,8 @@
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach/mach.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -379,4 +381,380 @@ hook_personality_create(void)
 	say_raw(hw_hooked
 	    ? "hakios.commcenter: hooked GsmRadioPersonality::create -> hwConfig=28, getDeviceHardwareConfiguration -> D22\n"
 	    : "hakios.commcenter: hooked GsmRadioPersonality::create -> hwConfig=28 (hwConfig getter left alone)\n");
+}
+
+/* --- a stable, predictable label identity per slot ------------------------------------------
+ *
+ * iOS keys a message's line by the subscription's labelID (IMChat.lastAddressedSIMID holds it),
+ * and draws the SIM badge from the label that labelID resolves to. A RAM boot has no data
+ * partition, so anything remembered across boots is gone anyway; what CommCenter hands out must
+ * therefore be predictable from the slot alone. Slot one always gets ...0001, slot two ...0002,
+ * and the same value goes into the ivar the XPC encoding reads, not just into the getter.
+ */
+static const char *const cc_label_ids[3] = {
+	NULL,
+	"A1F00000-0000-4000-8000-000000000001",
+	"A1F00000-0000-4000-8000-000000000002",
+};
+
+static id (*cc_orig_labelid)(id, SEL);
+static void (*cc_orig_setlabelid)(id, SEL, id);
+static Ivar cc_labelid_ivar;
+static int cc_label_logged[3];
+
+static BOOL
+cc_responds(id object, const char *name)
+{
+	return object != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(object,
+	    sel_registerName("respondsToSelector:"), sel_registerName(name));
+}
+
+static unsigned
+cc_slot_of(id context)
+{
+	unsigned slot = 0;
+
+	if (cc_responds(context, "slotID")) {
+		slot = (unsigned)((unsigned long (*)(id, SEL))objc_msgSend)(context, sel_registerName("slotID"));
+	}
+	if (slot == 1 || slot == 2) {
+		return slot;
+	}
+	if (cc_responds(context, "uuid")) {
+		id uuid = ((id (*)(id, SEL))objc_msgSend)(context, sel_registerName("uuid"));
+		if (cc_responds(uuid, "UUIDString")) {
+			id text = ((id (*)(id, SEL))objc_msgSend)(uuid, sel_registerName("UUIDString"));
+			const char *utf8 = cc_responds(text, "UTF8String") ?
+			    ((const char *(*)(id, SEL))objc_msgSend)(text, sel_registerName("UTF8String")) : NULL;
+			size_t length = utf8 != NULL ? strlen(utf8) : 0;
+
+			if (length >= 4) {
+				if (strcmp(utf8 + length - 4, "0001") == 0) {
+					return 1;
+				}
+				if (strcmp(utf8 + length - 4, "0002") == 0) {
+					return 2;
+				}
+			}
+		}
+	}
+	return 0;
+}
+
+static id
+cc_label_id(unsigned slot)
+{
+	static id cache[3];
+	id cls, made;
+
+	if (slot < 1 || slot > 2) {
+		return nil;
+	}
+	if (cache[slot] != nil) {
+		return cache[slot];
+	}
+	cls = (id)objc_getClass("NSString");
+	made = ((id (*)(id, SEL, const char *))objc_msgSend)(cls,
+	    sel_registerName("stringWithUTF8String:"), cc_label_ids[slot]);
+	cache[slot] = made;
+	return made;
+}
+
+static int cc_label_spi_scanned;
+
+static void cc_scan_labels(void);
+
+static id
+cc_labelid_get(id self, SEL _cmd)
+{
+	id value = cc_orig_labelid != NULL ? cc_orig_labelid(self, _cmd) : nil;
+	unsigned slot = cc_slot_of(self);
+	id fixed = cc_label_id(slot);
+
+	if (!cc_label_spi_scanned) {
+		cc_label_spi_scanned = 1;
+		cc_scan_labels();
+	}
+	if (fixed == nil) {
+		return value;
+	}
+	if (cc_labelid_ivar != NULL) {
+		id current = object_getIvar(self, cc_labelid_ivar);
+		if (current != fixed) {
+			object_setIvar(self, cc_labelid_ivar, fixed);
+		}
+	}
+	if (slot <= 2 && cc_label_logged[slot]++ < 3) {
+		char line[220];
+		const char *was = "(nil)";
+
+		if (value != nil && cc_responds(value, "UTF8String")) {
+			was = ((const char *(*)(id, SEL))objc_msgSend)(value, sel_registerName("UTF8String"));
+		}
+		snprintf(line, sizeof line, "hakios.commcenter: slot %u labelID %s -> %s\n",
+		    slot, was != NULL ? was : "(nil)", cc_label_ids[slot]);
+		say_raw(line);
+	}
+	return fixed;
+}
+
+static void
+cc_labelid_set(id self, SEL _cmd, id value)
+{
+	unsigned slot = cc_slot_of(self);
+	id fixed = cc_label_id(slot);
+
+	if (cc_orig_setlabelid != NULL) {
+		cc_orig_setlabelid(self, _cmd, fixed != nil ? fixed : value);
+	}
+	if (fixed != nil && slot <= 2 && cc_label_logged[slot] < 6) {
+		char line[220];
+		const char *was = "(nil)";
+
+		cc_label_logged[slot]++;
+		if (value != nil && cc_responds(value, "UTF8String")) {
+			was = ((const char *(*)(id, SEL))objc_msgSend)(value, sel_registerName("UTF8String"));
+		}
+		snprintf(line, sizeof line, "hakios.commcenter: setLabelID slot %u %s -> %s\n",
+		    slot, was != NULL ? was : "(nil)", cc_label_ids[slot]);
+		say_raw(line);
+	}
+}
+
+static void
+cc_hook(Class cls, const char *name, IMP replacement, IMP *original)
+{
+	Method method;
+
+	if (cls == Nil || name == NULL) {
+		return;
+	}
+	method = class_getInstanceMethod(cls, sel_registerName(name));
+	if (method == NULL) {
+		char line[180];
+		snprintf(line, sizeof line, "hakios.commcenter: no -%s on %s\n", name, class_getName(cls));
+		say_raw(line);
+		return;
+	}
+	if (original != NULL) {
+		*original = method_getImplementation(method);
+	}
+	method_setImplementation(method, replacement);
+}
+
+static void
+cc_log_methods(Class cls, const char *filter)
+{
+	unsigned int count = 0, i;
+	Method *list = class_copyMethodList(cls, &count);
+	char buffer[600];
+	size_t used = 0;
+
+	buffer[0] = 0;
+	for (i = 0; list != NULL && i < count; i++) {
+		const char *name = sel_getName(method_getName(list[i]));
+		size_t length;
+
+		if (filter != NULL && strstr(name, filter) == NULL) {
+			continue;
+		}
+		length = strlen(name);
+		if (used + length + 2 >= sizeof buffer) {
+			break;
+		}
+		memcpy(buffer + used, name, length);
+		used += length;
+		buffer[used++] = ' ';
+		buffer[used] = 0;
+	}
+	free(list);
+	if (buffer[0] != 0) {
+		char line[760];
+		snprintf(line, sizeof line, "hakios.commcenter: %s %s: %s\n", class_getName(cls),
+		    filter != NULL ? filter : "(all)", buffer);
+		say_raw(line);
+	}
+}
+
+/* --- the subscription's label record ---------------------------------------------------------
+ *
+ * A subscription here is only half real: the contexts and the slot ids come from the modem, the
+ * label name comes with them, but the label *record* the XPC label API reads is the piece iOS
+ * normally keeps in its SIM label store -- and a RAM boot has no store. Answer for our two ids
+ * instead, in CommCenter, so every client gets a CTSimLabel over XPC and nothing has to be patched
+ * in the apps. The classes are found at runtime: CoreTelephony need not be loaded yet when this
+ * library's constructors run, so the scan happens on the first subscription context.
+ */
+static IMP cc_orig_getsimlabel;
+static IMP cc_orig_labelname;
+static id
+cc_label_name(unsigned slot)
+{
+	static id cache[3];
+	const char *name = slot == 1 ? "Primary" : (slot == 2 ? "Secondary" : NULL);
+	id cls;
+
+	if (name == NULL) {
+		return nil;
+	}
+	if (cache[slot] == nil) {
+		cls = (id)objc_getClass("NSString");
+		cache[slot] = ((id (*)(id, SEL, const char *))objc_msgSend)(cls,
+		    sel_registerName("stringWithUTF8String:"), name);
+	}
+	return cache[slot];
+}
+
+static unsigned
+cc_slot_of_text(id text)
+{
+	const char *utf8;
+	size_t length;
+
+	if (text == nil || !cc_responds(text, "UTF8String")) {
+		return 0;
+	}
+	utf8 = ((const char *(*)(id, SEL))objc_msgSend)(text, sel_registerName("UTF8String"));
+	length = utf8 != NULL ? strlen(utf8) : 0;
+	if (length < 4) {
+		return 0;
+	}
+	if (strcmp(utf8 + length - 4, "0001") == 0) {
+		return 1;
+	}
+	if (strcmp(utf8 + length - 4, "0002") == 0) {
+		return 2;
+	}
+	return 0;
+}
+
+static void
+cc_getsimlabel_fn(id self, SEL _cmd, id context, void *done)
+{
+	unsigned slot = context != nil ? cc_slot_of(context) : 0;
+
+	if (slot != 0 && done != NULL) {
+		id cls = (id)objc_getClass("CTSimLabel");
+		id made = nil;
+
+		if (cls != Nil) {
+			made = ((id (*)(id, SEL, id, id, id, BOOL))objc_msgSend)(
+			    ((id (*)(id, SEL))objc_msgSend)(cls, sel_registerName("alloc")),
+			    sel_registerName("initWithPhoneNumber:simLabel:uuid:isVoicePreferred:"),
+			    nil, cc_label_name(slot), cc_responds(context, "uuid") ?
+			    ((id (*)(id, SEL))objc_msgSend)(context, sel_registerName("uuid")) : nil, NO);
+		}
+		if (cc_label_logged[slot] < 9) {
+			char line[200];
+			cc_label_logged[slot]++;
+			snprintf(line, sizeof line, "hakios.commcenter: getSimLabel slot %u -> %s (%s)\n",
+			    slot, cc_label_ids[slot], made != nil ? "CTSimLabel" : "nil");
+			say_raw(line);
+		}
+		((void (*)(void *, id, id))done)(done, made, nil);
+		return;
+	}
+	if (cc_orig_getsimlabel != NULL) {
+		((void (*)(id, SEL, id, void *))cc_orig_getsimlabel)(self, _cmd, context, done);
+	}
+}
+
+static id
+cc_labelname_fn(id self, SEL _cmd, id label_id)
+{
+	unsigned slot = cc_slot_of_text(label_id);
+
+	if (slot != 0) {
+		return cc_label_name(slot);
+	}
+	return cc_orig_labelname != NULL ? ((id (*)(id, SEL, id))cc_orig_labelname)(self, _cmd, label_id) : nil;
+}
+
+static const char *cc_label_spi[] = {
+	"getSimLabel:completion:",
+	"labelNameForLabelID:",
+	"remapSimLabel:to:",
+	"resolveSimLabel:",
+	"phoneSubscriptionWithLabelID:",
+};
+
+static void
+cc_scan_labels(void)
+{
+	int total = objc_getClassList(NULL, 0), i, w, found[8] = { 0 };
+	Class *classes;
+
+	if (total <= 0) {
+		return;
+	}
+	classes = calloc((size_t)total, sizeof(Class));
+	if (classes == NULL) {
+		return;
+	}
+	total = objc_getClassList(classes, total);
+	for (i = 0; i < total; i++) {
+		for (w = 0; w < (int)(sizeof cc_label_spi / sizeof cc_label_spi[0]); w++) {
+			SEL sel = sel_registerName(cc_label_spi[w]);
+			BOOL instance = class_getInstanceMethod(classes[i], sel) != NULL;
+
+			if (!instance) {
+				continue;
+			}
+			if (found[w]++ < 4) {
+				char line[220];
+				snprintf(line, sizeof line, "hakios.commcenter: %s on %s\n", cc_label_spi[w],
+				    class_getName(classes[i]));
+				say_raw(line);
+			}
+			if (w == 0 && cc_orig_getsimlabel == NULL) {
+				cc_hook(classes[i], cc_label_spi[w], (IMP)cc_getsimlabel_fn,
+				    &cc_orig_getsimlabel);
+			}
+			if (w == 1 && cc_orig_labelname == NULL) {
+				cc_hook(classes[i], cc_label_spi[w], (IMP)cc_labelname_fn, &cc_orig_labelname);
+			}
+		}
+	}
+	free(classes);
+}
+
+__attribute__((constructor)) static void
+stable_label_id(void)
+{
+	Class ctx;
+
+	if (dualsim_level() < 1) {
+		say_raw("hakios.commcenter: label identity off (dualsim=1 with mdm_cc=1 turns it on)\n");
+		return;
+	}
+	ctx = objc_getClass("CTXPCServiceSubscriptionContext");
+	unsigned int count = 0, i;
+	Ivar *ivars;
+
+	if (ctx == Nil) {
+		say_raw("hakios.commcenter: no CTXPCServiceSubscriptionContext\n");
+		return;
+	}
+	ivars = class_copyIvarList(ctx, &count);
+	for (i = 0; ivars != NULL && i < count; i++) {
+		const char *name = ivar_getName(ivars[i]);
+
+		if (name != NULL && strstr(name, "labelID") != NULL && cc_labelid_ivar == NULL) {
+			cc_labelid_ivar = ivars[i];
+			{
+				char line[160];
+				snprintf(line, sizeof line, "hakios.commcenter: labelID ivar is %s\n", name);
+				say_raw(line);
+			}
+		}
+	}
+	free(ivars);
+	if (cc_labelid_ivar == NULL) {
+		say_raw("hakios.commcenter: no labelID ivar; the getter is the only way in\n");
+	}
+	cc_log_methods(ctx, "abel");
+	cc_log_methods(ctx, "init");
+	cc_hook(ctx, "labelID", (IMP)cc_labelid_get, (IMP *)&cc_orig_labelid);
+	cc_hook(ctx, "setLabelID:", (IMP)cc_labelid_set, (IMP *)&cc_orig_setlabelid);
+	say_raw("hakios.commcenter: label identity is per slot (A1F00000-...-0001/0002)\n");
 }

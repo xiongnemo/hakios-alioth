@@ -2390,6 +2390,283 @@ sms_value(id object, const char *name)
 	return ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName(name));
 }
 
+/* --- the badge: who has a SIM label, who reads it, who ever sets it --------------------------- */
+
+static id
+sms_get_common(id self, SEL _cmd, IMP *slot, IMP wrapper, const char *what)
+{
+	static int logged;
+	id value = (*slot != NULL && *slot != wrapper) ? ((id (*)(id, SEL))*slot)(self, _cmd) : nil;
+
+	if (logged++ < 24) {
+		say("sms: %s %s -%s = \"%s\"\n", what, class_getName(object_getClass(self)), sel_getName(_cmd),
+		    sms_text(value));
+	}
+	return value;
+}
+
+static void
+sms_set_common(id self, SEL _cmd, id value, IMP *slot, IMP wrapper, const char *what)
+{
+	say("sms: %s %s -%s := \"%s\" caller=%p\n", what, class_getName(object_getClass(self)), sel_getName(_cmd),
+	    sms_text(value), __builtin_return_address(0));
+	if (*slot != NULL && *slot != wrapper) {
+		((void (*)(id, SEL, id))*slot)(self, _cmd, value);
+	}
+}
+
+#define SMS_GET(wrapper, slot, what) \
+	static id wrapper(id self, SEL _cmd) { return sms_get_common(self, _cmd, &slot, (IMP)wrapper, what); }
+#define SMS_SET(wrapper, slot, what) \
+	static void wrapper(id self, SEL _cmd, id value) { sms_set_common(self, _cmd, value, &slot, (IMP)wrapper, what); }
+
+static IMP sms_g_chat_label, sms_g_chat_labelid, sms_g_chat_short;
+static IMP sms_g_conv_label, sms_g_conv_labelid, sms_g_conv_short;
+static IMP sms_s_chat_label, sms_s_chat_labelid, sms_s_chat_short;
+
+/* which line a sim id belongs to: the tail of the subscription's label id. CommCenter hands out
+ * A1F00000-0000-4000-8000-000000000001/...0002 (slot one/two); the uuid spelling ends the same way. */
+static int
+sms_sim_slot(id sim)
+{
+	const char *text;
+	size_t length;
+
+	if (sim == nil || !((BOOL (*)(id, SEL, SEL))objc_msgSend)(sim, sel_registerName("respondsToSelector:"),
+	    sel_registerName("UTF8String"))) {
+		return 0;
+	}
+	text = ((const char *(*)(id, SEL))objc_msgSend)(sim, sel_registerName("UTF8String"));
+	length = text != NULL ? strlen(text) : 0;
+	if (length < 4) {
+		return 0;
+	}
+	if (strcmp(text + length - 4, "0001") == 0) {
+		return 1;
+	}
+	if (strcmp(text + length - 4, "0002") == 0) {
+		return 2;
+	}
+	return 0;
+}
+
+static id
+sms_line_name(int slot)
+{
+	static id cache[3];
+	const char *name = slot == 1 ? "Primary" : (slot == 2 ? "Secondary" : NULL);
+	id cls;
+
+	if (name == NULL) {
+		return nil;
+	}
+	if (cache[slot] == nil) {
+		cls = (id)objc_getClass("NSString");
+		cache[slot] = ((id (*)(id, SEL, const char *))objc_msgSend)(cls,
+		    sel_registerName("stringWithUTF8String:"), name);
+	}
+	return cache[slot];
+}
+
+static int sms_label_said;
+
+/* ChatKit draws the badge from the chat's SIM label; IMCore leaves it nil when the label id resolves
+ * to nothing, so answer from the id itself. */
+static id
+sms_sim_label_of(id object, id value, const char *what)
+{
+	id sim;
+	int slot;
+
+	if (value != nil) {
+		return value;
+	}
+	sim = sms_value(object, "lastAddressedSIMID");
+	slot = sms_sim_slot(sim);
+	if (slot == 0) {
+		return nil;
+	}
+	if (sms_label_said++ < 8) {
+		say("sms: %s <- \"%s\" for sim=%s\n", what, slot == 1 ? "Primary" : "Secondary",
+		    sms_text(sim));
+	}
+	return sms_line_name(slot);
+}
+
+static id
+sms_g_chat_label_fn(id self, SEL _cmd)
+{
+	return sms_sim_label_of(self, sms_get_common(self, _cmd, &sms_g_chat_label,
+	    (IMP)sms_g_chat_label_fn, "chat"), "chat.simLabel");
+}
+
+static id
+sms_g_chat_labelid_fn(id self, SEL _cmd)
+{
+	id value = sms_get_common(self, _cmd, &sms_g_chat_labelid, (IMP)sms_g_chat_labelid_fn, "chat");
+
+	return value != nil ? value : sms_value(self, "lastAddressedSIMID");
+}
+
+static id
+sms_g_chat_short_fn(id self, SEL _cmd)
+{
+	return sms_sim_label_of(self, sms_get_common(self, _cmd, &sms_g_chat_short,
+	    (IMP)sms_g_chat_short_fn, "chat"), "chat.shortSIMLabel");
+}
+
+static id
+sms_g_conv_label_fn(id self, SEL _cmd)
+{
+	return sms_sim_label_of(self, sms_get_common(self, _cmd, &sms_g_conv_label,
+	    (IMP)sms_g_conv_label_fn, "conv"), "conv.simLabel");
+}
+
+static id
+sms_g_conv_labelid_fn(id self, SEL _cmd)
+{
+	id value = sms_get_common(self, _cmd, &sms_g_conv_labelid, (IMP)sms_g_conv_labelid_fn, "conv");
+
+	return value != nil ? value : sms_value(self, "lastAddressedSIMID");
+}
+
+static id
+sms_g_conv_short_fn(id self, SEL _cmd)
+{
+	return sms_sim_label_of(self, sms_get_common(self, _cmd, &sms_g_conv_short,
+	    (IMP)sms_g_conv_short_fn, "conv"), "conv.shortSIMLabel");
+}
+
+SMS_SET(sms_s_chat_label_fn, sms_s_chat_label, "chat")
+SMS_SET(sms_s_chat_labelid_fn, sms_s_chat_labelid, "chat")
+SMS_SET(sms_s_chat_short_fn, sms_s_chat_short, "chat")
+
+/* CoreTelephony's label lookup: answer for our two ids instead of asking CommCenter, which has no
+ * label record for a RAM-boot subscription. */
+static IMP sms_getsimlabel_orig;
+
+static void
+sms_getsimlabel_fn(id self, SEL _cmd, id context, void *done)
+{
+	int slot = 0;
+
+	if (context != nil) {
+		slot = sms_sim_slot(sms_value(context, "labelID"));
+	}
+	if (slot != 0 && done != NULL) {
+		id cls = (id)objc_getClass("CTSimLabel");
+		id made = nil;
+
+		if (cls != Nil) {
+			made = ((id (*)(id, SEL, id, id, id, BOOL))objc_msgSend)(
+			    ((id (*)(id, SEL))objc_msgSend)(cls, sel_registerName("alloc")),
+			    sel_registerName("initWithPhoneNumber:simLabel:uuid:isVoicePreferred:"),
+			    nil, sms_line_name(slot), sms_value(context, "uuid"), NO);
+		}
+		say("sms: getSimLabel slot %d -> \"%s\" CTSimLabel=%s\n", slot,
+		    slot == 1 ? "Primary" : "Secondary", sms_text(made));
+		((void (*)(void *, id, id))done)(done, made, nil);
+		return;
+	}
+	if (sms_getsimlabel_orig != NULL) {
+		((void (*)(id, SEL, id, void *))sms_getsimlabel_orig)(self, _cmd, context, done);
+	}
+}
+
+static void
+sms_hook_any(Class cls, const char *name, IMP replacement, IMP *original)
+{
+	Class owner = cls != Nil && name != NULL ? sms_owner(cls, name) : Nil;
+	Method method;
+
+	if (owner == Nil) {
+		say("sms: -%s not found on %s\n", name != NULL ? name : "?", class_getName(cls));
+		return;
+	}
+	method = class_getInstanceMethod(owner, sel_registerName(name));
+	if (original != NULL) {
+		*original = method_getImplementation(method);
+	}
+	method_setImplementation(method, replacement);
+	say("sms: hooked %s-%s (asked for %s)\n", class_getName(owner), name, class_getName(cls));
+}
+
+static void
+sms_badge(void)
+{
+	Class chat = objc_getClass("IMChat");
+	Class conv = objc_getClass("CKConversation");
+	Class cell = objc_getClass("CKConversationListCell");
+
+	sms_hook_any(chat, "simLabel", (IMP)sms_g_chat_label_fn, &sms_g_chat_label);
+	sms_hook_any(chat, "simLabelID", (IMP)sms_g_chat_labelid_fn, &sms_g_chat_labelid);
+	sms_hook_any(chat, "shortSIMLabel", (IMP)sms_g_chat_short_fn, &sms_g_chat_short);
+	sms_hook_any(chat, "setSimLabel:", (IMP)sms_s_chat_label_fn, &sms_s_chat_label);
+	sms_hook_any(chat, "setSimLabelID:", (IMP)sms_s_chat_labelid_fn, &sms_s_chat_labelid);
+	sms_hook_any(chat, "setShortSIMLabel:", (IMP)sms_s_chat_short_fn, &sms_s_chat_short);
+	sms_hook_any(conv, "simLabel", (IMP)sms_g_conv_label_fn, &sms_g_conv_label);
+	sms_hook_any(conv, "simLabelID", (IMP)sms_g_conv_labelid_fn, &sms_g_conv_labelid);
+	sms_hook_any(conv, "shortSIMLabel", (IMP)sms_g_conv_short_fn, &sms_g_conv_short);
+	sms_methods(cell, "SIM");
+	sms_methods(cell, "adge");
+	sms_methods(conv, "SIM");
+}
+
+/* --- where a SIM label could come from: who implements the label SPI ------------------------ */
+
+static const char *sms_label_spi[] = {
+	"labelNameForLabelID:",
+	"simLabelForSubscription:",
+	"resolveSimLabel:completion:",
+	"resolveSimLabel:",
+	"getSimLabel:completion:",
+	"getSimLabel:error:",
+	"phoneSubscriptionWithLabelID:",
+	"IMSPIRemapChatsWithLastAddressedLabelIDToNewLabelID",
+};
+
+static void
+sms_scan(void)
+{
+	int total = objc_getClassList(NULL, 0), i, w, found[16] = { 0 };
+	Class *classes;
+
+	if (total <= 0) {
+		say("sms: no classes to scan\n");
+		return;
+	}
+	classes = calloc((size_t)total, sizeof(Class));
+	if (classes == NULL) {
+		return;
+	}
+	total = objc_getClassList(classes, total);
+	for (i = 0; i < total; i++) {
+		for (w = 0; w < (int)(sizeof sms_label_spi / sizeof sms_label_spi[0]); w++) {
+			SEL sel = sel_registerName(sms_label_spi[w]);
+			BOOL instance = class_getInstanceMethod(classes[i], sel) != NULL;
+			BOOL meta = class_getClassMethod(classes[i], sel) != NULL;
+
+			if (!instance && !meta) {
+				continue;
+			}
+			if (instance && w == 4 && sms_getsimlabel_orig == NULL) {
+				sms_hook_any(classes[i], sms_label_spi[w], (IMP)sms_getsimlabel_fn,
+				    &sms_getsimlabel_orig);
+			}
+			if (found[w]++ < 5) {
+				say("sms: %s is on %s (%s)\n", sms_label_spi[w], class_getName(classes[i]),
+				    instance ? "instance" : "class");
+			}
+		}
+	}
+	for (w = 0; w < (int)(sizeof sms_label_spi / sizeof sms_label_spi[0]); w++) {
+		if (found[w] > 5) {
+			say("sms: %s ... %d classes total\n", sms_label_spi[w], found[w]);
+		}
+	}
+	free(classes);
+}
+
 static void
 sms_chats(void)
 {
@@ -2428,6 +2705,12 @@ sms_chats(void)
 		    sms_text(sim), sms_text(chat_sim),
 		    sms_text(sms_value(conversation, "simLabelID")), sms_text(sms_value(conversation, "simLabel")),
 		    sms_text(sms_value(chat, "simLabelID")), sms_text(sms_value(chat, "simLabel")));
+		say("sms: conv[%lu] conv.short=%s conv.simID=%s chat.short=%s chat.setLabelID=%d\n", i,
+		    sms_text(sms_value(conversation, "shortSIMLabel")),
+		    sms_text(sms_value(conversation, "simID")),
+		    sms_text(sms_value(chat, "shortSIMLabel")),
+		    (int)(chat != Nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(chat,
+		    sel_registerName("respondsToSelector:"), sel_registerName("setSimLabelID:"))));
 	}
 }
 
@@ -2479,6 +2762,8 @@ sms_probe(void)
 	sms_methods(objc_getClass("CKComposeRecipientSelectionController"), "ubscription");
 	sms_methods(objc_getClass("CKChatController"), "ubscription");
 	sms_methods(objc_getClass("CKConversation"), "ubscription");
+	sms_badge();
+	sms_scan();
 	sms_hook_self(objc_getClass("CKComposeChatController"), "_deviceHasMultipleActiveSubscriptions",
 	    (IMP)sms_multi_fn, &sms_multi);
 	sms_hook_self(objc_getClass("CKComposeRecipientSelectionController"), "deviceHasMultipleSubscriptions",
