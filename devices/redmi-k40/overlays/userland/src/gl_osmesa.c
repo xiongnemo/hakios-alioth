@@ -47,6 +47,7 @@ extern void _mesa_glapi_set_dispatch(void *dispatch);
 extern unsigned char OSMesaHakiosCopy(unsigned renderbuffer, unsigned texture, unsigned char flip)
     __attribute__((weak_import));      /* tools/mesa/osmesa-hakios-copy.patch */
 extern void fd_hakios_flush_why_frame(void) __attribute__((weak_import));     /* tools/mesa/fd-flush-why.patch */
+extern void fd_hakios_reopen_sysmem_frame(void) __attribute__((weak_import)); /* tools/mesa/fd-reopen-sysmem.patch */
 extern const unsigned char *glGetString(unsigned name);
 extern unsigned glGetError(void);
 
@@ -74,6 +75,7 @@ struct hakios_gl {
 static uint64_t gl_serials;
 static __thread uint64_t thread_serial;
 static int flush_why;                   /* (W11 A3) HAKIOS_FD_FLUSH_WHY is set: frame ends are told to freedreno */
+static int reopen_sysmem;               /* (W11) HAKIOS_FD_REOPEN_SYSMEM is set: the same */
 
 /*
  * Every context alive, by Mesa's own pointer (what the thread's current one is). A thread whose current context is
@@ -130,6 +132,29 @@ forget_dead_current(void)
 			    getprogname(), current, (void *)pthread_self());
 		}
 	}
+}
+
+/*
+ * (W11) Boot-arg KEY=1 (every process with our OpenGL ES) or KEY=NAME (the processes whose name has NAME in it): this
+ * process is meant. KEY=0, or KEY not there: it is not. `key` ends in '='.
+ */
+static int
+boot_arg_for_process(const char *args, const char *key)
+{
+	const char *at = strstr(args, key);
+	char name[64] = "";
+	size_t n = 0;
+
+	if (at == NULL || (at != args && at[-1] != ' ')) {
+		return 0;
+	}
+	at += strlen(key);
+	while (n + 1 < sizeof(name) && at[n] != 0 && at[n] != ' ') {
+		name[n] = at[n];
+		n++;
+	}
+	name[n] = 0;
+	return strcmp(name, "1") == 0 || (n != 0 && strcmp(name, "0") != 0 && strstr(getprogname(), name) != NULL);
 }
 
 /*
@@ -201,22 +226,21 @@ shader_cache_env_once(void)
 	 * frames -- which batch drew what another one read -- in "fd-flush-why:" lines on the console
 	 * (tools/mesa/fd-flush-why.patch, HAKIOS_FD_FLUSH_WHY); frames are counted at eagl.c's frame ends
 	 * (hakios_gl_frame_done()). A diagnostic: nothing is drawn differently. Off by default */
-	const char *why = strstr(args, "gl_flush_why=");
-	if (why != NULL && (why == args || why[-1] == ' ')) {
-		char name[64] = "";
-		size_t n = 0;
-
-		why += strlen("gl_flush_why=");
-		while (n + 1 < sizeof(name) && why[n] != 0 && why[n] != ' ') {
-			name[n] = why[n];
-			n++;
-		}
-		name[n] = 0;
-		if (strcmp(name, "1") == 0 || (n != 0 && strcmp(name, "0") != 0 && strstr(getprogname(), name) != NULL)) {
-			setenv("HAKIOS_FD_FLUSH_WHY", "1", 0);
-		}
+	if (boot_arg_for_process(args, "gl_flush_why=")) {
+		setenv("HAKIOS_FD_FLUSH_WHY", "1", 0);
 	}
 	flush_why = getenv("HAKIOS_FD_FLUSH_WHY") != NULL;
+	/* (2026-12-10, W11) gl_reopen_sysmem=1 (every process with our OpenGL ES) or gl_reopen_sysmem=NAME (the processes
+	 * whose name has NAME in it): a batch that goes on drawing on a colour buffer whose earlier batch was flushed in
+	 * this frame because another batch read or wrote what it drew -- and that needs those pixels -- is rendered in
+	 * system memory instead of GMEM: no restore of the buffer into the tiles, no second store, no binning pass
+	 * (tools/mesa/fd-reopen-sysmem.patch, HAKIOS_FD_REOPEN_SYSMEM; GMEM kept for multisampling and framebuffer
+	 * fetch). backboardd's main framebuffer is split ~5 times a frame by CoreAnimation's effects (gl_flush_why,
+	 * 2026-12-10). Frames end at eagl.c's frame ends (hakios_gl_frame_done()). Off by default */
+	if (boot_arg_for_process(args, "gl_reopen_sysmem=")) {
+		setenv("HAKIOS_FD_REOPEN_SYSMEM", "1", 0);
+	}
+	reopen_sysmem = getenv("HAKIOS_FD_REOPEN_SYSMEM") != NULL;
 	if (strstr(args, "mesa_cache=0") != NULL) {
 		setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
 		return;
@@ -372,5 +396,8 @@ hakios_gl_frame_done(void)
 {
 	if (flush_why && fd_hakios_flush_why_frame != NULL) {
 		fd_hakios_flush_why_frame();
+	}
+	if (reopen_sysmem && fd_hakios_reopen_sysmem_frame != NULL) {
+		fd_hakios_reopen_sysmem_frame();
 	}
 }

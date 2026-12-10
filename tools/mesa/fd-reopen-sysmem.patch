@@ -1,0 +1,314 @@
+freedreno: HAKIOS_FD_REOPEN_SYSMEM -- a batch that goes on drawing on a colour buffer split earlier in the frame is rendered in system memory, not GMEM (W11; gl_osmesa.c sets it for the boot-arg gl_reopen_sysmem=1 or =NAME, Metal never does). Off: as before.
+
+A batch flushed because another batch reads (a draw sampling it, a blit copying it) or writes what it draws -- by
+flush_write_batch() or as the other batch's dependency (freedreno_batch.c) -- marks its colour buffer 0 as split. The
+next batch that draws or clears on that buffer uses the mark up; if it is in the same frame and restores colour buffer
+0, it is rendered in sysmem (fd_gmem_render_tiles): no restore of what was just stored, no second store, no binning
+pass. GMEM is kept for anything outside the screen's gmem_reason_mask (framebuffer fetch), MSRTT colour or
+depth/stencil (resolved by the tile store), any other multisampled batch (not looked into), FD_MESA_DEBUG=gmem, and
+gens without sysmem or a gmem_reason_mask. Splits are kept by address (16, never followed); frames come from
+fd_hakios_reopen_sysmem_frame(), called by eagl.c's frame end through gl_osmesa.c (weakly imported). With
+HAKIOS_FD_FLUSH_WHY (fd-flush-why.patch, which this applies after) its first line ends in "moved to sysmem N (draws D)".
+
+--- a/src/gallium/drivers/freedreno/freedreno_batch.c
++++ b/src/gallium/drivers/freedreno/freedreno_batch.c
+@@ -93,6 +93,7 @@ static struct {
+    uint32_t frames, window_frames;      /* frame ends ever, and at the window's start */
+    uint32_t site[HFW_SITES], cause[HFW_CAUSES];
+    uint32_t gmem, sysmem, empty, nondraw, bins, restoring, reopened;
++   uint32_t moved, moved_draws;         /* (HAKIOS_FD_REOPEN_SYSMEM) batches it rendered in sysmem, and their draws */
+    uint32_t frame_forced, forced_max, frames_clean;
+    /* colour buffers whose batch was force-flushed: pointers compared only, never followed (the resource may be gone) */
+    struct {
+@@ -270,12 +271,17 @@ hfw_report_locked(uint64_t now)
+    double f = frames ? (double)frames : 1.0;
+    unsigned order[HFW_ENTRIES], n = hfw.used;
+    uint32_t batches = hfw.gmem + hfw.sysmem + hfw.empty + hfw.nondraw;
++   char moved[64] = "";
+ 
++   /* (hakios, W11) with HAKIOS_FD_REOPEN_SYSMEM: the reopened batches it moved to sysmem (counted in "sysmem" too) */
++   if (fd_hakios_rs_on())
++      snprintf(moved, sizeof(moved), ", moved to sysmem %.2f (draws %.1f)", hfw.moved / f,
++               hfw.moved ? (double)hfw.moved_draws / hfw.moved : 0.0);
+    hfw_say("fd-flush-why: %s[%d] %.1f s, %u frames, %s: batches %.2f = gmem %.2f (bins %.1f, restoring %.2f) + sysmem "
+-           "%.2f + empty %.2f + nondraw %.2f; reopened %.2f\n", util_get_process_name(), (int)getpid(),
++           "%.2f + empty %.2f + nondraw %.2f; reopened %.2f%s\n", util_get_process_name(), (int)getpid(),
+            (double)(now - hfw.window_ns) / 1e9, frames, frames ? "per frame" : "totals (no frame ends)", batches / f,
+            hfw.gmem / f, hfw.bins / f, hfw.restoring / f, hfw.sysmem / f, hfw.empty / f, hfw.nondraw / f,
+-           hfw.reopened / f);
++           hfw.reopened / f, moved);
+    hfw_say("fd-flush-why:   flushed for: read %.2f, blit-read %.2f, write %.2f, dependency %.2f, other %.2f; cuts %.2f; "
+            "forced a frame: max %u, none in %u frames; %u triples, %u not kept\n", hfw.cause[HFW_C_READ] / f,
+            hfw.cause[HFW_C_BLIT_READ] / f, hfw.cause[HFW_C_WRITE] / f, hfw.cause[HFW_C_DEP] / f,
+@@ -308,6 +314,7 @@ hfw_report_locked(uint64_t now)
+    memset(hfw.cut, 0, sizeof(hfw.cut));
+    hfw.used = hfw.dropped = hfw.next_split = hfw.next_cut = 0;
+    hfw.gmem = hfw.sysmem = hfw.empty = hfw.nondraw = hfw.bins = hfw.restoring = hfw.reopened = 0;
++   hfw.moved = hfw.moved_draws = 0;
+    hfw.forced_max = hfw.frames_clean = 0;
+    hfw_window_start(now);
+ }
+@@ -383,9 +390,10 @@ fd_hakios_flush_why_frame(void)
+    pthread_mutex_unlock(&hfw.lock);
+ }
+ 
+-/* every batch flushed (fd_gmem_render_tiles, before its submit is closed) */
++/* every batch flushed (fd_gmem_render_tiles, before its submit is closed); moved: HAKIOS_FD_REOPEN_SYSMEM rendered it
++ * in sysmem */
+ void
+-fd_hakios_fw_batch(struct fd_batch *batch, bool sysmem, unsigned bins)
++fd_hakios_fw_batch(struct fd_batch *batch, bool sysmem, unsigned bins, bool moved)
+ {
+    const void *cb0 = hfw_cb0(batch);
+    bool empty = !batch->nondraw && !(batch->cleared || batch->num_draws);
+@@ -399,6 +407,10 @@ fd_hakios_fw_batch(struct fd_batch *batch, bool sysmem, unsigned bins)
+       hfw.empty++;
+    } else if (sysmem) {
+       hfw.sysmem++;
++      if (moved) {
++         hfw.moved++;
++         hfw.moved_draws += batch->num_draws;
++      }
+    } else {
+       hfw.gmem++;
+       hfw.bins += bins;
+@@ -631,11 +643,15 @@ batch_flush_dependencies(struct fd_batch *batch) assert_dt
+       hfw_cause = HFW_C_DEP;
+    foreach_batch (dep, cache, batch->dependents_mask) {
+       const void *hakios_cb0 = hakios_why && !dep->flushed ? hfw_cb0(dep) : NULL;
++      bool hakios_split = fd_hakios_rs_on() && !dep->flushed;
+ 
+       assert(dep->ctx == batch->ctx);
+       fd_batch_flush(dep);
+       if (hakios_cb0)
+          hfw_split_mark_dep(hakios_cb0, dep);
++      /* (hakios, W11) HAKIOS_FD_REOPEN_SYSMEM: dep's colour buffer is split (freedreno_gmem.c) */
++      if (hakios_split)
++         fd_hakios_rs_mark(dep);
+       fd_batch_reference(&dep, NULL);
+    }
+    if (hakios_why)
+@@ -892,6 +908,11 @@ flush_write_batch(struct fd_resource *rsc) assert_dt
+    fd_batch_flush(b);
+    fd_screen_lock(b->ctx->screen);
+ 
++   /* (hakios, W11) HAKIOS_FD_REOPEN_SYSMEM: b was flushed because another batch reads or writes what it draws -- its
++    * colour buffer is split (freedreno_gmem.c; b, still referenced, keeps its framebuffer) */
++   if (fd_hakios_rs_on())
++      fd_hakios_rs_mark(b);
++
+    fd_batch_reference_locked(&b, NULL);
+ }
+ 
+--- a/src/gallium/drivers/freedreno/freedreno_batch.h
++++ b/src/gallium/drivers/freedreno/freedreno_batch.h
+@@ -331,7 +331,7 @@ fd_hakios_fw_on(void)
+       on = fd_hakios_fw_init();
+    return unlikely(on > 0);
+ }
+-void fd_hakios_fw_batch(struct fd_batch *batch, bool sysmem, unsigned bins);
++void fd_hakios_fw_batch(struct fd_batch *batch, bool sysmem, unsigned bins, bool moved);
+ void fd_hakios_fw_blit(struct pipe_resource *dst);
+ 
+ uint32_t fd_batch_key_hash(const void *_key);
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -701,6 +701,140 @@ flush_ring(struct fd_batch *batch)
+    }
+ }
+ 
++/*
++ * (hakios, W11 -- the K40's compositor) HAKIOS_FD_REOPEN_SYSMEM=1 (userland gl_osmesa.c sets it for the boot-arg
++ * gl_reopen_sysmem=1, or =NAME for the processes whose name has NAME in it). A batch is split from the rest of its
++ * frame when another batch reads (a draw sampling it, a blit copying it) or writes what it draws: freedreno_batch.c
++ * flushes it then (flush_write_batch()), or flushes it as the other batch's dependency. The next batch on the same
++ * colour buffer, which needs those pixels (it restores colour buffer 0), would load them back into GMEM bin by bin and
++ * store them again after its draws -- backboardd's main framebuffer (1125x2436) is split about 5 times a frame, and
++ * GMEM batches restore a colour buffer about 2 times a frame (gl_flush_why, 2026-12-10). With this, that batch is
++ * rendered in system memory: no restore, no second store, no binning pass. Both are freedreno's own render paths, and
++ * fd_autotune_use_bypass already picks either one for a batch (backboardd: 12-17 sysmem batches a frame). GMEM is kept
++ * where sysmem cannot do the batch, or where that was not looked into:
++ *  - anything the screen's gmem_reason_mask does not let go to sysmem (framebuffer fetch on a6xx), as
++ *    fd_autotune_use_bypass does; gens without a gmem_reason_mask or without sysmem rendering;
++ *  - MSRTT: a colour or depth/stencil surface with more samples than its texture (Metal's memoryless MSAA
++ *    attachments), resolved by the tile store, which sysmem does not have;
++ *  - any other multisampled batch (samples > 1): not looked into;
++ *  - FD_MESA_DEBUG=gmem.
++ * A split is remembered by the colour buffer's address only (never followed; a reused address can only move a batch
++ * to sysmem) and used up by the next batch that draws or clears on that buffer, moved or not. Frames:
++ * fd_hakios_reopen_sysmem_frame(), called by eagl.c's frame end through gl_osmesa.c, forgets the splits of the frame
++ * before; without frame ends a split lasts until that next batch. With HAKIOS_FD_FLUSH_WHY the batches moved are
++ * counted on its line ("moved to sysmem"). Off: a load and a branch at each place it looks.
++ */
++#include <pthread.h>
++#include <stdlib.h>
++#include <string.h>
++
++int fd_hakios_rs = -1;
++
++int
++fd_hakios_rs_init(void)
++{
++   const char *e = getenv("HAKIOS_FD_REOPEN_SYSMEM");
++
++   fd_hakios_rs = e != NULL && e[0] != 0 && strcmp(e, "0") != 0;
++   return fd_hakios_rs;
++}
++
++#define HRS_MARKS 16
++
++static struct {
++   pthread_mutex_t lock;
++   uint32_t frame;
++   unsigned next;
++   struct {
++      const void *cb0;  /* compared only, never followed (the resource may be gone) */
++      uint32_t frame;
++   } mark[HRS_MARKS];
++} hrs = { .lock = PTHREAD_MUTEX_INITIALIZER };
++
++static const void *
++hrs_cb0(const struct fd_batch *batch)
++{
++   const struct pipe_framebuffer_state *pfb = &batch->framebuffer;
++
++   return !batch->nondraw && pfb->nr_cbufs > 0 && pfb->cbufs[0] ? pfb->cbufs[0]->texture : NULL;
++}
++
++/* batch (holding its framebuffer still) has just been flushed for another batch: its colour buffer 0 is split */
++void
++fd_hakios_rs_mark(struct fd_batch *batch)
++{
++   const void *cb0 = hrs_cb0(batch);
++   unsigned s;
++
++   if (!cb0)
++      return;
++   pthread_mutex_lock(&hrs.lock);
++   for (s = 0; s < HRS_MARKS && hrs.mark[s].cb0 != cb0; s++)
++      ;
++   if (s == HRS_MARKS) {
++      s = hrs.next;
++      hrs.next = (s + 1) % HRS_MARKS;
++   }
++   hrs.mark[s].cb0 = cb0;
++   hrs.mark[s].frame = hrs.frame;
++   pthread_mutex_unlock(&hrs.lock);
++}
++
++/* the batch being rendered draws on a colour buffer split earlier in this frame and restores it (the mark is used up
++ * by any batch on that buffer: one that clears it starts afresh) */
++static bool
++hrs_take(struct fd_batch *batch)
++{
++   const void *cb0 = hrs_cb0(batch);
++   bool hit = false;
++
++   if (!cb0)
++      return false;
++   pthread_mutex_lock(&hrs.lock);
++   for (unsigned s = 0; s < HRS_MARKS; s++) {
++      if (hrs.mark[s].cb0 == cb0) {
++         hit = hrs.mark[s].frame == hrs.frame;
++         hrs.mark[s].cb0 = NULL;
++         break;
++      }
++   }
++   pthread_mutex_unlock(&hrs.lock);
++   return hit && (batch->restore & PIPE_CLEAR_COLOR0);
++}
++
++/* whether a batch that continues a split colour buffer may be rendered in sysmem (see above) */
++static bool
++hrs_sysmem_ok(struct fd_batch *batch)
++{
++   struct fd_context *ctx = batch->ctx;
++   struct pipe_framebuffer_state *pfb = &batch->framebuffer;
++
++   if (!ctx->emit_sysmem_prep || FD_DBG(GMEM) || !ctx->screen->gmem_reason_mask ||
++       (batch->gmem_reason & ~ctx->screen->gmem_reason_mask))
++      return false;
++   if (pfb->samples > 1)
++      return false;
++   for (unsigned i = 0; i < pfb->nr_cbufs; i++)
++      if (pfb->cbufs[i] && pfb->cbufs[i]->nr_samples)
++         return false;
++   if (pfb->zsbuf && pfb->zsbuf->nr_samples > 1)
++      return false;
++   return true;
++}
++
++/* a frame of the process's has ended (userland gl_osmesa.c hakios_gl_frame_done(), weakly imported) */
++__attribute__((visibility("default"))) void fd_hakios_reopen_sysmem_frame(void);
++
++void
++fd_hakios_reopen_sysmem_frame(void)
++{
++   if (!fd_hakios_rs_on())
++      return;
++   pthread_mutex_lock(&hrs.lock);
++   hrs.frame++;
++   pthread_mutex_unlock(&hrs.lock);
++}
++
+ void
+ fd_gmem_render_tiles(struct fd_batch *batch)
+ {
+@@ -708,6 +842,7 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+    struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+    bool sysmem = false;
+    unsigned hakios_bins = 0;
++   bool hakios_moved = false;
+ 
+    ctx->submit_count++;
+ 
+@@ -763,6 +898,13 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+       sysmem = true;
+    }
+ 
++   /* (hakios, W11) HAKIOS_FD_REOPEN_SYSMEM: a batch that goes on drawing on a colour buffer split earlier in this frame,
++    * and restores it, in sysmem rather than GMEM (above fd_gmem_render_tiles); the split is used up by any batch that
++    * draws or clears there, not by an empty one (a fence's) */
++   if (fd_hakios_rs_on() && !batch->nondraw && (batch->cleared || batch->num_draws) && hrs_take(batch) && !sysmem &&
++       hrs_sysmem_ok(batch))
++      sysmem = hakios_moved = true;
++
+    fd_reset_wfi(batch);
+ 
+    ctx->stats.batch_total++;
+@@ -807,9 +949,10 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+       ctx->stats.batch_gmem++;
+    }
+ 
+-   /* (hakios, W11 A3) HAKIOS_FD_FLUSH_WHY: every batch counted by kind, bins and restores (freedreno_batch.c) */
++   /* (hakios, W11 A3) HAKIOS_FD_FLUSH_WHY: every batch counted by kind, bins and restores (freedreno_batch.c); and
++    * whether HAKIOS_FD_REOPEN_SYSMEM moved it to sysmem */
+    if (fd_hakios_fw_on())
+-      fd_hakios_fw_batch(batch, sysmem, hakios_bins);
++      fd_hakios_fw_batch(batch, sysmem, hakios_bins, hakios_moved);
+ 
+    flush_ring(batch);
+ 
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.h
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.h
+@@ -76,6 +76,20 @@ unsigned fd_gmem_estimate_bins_per_pipe(struct fd_batch *batch);
+ bool fd_gmem_needs_restore(struct fd_batch *batch, const struct fd_tile *tile,
+                            uint32_t buffers);
+ 
++/* (hakios, W11) HAKIOS_FD_REOPEN_SYSMEM: a batch that goes on drawing on a colour buffer split earlier in the frame is
++ * rendered in system memory -- see freedreno_gmem.c */
++extern int fd_hakios_rs;
++int fd_hakios_rs_init(void);
++static inline bool
++fd_hakios_rs_on(void)
++{
++   int on = fd_hakios_rs;
++   if (unlikely(on < 0))
++      on = fd_hakios_rs_init();
++   return unlikely(on > 0);
++}
++void fd_hakios_rs_mark(struct fd_batch *batch);
++
+ struct pipe_screen;
+ void fd_gmem_screen_init(struct pipe_screen *pscreen);
+ void fd_gmem_screen_fini(struct pipe_screen *pscreen);
