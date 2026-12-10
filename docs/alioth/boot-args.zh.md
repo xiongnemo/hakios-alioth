@@ -154,6 +154,7 @@ umi_bt=1 cam=5 torch=3 usb=3`；日常行里其余的都成了代码自己的默
 | `cdsp_create_in=4` | 4 或 6（6） | 创建进程的调用发几个输入：Android 的六个，或主线 Linux 的四个 | 6 可用（2026-12-10）：进程建立 |
 | `cdsp_calls=N` `cdsp_call_ms=MS` | （100）（5000） | 第 4 项计时的往返次数；单次调用的时限 | 还没在手机上运行过 |
 | `cdsp_vadsp32=1` | 1（默认关） | DSP 申请的内存（apps_mem）：只把 DSP 地址的低 32 位交回去，即 2026-12-10 之前的做法。默认交回完整地址，和 Linux 的 fastrpc 一样 | 还没在手机上运行过 |
+| `cdsp_msgd=1` | 1，或一个级别过滤值 `0x...`（默认关） | 把 DSP 自己的日志（手机的 shell 及其运行的代码通过 FARF / HAP_debug 输出的消息）以 `cdsp: dsp says: ...` 写进 loader 日志，让 DSP 一侧的失败自己说明原因。进程建立后，请 shell 内置的 adspmsgd 把消息写进我们内存里一个 64 KB 的环形缓冲区（和 Android 的 FastRPC 库的请求方式一样），并打开 RUNTIME 级别；一个线程每 20 ms 读一次。每秒最多打印 25 条、每次运行最多 600 条（其余只计数），每条截到 240 个字符。`1` = 过滤值 0x1f001f（LOW 到 FATAL 各级，含 FastRPC 框架自己的，和 Android 用的一样）；过滤值第 N 位对应 HAP 级别 N | 还没在手机上运行过 |
 | `cdsp_pause=MS` `cdsp_quiet=1` `cdsp_delay=S` | （500）（关）（0） | 每宣布一步后停一下，让日志传到电脑；loader 日志里只写汇总行；根文件系统挂上后再等 S 秒开始 | 还没在手机上运行过 |
 
 ## 蓝牙键盘和鼠标

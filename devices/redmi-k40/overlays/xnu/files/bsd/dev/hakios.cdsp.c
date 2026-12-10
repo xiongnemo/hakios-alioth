@@ -18,7 +18,9 @@
  *   - the scm busy retry, the apps_std file service's shape and apps_mem -> INIT_MMAP follow the upstream HakiOS
  *     kernel's drivers/board/fastrpc.c and scm.h (hxk/common c094016b, vcvkk, APSL-2.0): thanks, vcvkk and HakiOS
  *     upstream. Linux's drivers/misc/fastrpc.c and qcom_q6v5_pas.c (GPL) were read for the protocol and the order of
- *     things only: written for xnu, not copied.
+ *     things only: written for xnu, not copied;
+ *   - cdsp_msgd=1: the DSP's own log, from the shell's adspmsgd into a ring of ours (Qualcomm's quic/fastrpc user
+ *     library, BSD-3, read for the protocol; the shell's code disassembled for what this one does: msgd_start()).
  * The firmware is the phone's own and stays local (never in the repository, CI or a kit): fw/cdsp/ of the system
  * image or the small image -- cdsp.mdt, cdsp.bNN, fastrpc_shell_unsigned_3 (kit/pull-firmware.sh, work/wsl/mk-fw-cdsp.sh)
  * -- and our skel beside them.
@@ -2649,6 +2651,8 @@ static uint32_t rpc_stream = RPC_STREAM_DEFAULT, rpc_mask = RPC_MASK_DEFAULT;   
 #define RPC_USER_PD             1               /* fastrpc.c USER_PD: a process made by INIT_CREATE */
 #define RPC_INIT_HANDLE         1
 #define RPC_LISTENER_HANDLE     3               /* adsp_listener (hexagonrpcd/interface/adsp_listener.h) */
+#define RPC_PROCESS_HANDLE      4               /* adsp_current_process1: the shell's constant handle (cdsp_msgd=1) */
+#define RPC_MSGD_HANDLE         5               /* adspmsgd_adsp1: the same (quic/fastrpc _const_adspmsgd_adsp1_handle) */
 #define RPC_INIT_CREATE_ATTR    7
 #define RPC_INIT_RELEASE        1
 #define RPC_INIT_MMAP           4
@@ -2665,6 +2669,7 @@ static uint32_t rpc_stream = RPC_STREAM_DEFAULT, rpc_mask = RPC_MASK_DEFAULT;   
 #define AEE_EBADPARM            14
 #define AEE_EUNSUPPORTED        20
 #define AEE_ENOSUCH             39
+#define RPCMEM_HEAP_DEFAULT     0x80000000u     /* quic/fastrpc inc/rpcmem.h: what Android's adspmsgd.c passes as ion_flags */
 
 /* -- the DSP's view of our memory: stream 0x1001 (mask 0x460) of the SMMU, as hakios.sound.c does it for 0x1801 -- */
 
@@ -3505,12 +3510,262 @@ rpc_note(const char *format, ...)
 }
 
 /*
+ * -- the DSP's own words (cdsp_msgd=1): what the shell and the code it runs say by FARF / HAP_debug, which otherwise
+ * goes nowhere -- a failure on the DSP's side explains itself (work/notes/cdsp-adspmsgd.md) --
+ *
+ * The phone's fastrpc_shell_unsigned_3 has adspmsgd built in, as Android's libadsprpc drives it (quic/fastrpc
+ * src/adspmsgd.c, BSD-3; read for the protocol, and the shell's own code disassembled for what it does):
+ *   - adspmsgd_adsp1 is the shell's constant handle 5 (mod_table_register_const_handle1(5, 5, "adspmsgd_adsp1", ...));
+ *     its method 4, init3(heapid, ion_flags, filter, buf_size, rout buff_addr), asks OUR apps_mem for buf_size bytes
+ *     -- request_map64 with rflags 0: a plain map of our pages into the process, not pages for its heap -- and from
+ *     then on its HAP_debug hook writes every message of a level whose bit is set in the filter into that memory:
+ *     "file:line:0xPID:PID: text" with its 0, at most 512 bytes, the ring's last 4 bytes the DSP's index (where its
+ *     next message goes), its caches cleaned after each. init3 answers with apps_mem's vapps: the address WE gave.
+ *   - Android reads from its own index up to the DSP's (method 5, wait, blocks until there is something): here a
+ *     thread of ours looks every MSGD_LOOK_MS instead -- no call of the DSP's held, nothing to give up.
+ *   - adsp_current_process1, constant handle 4, method 4 set_logging_params(mask, files): the RUNTIME_ levels
+ *     (HAP_setFARFRuntimeLoggingParams; this shell refuses a mask above 0x1f).
+ * The older way (init / init2: the DSP calls adspmsgd_apps_log of ours, 256-byte records) is not used: init3 is what
+ * Android tries first, and this shell has it.
+ */
+#define MSGD_RING_BYTES         (64u << 10)     /* the ring the DSP writes (Android's adspmsgd.c asks for 256 KB) */
+#define MSGD_FILTER             0x1f001fu       /* HAP levels 0-4 (FARF LOW .. FATAL) and 16-20 (the RPC ones): Android's */
+#define MSGD_RUNTIME_LEVELS     0x1fu           /* RUNTIME_LOW .. RUNTIME_FATAL */
+#define MSGD_LINE               512u            /* the shell's hook writes at most this much of a message, its 0 included */
+#define MSGD_SHOWN              240u            /* what of a message is said */
+#define MSGD_PER_SECOND         25u             /* messages said a second at most (the rest counted) */
+#define MSGD_MOST               600u            /* and in all, in one run */
+#define MSGD_LOOK_MS            20u
+#define MSGD_PATIENCE           25u             /* looks a reserved message may stay unwritten before it is skipped */
+
+static uint32_t msgd_filter;                    /* cdsp_msgd=: 0 (the default) none of this; 1 MSGD_FILTER; else the filter */
+static volatile bool msgd_asking;               /* our init3 is in flight: apps_mem's one request with rflags 0 is the ring */
+static LCK_MTX_DECLARE(msgd_lock, &cdsp_lock_group);
+static struct {
+	uint8_t *ring;                  /* our address for it; NULL: nothing to read (none, or no longer) */
+	uint32_t bytes;                 /* all of it, the DSP's index word (the last 4 bytes) included */
+	uint64_t at, theirs;            /* where the SMMU has it for the DSP; INIT_MMAP's answer (the DSP's address for it) */
+	uint32_t read;                  /* where our next look begins */
+	uint32_t seen, said, dropped, waits, skipped;
+	uint32_t in_second;
+	uint64_t second;                /* when the current second of MSGD_PER_SECOND began */
+	bool bad_index;
+	volatile bool stop, running;
+} msgd;
+
+/* One message of the DSP's, said: control characters as dots, its end trimmed, MSGD_SHOWN at most, rate-limited. */
+static void
+msgd_say(char *text, uint32_t length)
+{
+	uint64_t now = now_us();
+
+	msgd.seen++;
+	while (length > 0 && (text[length - 1] == '\n' || text[length - 1] == '\r' || text[length - 1] == ' ')) {
+		text[--length] = 0;
+	}
+	for (uint32_t i = 0; i < length; i++) {
+		if ((uint8_t)text[i] < 0x20 || (uint8_t)text[i] > 0x7e) {
+			text[i] = '.';
+		}
+	}
+	if (now - msgd.second >= 1000000) {
+		if (msgd.in_second > MSGD_PER_SECOND) {
+			tell("cdsp: dsp says: (%u more in that second, not said)\n", msgd.in_second - MSGD_PER_SECOND);
+		}
+		msgd.second = now;
+		msgd.in_second = 0;
+	}
+	if (++msgd.in_second > MSGD_PER_SECOND || msgd.said >= MSGD_MOST) {
+		msgd.dropped++;
+		return;
+	}
+	msgd.said++;
+	tell("cdsp: dsp says: %.*s%s\n", (int)(length < MSGD_SHOWN ? length : MSGD_SHOWN), text, length > MSGD_SHOWN ? " ..." : "");
+}
+
+/*
+ * What the DSP has put into the ring since the last look, said (under msgd_lock). As Android's readMessage(): the 0s
+ * between messages skipped, each message up to its 0. The DSP moves its index first and writes after: a message that
+ * is not all there yet waits for the next look (MSGD_PATIENCE looks, then it is skipped).
+ */
+static void
+msgd_drain(void)
+{
+	uint32_t size, end;
+
+	if (msgd.ring == NULL || msgd.bytes <= 4 + MSGD_LINE) {
+		return;
+	}
+	size = msgd.bytes - 4;
+	rpc_discard((vm_offset_t)msgd.ring + size, 4);
+	end = *(volatile uint32_t *)(void *)(msgd.ring + size);
+	if (end >= size) {
+		if (!msgd.bad_index) {
+			msgd.bad_index = true;
+			printf("cdsp: dsp log: the DSP's index %u is outside its ring of %u bytes: not read until it is inside\n", end,
+			    size);
+		}
+		return;
+	}
+	if (end == msgd.read) {
+		msgd.waits = 0;
+		return;
+	}
+	rpc_discard((vm_offset_t)msgd.ring, size);
+	while (msgd.read != end) {
+		char line[MSGD_LINE + 1];
+		uint32_t at = msgd.read, n = 0;
+		bool whole = false;
+
+		while (at != end && msgd.ring[at] == 0) {
+			at = at + 1 == size ? 0 : at + 1;
+		}
+		while (at != end && n < MSGD_LINE) {
+			char c = (char)msgd.ring[at];
+
+			at = at + 1 == size ? 0 : at + 1;
+			if (c == 0) {
+				whole = true;
+				break;
+			}
+			line[n++] = c;
+		}
+		if (!whole && n < MSGD_LINE) {
+			if (++msgd.waits < MSGD_PATIENCE) {
+				return;         /* (reserved, not written yet: the next look) */
+			}
+			msgd.skipped += (end + size - msgd.read) % size;
+			msgd.read = end;
+			msgd.waits = 0;
+			return;
+		}
+		line[n] = 0;
+		msgd.read = at;
+		msgd.waits = 0;
+		if (n != 0) {
+			msgd_say(line, n);
+		}
+	}
+}
+
+/* The thread that looks into the ring (cdsp_msgd=1), until msgd_stop(). */
+static void
+msgd_reader(__unused void *parameter, __unused wait_result_t wait)
+{
+	for (;;) {
+		lck_mtx_lock(&msgd_lock);
+		if (msgd.stop || msgd.ring == NULL) {
+			lck_mtx_unlock(&msgd_lock);
+			break;
+		}
+		msgd_drain();
+		lck_mtx_unlock(&msgd_lock);
+		sleep_ms(MSGD_LOOK_MS);
+	}
+	msgd.running = false;
+	thread_terminate(current_thread());
+}
+
+/*
+ * The last look, and no more (the reader ends): before the DSP's memory is given back (rpc_heap_free()), and at the
+ * run's end whether TrustZone shut the DSP down or not. Any number of times; says its sums the first time.
+ */
+static void
+msgd_stop(void)
+{
+	bool had;
+
+	if (msgd_filter == 0) {
+		return;
+	}
+	lck_mtx_lock(&msgd_lock);
+	msgd.stop = true;
+	had = msgd.ring != NULL;
+	msgd_drain();
+	msgd.ring = NULL;
+	lck_mtx_unlock(&msgd_lock);
+	for (unsigned ms = 0; ms < 1000 && msgd.running; ms++) {
+		sleep_ms(1);
+	}
+	if (had) {
+		tell("cdsp: dsp log: %u messages from the DSP, %u said, %u not (more than %u a second or %u in all); %u bytes "
+		    "reserved but never written, skipped\n", msgd.seen, msgd.said, msgd.dropped, MSGD_PER_SECOND, MSGD_MOST,
+		    msgd.skipped);
+	}
+}
+
+/*
+ * cdsp_msgd=1, once our process and its listener are there (step 11): init3 on handle 5 -- the DSP asks our apps_mem
+ * for the ring meanwhile (rpc_serve(): rflags 0 while msgd_asking) -- then the RUNTIME_ levels on handle 4, then the
+ * reader. Each call has rpc_call_ms; none of it is a reason for a check to fail.
+ */
+static void
+msgd_start(void)
+{
+	struct {
+		int32_t heapid;
+		uint32_t ion_flags, filter, pad;
+		uint64_t bytes;
+	} in0 = { 0, RPCMEM_HEAP_DEFAULT, msgd_filter, 0, MSGD_RING_BYTES };
+	struct {
+		uint16_t mask, pad;
+		uint32_t files;
+	} levels = { MSGD_RUNTIME_LEVELS, 0, 0 };
+	uint64_t vapps = 0;
+	struct rpc_arg args[2] = { { &in0, sizeof(in0), 0 }, { &vapps, sizeof(vapps), 0 } };
+	struct rpc_arg level_args[2] = { { &levels, sizeof(levels), 0 }, { NULL, 0, 0 } };
+	int32_t result = -1;
+	thread_t thread;
+	bool ours;
+	int error;
+
+	if (msgd_filter == 0) {
+		return;
+	}
+	lck_mtx_lock(&msgd_lock);
+	bzero(&msgd, sizeof(msgd));
+	lck_mtx_unlock(&msgd_lock);
+	msgd_asking = true;
+	error = rpc_call(RPC_SLOT_MAIN, RPC_MSGD_HANDLE, RPC_SCALARS(4, 1, 1), args, false, rpc_call_ms, &result);
+	msgd_asking = false;
+	lck_mtx_lock(&msgd_lock);
+	ours = error == 0 && result == 0 && msgd.ring != NULL && vapps == (uint64_t)(uintptr_t)msgd.ring;
+	if (!ours) {
+		msgd.ring = NULL;       /* (whatever was mapped stays in rpc_memories until the DSP is shut down) */
+	}
+	lck_mtx_unlock(&msgd_lock);
+	tell("cdsp: dsp log: adspmsgd_adsp1 init3 (handle %u, filter %#x, %u KB): %d (%#x)%s, buffer %#llx: %s\n", RPC_MSGD_HANDLE,
+	    msgd_filter, MSGD_RING_BYTES >> 10, error != 0 ? -error : result, (uint32_t)result, error != 0 ?
+	    " -- the call itself failed (errno)" : "", vapps, ours ? "the ring apps_mem gave, the DSP's words follow (\"dsp says\")" :
+	    error == 0 && result == 0 && vapps == 0 ? "NO RING (one made before?), its words do not reach us" :
+	    "NOT THE RING apps_mem gave, its words do not reach us");
+	if (!ours) {
+		return;
+	}
+	printf("cdsp: dsp log: the ring: ours at %p, at %#llx for the DSP, its own address %#llx\n", (void *)msgd.ring, msgd.at,
+	    msgd.theirs);
+	result = -1;
+	error = rpc_call(RPC_SLOT_MAIN, RPC_PROCESS_HANDLE, RPC_SCALARS(4, 2, 0), level_args, false, rpc_call_ms, &result);
+	tell("cdsp: dsp log: RUNTIME_ levels %#x on (adsp_current_process1 set_logging_params, handle %u): %d (%#x)\n",
+	    MSGD_RUNTIME_LEVELS, RPC_PROCESS_HANDLE, error != 0 ? -error : result, (uint32_t)result);
+	msgd.running = true;
+	if (kernel_thread_start(msgd_reader, NULL, &thread) != KERN_SUCCESS) {
+		msgd.running = false;
+		printf("cdsp: dsp log: no thread for the reader: the ring is read only at the end\n");
+		return;
+	}
+	thread_set_thread_name(thread, "cdsp:msgd");
+	thread_deallocate(thread);
+}
+
+/*
  * Everything the DSP could reach given back (rpc_memories: the slots' buffers, the process's memory, check 6's,
  * apps_mem's) -- called by dsp_shutdown() only once TrustZone has shut the DSP down and the SMMU is as it was.
  */
 static void
 rpc_heap_free(void)
 {
+	msgd_stop();                    /* (the ring's last words read, and no more looks into it) */
 	/* (each slot's lock taken first: a call still in it -- one that rpc_end() is ending -- is out before its buffer goes) */
 	for (unsigned s = 0; s < RPC_SLOTS; s++) {
 		lck_mtx_lock(rpc_slots[s].lock);
@@ -3731,13 +3986,20 @@ rpc_serve(uint32_t handle, uint32_t scalars, const struct rpc_in *ins, struct rp
 		uint32_t rflags = rpc_word(&first, 2);
 		uint64_t length = 0, address = 0;
 		void *memory;
+		/*
+		 * (rflags 0x1000, ADSP_MMAP_ADD_PAGES: pages for the process's heap -- the loader's. rflags 0, a plain map of our
+		 * pages into the process, only while our init3 is in flight (cdsp_msgd=1): adspmsgd's ring. It goes to the DSP as
+		 * INIT_MMAP with flags 0 and our address in vaddrin, as Android's adsprpc.c sends a buffer's; vapps is our address
+		 * too, as Android's apps_mem gives -- init3 hands it back, and msgd_start() knows the ring by it.)
+		 */
+		bool ring = rflags == 0 && msgd_asking && msgd.ring == NULL;
 
 		WANT(1, 1);
 		if (first.length >= 32) {
 			memcpy(&length, first.data + 24, 8);
 		}
 		o = rpc_out_take(&outs[0], 16);
-		if (o == NULL || !(rflags & 0x1000) || length == 0 || length > (1u << 20)) {
+		if (o == NULL || (!(rflags & 0x1000) && !ring) || length == 0 || length > (1u << 20)) {
 			rpc_note("the DSP asks for %llu bytes of memory (flags %#x): NOT GIVEN", length, rflags);
 			return AEE_EUNSUPPORTED;
 		}
@@ -3755,7 +4017,7 @@ rpc_serve(uint32_t handle, uint32_t scalars, const struct rpc_in *ins, struct rp
 				uint64_t vaddr;
 				int32_t num;
 				uint32_t pad;
-			} request = { RPC_PID, rflags, 0, (int32_t)sizeof(struct rpc_page), 0 };
+			} request = { RPC_PID, rflags, ring ? (uint64_t)(uintptr_t)memory : 0, (int32_t)sizeof(struct rpc_page), 0 };
 			struct rpc_page page = { address, length };
 			uint64_t theirs = 0;
 			struct rpc_arg args[3] = { { &request, 24, 0 }, { &page, sizeof(page), 0 }, { &theirs, 8, 0 } };
@@ -3768,13 +4030,23 @@ rpc_serve(uint32_t handle, uint32_t scalars, const struct rpc_in *ins, struct rp
 			 * then apps_mem's *vadsp: the first boot's 0x180680000 has the stream in bit 32; its low 32 bits alone,
 			 * 0x80680000, were what this gave until 2026-12-10 -- cdsp_vadsp32=1 for those, to compare)
 			 */
-			uint64_t vapps = 0, vadsp = rpc_vadsp32 ? theirs & 0xffffffffu : theirs;
+			uint64_t vapps = ring ? (uint64_t)(uintptr_t)memory : 0, vadsp = rpc_vadsp32 ? theirs & 0xffffffffu : theirs;
 
 			rpc_note("the DSP asks for %llu bytes of memory (heap %u, flags %#x): ours at %#llx, %s (%d, %d), at %#llx for "
-			    "it -> %#llx%s", length, rpc_word(&first, 0), rflags, address, error == 0 && result == 0 ? "MAPPED" : "NOT MAPPED",
-			    error, result, theirs, vadsp, rpc_vadsp32 ? " (cdsp_vadsp32=1: low 32 bits)" : "");
+			    "it -> %#llx%s%s", length, rpc_word(&first, 0), rflags, address,
+			    error == 0 && result == 0 ? "MAPPED" : "NOT MAPPED", error, result, theirs, vadsp,
+			    rpc_vadsp32 ? " (cdsp_vadsp32=1: low 32 bits)" : "", ring ? " -- adspmsgd's ring" : "");
 			if (error != 0 || result != 0) {
 				return AEE_EFAILED;
+			}
+			if (ring) {
+				lck_mtx_lock(&msgd_lock);
+				msgd.ring = memory;
+				msgd.bytes = (uint32_t)length;
+				msgd.at = address;
+				msgd.theirs = vadsp;
+				msgd.read = 0;
+				lck_mtx_unlock(&msgd_lock);
 			}
 			memcpy(o, &vapps, 8);
 			memcpy(o + 8, &vadsp, 8);
@@ -4425,6 +4697,9 @@ step_pd(void)
 		sleep_ms(1);
 	}
 	tell("cdsp: listener: init2 %d\n", rpc_listener_init2);
+	if (rpc_listener_init2 == 0) {
+		msgd_start();           /* (cdsp_msgd=1: the DSP's own words from here on, the loader's for our skel above all) */
+	}
 	return rpc_listener_init2 == 0;
 }
 
@@ -4782,6 +5057,7 @@ cdsp_end(const char *why)
 	tell("cdsp: rpc: %u calls of ours, %u of the DSP's answered (%u with an error, %u not known here)\n", rpc_count.calls,
 	    rpc_count.served, rpc_count.failed, rpc_count.unknown);
 	down = dsp_shutdown(why);
+	msgd_stop();                    /* (done already if TrustZone shut it down: rpc_heap_free(); else its last look here) */
 	for (unsigned ms = 0; ms < 2000 && rpc_listening; ms++) {
 		sleep_ms(1);
 	}
@@ -4855,6 +5131,7 @@ hakios_cdsp_stop(void)
 
 		shutdown_frees = !run_alive;    /* (memory the run's thread may still look at is not given back from here) */
 		down = dsp_shutdown("the run is about to end");
+		msgd_stop();
 		tell("cdsp: the compute DSP is off: it %s, and TrustZone %s\n", stopped_by_its_word ? "stopped when asked" :
 		    "DID NOT SAY IT HAD STOPPED", down ? "has shut it down" : "DID NOT SHUT IT DOWN");
 	}
@@ -4888,12 +5165,14 @@ hakios_cdsp_quiesce(void)
  *   cdsp_cb_sid=0x.. cdsp_cb_mask=0x..: the SMMU stream (0x1001, 0x460)    cdsp_calls=N    check 4's round trips (100)
  *   cdsp_call_ms=MS  a call's time limit (5000)                            cdsp_create_in=4: INIT_CREATE with 4 inputs
  *   cdsp_quiet=1     the steps' lines to the kernel's log only             cdsp_delay=S    S seconds after the root
+ *   cdsp_msgd=1      the DSP's own words (FARF / HAP_debug, via the shell's adspmsgd) said as "cdsp: dsp says: ...";
+ *                    cdsp_msgd=0x...: that level filter instead of 0x1f001f (bit N: HAP level N)
  */
 void
 hakios_cdsp_init(void)
 {
 	uint32_t on = 0, stage = 0, value;
-	char stage_text[24] = "";
+	char stage_text[24] = "", msgd_text[56] = "";
 	thread_t thread;
 
 	if (!PE_parse_boot_argn("cdsp", &on, sizeof(on)) || on != 1 || hakios_cdsp_active) {
@@ -4926,6 +5205,9 @@ hakios_cdsp_init(void)
 	if (PE_parse_boot_argn("cdsp_create_in", &value, sizeof(value)) && (value == 4 || value == 6)) {
 		create_inputs = value;
 	}
+	if (PE_parse_boot_argn("cdsp_msgd", &value, sizeof(value)) && value != 0) {
+		msgd_filter = value == 1 ? MSGD_FILTER : value;
+	}
 	quiet = option("cdsp_quiet");
 	cdsp_history = kalloc_data(CDSP_HISTORY, Z_WAITOK | Z_ZERO);
 	hakios_cdsp_active = 1;
@@ -4937,7 +5219,10 @@ hakios_cdsp_init(void)
 	}
 	thread_set_thread_name(thread, "cdsp:checks");
 	thread_deallocate(thread);
-	tell("cdsp: the compute DSP's checks start once the root is mounted (cdsp=1%s): region %#x+%#x, cx %u, stream %#x mask "
-	    "%#x, INIT_CREATE with %u inputs -- not run on the phone before: the owner watches\n", stage_text, cdsp_memory,
+	if (msgd_filter != 0) {
+		snprintf(msgd_text, sizeof(msgd_text), ", cdsp_msgd: the DSP's log, filter %#x", msgd_filter);
+	}
+	tell("cdsp: the compute DSP's checks start once the root is mounted (cdsp=1%s%s): region %#x+%#x, cx %u, stream %#x mask "
+	    "%#x, INIT_CREATE with %u inputs -- not run on the phone before: the owner watches\n", stage_text, msgd_text, cdsp_memory,
 	    cdsp_memory_size, cx_corner, rpc_stream, rpc_mask, create_inputs);
 }
