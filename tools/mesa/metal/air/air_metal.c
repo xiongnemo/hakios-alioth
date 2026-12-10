@@ -145,6 +145,10 @@ struct rwa_device {
       struct pipe_sampler_view *views[RWA_MAX_TEXTURES];
       void *samplers[RWA_MAX_TEXTURES];
       unsigned num_views, num_samplers;
+      /* (2026-12-10, W11 A2) HAKIOS_METAL_DRAW_LEAN=1: the images too (the context holds a reference on each one's
+       * resource, so a destroyed texture's resource cannot come back at the same address while it is kept) */
+      struct pipe_image_view images[RWA_MAX_TEXTURES];
+      unsigned num_images;
    } kept[2];
 
    /* (12-09) SOFTWARE SCREENS ONLY: the samplers bind_stage last bound for a fragment stage, which a draw's
@@ -262,6 +266,37 @@ struct rwa_device {
     * re-emit it and track the buffer in the batch again (fd_set_constant_buffer, fd_set_shader_buffers,
     * fd_set_vertex_buffers). The views and samplers are filtered already (rwa_device.kept, 11-16). */
    bool bind_filter;
+
+   /* (2026-12-10, W11 A2) HAKIOS_METAL_DRAW_LEAN=1: a draw does again only what can differ from the draw before it.
+    *   - lean_att: the attachments' checks (rwa_render_draw), skipped for the same pipeline, attachments, tile mask
+    *     and lean_gen as the last draw that passed them;
+    *   - lean_check[stage]: check_bindings, skipped when every resource the stage declares is bound to the same object
+    *     (an argument buffer's member: the same set buffer at the same offset) as at the last pass with the same
+    *     lean_gen -- the direct buffers' offsets, which change from draw to draw, checked again each time
+    *     (check_direct_buffer);
+    *   - lean_scissor: the scissor set only when it differs from what was set (freedreno marks it dirty at every set
+    *     and rebuilds its state group);
+    *   - kept[].images: a keep_bound draw's images left bound like its views and bound only where they differ;
+    *   - argbuf_member: one lookup of the encoding instead of two, moved to the front of its buffer's list (the next
+    *     draw finds it first), and the message's name formatted only when a check fails.
+    * lean_gen: what a skipped check saw may only change through a destroy (an address may come back as a new object)
+    * or an argument-buffer encoding (a record changes), and each of those adds one -- unconditionally, it is cheap. */
+   bool draw_lean;
+   uint64_t lean_gen;
+   struct {
+      uint64_t gen;               /* lean_gen when stored; 0: nothing stored */
+      const struct rwa_render *render;
+      struct rwa_texture *color[PIPE_MAX_COLOR_BUFS], *depth;
+      unsigned color_count, tile_mask, w, h;
+   } lean_att;
+   struct rwa_lean_check {
+      uint64_t gen;
+      const struct air_shader_info *info;
+      unsigned n;
+      const void *key[3 * 32];    /* per resource: the object(s) it resolved to (lean_check_key) */
+   } lean_check[2];
+   struct pipe_scissor_state lean_scissor;
+   bool lean_scissor_set;
 };
 
 /* (2026-12-09, W10 P0.3) every entry of rwa_device.held unknown: the next bind of each slot is made, and not the same */
@@ -1675,6 +1710,9 @@ device_switches(struct rwa_device *device)
    device->ubo_range = e && e[0] == '1';
    e = getenv("HAKIOS_METAL_BIND_FILTER");   /* (W10 P2c: rwa_device.bind_filter) */
    device->bind_filter = e && e[0] == '1';
+   e = getenv("HAKIOS_METAL_DRAW_LEAN");     /* (W11 A2: rwa_device.draw_lean) */
+   device->draw_lean = e && e[0] == '1';
+   device->lean_gen = 1;                     /* (0 is a cache's "nothing stored") */
 }
 
 struct rwa_device *
@@ -1845,6 +1883,8 @@ kept_drop_stage(struct rwa_device *device, unsigned k)
       void *none[RWA_MAX_TEXTURES] = { 0 };
       pipe->bind_sampler_states(pipe, stage, 0, device->kept[k].num_samplers, none);
    }
+   if (device->kept[k].num_images)   /* (W11 A2: HAKIOS_METAL_DRAW_LEAN=1 only) */
+      pipe->set_shader_images(pipe, stage, 0, 0, device->kept[k].num_images, NULL);
    memset(&device->kept[k], 0, sizeof(device->kept[k]));
 }
 
@@ -1853,6 +1893,18 @@ kept_drop(struct rwa_device *device)
 {
    kept_drop_stage(device, 0);
    kept_drop_stage(device, 1);
+}
+
+/* (2026-12-10, W11 A2) whether a kept image is of this resource (then kept_drop as the texture goes, so that the
+ * context lets go of its reference now and not at the stage's next image bind) */
+static bool
+kept_holds_image(const struct rwa_device *device, const struct pipe_resource *res)
+{
+   for (unsigned k = 0; res && k < 2; k++)
+      for (unsigned i = 0; i < device->kept[k].num_images; i++)
+         if (device->kept[k].images[i].resource == res)
+            return true;
+   return false;
 }
 
 /* whether a view or a sampler state is among what is kept bound (then kept_drop before it goes) */
@@ -2043,6 +2095,7 @@ rwa_buffer_destroy(struct rwa_buffer *buffer)
     */
    argbuf_scrub(buffer->device, buffer, NULL, NULL);
    argbuf_forget_all(buffer);
+   buffer->device->lean_gen++;   /* (W11 A2: its address may come back as a new buffer; rwa_device.draw_lean) */
    pipe_buffer_unmap(buffer->device->pipe, buffer->xfer);
    pipe_resource_reference(&buffer->res, NULL);
    free(buffer);
@@ -3073,8 +3126,12 @@ rwa_texture_destroy(struct rwa_texture *texture)
    if (!texture)
       return;
    argbuf_scrub(texture->device, NULL, texture, NULL);
+   texture->device->lean_gen++;   /* (W11 A2: its address may come back as a new texture; rwa_device.draw_lean) */
    /* (the K40's, 11-16) a view kept bound by keep_bound draws is taken out of the context first (rwa_device.kept) */
    if (texture->view && kept_holds(texture->device, texture->view, NULL))
+      kept_drop(texture->device);
+   /* (W11 A2) and a kept image of it (HAKIOS_METAL_DRAW_LEAN=1), so that its resource goes with it */
+   else if (kept_holds_image(texture->device, texture->res))
       kept_drop(texture->device);
    /* The view first: it holds a reference of its own on the resource. Nothing has to
     * be unbound here, because rwa_dispatch unbinds every texture it bound once its
@@ -3979,6 +4036,7 @@ rwa_sampler_destroy(struct rwa_sampler *sampler)
     * freed memory until something else is bound over it.
     */
    argbuf_scrub(sampler->device, NULL, NULL, sampler);
+   sampler->device->lean_gen++;   /* (W11 A2: rwa_device.draw_lean) */
    /* (the K40's, 11-16) ... except what keep_bound draws left bound (rwa_device.kept): out of the context first */
    if (kept_holds(sampler->device, NULL, sampler->cso) || kept_holds(sampler->device, NULL, sampler->cso_compare))
       kept_drop(sampler->device);
@@ -4008,6 +4066,31 @@ argbuf_find(const struct rwa_buffer *dest, size_t offset)
    for (struct rwa_argbuf_encoding *e = dest ? dest->encodings : NULL; e; e = e->next) {
       if (e->offset == offset)
          return e;
+   }
+   return NULL;
+}
+
+/* (2026-12-10, W11 A2) argbuf_find for a draw under HAKIOS_METAL_DRAW_LEAN=1: the encoding found is moved to the front
+ * of its buffer's list, so that the next draw of the same set finds it first however many encodings the buffer holds
+ * (an application that packs every object's set into one buffer). The list's order means nothing else: offsets are
+ * unique in it, and everything else walks all of it (argbuf_scrub, argbuf_forget_all). Under the caller's lock, as
+ * every other touch of the list. */
+static struct rwa_argbuf_encoding *
+argbuf_find_front(struct rwa_buffer *dest, size_t offset)
+{
+   struct rwa_argbuf_encoding **link = dest ? &dest->encodings : NULL;
+
+   for (; link && *link; link = &(*link)->next) {
+      struct rwa_argbuf_encoding *e = *link;
+
+      if (e->offset != offset)
+         continue;
+      if (link != &dest->encodings) {
+         *link = e->next;
+         e->next = dest->encodings;
+         dest->encodings = e;
+      }
+      return e;
    }
    return NULL;
 }
@@ -4071,6 +4154,7 @@ argbuf_begin_member(struct rwa_buffer *dest, size_t dest_offset, unsigned id,
                          "-setArgumentBuffer:offset: has to name one first", what);
       return NULL;
    }
+   dest->device->lean_gen++;   /* (W11 A2: a record may change; rwa_device.draw_lean) */
    if (id >= RWA_MAX_ARGBUF_MEMBERS) {
       say(why, why_size, "%s was encoded at id %u and this library records %u members of "
                          "a set", what, id, RWA_MAX_ARGBUF_MEMBERS);
@@ -4362,8 +4446,14 @@ argbuf_member(const struct air_resource *r, const struct rwa_buffer_bind *table,
     * nothing to bind -- and nothing distinguishes such a buffer from a correctly encoded
     * one except the absence of that record. The alternative to this sentence is not a
     * worse picture, it is drawing over whatever resource index 0 happens to hold.
+    *
+    * (2026-12-10, W11 A2) HAKIOS_METAL_DRAW_LEAN=1: one lookup for both questions, the encoding moved to the front of
+    * the buffer's list (argbuf_find_front); the same answers.
     */
-   if (rwa_argbuf_encoded_members(bind->buffer, bind->offset) == 0) {
+   const bool lean = bind->buffer->device->draw_lean;
+   const struct rwa_argbuf_encoding *found = lean ? argbuf_find_front(bind->buffer, bind->offset) : NULL;
+
+   if (lean ? !found || found->members == 0 : rwa_argbuf_encoded_members(bind->buffer, bind->offset) == 0) {
       say(why, why_size, "the buffer bound as the argument buffer at Metal buffer index "
                          "%u (offset %zu) was never filled through an MTLArgumentEncoder, "
                          "so there is no record of what %s's %s `%s` (id %u) should be. "
@@ -4375,7 +4465,7 @@ argbuf_member(const struct air_resource *r, const struct rwa_buffer_bind *table,
       return -1;
    }
 
-   const struct rwa_argbuf_encoding *e = argbuf_find(bind->buffer, bind->offset);
+   const struct rwa_argbuf_encoding *e = lean ? found : argbuf_find(bind->buffer, bind->offset);
    const struct rwa_argbuf_slot *sl =
       e && r->argbuf_id < e->slots ? &e->slot[r->argbuf_id] : NULL;
 
@@ -4419,15 +4509,24 @@ argbuf_member(const struct air_resource *r, const struct rwa_buffer_bind *table,
    if (want == RWA_ARGBUF_BUFFER) {
       /* Metal's own offset:, honoured, by the rule a direct argument's offset follows:
        * see buffer_offset_ok, which is where both sentences live.
+       *
+       * (2026-12-10, W11 A2) HAKIOS_METAL_DRAW_LEAN=1: buffer_offset_ok is a pure check, so it is asked first without
+       * the member's name and again with it only when it says no -- as check_bindings does for a direct buffer (11-17);
+       * the same sentence either way.
        */
       char what[192];
 
-      snprintf(what, sizeof(what), "the buffer encoded at id %u of the argument buffer at "
-                                   "Metal buffer index %u (member `%s`)", r->argbuf_id,
-               r->argbuf_set, member);
-      if (buffer_offset_ok(sl->buffer->device, r, sl->buffer, sl->offset, name, what, why,
-                           why_size) != 0)
-         return -1;
+      if (lean && buffer_offset_ok(sl->buffer->device, r, sl->buffer, sl->offset, name,
+                                   "a member", why, why_size) == 0) {
+         /* (fits: no name needed) */
+      } else {
+         snprintf(what, sizeof(what), "the buffer encoded at id %u of the argument buffer at "
+                                      "Metal buffer index %u (member `%s`)", r->argbuf_id,
+                  r->argbuf_set, member);
+         if (buffer_offset_ok(sl->buffer->device, r, sl->buffer, sl->offset, name, what, why,
+                              why_size) != 0)
+            return -1;
+      }
       if (buffer)
          *buffer = sl->buffer;
       if (offset)
@@ -5257,6 +5356,60 @@ argbuf_mask_of(const struct air_shader_info *info, const char *name, unsigned *m
    return 0;
 }
 
+/* `r->size` is air.buffer_size, which a member never carries: the frontend
+ * adds a member's resource with a size of zero because the nested descriptor
+ * has no such key (air_to_nir.c's allocate_argbuf_indices). Where it IS
+ * carried, what the shader can read has to be there AFTER the offset: a
+ * buffer bound 1164 bytes in is 1164 bytes shorter for the shader than it is
+ * for the application.
+ * (2026-12-10, W11 A2: out of check_bindings unchanged, for a member and a direct buffer alike)
+ */
+static int
+buffer_size_ok(const struct air_resource *r, const struct rwa_buffer *b, size_t moffset,
+               const char *name, char *why, size_t why_size)
+{
+   if (r->size && b->size - MIN2(b->size, moffset) < r->size) {
+      say(why, why_size, "buffer %u is %zu bytes%s and %s declares it as %u",
+          r->index, b->size - MIN2(b->size, moffset),
+          moffset ? " after the offset it is bound at" : "", name, r->size);
+      return -1;
+   }
+   return 0;
+}
+
+/* A direct buffer argument that IS bound (check_bindings has asked): its offset and its size.
+ * (2026-12-10, W11 A2: out of check_bindings unchanged -- the part of its checks that can differ between two draws
+ * of the same objects, which check_bindings_lean asks again every draw)
+ */
+static int
+check_direct_buffer(const struct air_resource *r, const struct rwa_bindings *bindings,
+                    const struct rwa_buffer_bind *table, unsigned table_count,
+                    const char *name, char *why, size_t why_size)
+{
+   struct rwa_buffer *b = bindings->buffers[r->index];
+   size_t moffset = 0;
+
+   /* METAL'S OWN `offset:` on a buffer argument, which this contract used to
+    * have nowhere to put: an application that packs several uniform blocks
+    * into one allocation and moves the offset per draw is the ordinary case,
+    * and the window server of this port does it 55 times a boot.
+    */
+   if (direct_buffer_offset(r, bindings, table, table_count, name, &moffset, why,
+                            why_size) != 0)
+      return -1;
+   /* (the K40's, 11-17) the name formatted only for the message: this snprintf on every
+    * buffer of every draw was 1.3% of Flutter's raster thread (psample, round b33);
+    * buffer_offset_ok is a pure check, asked again with the name when it says no */
+   if (buffer_offset_ok(b->device, r, b, moffset, name, "a buffer", why, why_size) != 0) {
+      char what[96];
+
+      snprintf(what, sizeof(what), "buffer %u of %s", r->index, name);
+      (void)buffer_offset_ok(b->device, r, b, moffset, name, what, why, why_size);
+      return -1;
+   }
+   return buffer_size_ok(r, b, moffset, name, why, why_size);
+}
+
 /*
  * Everything a stage declares has to be bound, of the right kind and big enough -- and
  * the refusals are the same sentences whether the stage is a dispatch's kernel or a
@@ -5309,8 +5462,6 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
       switch (r->kind) {
       case AIR_RESOURCE_CONSTANT_BUFFER:
       case AIR_RESOURCE_DEVICE_BUFFER: {
-         struct rwa_buffer *b = mbuffer;
-
          if (!member) {
             if (r->index >= bindings->buffer_count || !bindings->buffers[r->index]) {
                say(why, why_size, "%s reads buffer %u and %u buffer%s bound", name,
@@ -5318,39 +5469,14 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
                    bindings->buffer_count == 1 ? " was" : "s were");
                return -1;
             }
-            b = bindings->buffers[r->index];
-            /* METAL'S OWN `offset:` on a buffer argument, which this contract used to
-             * have nowhere to put: an application that packs several uniform blocks
-             * into one allocation and moves the offset per draw is the ordinary case,
-             * and the window server of this port does it 55 times a boot.
-             */
-            if (direct_buffer_offset(r, bindings, table, table_count, name, &moffset, why,
-                                     why_size) != 0)
+            /* (2026-12-10, W11 A2: its offset's checks and its size, one function, which
+             * check_bindings_lean asks again on its own every draw) */
+            if (check_direct_buffer(r, bindings, table, table_count, name, why, why_size) != 0)
                return -1;
-            /* (the K40's, 11-17) the name formatted only for the message: this snprintf on every
-             * buffer of every draw was 1.3% of Flutter's raster thread (psample, round b33);
-             * buffer_offset_ok is a pure check, asked again with the name when it says no */
-            if (buffer_offset_ok(b->device, r, b, moffset, name, "a buffer", why, why_size) != 0) {
-               char what[96];
-
-               snprintf(what, sizeof(what), "buffer %u of %s", r->index, name);
-               (void)buffer_offset_ok(b->device, r, b, moffset, name, what, why, why_size);
-               return -1;
-            }
+            break;
          }
-         /* `r->size` is air.buffer_size, which a member never carries: the frontend
-          * adds a member's resource with a size of zero because the nested descriptor
-          * has no such key (air_to_nir.c's allocate_argbuf_indices). Where it IS
-          * carried, what the shader can read has to be there AFTER the offset: a
-          * buffer bound 1164 bytes in is 1164 bytes shorter for the shader than it is
-          * for the application.
-          */
-         if (r->size && b->size - MIN2(b->size, moffset) < r->size) {
-            say(why, why_size, "buffer %u is %zu bytes%s and %s declares it as %u",
-                r->index, b->size - MIN2(b->size, moffset),
-                moffset ? " after the offset it is bound at" : "", name, r->size);
+         if (buffer_size_ok(r, mbuffer, moffset, name, why, why_size) != 0)
             return -1;
-         }
          break;
       }
 
@@ -5416,6 +5542,94 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
       case AIR_RESOURCE_THREADGROUP_BUFFER:
          break;   /* a dispatch refuses one before it reaches here; no draw stage has it */
       }
+   }
+   return 0;
+}
+
+/*
+ * (2026-12-10, W11 A2) HAKIOS_METAL_DRAW_LEAN=1: check_bindings, skipped when the stage's resources resolve to the same
+ * objects as at its last pass (rwa_device.lean_check).
+ *
+ * The key is three words a resource, NULL where nothing is bound: a member of an argument buffer -- its set's buffer and
+ * offset (what the member resolves to is the encoder's record there, which only an encoding or a destroy changes, and
+ * each of those adds one to lean_gen); a direct buffer -- the buffer at its index and the buffer table's at the same
+ * index (direct_buffer_offset compares the two); a texture -- the texture. Everything check_bindings asks of an object
+ * is fixed for its life (a buffer's size, a texture's shape, usage and resource), so the same objects pass the same
+ * checks -- but for a direct buffer's OFFSET, which a draw may move (Flutter moves it every draw), and which is
+ * checked again each time by the very function check_bindings uses (check_direct_buffer). Resources in the same order,
+ * so the first refusal is the one check_bindings would give. false: too many resources to keep a key for.
+ */
+static bool
+lean_check_key(const struct air_shader_info *info, const struct rwa_bindings *bindings,
+               const struct rwa_buffer_bind *table, unsigned table_count, const void **key)
+{
+   if (info->num_resources > 32)
+      return false;
+   for (unsigned i = 0; i < info->num_resources; i++) {
+      const struct air_resource *r = &info->resources[i];
+      const void **k = &key[3 * i];
+
+      k[0] = k[1] = k[2] = NULL;
+      if (r->unused && r->argbuf_set == ~0u)
+         continue;   /* (check_bindings skips it) */
+      if (r->argbuf_set != ~0u) {
+         if (table && r->argbuf_set < table_count) {
+            k[0] = table[r->argbuf_set].buffer;
+            k[1] = (const void *)(uintptr_t)table[r->argbuf_set].offset;
+         }
+         k[2] = (const void *)(uintptr_t)1;   /* (a member's key is never a direct binding's) */
+         continue;
+      }
+      switch (r->kind) {
+      case AIR_RESOURCE_CONSTANT_BUFFER:
+      case AIR_RESOURCE_DEVICE_BUFFER:
+         k[0] = r->index < bindings->buffer_count ? bindings->buffers[r->index] : NULL;
+         k[1] = table && r->index < table_count ? table[r->index].buffer : NULL;
+         break;
+      case AIR_RESOURCE_TEXTURE:
+      case AIR_RESOURCE_IMAGE:
+         k[0] = r->index < bindings->texture_count ? bindings->textures[r->index] : NULL;
+         break;
+      default:
+         break;   /* (a sampler or threadgroup memory: nothing bound is checked) */
+      }
+   }
+   return true;
+}
+
+static int
+check_bindings_lean(struct rwa_device *device, unsigned k, const struct air_shader_info *info,
+                    const struct rwa_slot *slots, const struct rwa_bindings *bindings,
+                    const struct rwa_buffer_bind *table, unsigned table_count,
+                    const char *name, char *why, size_t why_size)
+{
+   struct rwa_lean_check *c = &device->lean_check[k];
+   const void *key[ARRAY_SIZE(c->key)];
+   const bool keyed = lean_check_key(info, bindings, table, table_count, key);
+   const unsigned n = 3 * info->num_resources;
+
+   if (keyed && c->gen == device->lean_gen && c->info == info && c->n == n &&
+       memcmp(c->key, key, n * sizeof(key[0])) == 0) {
+      for (unsigned i = 0; i < info->num_resources; i++) {
+         const struct air_resource *r = &info->resources[i];
+
+         if (r->argbuf_set != ~0u || r->unused ||
+             (r->kind != AIR_RESOURCE_CONSTANT_BUFFER && r->kind != AIR_RESOURCE_DEVICE_BUFFER))
+            continue;
+         if (check_direct_buffer(r, bindings, table, table_count, name, why, why_size) != 0)
+            return -1;
+      }
+      device->bind_counts[RWA_BC_LEAN_CHECKS]++;
+      return 0;
+   }
+   c->gen = 0;
+   if (check_bindings(info, slots, bindings, table, table_count, name, why, why_size) != 0)
+      return -1;
+   if (keyed) {
+      c->info = info;
+      c->n = n;
+      memcpy(c->key, key, n * sizeof(key[0]));
+      c->gen = device->lean_gen;
    }
    return 0;
 }
@@ -5810,8 +6024,30 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       else
          pipe->set_shader_buffers(pipe, stage, 0, num_ssbo, sb, writable);
    }
-   if (num_images)
+   /* (2026-12-10, W11 A2) HAKIOS_METAL_DRAW_LEAN=1: a keep_bound draw's images stay bound like its views and are bound
+    * only where they differ -- none more and none fewer than this draw's, as for the views below. freedreno marks the
+    * stage's images dirty at every bind and rebuilds its descriptor set for them (fd6_set_shader_images), and they were
+    * bound before each draw and unbound after it. The context holds a reference on each one's resource, so no new
+    * resource can be at a kept one's address; rwa_texture_destroy lets them go with the texture (kept_holds_image). */
+   const bool keep_images = k >= 0 && keep && device->draw_lean;
+
+   if (keep_images) {
+      struct rwa_device *d = device;
+      unsigned had_images = d->kept[k].num_images;
+
+      if (num_images || had_images)
+         d->bind_counts[RWA_BC_LEAN_IMAGES]++;
+      if (num_images != had_images || memcmp(images, d->kept[k].images, num_images * sizeof(images[0])) != 0) {
+         pipe->set_shader_images(pipe, stage, 0, num_images, had_images > num_images ? had_images - num_images : 0,
+                                 images);
+         memcpy(d->kept[k].images, images, sizeof(d->kept[k].images));
+         d->kept[k].num_images = num_images;
+      } else if (num_images) {
+         d->bind_counts[RWA_BC_LEAN_IMAGES_SAME]++;
+      }
+   } else if (num_images) {
       pipe->set_shader_images(pipe, stage, 0, num_images, 0, images);
+   }
    if (k >= 0 && keep) {
       struct rwa_device *d = device;
       unsigned had_views = d->kept[k].num_views, had_samplers = d->kept[k].num_samplers;
@@ -5853,7 +6089,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       memcpy(device->sw_frag_samplers, samplers, sizeof(device->sw_frag_samplers));   /* (12-09: rwa_render_draw) */
 
    bound->num_ssbo = num_ssbo;
-   bound->num_images = num_images;
+   bound->num_images = keep_images ? 0 : num_images;   /* (W11 A2: kept images are left bound, as kept views) */
    return 0;
 }
 
@@ -9387,14 +9623,36 @@ rwa_device_pipeline_times(struct rwa_device *device, uint64_t out[4])
       out[i] = device ? __atomic_exchange_n(&device->pipeline_times[i], 0, __ATOMIC_RELAXED) : 0;
 }
 
-/* (2026-12-09, W10 P0.3) air_metal.h; counted under the caller's lock, so read under it for exact numbers */
+/* (2026-12-10, W11 A2) freedreno's counters for the K40 port's switches (tools/mesa/fd-state-stream.patch:
+ * hakios_fd_stat, in the order of freedreno_ringbuffer.h's enum hakios_fd_stat_index, RWA_BC_FD_STREAM_RINGS on), in
+ * this library on the phone. A weak reference elsewhere: the PC checks build this file against a freedreno without
+ * that patch, where it is NULL and the counts read 0. */
+#if defined(__APPLE__)
+extern uint64_t hakios_fd_stat[];
+#else
+extern uint64_t hakios_fd_stat[] __attribute__((weak));
+#endif
+
+static uint64_t *
+fd_stat(void)
+{
+   return hakios_fd_stat;
+}
+
+/* (2026-12-09, W10 P0.3) air_metal.h; counted under the caller's lock, so read under it for exact numbers -- (W11 A2)
+ * freedreno's own too: it counts inside the Gallium calls this library makes, under the same lock */
 unsigned
 rwa_device_bind_counts(struct rwa_device *device, uint64_t *out, unsigned n)
 {
    unsigned filled = MIN2(n, (unsigned)RWA_BIND_COUNTS);
+   uint64_t *fd = fd_stat();
 
-   for (unsigned i = 0; i < filled; i++)
-      out[i] = device ? __atomic_exchange_n(&device->bind_counts[i], 0, __ATOMIC_RELAXED) : 0;
+   for (unsigned i = 0; i < filled; i++) {
+      if (i >= RWA_BC_FD_STREAM_RINGS)
+         out[i] = fd ? __atomic_exchange_n(&fd[i - RWA_BC_FD_STREAM_RINGS], 0, __ATOMIC_RELAXED) : 0;
+      else
+         out[i] = device ? __atomic_exchange_n(&device->bind_counts[i], 0, __ATOMIC_RELAXED) : 0;
+   }
    return filled;
 }
 
@@ -9417,6 +9675,7 @@ rwa_render_destroy(struct rwa_render *render)
    struct pipe_context *pipe = render->device->pipe;
 
    memset(&render->device->bound, 0, sizeof(render->device->bound));   /* (the K40's: rwa_device.bound says why) */
+   render->device->lean_gen++;  /* (W11 A2: its address may come back as a new pipeline; rwa_device.draw_lean) */
    kept_drop(render->device);   /* (the K40's, 11-16: its own samplers may be what is kept bound, rwa_device.kept) */
    held_forget(render->device); /* (2026-12-09, W10: its vertex buffers are unbound below; rwa_device.held) */
    /* Unbound before deleted, each of them, for the reason delete_compute_state and
@@ -9792,7 +10051,22 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          return -1;
       }
    }
-   for (unsigned i = 0; i < draw->color_count; i++) {
+   /* (2026-12-10, W11 A2) HAKIOS_METAL_DRAW_LEAN=1: the checks below passed for this pipeline, these attachments and
+    * this tile mask at the last draw, and nothing they read can have changed since unless lean_gen has (a texture's
+    * shape, usage and format are fixed for its life; the pipeline's are its own) -- so they pass again, and the size
+    * they found is the pass's (rwa_device.lean_att) */
+   const bool att_known = device->draw_lean && device->lean_att.gen == device->lean_gen &&
+                          device->lean_att.render == render && device->lean_att.color_count == draw->color_count &&
+                          device->lean_att.tile_mask == tile_mask && device->lean_att.depth == draw->depth &&
+                          draw->color_count <= PIPE_MAX_COLOR_BUFS && (draw->color || draw->color_count == 0) &&
+                          (draw->color_count == 0 ||
+                           memcmp(device->lean_att.color, draw->color, draw->color_count * sizeof(draw->color[0])) == 0);
+   if (att_known) {
+      w = device->lean_att.w;
+      h = device->lean_att.h;
+      device->bind_counts[RWA_BC_LEAN_ATTACH]++;
+   }
+   for (unsigned i = 0; !att_known && i < draw->color_count; i++) {
       struct rwa_texture *t = draw->color ? draw->color[i] : NULL;
       if (!t) {
          say(why, why_size, "colour attachment %u is not a texture", i);
@@ -9835,7 +10109,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * without MTLTextureUsageRenderTarget has no PIPE_BIND_DEPTH_STENCIL and could not be
     * a zsbuf at all.
     */
-   if (draw->depth) {
+   if (draw->depth && !att_known) {
       struct rwa_texture *t = draw->depth;
       if (!attachment_shape_fits(t, samples, "the depth attachment", why, why_size))
          return -1;
@@ -9866,19 +10140,40 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          return -1;
       }
    }
+   /* (2026-12-10, W11 A2) passed: kept for the next draw (att_known above) */
+   if (device->draw_lean && !att_known && draw->color_count <= PIPE_MAX_COLOR_BUFS) {
+      device->lean_att.render = render;
+      device->lean_att.color_count = draw->color_count;
+      for (unsigned i = 0; i < draw->color_count; i++)
+         device->lean_att.color[i] = draw->color[i];
+      device->lean_att.depth = draw->depth;
+      device->lean_att.tile_mask = tile_mask;
+      device->lean_att.w = w;
+      device->lean_att.h = h;
+      device->lean_att.gen = device->lean_gen;
+   }
 
 
-   /* Everything each stage declares has to be bound, the same check a dispatch makes. */
-   if (check_bindings(&render->finfo, render->frag_slots, &draw->fragment,
-                      draw->fragment_buffer_table, draw->fragment_buffer_table_count, fname, why,
-                      why_size) != 0)
+   /* Everything each stage declares has to be bound, the same check a dispatch makes.
+    * (2026-12-10, W11 A2) HAKIOS_METAL_DRAW_LEAN=1: check_bindings_lean, the same answers. */
+   if ((device->draw_lean
+           ? check_bindings_lean(device, 0, &render->finfo, render->frag_slots, &draw->fragment,
+                                 draw->fragment_buffer_table, draw->fragment_buffer_table_count, fname,
+                                 why, why_size)
+           : check_bindings(&render->finfo, render->frag_slots, &draw->fragment,
+                            draw->fragment_buffer_table, draw->fragment_buffer_table_count, fname, why,
+                            why_size)) != 0)
       return -1;
    const char *vname = NULL;
    if (!render->generated_vertex) {
       vname = render->vinfo.entry_point ? render->vinfo.entry_point : "the vertex shader";
-      if (check_bindings(&render->vinfo, render->vert_slots, &draw->vertex,
-                         draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname, why,
-                         why_size) != 0)
+      if ((device->draw_lean
+              ? check_bindings_lean(device, 1, &render->vinfo, render->vert_slots, &draw->vertex,
+                                    draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname,
+                                    why, why_size)
+              : check_bindings(&render->vinfo, render->vert_slots, &draw->vertex,
+                               draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname, why,
+                               why_size)) != 0)
          return -1;
    }
 
@@ -10085,10 +10380,22 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    }
    if (draw->scissor) {
       unsigned x0 = MIN2(draw->scissor[0], fb.width), y0 = MIN2(draw->scissor[1], fb.height);
-      pipe->set_scissor_states(pipe, 0, 1, &(struct pipe_scissor_state){
+      const struct pipe_scissor_state sc = {
          .minx = x0, .miny = y0,
          .maxx = MIN2(x0 + draw->scissor[2], fb.width),
-         .maxy = MIN2(y0 + draw->scissor[3], fb.height) });
+         .maxy = MIN2(y0 + draw->scissor[3], fb.height) };
+      /* (2026-12-10, W11 A2) HAKIOS_METAL_DRAW_LEAN=1: set only when it differs from what this library set last --
+       * freedreno marks the scissor dirty at every set and builds its state group again (fd6 FD6_GROUP_SCISSOR). Only
+       * this line sets the context's scissor; freedreno's blitter puts back what it saved (fd_blitter_pipe_end), a
+       * framebuffer change leaves it as it is (its disabled-scissor rectangle is its own), and a new batch emits it
+       * again by itself (fd_context_all_dirty). */
+      if (device->draw_lean && device->lean_scissor_set && memcmp(&device->lean_scissor, &sc, sizeof(sc)) == 0) {
+         device->bind_counts[RWA_BC_LEAN_SCISSOR]++;
+      } else {
+         pipe->set_scissor_states(pipe, 0, 1, &sc);
+         device->lean_scissor = sc;
+         device->lean_scissor_set = device->draw_lean;
+      }
    }
    if (device->bound.rast != rast) {
       pipe->bind_rasterizer_state(pipe, rast);

@@ -682,6 +682,22 @@ enum {
    RWA_BC_VIEWS_SAME,         /* ... the same as kept, so not bound (rwa_device.kept, since 11-16) */
    RWA_BC_SAMPLERS,
    RWA_BC_SAMPLERS_SAME,
+   /* (2026-12-10, W11 A2) HAKIOS_METAL_DRAW_LEAN=1 (rwa_device.draw_lean): */
+   RWA_BC_LEAN_ATTACH,        /* draws whose attachment checks were skipped: the same pipeline and attachments */
+   RWA_BC_LEAN_CHECKS,        /* draws' stages whose binding checks were skipped (only direct buffers' offsets checked) */
+   RWA_BC_LEAN_SCISSOR,       /* scissors not set again: the same as set */
+   RWA_BC_LEAN_IMAGES,        /* a keep_bound draw's stage's images: asked for */
+   RWA_BC_LEAN_IMAGES_SAME,   /* ... the same as kept, so not bound */
+   /* (2026-12-10, W11 A2) freedreno's, for the process (tools/mesa/fd-state-stream.patch's hakios_fd_stat; 0 where
+    * freedreno has not got it): */
+   RWA_BC_FD_STREAM_RINGS,    /* streaming rings without a BO reference of their own (HAKIOS_FD_STATE_STREAM=1) */
+   RWA_BC_FD_STREAM_SKIPS,    /* ... rings emitted whose BO was not looked up in the submit's table again */
+   RWA_BC_FD_STREAM_BOS,      /* ... streaming BOs made, and their bytes */
+   RWA_BC_FD_STREAM_BO_BYTES,
+   RWA_BC_FD_TABLE_RESERVED,  /* ... submits whose BO tables were made the last one's size at once */
+   RWA_BC_FD_DESC_SETS,       /* descriptor-set BOs made (always) */
+   RWA_BC_FD_DESC_KEPT,       /* ... slots bound as they were, their descriptors kept (HAKIOS_FD_KEEP_DESC=1,
+                               * tools/mesa/metal/fd6-keep-desc.patch) */
    RWA_BIND_COUNTS
 };
 unsigned rwa_device_bind_counts(struct rwa_device *device, uint64_t *out, unsigned n);
