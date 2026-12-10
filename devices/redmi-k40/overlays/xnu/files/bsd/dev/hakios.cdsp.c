@@ -3223,6 +3223,7 @@ rpc_wait(struct rpc_slot *slot, uint32_t timeout_ms)
  * timeout_ms, and the slot is not used again); the DSP's result in *result.
  */
 static uint32_t rpc_call_ms = 5000;     /* cdsp_call_ms= */
+static uint32_t rpc_vadsp32;            /* cdsp_vadsp32=1: apps_mem gives the DSP the low 32 bits of its address (before 12-10) */
 
 static int
 rpc_call(unsigned which, uint32_t handle, uint32_t scalars, struct rpc_arg *args, bool kernel, uint32_t timeout_ms,
@@ -3630,8 +3631,11 @@ rpc_serve(uint32_t handle, uint32_t scalars, const struct rpc_in *ins, struct rp
 			rpc_note("read %u bytes of file %u: %s", want, fd, data == NULL ? "MORE THAN THERE IS ROOM FOR" : "no such file");
 			return AEE_EFAILED;
 		}
+		uint64_t from = rpc_files[fd].offset;
+
 		(void)rpc_read(&rpc_files[fd], data, want, &got);
 		uint32_t eof = got < want;
+		rpc_note("read file %u at %llu: %u of %u bytes%s", fd, from, got, want, eof ? " (the end)" : "");
 		memcpy(o, &got, 4);
 		memcpy(o + 4, &eof, 4);
 		return 0;
@@ -3675,9 +3679,11 @@ rpc_serve(uint32_t handle, uint32_t scalars, const struct rpc_in *ins, struct rp
 		}
 		to = (whence == 0 ? 0 : whence == 1 ? (int64_t)rpc_files[fd].offset : (int64_t)rpc_files[fd].size) + by;
 		if (to < 0 || (uint64_t)to > rpc_files[fd].size) {
+			rpc_note("seek file %u to %lld (whence %u, by %d): OUTSIDE its %llu bytes", fd, to, whence, by, rpc_files[fd].size);
 			return AEE_EFAILED;
 		}
 		rpc_files[fd].offset = (uint64_t)to;
+		rpc_note("seek file %u to %lld (whence %u, by %d)", fd, to, whence, by);
 		return 0;
 	}
 	case 1 << 8 | 11:               /* rewind(file) */
@@ -3757,12 +3763,19 @@ rpc_serve(uint32_t handle, uint32_t scalars, const struct rpc_in *ins, struct rp
 			int error = rpc_call(RPC_SLOT_LISTENER, RPC_INIT_HANDLE, RPC_SCALARS(RPC_INIT_MMAP, 2, 1), args, true, rpc_call_ms,
 			    &result);
 
-			rpc_note("the DSP asks for %llu bytes of memory: ours at %#llx, %s (%d, %d), at %#llx for it", length, address,
-			    error == 0 && result == 0 ? "MAPPED" : "NOT MAPPED", error, result, theirs);
+			/*
+			 * (the DSP's answer is handed back WHOLE, as Linux's fastrpc_req_mmap() does -- req.vaddrout = rsp_msg.vaddr,
+			 * then apps_mem's *vadsp: the first boot's 0x180680000 has the stream in bit 32; its low 32 bits alone,
+			 * 0x80680000, were what this gave until 2026-12-10 -- cdsp_vadsp32=1 for those, to compare)
+			 */
+			uint64_t vapps = 0, vadsp = rpc_vadsp32 ? theirs & 0xffffffffu : theirs;
+
+			rpc_note("the DSP asks for %llu bytes of memory (heap %u, flags %#x): ours at %#llx, %s (%d, %d), at %#llx for "
+			    "it -> %#llx%s", length, rpc_word(&first, 0), rflags, address, error == 0 && result == 0 ? "MAPPED" : "NOT MAPPED",
+			    error, result, theirs, vadsp, rpc_vadsp32 ? " (cdsp_vadsp32=1: low 32 bits)" : "");
 			if (error != 0 || result != 0) {
 				return AEE_EFAILED;
 			}
-			uint64_t vapps = 0, vadsp = theirs & 0xffffffffu;
 			memcpy(o, &vapps, 8);
 			memcpy(o + 8, &vadsp, 8);
 		}
@@ -4438,6 +4451,9 @@ rpc_remote_open(const char *name, uint32_t *handle, char *dlerror, uint32_t dler
 	dlerror[dlerror_size - 1] = 0;
 	*handle = out0.handle;
 	*code = error != 0 ? -error : result != 0 ? result : (int32_t)out0.error;
+	printf("cdsp: rpc: remotectl open %s: call %d, result %d (%#x), nErr %d (%#x), handle %#x, dlerror[0..3] %02x %02x %02x %02x\n",
+	    name, error, result, (uint32_t)result, (int32_t)out0.error, out0.error, out0.handle, (uint8_t)dlerror[0],
+	    (uint8_t)dlerror[1], (uint8_t)dlerror[2], (uint8_t)dlerror[3]);
 	return error == 0 && result == 0 && out0.error == 0;
 }
 
@@ -4897,6 +4913,7 @@ hakios_cdsp_init(void)
 	PE_parse_boot_argn("cdsp_pause", &pause_ms, sizeof(pause_ms));
 	PE_parse_boot_argn("cdsp_cx", &cx_corner, sizeof(cx_corner));
 	PE_parse_boot_argn("cdsp_calls", &rpc_calls_n, sizeof(rpc_calls_n));
+	PE_parse_boot_argn("cdsp_vadsp32", &rpc_vadsp32, sizeof(rpc_vadsp32));
 	if (PE_parse_boot_argn("cdsp_call_ms", &value, sizeof(value)) && value >= 100 && value <= 60000) {
 		rpc_call_ms = value;
 	}

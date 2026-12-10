@@ -134,18 +134,21 @@ own event, or for N ms at most, and wakes at once when work arrives.
 | `cam_tone=N` | 0–100 (default 0: sRGB's curve only) | a contrast S-curve on top of sRGB's curve, N % of the way: blacks darker, middle grey kept, highlights brighter -- the picture looked greyish (a black object at ~44 of 255) | 11-30: 50 -> the darkest 1 % at 24 of 255 instead of 29, contrast 0.208 instead of 0.164; 100 -> 9 (a different scene) |
 | `cam_sat=N` | percent (default 100: as before) | colour saturation, applied in linear sRGB after the colour matrix (about Rec. 709's luma), in every picture path | 11-30: 130 -> mean saturation 0.41 instead of 0.33; 120 with cam_tone=100 -> 0.48 |
 
-### The compute DSP (cDSP): not run on the phone yet
+### The compute DSP (cDSP): checks 1-3 pass on the phone
 
 The camera's ISP is to move onto the Snapdragon 870's compute DSP (Hexagon v66 with HVX; not the modem). `cdsp=1`
-starts it and runs six checks in order, each with an orderly stop (`bsd/dev/hakios.cdsp.c`). **None of this has run on
-a phone yet: the first boot happens with the owner watching.** Only CI has checked it (the kernel builds, and our skel
-was compared with the phone's ISP code under an emulator). It needs the phone's own cDSP firmware in `fw-cdsp`
+starts it and runs six checks in order, each with an orderly stop (`bsd/dev/hakios.cdsp.c`). **First boots on the
+owner's K40 (2026-12-10): checks 1-3 pass** -- TrustZone takes the image and the DSP says it is up 47 ms later; GLINK,
+QRTR and the FastRPC channel open; the SMMU context is set up and the unsigned process is created; every run ends with
+the DSP stopped, shut down and the SMMU put back, no faults. **Check 4 (our skel) does not pass yet**: the DSP reads
+the skel through our listener, then its open returns -1. Checks 5-6 have not run. CI also compared our skel with the
+phone's ISP code under an emulator. It needs the phone's own cDSP firmware in `fw-cdsp`
 (`kit/pull-firmware.sh` pulls it; it is never in this repository or a kit). Without `cdsp=1`, nothing of it runs.
 
 | boot-arg | values | what it does | measured |
 |---|---|---|---|
-| `cdsp=1` | 1 (default: off) | after the root is mounted: TrustZone checks and starts the cDSP's image; SMP2P, GLINK and the FastRPC channel come up; an unsigned FastRPC process starts (the phone's `fastrpc_shell_unsigned_3`); our skel (`libhakios_hvx_skel.so`, built without the Hexagon SDK) answers; HVX in 128-byte mode; buffers mapped into the cDSP's SMMU context (no copy). Then the process is released and the DSP is shut down. Every step logs a `cdsp:` line to the loader's log | not run on the phone yet; first boot with the owner |
-| `cdsp_stage=N` | 1–6 (default: all 6) | stop after check N (1 TrustZone, 2 link, 3 process, 4 skel, 5 HVX, 6 buffers), with the orderly stop | not run on the phone yet |
+| `cdsp=1` | 1 (default: off) | after the root is mounted: TrustZone checks and starts the cDSP's image; SMP2P, GLINK and the FastRPC channel come up; an unsigned FastRPC process starts (the phone's `fastrpc_shell_unsigned_3`); our skel (`libhakios_hvx_skel.so`, built without the Hexagon SDK) answers; HVX in 128-byte mode; buffers mapped into the cDSP's SMMU context (no copy). Then the process is released and the DSP is shut down. Every step logs a `cdsp:` line to the loader's log | 2026-12-10: checks 1-3 pass, check 4 fails (skel open -1) |
+| `cdsp_stage=N` | 1–6 (default: all 6) | stop after check N (1 TrustZone, 2 link, 3 process, 4 skel, 5 HVX, 6 buffers), with the orderly stop | 1, 3 and 6 run (2026-12-10) |
 | `cdsp_wait=S` | seconds (5) | how long to wait for the DSP's "ready" | not run on the phone yet |
 | `cdsp_again=1` | 1 (default: off) | start a cDSP that an earlier kernel left running without a stop acknowledgement (a restart like that reset the phone with the Wi-Fi DSP) | not run on the phone yet |
 | `cdsp_ipcc=1` | 1 (default: off) | enable the cDSP's IPCC doorbells. By default its state is read from shared memory, so that the audio and sensor DSPs' shared interrupt (`glink_irq=1`) is not given up | not run on the phone yet |
@@ -153,6 +156,7 @@ was compared with the phone's ISP code under an emulator). It needs the phone's 
 | `cdsp_cb_sid=0x...` `cdsp_cb_mask=0x...` | SMMU stream (0x1001, mask 0x460) | the stream the cDSP's compute context matches; `cdsp_cb_mask=0` if the SMMU refuses the mask | not run on the phone yet |
 | `cdsp_create_in=4` | 4 or 6 (6) | how many inputs the call that creates the process sends: Android's six, or mainline Linux's four | not run on the phone yet |
 | `cdsp_calls=N` `cdsp_call_ms=MS` | (100) (5000) | check 4's timed round trips; a call's time limit | not run on the phone yet |
+| `cdsp_vadsp32=1` | 1 (default: off) | memory the DSP asks for (apps_mem): hand back only the low 32 bits of the DSP's address, as before 2026-12-10. By default the whole address goes back, as Linux's fastrpc does | not run on the phone yet |
 | `cdsp_pause=MS` `cdsp_quiet=1` `cdsp_delay=S` | (500) (off) (0) | a pause after each announced step, so the log reaches the computer; only the summary lines to the loader's log; a start S seconds after the root | not run on the phone yet |
 
 ## Bluetooth keyboards and mice
