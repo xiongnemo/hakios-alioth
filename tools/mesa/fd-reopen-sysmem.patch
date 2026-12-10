@@ -1,35 +1,47 @@
-freedreno: HAKIOS_FD_REOPEN_SYSMEM -- a batch that goes on drawing on a colour buffer split earlier in the frame is rendered in system memory, not GMEM (W11; gl_osmesa.c sets it for the boot-arg gl_reopen_sysmem=1 or =NAME, Metal never does). Off: as before.
+freedreno: HAKIOS_FD_REOPEN_SYSMEM and HAKIOS_FD_RESTORE_SYSMEM_DRAWS -- batches that would restore a colour buffer into GMEM rendered in system memory instead (W11; gl_osmesa.c sets them for the boot-args gl_reopen_sysmem=1 or =NAME and gl_restore_sysmem_draws=N, Metal never does). Off: as before.
 
-A batch flushed because another batch reads (a draw sampling it, a blit copying it) or writes what it draws -- by
-flush_write_batch() or as the other batch's dependency (freedreno_batch.c) -- marks its colour buffer 0 as split. The
-next batch that draws or clears on that buffer uses the mark up; if it is in the same frame and restores colour buffer
-0, it is rendered in sysmem (fd_gmem_render_tiles): no restore of what was just stored, no second store, no binning
-pass. GMEM is kept for anything outside the screen's gmem_reason_mask (framebuffer fetch), MSRTT colour or
-depth/stencil (resolved by the tile store), any other multisampled batch (not looked into), FD_MESA_DEBUG=gmem, and
-gens without sysmem or a gmem_reason_mask. Splits are kept by address (16, never followed); frames come from
-fd_hakios_reopen_sysmem_frame(), called by eagl.c's frame end through gl_osmesa.c (weakly imported). With
-HAKIOS_FD_FLUSH_WHY (fd-flush-why.patch, which this applies after) its first line ends in "moved to sysmem N (draws D)".
+HAKIOS_FD_REOPEN_SYSMEM: a batch flushed because another batch reads (a draw sampling it, a blit copying it) or writes
+what it draws -- by flush_write_batch() or as the other batch's dependency (freedreno_batch.c) -- marks its colour
+buffer 0 as split. The next batch that draws or clears on that buffer uses the mark up; if it is in the same frame and
+restores colour buffer 0, it is rendered in sysmem (fd_gmem_render_tiles): no restore of what was just stored, no
+second store, no binning pass. Splits are kept by address (128, never followed; a split of an earlier frame is a free
+slot, one of this frame overwritten is counted as evicted); frames come from fd_hakios_reopen_sysmem_frame(), called
+by eagl.c's frame end through gl_osmesa.c (weakly imported).
+
+HAKIOS_FD_RESTORE_SYSMEM_DRAWS=N: any batch that would restore a colour buffer into GMEM and has N draws or fewer is
+rendered in sysmem too, split or not. With both, a continuation of a split counts as the first rule's.
+
+GMEM is kept for anything outside the screen's gmem_reason_mask (framebuffer fetch), MSRTT colour or depth/stencil
+(resolved by the tile store), any other multisampled batch (not looked into), FD_MESA_DEBUG=gmem, and gens without
+sysmem or a gmem_reason_mask. With HAKIOS_FD_FLUSH_WHY (fd-flush-why.patch, which this applies after) its first line
+ends in "moved to sysmem N (draws D)" (the first rule), and a "sysmem rules:" line after "flushed for:" gives each
+rule's moves, the splits evicted, and why each restore left in GMEM stayed there.
 
 --- a/src/gallium/drivers/freedreno/freedreno_batch.c
 +++ b/src/gallium/drivers/freedreno/freedreno_batch.c
-@@ -93,6 +93,7 @@ static struct {
+@@ -93,6 +93,9 @@ static struct {
     uint32_t frames, window_frames;      /* frame ends ever, and at the window's start */
     uint32_t site[HFW_SITES], cause[HFW_CAUSES];
     uint32_t gmem, sysmem, empty, nondraw, bins, restoring, reopened;
-+   uint32_t moved, moved_draws;         /* (HAKIOS_FD_REOPEN_SYSMEM) batches it rendered in sysmem, and their draws */
++   /* (HAKIOS_FD_REOPEN_SYSMEM, HAKIOS_FD_RESTORE_SYSMEM_DRAWS) batches by what the sysmem rules made of them
++    * (enum fd_hakios_rs_why, freedreno_gmem.h), and their draws */
++   uint32_t rs_why[FD_HRS_WHYS], rs_draws[FD_HRS_WHYS];
     uint32_t frame_forced, forced_max, frames_clean;
     /* colour buffers whose batch was force-flushed: pointers compared only, never followed (the resource may be gone) */
     struct {
-@@ -270,12 +271,17 @@ hfw_report_locked(uint64_t now)
+@@ -270,16 +273,39 @@ hfw_report_locked(uint64_t now)
     double f = frames ? (double)frames : 1.0;
     unsigned order[HFW_ENTRIES], n = hfw.used;
     uint32_t batches = hfw.gmem + hfw.sysmem + hfw.empty + hfw.nondraw;
-+   char moved[64] = "";
- 
+-
++   char moved[64] = "", reopen[48], rule[64];
++   const uint32_t *rw = hfw.rs_why, *rd = hfw.rs_draws;
++   unsigned rule_n = fd_hakios_rsd_draws();
++
 +   /* (hakios, W11) with HAKIOS_FD_REOPEN_SYSMEM: the reopened batches it moved to sysmem (counted in "sysmem" too) */
 +   if (fd_hakios_rs_on())
-+      snprintf(moved, sizeof(moved), ", moved to sysmem %.2f (draws %.1f)", hfw.moved / f,
-+               hfw.moved ? (double)hfw.moved_draws / hfw.moved : 0.0);
++      snprintf(moved, sizeof(moved), ", moved to sysmem %.2f (draws %.1f)", rw[FD_HRS_MOVED_REOPEN] / f,
++               rw[FD_HRS_MOVED_REOPEN] ? (double)rd[FD_HRS_MOVED_REOPEN] / rw[FD_HRS_MOVED_REOPEN] : 0.0);
     hfw_say("fd-flush-why: %s[%d] %.1f s, %u frames, %s: batches %.2f = gmem %.2f (bins %.1f, restoring %.2f) + sysmem "
 -           "%.2f + empty %.2f + nondraw %.2f; reopened %.2f\n", util_get_process_name(), (int)getpid(),
 +           "%.2f + empty %.2f + nondraw %.2f; reopened %.2f%s\n", util_get_process_name(), (int)getpid(),
@@ -40,39 +52,60 @@ HAKIOS_FD_FLUSH_WHY (fd-flush-why.patch, which this applies after) its first lin
     hfw_say("fd-flush-why:   flushed for: read %.2f, blit-read %.2f, write %.2f, dependency %.2f, other %.2f; cuts %.2f; "
             "forced a frame: max %u, none in %u frames; %u triples, %u not kept\n", hfw.cause[HFW_C_READ] / f,
             hfw.cause[HFW_C_BLIT_READ] / f, hfw.cause[HFW_C_WRITE] / f, hfw.cause[HFW_C_DEP] / f,
-@@ -308,6 +314,7 @@ hfw_report_locked(uint64_t now)
+            hfw.cause[HFW_C_OTHER] / f, hfw.site[HFW_CUT] / f, hfw.forced_max, hfw.frames_clean, n, hfw.dropped);
++   /* (hakios, W11) the sysmem rules (freedreno_gmem.c): what each moved, splits evicted before use, and why each restore
++    * left in GMEM stayed there (these sum to "restoring") */
++   if (fd_hakios_rs_on())
++      snprintf(reopen, sizeof(reopen), "reopen moved %.2f (draws %.1f)", rw[FD_HRS_MOVED_REOPEN] / f,
++               rw[FD_HRS_MOVED_REOPEN] ? (double)rd[FD_HRS_MOVED_REOPEN] / rw[FD_HRS_MOVED_REOPEN] : 0.0);
++   else
++      snprintf(reopen, sizeof(reopen), "reopen off");
++   if (rule_n)
++      snprintf(rule, sizeof(rule), "restore rule (N %u) moved %.2f (draws %.1f)", rule_n, rw[FD_HRS_MOVED_DRAWS] / f,
++               rw[FD_HRS_MOVED_DRAWS] ? (double)rd[FD_HRS_MOVED_DRAWS] / rw[FD_HRS_MOVED_DRAWS] : 0.0);
++   else
++      snprintf(rule, sizeof(rule), "restore rule off");
++   hfw_say("fd-flush-why:   sysmem rules: %s, %s; marks evicted %.2f; restores kept in GMEM: fbfetch %.2f, msrtt %.2f, "
++           "msaa %.2f, not marked %.2f, over N %.2f\n", reopen, rule,
++           (fd_hakios_rs_on() ? fd_hakios_rs_evicted() : 0) / f, rw[FD_HRS_KEPT_FBFETCH] / f,
++           rw[FD_HRS_KEPT_MSRTT] / f, rw[FD_HRS_KEPT_MSAA] / f, rw[FD_HRS_KEPT_UNMARKED] / f, rw[FD_HRS_KEPT_DRAWS] / f);
+    for (unsigned i = 0; i < n; i++)
+       order[i] = i;
+    for (unsigned i = 0; i < n && i < HFW_TOP; i++) {
+@@ -308,6 +334,8 @@ hfw_report_locked(uint64_t now)
     memset(hfw.cut, 0, sizeof(hfw.cut));
     hfw.used = hfw.dropped = hfw.next_split = hfw.next_cut = 0;
     hfw.gmem = hfw.sysmem = hfw.empty = hfw.nondraw = hfw.bins = hfw.restoring = hfw.reopened = 0;
-+   hfw.moved = hfw.moved_draws = 0;
++   memset(hfw.rs_why, 0, sizeof(hfw.rs_why));
++   memset(hfw.rs_draws, 0, sizeof(hfw.rs_draws));
     hfw.forced_max = hfw.frames_clean = 0;
     hfw_window_start(now);
  }
-@@ -383,9 +390,10 @@ fd_hakios_flush_why_frame(void)
+@@ -383,9 +411,10 @@ fd_hakios_flush_why_frame(void)
     pthread_mutex_unlock(&hfw.lock);
  }
  
 -/* every batch flushed (fd_gmem_render_tiles, before its submit is closed) */
-+/* every batch flushed (fd_gmem_render_tiles, before its submit is closed); moved: HAKIOS_FD_REOPEN_SYSMEM rendered it
-+ * in sysmem */
++/* every batch flushed (fd_gmem_render_tiles, before its submit is closed); why: what the sysmem rules made of it
++ * (enum fd_hakios_rs_why: moved to sysmem by one, or kept in GMEM with a colour restore and why) */
  void
 -fd_hakios_fw_batch(struct fd_batch *batch, bool sysmem, unsigned bins)
-+fd_hakios_fw_batch(struct fd_batch *batch, bool sysmem, unsigned bins, bool moved)
++fd_hakios_fw_batch(struct fd_batch *batch, bool sysmem, unsigned bins, unsigned why)
  {
     const void *cb0 = hfw_cb0(batch);
     bool empty = !batch->nondraw && !(batch->cleared || batch->num_draws);
-@@ -399,6 +407,10 @@ fd_hakios_fw_batch(struct fd_batch *batch, bool sysmem, unsigned bins)
-       hfw.empty++;
-    } else if (sysmem) {
-       hfw.sysmem++;
-+      if (moved) {
-+         hfw.moved++;
-+         hfw.moved_draws += batch->num_draws;
-+      }
-    } else {
-       hfw.gmem++;
-       hfw.bins += bins;
-@@ -631,11 +643,15 @@ batch_flush_dependencies(struct fd_batch *batch) assert_dt
+@@ -393,6 +422,10 @@ fd_hakios_fw_batch(struct fd_batch *batch, bool sysmem, unsigned bins)
+ 
+    pthread_mutex_lock(&hfw.lock);
+    hfw.cause[hfw_cause < HFW_CAUSES ? hfw_cause : HFW_C_OTHER]++;
++   if (why != FD_HRS_NONE && why < FD_HRS_WHYS) {
++      hfw.rs_why[why]++;
++      hfw.rs_draws[why] += batch->num_draws;
++   }
+    if (batch->nondraw) {
+       hfw.nondraw++;
+    } else if (empty) {
+@@ -631,11 +664,15 @@ batch_flush_dependencies(struct fd_batch *batch) assert_dt
        hfw_cause = HFW_C_DEP;
     foreach_batch (dep, cache, batch->dependents_mask) {
        const void *hakios_cb0 = hakios_why && !dep->flushed ? hfw_cb0(dep) : NULL;
@@ -88,7 +121,7 @@ HAKIOS_FD_FLUSH_WHY (fd-flush-why.patch, which this applies after) its first lin
        fd_batch_reference(&dep, NULL);
     }
     if (hakios_why)
-@@ -892,6 +908,11 @@ flush_write_batch(struct fd_resource *rsc) assert_dt
+@@ -892,6 +929,11 @@ flush_write_batch(struct fd_resource *rsc) assert_dt
     fd_batch_flush(b);
     fd_screen_lock(b->ctx->screen);
  
@@ -107,13 +140,13 @@ HAKIOS_FD_FLUSH_WHY (fd-flush-why.patch, which this applies after) its first lin
     return unlikely(on > 0);
  }
 -void fd_hakios_fw_batch(struct fd_batch *batch, bool sysmem, unsigned bins);
-+void fd_hakios_fw_batch(struct fd_batch *batch, bool sysmem, unsigned bins, bool moved);
++void fd_hakios_fw_batch(struct fd_batch *batch, bool sysmem, unsigned bins, unsigned why);
  void fd_hakios_fw_blit(struct pipe_resource *dst);
  
  uint32_t fd_batch_key_hash(const void *_key);
 --- a/src/gallium/drivers/freedreno/freedreno_gmem.c
 +++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
-@@ -701,6 +701,140 @@ flush_ring(struct fd_batch *batch)
+@@ -701,6 +701,211 @@ flush_ring(struct fd_batch *batch)
     }
  }
  
@@ -137,8 +170,17 @@ HAKIOS_FD_FLUSH_WHY (fd-flush-why.patch, which this applies after) its first lin
 + * A split is remembered by the colour buffer's address only (never followed; a reused address can only move a batch
 + * to sysmem) and used up by the next batch that draws or clears on that buffer, moved or not. Frames:
 + * fd_hakios_reopen_sysmem_frame(), called by eagl.c's frame end through gl_osmesa.c, forgets the splits of the frame
-+ * before; without frame ends a split lasts until that next batch. With HAKIOS_FD_FLUSH_WHY the batches moved are
-+ * counted on its line ("moved to sysmem"). Off: a load and a branch at each place it looks.
++ * before; without frame ends a split lasts until that next batch. Up to 128 splits are kept at once (2026-12-11: 16
++ * were fewer than the ~39 read flushes a frame of Control Center); a split of this frame overwritten before its next
++ * batch came is counted as evicted.
++ *
++ * (2026-12-11) HAKIOS_FD_RESTORE_SYSMEM_DRAWS=N (gl_osmesa.c: boot-arg gl_restore_sysmem_draws=N): any batch that
++ * would restore a colour buffer into GMEM and has N draws or fewer is rendered in sysmem too, split or not -- e.g.
++ * the frame's first batch on a target drawing over the last frame's pixels; the same cases stay in GMEM. With both,
++ * a continuation of a split counts as the first rule's.
++ *
++ * With HAKIOS_FD_FLUSH_WHY the batches each rule moved are counted on its lines, and for every restore left in GMEM
++ * why (fd_hakios_fw_batch, enum fd_hakios_rs_why). Off: a load and a branch at each place it looks.
 + */
 +#include <pthread.h>
 +#include <stdlib.h>
@@ -155,15 +197,28 @@ HAKIOS_FD_FLUSH_WHY (fd-flush-why.patch, which this applies after) its first lin
 +   return fd_hakios_rs;
 +}
 +
-+#define HRS_MARKS 16
++int fd_hakios_rsd = -1;
++
++int
++fd_hakios_rsd_init(void)
++{
++   const char *e = getenv("HAKIOS_FD_RESTORE_SYSMEM_DRAWS");
++   long n = e != NULL ? strtol(e, NULL, 10) : 0;
++
++   fd_hakios_rsd = n > 0 ? (int)MIN2(n, 1 << 20) : 0;
++   return fd_hakios_rsd;
++}
++
++#define HRS_MARKS 128
 +
 +static struct {
 +   pthread_mutex_t lock;
 +   uint32_t frame;
 +   unsigned next;
++   uint32_t evicted;    /* splits of this frame overwritten before their next batch (fd_hakios_rs_evicted) */
 +   struct {
-+      const void *cb0;  /* compared only, never followed (the resource may be gone) */
-+      uint32_t frame;
++      const void *cb0;  /* compared only, never followed (the resource may be gone); NULL: free */
++      uint32_t frame;   /* a split of an earlier frame is free too */
 +   } mark[HRS_MARKS];
 +} hrs = { .lock = PTHREAD_MUTEX_INITIALIZER };
 +
@@ -181,23 +236,43 @@ HAKIOS_FD_FLUSH_WHY (fd-flush-why.patch, which this applies after) its first lin
 +{
 +   const void *cb0 = hrs_cb0(batch);
 +   unsigned s;
++   int spare = -1;
 +
 +   if (!cb0)
 +      return;
 +   pthread_mutex_lock(&hrs.lock);
-+   for (s = 0; s < HRS_MARKS && hrs.mark[s].cb0 != cb0; s++)
-+      ;
++   for (s = 0; s < HRS_MARKS && hrs.mark[s].cb0 != cb0; s++) {
++      if (spare < 0 && (hrs.mark[s].cb0 == NULL || hrs.mark[s].frame != hrs.frame))
++         spare = s;
++   }
 +   if (s == HRS_MARKS) {
-+      s = hrs.next;
-+      hrs.next = (s + 1) % HRS_MARKS;
++      if (spare >= 0) {
++         s = spare;
++      } else {
++         s = hrs.next;
++         hrs.next = (s + 1) % HRS_MARKS;
++         hrs.evicted++;
++      }
 +   }
 +   hrs.mark[s].cb0 = cb0;
 +   hrs.mark[s].frame = hrs.frame;
 +   pthread_mutex_unlock(&hrs.lock);
 +}
 +
-+/* the batch being rendered draws on a colour buffer split earlier in this frame and restores it (the mark is used up
-+ * by any batch on that buffer: one that clears it starts afresh) */
++uint32_t
++fd_hakios_rs_evicted(void)
++{
++   uint32_t n;
++
++   pthread_mutex_lock(&hrs.lock);
++   n = hrs.evicted;
++   hrs.evicted = 0;
++   pthread_mutex_unlock(&hrs.lock);
++   return n;
++}
++
++/* the batch being rendered draws on a colour buffer split earlier in this frame (the mark is used up by any batch on
++ * that buffer: one that clears it starts afresh) */
 +static bool
 +hrs_take(struct fd_batch *batch)
 +{
@@ -215,27 +290,56 @@ HAKIOS_FD_FLUSH_WHY (fd-flush-why.patch, which this applies after) its first lin
 +      }
 +   }
 +   pthread_mutex_unlock(&hrs.lock);
-+   return hit && (batch->restore & PIPE_CLEAR_COLOR0);
++   return hit;
 +}
 +
-+/* whether a batch that continues a split colour buffer may be rendered in sysmem (see above) */
-+static bool
-+hrs_sysmem_ok(struct fd_batch *batch)
++/* why a batch must stay in GMEM whatever the rules say (see above); FD_HRS_NONE: sysmem may draw it */
++static enum fd_hakios_rs_why
++hrs_gmem_needed(struct fd_batch *batch)
 +{
 +   struct fd_context *ctx = batch->ctx;
 +   struct pipe_framebuffer_state *pfb = &batch->framebuffer;
++   bool msaa = pfb->samples > 1;
 +
 +   if (!ctx->emit_sysmem_prep || FD_DBG(GMEM) || !ctx->screen->gmem_reason_mask ||
 +       (batch->gmem_reason & ~ctx->screen->gmem_reason_mask))
-+      return false;
-+   if (pfb->samples > 1)
-+      return false;
-+   for (unsigned i = 0; i < pfb->nr_cbufs; i++)
-+      if (pfb->cbufs[i] && pfb->cbufs[i]->nr_samples)
-+         return false;
-+   if (pfb->zsbuf && pfb->zsbuf->nr_samples > 1)
-+      return false;
-+   return true;
++      return FD_HRS_KEPT_FBFETCH;
++   for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
++      struct pipe_surface *psurf = pfb->cbufs[i];
++
++      if (psurf && psurf->nr_samples) {
++         if (psurf->nr_samples != psurf->texture->nr_samples)
++            return FD_HRS_KEPT_MSRTT;
++         msaa = true;
++      }
++   }
++   if (pfb->zsbuf && pfb->zsbuf->nr_samples > 1) {
++      if (pfb->zsbuf->nr_samples != pfb->zsbuf->texture->nr_samples)
++         return FD_HRS_KEPT_MSRTT;
++      msaa = true;
++   }
++   return msaa ? FD_HRS_KEPT_MSAA : FD_HRS_NONE;
++}
++
++/* a batch that draws or clears, after freedreno's own choice (sysmem): what the rules make of it -- FD_HRS_MOVED_*
++ * renders it in sysmem; FD_HRS_KEPT_* is a batch that restores a colour buffer in GMEM, and why; FD_HRS_NONE the rest */
++static enum fd_hakios_rs_why
++hrs_decide(struct fd_batch *batch, bool sysmem)
++{
++   bool split = fd_hakios_rs_on() && hrs_take(batch);
++   unsigned n = fd_hakios_rsd_draws();
++   enum fd_hakios_rs_why kept;
++
++   if (sysmem || !(batch->restore & FD_BUFFER_COLOR))
++      return FD_HRS_NONE;
++   kept = hrs_gmem_needed(batch);
++   if (kept != FD_HRS_NONE)
++      return kept;
++   if (split && (batch->restore & PIPE_CLEAR_COLOR0))
++      return FD_HRS_MOVED_REOPEN;
++   if (n == 0)
++      return FD_HRS_KEPT_UNMARKED;
++   return batch->num_draws <= n ? FD_HRS_MOVED_DRAWS : FD_HRS_KEPT_DRAWS;
 +}
 +
 +/* a frame of the process's has ended (userland gl_osmesa.c hakios_gl_frame_done(), weakly imported) */
@@ -254,49 +358,55 @@ HAKIOS_FD_FLUSH_WHY (fd-flush-why.patch, which this applies after) its first lin
  void
  fd_gmem_render_tiles(struct fd_batch *batch)
  {
-@@ -708,6 +842,7 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+@@ -708,6 +913,7 @@ fd_gmem_render_tiles(struct fd_batch *batch)
     struct pipe_framebuffer_state *pfb = &batch->framebuffer;
     bool sysmem = false;
     unsigned hakios_bins = 0;
-+   bool hakios_moved = false;
++   enum fd_hakios_rs_why hakios_why = FD_HRS_NONE;
  
     ctx->submit_count++;
  
-@@ -763,6 +898,13 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+@@ -763,6 +969,18 @@ fd_gmem_render_tiles(struct fd_batch *batch)
        sysmem = true;
     }
  
-+   /* (hakios, W11) HAKIOS_FD_REOPEN_SYSMEM: a batch that goes on drawing on a colour buffer split earlier in this frame,
-+    * and restores it, in sysmem rather than GMEM (above fd_gmem_render_tiles); the split is used up by any batch that
-+    * draws or clears there, not by an empty one (a fence's) */
-+   if (fd_hakios_rs_on() && !batch->nondraw && (batch->cleared || batch->num_draws) && hrs_take(batch) && !sysmem &&
-+       hrs_sysmem_ok(batch))
-+      sysmem = hakios_moved = true;
++   /* (hakios, W11) HAKIOS_FD_REOPEN_SYSMEM / HAKIOS_FD_RESTORE_SYSMEM_DRAWS: a batch that would restore a colour
++    * buffer into GMEM -- one that goes on drawing on a buffer split earlier in this frame, or one with N draws or
++    * fewer -- in sysmem rather than GMEM (above fd_gmem_render_tiles). Looked at for every batch that draws or clears
++    * (a split is used up by such a batch, not by an empty one -- a fence's), and with HAKIOS_FD_FLUSH_WHY too, which
++    * counts what became of each restore */
++   if ((fd_hakios_rs_on() || fd_hakios_rsd_draws() || fd_hakios_fw_on()) && !batch->nondraw &&
++       (batch->cleared || batch->num_draws)) {
++      hakios_why = hrs_decide(batch, sysmem);
++      if (hakios_why == FD_HRS_MOVED_REOPEN || hakios_why == FD_HRS_MOVED_DRAWS)
++         sysmem = true;
++   }
 +
     fd_reset_wfi(batch);
  
     ctx->stats.batch_total++;
-@@ -807,9 +949,10 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+@@ -807,9 +1025,10 @@ fd_gmem_render_tiles(struct fd_batch *batch)
        ctx->stats.batch_gmem++;
     }
  
 -   /* (hakios, W11 A3) HAKIOS_FD_FLUSH_WHY: every batch counted by kind, bins and restores (freedreno_batch.c) */
 +   /* (hakios, W11 A3) HAKIOS_FD_FLUSH_WHY: every batch counted by kind, bins and restores (freedreno_batch.c); and
-+    * whether HAKIOS_FD_REOPEN_SYSMEM moved it to sysmem */
++    * what the sysmem rules made of it (hrs_decide) */
     if (fd_hakios_fw_on())
 -      fd_hakios_fw_batch(batch, sysmem, hakios_bins);
-+      fd_hakios_fw_batch(batch, sysmem, hakios_bins, hakios_moved);
++      fd_hakios_fw_batch(batch, sysmem, hakios_bins, hakios_why);
  
     flush_ring(batch);
  
 --- a/src/gallium/drivers/freedreno/freedreno_gmem.h
 +++ b/src/gallium/drivers/freedreno/freedreno_gmem.h
-@@ -76,6 +76,20 @@ unsigned fd_gmem_estimate_bins_per_pipe(struct fd_batch *batch);
+@@ -76,6 +76,45 @@ unsigned fd_gmem_estimate_bins_per_pipe(struct fd_batch *batch);
  bool fd_gmem_needs_restore(struct fd_batch *batch, const struct fd_tile *tile,
                             uint32_t buffers);
  
 +/* (hakios, W11) HAKIOS_FD_REOPEN_SYSMEM: a batch that goes on drawing on a colour buffer split earlier in the frame is
-+ * rendered in system memory -- see freedreno_gmem.c */
++ * rendered in system memory; HAKIOS_FD_RESTORE_SYSMEM_DRAWS=N: so is any batch that would restore a colour buffer
++ * into GMEM and has N draws or fewer -- see freedreno_gmem.c */
 +extern int fd_hakios_rs;
 +int fd_hakios_rs_init(void);
 +static inline bool
@@ -307,7 +417,31 @@ HAKIOS_FD_FLUSH_WHY (fd-flush-why.patch, which this applies after) its first lin
 +      on = fd_hakios_rs_init();
 +   return unlikely(on > 0);
 +}
++extern int fd_hakios_rsd;
++int fd_hakios_rsd_init(void);
++static inline unsigned
++fd_hakios_rsd_draws(void)       /* N; 0: the restore rule is off */
++{
++   int n = fd_hakios_rsd;
++   if (unlikely(n < 0))
++      n = fd_hakios_rsd_init();
++   return (unsigned)n;
++}
 +void fd_hakios_rs_mark(struct fd_batch *batch);
++uint32_t fd_hakios_rs_evicted(void);    /* marks overwritten before a batch used them, since the last call */
++/* what became of a batch that would restore a colour buffer into GMEM (fd_gmem_render_tiles -> fd_hakios_fw_batch) */
++enum fd_hakios_rs_why {
++   FD_HRS_NONE,                 /* not such a batch */
++   FD_HRS_MOVED_REOPEN,         /* to sysmem: it continues a buffer split in this frame (HAKIOS_FD_REOPEN_SYSMEM) */
++   FD_HRS_MOVED_DRAWS,          /* to sysmem: N draws or fewer (HAKIOS_FD_RESTORE_SYSMEM_DRAWS) */
++   FD_HRS_KEPT_FBFETCH,         /* kept: gmem_reason outside the screen's mask (framebuffer fetch); also
++                                 * FD_MESA_DEBUG=gmem and gens without sysmem or a mask */
++   FD_HRS_KEPT_MSRTT,           /* kept: a surface with more samples than its texture */
++   FD_HRS_KEPT_MSAA,            /* kept: other multisampling */
++   FD_HRS_KEPT_UNMARKED,        /* kept: sysmem allowed; not a continuation of a split (or that rule off), no N */
++   FD_HRS_KEPT_DRAWS,           /* kept: sysmem allowed; not a continuation of a split, more than N draws */
++   FD_HRS_WHYS
++};
 +
  struct pipe_screen;
  void fd_gmem_screen_init(struct pipe_screen *pscreen);

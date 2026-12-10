@@ -241,6 +241,20 @@ shader_cache_env_once(void)
 		setenv("HAKIOS_FD_REOPEN_SYSMEM", "1", 0);
 	}
 	reopen_sysmem = getenv("HAKIOS_FD_REOPEN_SYSMEM") != NULL;
+	/* (2026-12-11, W11) gl_restore_sysmem_draws=N (1-4096): ANY batch that would restore a colour buffer into GMEM and
+	 * has N draws or fewer is rendered in system memory, not only one that continues a split -- e.g. the frame's first
+	 * batch on a target drawing over the last frame's pixels (tools/mesa/fd-reopen-sysmem.patch,
+	 * HAKIOS_FD_RESTORE_SYSMEM_DRAWS; GMEM kept for the same batches as with gl_reopen_sysmem). Every process with our
+	 * OpenGL ES. Off by default */
+	const char *rsd = strstr(args, "gl_restore_sysmem_draws=");
+	if (rsd != NULL && (rsd == args || rsd[-1] == ' ')) {
+		int n = atoi(rsd + strlen("gl_restore_sysmem_draws="));
+		if (n >= 1 && n <= 4096) {
+			char value[8];
+			snprintf(value, sizeof(value), "%d", n);
+			setenv("HAKIOS_FD_RESTORE_SYSMEM_DRAWS", value, 0);
+		}
+	}
 	if (strstr(args, "mesa_cache=0") != NULL) {
 		setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
 		return;
