@@ -146,12 +146,12 @@ umi_bt=1 cam=5 torch=3 usb=3`；日常行里其余的都成了代码自己的默
 |---|---|---|---|
 | `cdsp=1` | 1（默认关） | 根文件系统挂上以后：TrustZone 校验并启动 cDSP 的镜像；SMP2P、GLINK 和 FastRPC 通道建立；启动一个未签名的 FastRPC 进程（手机自己的 `fastrpc_shell_unsigned_3`）；我们的 skel（`libhakios_hvx_skel.so`，不用 Hexagon SDK 编译）应答；HVX 用 128 字节模式；缓冲区映射进 cDSP 的 SMMU 上下文（不复制）。然后释放进程、关掉 DSP。每一步都在 loader 日志里写一行 `cdsp:` | 2026-12-10：第 1–3 项通过，第 4 项失败（skel 打开返回 -1） |
 | `cdsp_stage=N` | 1–6（默认全部 6 项） | 做完第 N 项就停（1 TrustZone，2 链路，3 进程，4 skel，5 HVX，6 缓冲区），照样有序停止 | 跑过 1、3、6（2026-12-10） |
-| `cdsp_wait=S` | 秒（5） | 等 DSP 报“就绪”的时间 | 还没在手机上运行过 |
+| `cdsp_wait=S` | 秒（5） | 等 DSP 报“就绪”的时间 | 默认值跑过（2026-12-10）：47 ms 就绪 |
 | `cdsp_again=1` | 1（默认关） | 之前的内核留下一个没确认停止的 cDSP 时，照样再启动（Wi-Fi DSP 这样重启曾让手机重启） | 还没在手机上运行过 |
 | `cdsp_ipcc=1` | 1（默认关） | 打开 cDSP 的 IPCC 门铃。默认从共享内存读它的状态，免得音频和传感器 DSP 共用的中断（`glink_irq=1`）被放弃 | 还没在手机上运行过 |
-| `cdsp_cx=N` | RPMh 档位（384） | DSP 启动时给 SoC 的 CX 电源轨投票。这个投票只升不降，保持到手机重启；0：不投票 | 还没在手机上运行过 |
-| `cdsp_cb_sid=0x...` `cdsp_cb_mask=0x...` | SMMU 流（0x1001，掩码 0x460） | cDSP 计算上下文匹配的流；SMMU 不接受掩码时用 `cdsp_cb_mask=0` | 还没在手机上运行过 |
-| `cdsp_create_in=4` | 4 或 6（6） | 创建进程的调用发几个输入：Android 的六个，或主线 Linux 的四个 | 还没在手机上运行过 |
+| `cdsp_cx=N` | RPMh 档位（384） | DSP 启动时给 SoC 的 CX 电源轨投票。这个投票只升不降，保持到手机重启；0：不投票 | 投过 384（2026-12-10） |
+| `cdsp_cb_sid=0x...` `cdsp_cb_mask=0x...` | SMMU 流（0x1001，掩码 0x460） | cDSP 计算上下文匹配的流；SMMU 不接受掩码时用 `cdsp_cb_mask=0` | 默认值可用（2026-12-10）：匹配寄存器 8 读回一致 |
+| `cdsp_create_in=4` | 4 或 6（6） | 创建进程的调用发几个输入：Android 的六个，或主线 Linux 的四个 | 6 可用（2026-12-10）：进程建立 |
 | `cdsp_calls=N` `cdsp_call_ms=MS` | （100）（5000） | 第 4 项计时的往返次数；单次调用的时限 | 还没在手机上运行过 |
 | `cdsp_vadsp32=1` | 1（默认关） | DSP 申请的内存（apps_mem）：只把 DSP 地址的低 32 位交回去，即 2026-12-10 之前的做法。默认交回完整地址，和 Linux 的 fastrpc 一样 | 还没在手机上运行过 |
 | `cdsp_pause=MS` `cdsp_quiet=1` `cdsp_delay=S` | （500）（关）（0） | 每宣布一步后停一下，让日志传到电脑；loader 日志里只写汇总行；根文件系统挂上后再等 S 秒开始 | 还没在手机上运行过 |

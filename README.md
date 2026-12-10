@@ -424,7 +424,7 @@ off by default, `voice_audio`).
 Touch on a replacement screen with a FocalTech part: [@areltiyan](https://github.com/areltiyan), who found that its reports carry 00 00 where the
 CRC belongs and wrote the fix (`touch_crc0`, [issue #4](https://github.com/xiongnemo/hakios-alioth/issues/4)).
 
-The compute DSP's FastRPC caller (`cdsp=1`, not run on the phone yet): the upstream HakiOS kernel's `drivers/board/fastrpc.c` and `scm.h`
+The compute DSP's FastRPC caller (`cdsp=1`; checks 1-3 pass on the phone, 2026-12-10): the upstream HakiOS kernel's `drivers/board/fastrpc.c` and `scm.h`
 (vcvkk, APSL-2.0), whose file service, apps_mem mapping and TrustZone busy retry it follows.
 
 Wi-Fi networks chosen and switched in Settings: [SunStarJ](https://github.com/SunStarJ).
