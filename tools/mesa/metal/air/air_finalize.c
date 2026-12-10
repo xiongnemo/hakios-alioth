@@ -221,6 +221,102 @@ out_once_enabled(void)
    return on;
 }
 
+static bool
+env_on(const char *name)
+{
+   const char *e = getenv(name);
+   return e && e[0] == '1';
+}
+
+/*
+ * (2026-12-10, W11) A VERTEX STAGE'S 16-BIT OUTPUTS STORED AS 32 BITS. Metal lets a vertex function return a half
+ * varying -- Impeller's porter_duff_blend.vert, `out mediump f16vec4 v_color`, the colour of every
+ * ColorFilter.mode(colour, mode) over a layer; shadow_vertices' v_gaussian is Impeller 3.41's other one; 157 of the
+ * 630 vertex functions in the 16.5 system libraries and the apps' corpus have one -- and ir3 then keeps it in a half
+ * register (hr0.x) and marks outputs[].half. But the a6xx's SP_VS_OUT_REG takes a full
+ * register: ir3_link_shaders hands fd6 the bare regid (no HALF_REG_ID, which the 8-bit field could not hold
+ * anyway), so the varying unit reads the full register of that number and the fragment stage gets whatever is in
+ * it. LocalSend's Receive logo: the image's own teal (0,128,128) instead of the theme's primary (0,106,96), and
+ * blocks of foreign colours on the 288x112 bins of its 1125x2436 pass. Mesa's own front-ends never make such an
+ * output (turnip has storageInputOutput16 = false; GL keeps vertex outputs highp and lowers only fragment inputs
+ * to mediump), so the value is converted to 32 bits before the store, as they would have it; the fragment stage
+ * may keep reading 16 bits -- ir3 interpolates in 32 and converts (vertices_uber's v_color is that pair already).
+ * HAKIOS_AIR_VS_OUT32=1 (boot-arg metal_vs_out32=1); after nir_lower_io, on the store_output intrinsics.
+ */
+static bool
+widen_store_output16(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output || intr->src[0].ssa->bit_size != 16)
+      return false;
+   nir_def *v = intr->src[0].ssa;
+   nir_alu_type base = nir_alu_type_get_base_type(nir_intrinsic_src_type(intr));
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *w = base == nir_type_float ? nir_f2f32(b, v) :
+                base == nir_type_int ? nir_i2i32(b, v) : nir_u2u32(b, v);
+   nir_src_rewrite(&intr->src[0], w);
+   nir_intrinsic_set_src_type(intr, (nir_alu_type)(base | 32));
+   return true;
+}
+
+static void
+widen_vs_outputs16(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_VERTEX)
+      return;
+   if (!nir_shader_intrinsics_pass(nir, widen_store_output16, nir_metadata_control_flow, NULL))
+      return;
+   /* and the variables' types, for whatever in ir3 still walks them */
+   nir_foreach_shader_out_variable(var, nir) {
+      const struct glsl_type *t = var->type;
+      if (!glsl_type_is_vector_or_scalar(t) || !glsl_type_is_16bit(t))
+         continue;
+      enum glsl_base_type bt = glsl_get_base_type(t);
+      bt = bt == GLSL_TYPE_FLOAT16 ? GLSL_TYPE_FLOAT : bt == GLSL_TYPE_INT16 ? GLSL_TYPE_INT : GLSL_TYPE_UINT;
+      var->type = glsl_vector_type(bt, glsl_get_vector_elements(t));
+   }
+}
+
+/*
+ * (2026-12-10, W11) HELPER INVOCATIONS FOR A FRAGMENT STAGE THAT TAKES DERIVATIVES. ir3 asks the a6xx for helper
+ * invocations (SP_FS_CTRL_REG0 PIXLODENABLE, "enable helper invocations", and LODPIXMASK: need_pixlod,
+ * need_full_quad) only when shader_info.fs.needs_quad_helper_invocations says so, and nir_shader_gather_info, which
+ * sets it, never runs on this road. So no Metal fragment stage had helpers: in a quad a primitive covers only in
+ * part, the implicit LOD of sample() and dfdx/dfdy come from lanes that never ran. LocalSend's rotated, mipmapped
+ * logo: faint lines along the image quad's edges and its diagonal, those pixels sampled from the 1x1 level (alpha
+ * 0.22, the image's mean alpha: (191,225,223) over the page's (244,251,248)). This sets the one field as
+ * nir_gather_info would, for a texture instruction with an implicit derivative or a ddx/ddy.
+ * HAKIOS_AIR_QUAD_HELPERS=1 (boot-arg metal_quad_helpers=1).
+ */
+static bool
+fs_takes_derivatives(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               if (nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(instr)))
+                  return true;
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_ddx:
+            case nir_intrinsic_ddx_fine:
+            case nir_intrinsic_ddx_coarse:
+            case nir_intrinsic_ddy:
+            case nir_intrinsic_ddy_fine:
+            case nir_intrinsic_ddy_coarse:
+               return true;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   return false;
+}
+
 void
 air_finalize_for_gallium(nir_shader *nir, bool fs_position_is_sysval, bool base_group)
 {
@@ -328,4 +424,9 @@ air_finalize_for_gallium_io(nir_shader *nir, bool fs_position_is_sysval, bool ba
    if (lower_io)
       NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
                type_size_vec4, nir_lower_io_use_interpolated_input_intrinsics);
+   /* (W11) both above their definitions: off unless the runtime sets the variable */
+   if (lower_io && env_on("HAKIOS_AIR_VS_OUT32"))
+      widen_vs_outputs16(nir);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && env_on("HAKIOS_AIR_QUAD_HELPERS") && fs_takes_derivatives(nir))
+      nir->info.fs.needs_quad_helper_invocations = true;
 }

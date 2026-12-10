@@ -1668,6 +1668,22 @@ mesa_available(void)
 			setenv("HAKIOS_AIR_OUT_ONCE", "1", 0);
 			rw_print("metal_out_once=1: outputs stored on two paths copied out once\n");
 		}
+		/* (2026-12-10, W11) metal_vs_out32=1: a vertex stage's 16-bit outputs stored as 32 bits -- the a6xx
+		 * links a vertex output from a full register only, and ir3 left Impeller's porter-duff v_color (every
+		 * ColorFilter.mode over a layer) in a half one (air_finalize.c widen_vs_outputs16, HAKIOS_AIR_VS_OUT32).
+		 * metal_quad_helpers=1: helper invocations for a fragment stage that samples with an implicit LOD or takes
+		 * dfdx/dfdy (PIXLODENABLE; air_finalize.c fs_takes_derivatives, HAKIOS_AIR_QUAD_HELPERS). Off by default
+		 * until the phone has run them (LocalSend's Receive logo) */
+		if ((at = strstr(args, "metal_vs_out32=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_AIR_VS_OUT32") == NULL) {
+			setenv("HAKIOS_AIR_VS_OUT32", "1", 0);
+			rw_print("metal_vs_out32=1: vertex stages' 16-bit outputs stored as 32 bits\n");
+		}
+		if ((at = strstr(args, "metal_quad_helpers=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_AIR_QUAD_HELPERS") == NULL) {
+			setenv("HAKIOS_AIR_QUAD_HELPERS", "1", 0);
+			rw_print("metal_quad_helpers=1: helper invocations for fragment stages that take derivatives\n");
+		}
 		/* (11-18) metal_air_disk=0: no translation cache on disk (air_metal.c translate_disk, HAKIOS_AIR_DISK) --
 		 * every launch translates its pipelines' AIR again, as before */
 		if (strstr(args, "metal_air_disk=0") != NULL && getenv("HAKIOS_AIR_DISK") == NULL) {
