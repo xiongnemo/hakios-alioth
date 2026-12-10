@@ -246,6 +246,13 @@ shader_cache_env_once(void)
 	 * batch on a target drawing over the last frame's pixels (tools/mesa/fd-reopen-sysmem.patch,
 	 * HAKIOS_FD_RESTORE_SYSMEM_DRAWS; GMEM kept for the same batches as with gl_reopen_sysmem). Every process with our
 	 * OpenGL ES. Off by default */
+	/* (2026-12-11, W11) gl_fbfetch_sysmem=1 or =NAME: a batch that reads the framebuffer in its shader (CoreAnimation's
+	 * blend modes; framebuffer fetch kept ~12 of Control Center's ~15 GMEM restores a frame in GMEM) may be moved to
+	 * system memory by gl_reopen_sysmem / gl_restore_sysmem_draws -- by nothing else, and not when multisampled
+	 * (tools/mesa/fd-reopen-sysmem.patch, HAKIOS_FD_FBFETCH_SYSMEM). Off by default */
+	if (boot_arg_for_process(args, "gl_fbfetch_sysmem=")) {
+		setenv("HAKIOS_FD_FBFETCH_SYSMEM", "1", 0);
+	}
 	const char *rsd = strstr(args, "gl_restore_sysmem_draws=");
 	if (rsd != NULL && (rsd == args || rsd[-1] == ' ')) {
 		int n = atoi(rsd + strlen("gl_restore_sysmem_draws="));
