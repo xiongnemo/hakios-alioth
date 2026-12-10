@@ -428,6 +428,10 @@ CRC belongs and wrote the fix (`touch_crc0`, [issue #4](https://github.com/xiong
 
 Wi-Fi networks chosen and switched in Settings: [SunStarJ](https://github.com/SunStarJ).
 
+The DSU data area on a fragmented install: [@jiesenx](https://github.com/jiesenx) ([issue #8](https://github.com/xiongnemo/hakios-alioth/issues/8)),
+who found that MIUI's gsi_tool can lay a 48 GiB `userdata_gsi` out in 7692 extents, more than the loader kept, and tested the
+higher limit.
+
 Reports that moved this port forward: [@Potato4096](https://github.com/Potato4096) ([issue #1](https://github.com/xiongnemo/hakios-alioth/issues/1): USB host mode, for a phone whose touch panel had died), [@Sucharek233](https://github.com/Sucharek233) ([issue #2](https://github.com/xiongnemo/hakios-alioth/issues/2): a mainline Linux port with a working modem, pointers for cellular) and [@jiesenx](https://github.com/jiesenx) ([issue #3](https://github.com/xiongnemo/hakios-alioth/issues/3): the first replacement FocalTech screen, whose logs got its touch working).
 
 Kit assembly and vibration on another phone: [@quanliew28](https://github.com/quanliew28) ([issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)): assemble.sh stopping on `MODEM=0` and the missing `dtc` check, with the patch; the AW8697's resonance trim found by comparing every register with Android's (`haptic_trim`), and its boost short circuit flag that Android ignores (`haptic_bst_ignore`); the quiet speakers of a phone without its factory calibration; the kit's macOS / Linux scripts (`start.sh`, `dsu.sh`,

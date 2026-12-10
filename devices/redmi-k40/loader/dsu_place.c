@@ -5,7 +5,13 @@
  * (2026-12-01): the same but for a check of metadata's block size and the end of its last window. Needs from the
  * includer: print(), ufs_buffer[], partition_named(), memcpy(), memcmp().
  */
-#define DSU_MAX_EXTENTS   4096
+/*
+ * (2026-12-11, issue #8, jiesenx) 4096 until then: MIUI's gsi_tool / libfiemap made a 48 GiB userdata_gsi of 7692
+ * extents, which was refused without a word -- the log read as "no DSU" and /private/var was in memory. 16384 is the
+ * value tested there; the tables are 16 bytes an extent (three of them here and dsu_data.c's dd_start: ~0.9 MB of
+ * bss), and an lp_metadata copy of that many extents (24 bytes each) still fits ufs_buffer's 1 MB chunk.
+ */
+#define DSU_MAX_EXTENTS   16384
 #define LP_GEOMETRY_MAGIC 0x616c4467u
 #define LP_HEADER_MAGIC   0x414c5030u
 
@@ -76,7 +82,15 @@ dsu_parse_named(const uint8_t *p, uint64_t room, uint64_t userdata_sectors, cons
 		}
 		first = *(const uint32_t *)(e + 40);
 		n = *(const uint32_t *)(e + 44);
-		if (n == 0 || n > DSU_MAX_EXTENTS || (uint64_t)first + n > en) {
+		/* (2026-12-11, issue #8) every refusal says which partition and why: a silent one read as "no DSU" */
+		if (n > DSU_MAX_EXTENTS) {
+			print("dsu: %s has %d extents, more than the %d this loader keeps: not used\n", want, (uint64_t)n,
+			    (uint64_t)DSU_MAX_EXTENTS);
+			return 0;
+		}
+		if (n == 0 || (uint64_t)first + n > en) {
+			print("dsu: %s: its extents (from %d, %d of them) are not in the metadata's %d: not used\n", want, (uint64_t)first,
+			    (uint64_t)n, (uint64_t)en);
 			return 0;
 		}
 		/* every extent looked at before one is taken: a copy refused half way leaves the table of the one before it whole */
@@ -86,6 +100,7 @@ dsu_parse_named(const uint8_t *p, uint64_t room, uint64_t userdata_sectors, cons
 
 			/* (not "sector + count > userdata_sectors": a start or a length near 2^64 makes that sum small) */
 			if (*(const uint32_t *)(ex + 8) != 0 /* linear */ || count > userdata_sectors || sector > userdata_sectors - count) {
+				print("dsu: %s: extent %d is not a linear one inside userdata: not used\n", want, (uint64_t)x);
 				return 0;
 			}
 		}

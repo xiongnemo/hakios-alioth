@@ -385,6 +385,8 @@ FFT-infra 的 QcomXnuUsbDebug（USB 设备驱动）和 [Mesa](https://mesa3d.org
 
 在「设置」里选择和切换 Wi-Fi 网络：[SunStarJ](https://github.com/SunStarJ)。
 
+碎片化安装下的 DSU 数据区：[@jiesenx](https://github.com/jiesenx)（[issue #8](https://github.com/xiongnemo/hakios-alioth/issues/8)）。他发现 MIUI 的 gsi_tool 会把 48 GiB 的 `userdata_gsi` 分成 7692 个 extent，超过了 loader 的上限，并测试了提高后的上限。
+
 推动了这个移植的报告：[@Potato4096](https://github.com/Potato4096)（[issue #1](https://github.com/xiongnemo/hakios-alioth/issues/1)：USB 主机模式，起因是一台触摸屏坏了的手机）、[@Sucharek233](https://github.com/Sucharek233)（[issue #2](https://github.com/xiongnemo/hakios-alioth/issues/2)：一个基带能用的主线 Linux 移植，蜂窝网络的线索）、[@jiesenx](https://github.com/jiesenx)（[issue #3](https://github.com/xiongnemo/hakios-alioth/issues/3)：第一块换过的 FocalTech 屏，靠他的日志让触摸能用了）。
 
 kit 组装和另一台手机上的振动：[@quanliew28](https://github.com/quanliew28)（[issue #5](https://github.com/xiongnemo/hakios-alioth/issues/5)）：assemble.sh 被 `MODEM=0` 卡住、没检查 `dtc`，附了补丁；逐个对比寄存器找出 AW8697 的谐振微调（`haptic_trim`），以及 Android 不理会的升压短路标志（`haptic_bst_ignore`）；没有出厂校准的手机喇叭很小声；kit 的 macOS / Linux 脚本（`start.sh`、`dsu.sh`、`fetch-log.sh`、Mac 上的 `assemble.sh`）；第一次通过 kit 插 SIM 卡试蜂窝网络，以及让 `bb_state` 保持关闭的对比测试。
