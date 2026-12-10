@@ -1,0 +1,121 @@
+freedreno a6xx: HAKIOS_FD_KEEP_DESC=1 -- a buffer or image slot bound again as it is keeps its descriptor (hakios, W11
+A2; the K40's Metal driver sets it for metal_keep_desc=1). Off: as before. Needs tools/mesa/fd-state-stream.patch
+(hakios_fd_stat).
+
+fd6_set_shader_buffers / fd6_set_shader_images marked every bound slot's descriptor stale, so it was rebuilt, the set's
+BO dropped, and the next draw made a new 4 KB BO and copied the whole set into it (fd6_build_bindless_state) -- every
+draw, for a driver that binds a stage's buffers before each draw. Kept when the slot holds the same resource (the same
+object: the old one was referenced by the slot until replaced and the caller holds the new one) at the same offset and
+size (an image: the same format and level/layers or range) and set->seqno[slot] is the resource's seqno (which changes
+with its BO; never 0). The generic layer still marks the stage dirty, so batch tracking is unchanged. Counted:
+HAKIOS_FD_DESC_SETS (sets made, always), HAKIOS_FD_DESC_KEPT.
+
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_image.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_image.cc
+@@ -91,6 +91,30 @@ fd6_image_descriptor(struct fd_context *ctx, const struct pipe_image_view *buf,
+    }
+ }
+ 
++/*
++ * (hakios, W11 A2) HAKIOS_FD_KEEP_DESC=1: a buffer or image slot bound again as it is keeps its descriptor. Every bind
++ * marked the slot's descriptor stale (set->seqno = 0), so validate_*_descriptor rebuilt it and dropped the set's BO,
++ * and the next draw made a new 4 KB BO and copied the whole set into it (fd6_build_bindless_state) -- for a driver
++ * that binds a stage's buffers before each draw, the same ones too, every draw. A slot is "as it is" when it holds the
++ * same resource (the same object: the old one was alive, referenced by the slot, until the new one replaced it, and
++ * the caller holds the new one, so equal pointers are one object), at the same offset and size (an image: the same
++ * format and level/layers or buffer range) -- everything a descriptor is built from but the resource's BO, which
++ * set->seqno[slot] == rsc->seqno already answers for (a resource's seqno changes with its BO, and is never 0). The
++ * generic layer (fd_set_shader_buffers / _images) still runs and marks the stage dirty, so batch tracking is as
++ * before. The K40's Metal driver sets it for metal_keep_desc=1 (alioth_metal.m).
++ */
++static bool
++hakios_keep_desc(void)
++{
++   static int on = -1;
++
++   if (on < 0) {
++      const char *e = getenv("HAKIOS_FD_KEEP_DESC");
++      on = e != NULL && e[0] == '1';
++   }
++   return on;
++}
++
+ static struct fd6_descriptor_set *
+ descriptor_set(struct fd_context *ctx, enum pipe_shader_type shader)
+    assert_dt
+@@ -204,6 +228,7 @@ fd6_build_bindless_state(struct fd_context *ctx, enum pipe_shader_type shader,
+             FD_BO_GPUREADONLY | FD_BO_CACHED_COHERENT,
+             "%s bindless", _mesa_shader_stage_to_abbrev(shader));
+       fd_bo_mark_for_dump(set->bo);
++      hakios_fd_stat[HAKIOS_FD_DESC_SETS]++;   /* (hakios, W11 A2: freedreno_ringbuffer.h) */
+ 
+       uint32_t *desc_buf = (uint32_t *)fd_bo_map(set->bo);
+ 
+@@ -355,6 +380,12 @@ fd6_set_shader_buffers(struct pipe_context *pctx, enum pipe_shader_type shader,
+    struct fd_context *ctx = fd_context(pctx);
+    struct fd_shaderbuf_stateobj *so = &ctx->shaderbuf[shader];
+    struct fd6_descriptor_set *set = descriptor_set(ctx, shader);
++   /* (hakios, W11 A2) what the slots held before this bind (pointers only; hakios_keep_desc) */
++   const bool keep = hakios_keep_desc();
++   struct pipe_shader_buffer was[PIPE_MAX_SHADER_BUFFERS];
++
++   for (unsigned i = 0; keep && i < count && start + i < PIPE_MAX_SHADER_BUFFERS; i++)
++      was[i] = so->sb[start + i];
+ 
+    fd_set_shader_buffers(pctx, shader, start, count, buffers, writable_bitmask);
+ 
+@@ -363,6 +394,14 @@ fd6_set_shader_buffers(struct pipe_context *pctx, enum pipe_shader_type shader,
+       unsigned slot = n + IR3_BINDLESS_SSBO_OFFSET;
+       struct pipe_shader_buffer *buf = &so->sb[n];
+ 
++      /* (hakios) bound as it was, its descriptor built for this resource's BO: kept */
++      if (keep && n < PIPE_MAX_SHADER_BUFFERS && buf->buffer && buf->buffer == was[i].buffer &&
++          buf->buffer_offset == was[i].buffer_offset && buf->buffer_size == was[i].buffer_size &&
++          set->seqno[slot] == fd_resource(buf->buffer)->seqno) {
++         hakios_fd_stat[HAKIOS_FD_DESC_KEPT]++;
++         continue;
++      }
++
+       /* invalidate descriptor: */
+       set->seqno[slot] = 0;
+ 
+@@ -386,6 +425,12 @@ fd6_set_shader_images(struct pipe_context *pctx, enum pipe_shader_type shader,
+    struct fd_context *ctx = fd_context(pctx);
+    struct fd_shaderimg_stateobj *so = &ctx->shaderimg[shader];
+    struct fd6_descriptor_set *set = descriptor_set(ctx, shader);
++   /* (hakios, W11 A2) what the slots held before this bind (pointers only; hakios_keep_desc) */
++   const bool keep = hakios_keep_desc() && images != NULL;
++   struct pipe_image_view was[PIPE_MAX_SHADER_IMAGES];
++
++   for (unsigned i = 0; keep && i < count && start + i < PIPE_MAX_SHADER_IMAGES; i++)
++      was[i] = so->si[start + i];
+ 
+    fd_set_shader_images(pctx, shader, start, count, unbind_num_trailing_slots,
+                         images);
+@@ -394,9 +439,15 @@ fd6_set_shader_images(struct pipe_context *pctx, enum pipe_shader_type shader,
+       unsigned n = i + start;
+       unsigned slot = n + IR3_BINDLESS_IMAGE_OFFSET;
+       struct pipe_image_view *buf = &so->si[n];
++      /* (hakios) bound as it was: the descriptor is not marked stale here, so validate_image_descriptor below keeps
++       * it unless the resource's BO changed -- which the UBWC demotion just below may do, and its seqno says */
++      const bool same = keep && n < PIPE_MAX_SHADER_IMAGES && buf->resource &&
++                        buf->resource == was[i].resource && buf->format == was[i].format &&
++                        !memcmp(&buf->u, &was[i].u, sizeof(buf->u));
+ 
+       /* invalidate descriptor: */
+-      set->seqno[slot] = 0;
++      if (!same)
++         set->seqno[slot] = 0;
+ 
+       if (!buf->resource) {
+          clear_descriptor(set, slot);
+@@ -425,6 +476,9 @@ fd6_set_shader_images(struct pipe_context *pctx, enum pipe_shader_type shader,
+          fd6_validate_format(ctx, rsc, buf->format);
+       }
+ 
++      if (same && set->seqno[slot] == rsc->seqno)
++         hakios_fd_stat[HAKIOS_FD_DESC_KEPT]++;   /* (hakios: and validate_image_descriptor returns at once) */
++
+       /* update descriptor: */
+       validate_image_descriptor(ctx, set, slot, buf);
+    }
