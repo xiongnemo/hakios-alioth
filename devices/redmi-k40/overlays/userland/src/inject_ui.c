@@ -2168,6 +2168,12 @@ sms_hook_self(Class cls, const char *name, IMP replacement, IMP *original)
 		return;
 	}
 	method = class_getInstanceMethod(cls, sel_registerName(name));
+	/* (12-10, issue #6) one hook per slot, as libhakios.prefs' pm_hook: hooked twice, the slot would hold our own
+	 * function (a call loop) */
+	if (method_getImplementation(method) == replacement || (original != NULL && *original != NULL)) {
+		say("sms: %s-%s already hooked: left alone\n", class_getName(cls), name);
+		return;
+	}
 	if (original != NULL) {
 		*original = method_getImplementation(method);
 	}
@@ -2450,20 +2456,22 @@ sms_sim_slot(id sim)
 	return 0;
 }
 
+/* (12-10, issue #6) the cached name is retained: an autoreleased stringWithUTF8String: answer kept in a static without
+ * a retain is freed with its pool. (Not CFSTR: this library links no CoreFoundation, CI run 48540156497.) */
 static id
 sms_line_name(int slot)
 {
 	static id cache[3];
 	const char *name = slot == 1 ? "Primary" : (slot == 2 ? "Secondary" : NULL);
-	id cls;
+	id cls, made;
 
 	if (name == NULL) {
 		return nil;
 	}
 	if (cache[slot] == nil) {
 		cls = (id)objc_getClass("NSString");
-		cache[slot] = ((id (*)(id, SEL, const char *))objc_msgSend)(cls,
-		    sel_registerName("stringWithUTF8String:"), name);
+		made = ((id (*)(id, SEL, const char *))objc_msgSend)(cls, sel_registerName("stringWithUTF8String:"), name);
+		cache[slot] = made != nil ? ((id (*)(id, SEL))objc_msgSend)(made, sel_registerName("retain")) : nil;
 	}
 	return cache[slot];
 }
@@ -2542,34 +2550,39 @@ SMS_SET(sms_s_chat_labelid_fn, sms_s_chat_labelid, "chat")
 SMS_SET(sms_s_chat_short_fn, sms_s_chat_short, "chat")
 
 /* CoreTelephony's label lookup: answer for our two ids instead of asking CommCenter, which has no
- * label record for a RAM-boot subscription. */
-static IMP sms_getsimlabel_orig;
+ * label record for a RAM-boot subscription.
+ * (12-10, issue #6) As in CommCenter's library: CTSimLabel's only initializer in 20F66 is
+ * -initWithId:andText:andDidSetup: (-initWithPhoneNumber:simLabel:uuid:isVoicePreferred: does not exist there), the
+ * completion is a block, void (^)(CTSimLabel *, NSError *), and is called as one, and the label's id is the
+ * context's labelID. */
+static void (*sms_getsimlabel_orig)(id, SEL, id, void (^)(id, id));
 
 static void
-sms_getsimlabel_fn(id self, SEL _cmd, id context, void *done)
+sms_getsimlabel_fn(id self, SEL _cmd, id context, void (^done)(id, id))
 {
 	int slot = 0;
+	id label_id = nil;
+	Class cls = objc_getClass("CTSimLabel");
+	SEL init = sel_registerName("initWithId:andText:andDidSetup:");
 
 	if (context != nil) {
-		slot = sms_sim_slot(sms_value(context, "labelID"));
+		label_id = sms_value(context, "labelID");
+		slot = sms_sim_slot(label_id);
 	}
-	if (slot != 0 && done != NULL) {
-		id cls = (id)objc_getClass("CTSimLabel");
-		id made = nil;
+	if (slot != 0 && done != NULL && cls != Nil && class_getInstanceMethod(cls, init) != NULL) {
+		id made = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
 
-		if (cls != Nil) {
-			made = ((id (*)(id, SEL, id, id, id, BOOL))objc_msgSend)(
-			    ((id (*)(id, SEL))objc_msgSend)(cls, sel_registerName("alloc")),
-			    sel_registerName("initWithPhoneNumber:simLabel:uuid:isVoicePreferred:"),
-			    nil, sms_line_name(slot), sms_value(context, "uuid"), NO);
-		}
+		made = ((id (*)(id, SEL, id, id, BOOL))objc_msgSend)(made, init, label_id, sms_line_name(slot), YES);
 		say("sms: getSimLabel slot %d -> \"%s\" CTSimLabel=%s\n", slot,
 		    slot == 1 ? "Primary" : "Secondary", sms_text(made));
-		((void (*)(void *, id, id))done)(done, made, nil);
+		done(made, nil);
+		if (made != nil) {
+			((void (*)(id, SEL))objc_msgSend)(made, sel_registerName("release"));
+		}
 		return;
 	}
 	if (sms_getsimlabel_orig != NULL) {
-		((void (*)(id, SEL, id, void *))sms_getsimlabel_orig)(self, _cmd, context, done);
+		sms_getsimlabel_orig(self, _cmd, context, done);
 	}
 }
 
@@ -2584,6 +2597,11 @@ sms_hook_any(Class cls, const char *name, IMP replacement, IMP *original)
 		return;
 	}
 	method = class_getInstanceMethod(owner, sel_registerName(name));
+	/* (12-10, issue #6) one hook per slot, as sms_hook_self */
+	if (method_getImplementation(method) == replacement || (original != NULL && *original != NULL)) {
+		say("sms: %s-%s already hooked: left alone\n", class_getName(owner), name);
+		return;
+	}
 	if (original != NULL) {
 		*original = method_getImplementation(method);
 	}
@@ -2619,39 +2637,10 @@ sms_badge(void)
  * carries the names. Find the classes at runtime: log every method whose name mentions a SIM label or a
  * badge on the telephony/chat classes, and wrap the no-argument getters so the log says who reads them
  * and what they answer. A nil answer is then filled in from lastAddressedSIMID, as the compose line is.
+ *
+ * (12-10, issue #6) Here only the logging part: 3b2f496's getter wrapper (sms_badge_get_fn) had no caller -- nothing
+ * filled its method table -- and is left out; the dump below says what the classes carry.
  */
-
-
-#define SMS_BADGE_MAX 32
-static Method sms_badge_method[SMS_BADGE_MAX];
-static IMP sms_badge_orig[SMS_BADGE_MAX];
-static int sms_badge_n;
-static int sms_badge_said;
-
-static id
-sms_badge_get_fn(id self, SEL _cmd)
-{
-	int i, slot;
-	id value = nil;
-
-	for (i = 0; i < sms_badge_n; i++) {
-		if (method_getName(sms_badge_method[i]) == _cmd) {
-			value = ((id (*)(id, SEL))sms_badge_orig[i])(self, _cmd);
-			break;
-		}
-	}
-	if (sms_badge_said++ < 24) {
-		say("sms: badge get %s-%s = \"%s\"\n", class_getName(object_getClass(self)),
-		    sel_getName(_cmd), sms_text(value));
-	}
-	if (value == nil) {
-		slot = sms_sim_slot(sms_value(self, "lastAddressedSIMID"));
-		if (slot != 0) {
-			return sms_line_name(slot);
-		}
-	}
-	return value;
-}
 
 /* --- (12-10) the dump goes to a file, not the console -----------------------------------------
  *
@@ -2660,6 +2649,8 @@ sms_badge_get_fn(id self, SEL _cmd)
  * whole picture is written to /var/tmp (the place say() already keeps MediaRemoteUI's lines) and read back
  * over usbsh's cat: who has the label, what the cell and the chat really implement, and what the app's own
  * telephony state carries. Two passes, 20 s and 60 s apart, so a class taught later still shows up.
+ * (12-10, issue #6: one pass is scheduled, 20 s after the probes start, and it runs on a utility queue -- on the main
+ * queue its 15 ms per console line would hold Messages' UI for up to 18 s.)
  */
 static const char *
 sms_dump_path(void)
@@ -2847,7 +2838,7 @@ static void
 sms_dump_later(void)
 {
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)),
-	    dispatch_get_main_queue(), ^{ sms_dump_classes(); });
+	    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ sms_dump_classes(); });
 }
 
 
@@ -2865,12 +2856,40 @@ static const char *sms_label_spi[] = {
 	"IMSPIRemapChatsWithLastAddressedLabelIDToNewLabelID",
 };
 
+/* which of sms_label_spi a class's own method list (instance side, or class side for meta) has: a bit each. The
+ * method list only: no resolver, no +initialize. */
+static unsigned
+sms_lists(Class cls, int meta)
+{
+	unsigned int count = 0, j, w, bits = 0;
+	Method *methods = class_copyMethodList(meta ? object_getClass((id)cls) : cls, &count);
+
+	for (j = 0; methods != NULL && j < count; j++) {
+		const char *name = sel_getName(method_getName(methods[j]));
+
+		for (w = 0; w < sizeof sms_label_spi / sizeof sms_label_spi[0]; w++) {
+			if (strcmp(name, sms_label_spi[w]) == 0) {
+				bits |= 1u << w;
+			}
+		}
+	}
+	free(methods);
+	return bits;
+}
+
 static void
 sms_scan(void)
 {
-	int total = objc_getClassList(NULL, 0), i, w, found[16] = { 0 };
+	int total, i, w, found[16] = { 0 };
 	Class *classes;
 
+	/* (12-10, issue #6) the client Messages talks to, hooked by name and first. 3b2f496 hooked the first class the
+	 * scan below found (UIKeyboardCandidateViewStyle: class_getInstanceMethod sends +resolveInstanceMethod:, and that
+	 * UIKit class makes a method for any name it is asked) and then skipped this by-name hook, because the slot was
+	 * filled already. The scan now only logs, from the method lists. */
+	sms_hook_any(objc_getClass("CoreTelephonyClient"), "getSimLabel:completion:",
+	    (IMP)sms_getsimlabel_fn, (IMP *)&sms_getsimlabel_orig);
+	total = objc_getClassList(NULL, 0);
 	if (total <= 0) {
 		say("sms: no classes to scan\n");
 		return;
@@ -2881,17 +2900,14 @@ sms_scan(void)
 	}
 	total = objc_getClassList(classes, total);
 	for (i = 0; i < total; i++) {
+		unsigned instances = sms_lists(classes[i], 0), metas = sms_lists(classes[i], 1);
+
 		for (w = 0; w < (int)(sizeof sms_label_spi / sizeof sms_label_spi[0]); w++) {
-			SEL sel = sel_registerName(sms_label_spi[w]);
-			BOOL instance = class_getInstanceMethod(classes[i], sel) != NULL;
-			BOOL meta = class_getClassMethod(classes[i], sel) != NULL;
+			BOOL instance = (instances >> w) & 1;
+			BOOL meta = (metas >> w) & 1;
 
 			if (!instance && !meta) {
 				continue;
-			}
-			if (instance && w == 4 && sms_getsimlabel_orig == NULL) {
-				sms_hook_any(classes[i], sms_label_spi[w], (IMP)sms_getsimlabel_fn,
-				    &sms_getsimlabel_orig);
 			}
 			if (found[w]++ < 5) {
 				say("sms: %s is on %s (%s)\n", sms_label_spi[w], class_getName(classes[i]),
@@ -2903,13 +2919,6 @@ sms_scan(void)
 		if (found[w] > 5) {
 			say("sms: %s ... %d classes total\n", sms_label_spi[w], found[w]);
 		}
-	}
-
-	/* (12-10) the class list's order put a UIKit class first (UIKeyboardCandidateViewStyle); the one that
-	 * matters is the client Messages already talks to: hook it by name, whatever the scan found */
-	if (sms_getsimlabel_orig == NULL) {
-		sms_hook_any(objc_getClass("CoreTelephonyClient"), "getSimLabel:completion:",
-		    (IMP)sms_getsimlabel_fn, &sms_getsimlabel_orig);
 	}
 	free(classes);
 }
@@ -3133,62 +3142,18 @@ sms_probe(void)
 /* (2026-12-10, issue #6) The native per-conversation SIM UI of iOS 16.5 is the "From:" selector of the compose
  * screen and the SIM filter of the conversation list (CKConversationList's simFilterIndex); there is no badge on a
  * conversation list cell (2026-12-10, the cache's own metadata: CKConversationListCell has no SIM ivar, and
- * CKConversationListCellLayout no SIM frame). ChatKit's -[CKConversationList _messageSIMFilteringEnabled] reads the
- * NSUserDefaults boolean "forceEnableSIMFiltering" -- ChatKit's log for it is "Force enabling Message SIM Filtering",
- * in the same __cstring group as MMSShowSubject and com.apple.MobileSMS.*.changed -- which is off on a phone ChatKit
- * believes has one subscription. Set it here, in this application's own preferences domain, before ChatKit is
- * initialized, and say what it answers: with it on, the label of CTSimLabel Primary/Secondary is what the filter and
- * "From:" show.
+ * CKConversationListCellLayout no SIM frame).
+ *
+ * (12-10, issue #6) 3b2f496's simfilter=1 is not taken: it wrote "forceEnableSIMFiltering" = YES into this
+ * application's standardUserDefaults (com.apple.MobileSMS in Messages, persistent), but in 20F66 that key has one
+ * reader, ChatKit's CKMessageSIMFilteringEnabled() (behind -[CKConversationList _messageSIMFilteringEnabled] and one
+ * other caller), which reads it from the domain com.apple.messages (IMGetDomainBoolForKey ->
+ * CFPreferencesGetAppBooleanValue), and even there it only logs "Force enabling Message SIM Filtering": the value it
+ * keeps for the process and answers is IMSharedHelperDeviceHasMultipleActiveSubscriptions(), asked once on the first
+ * call. So the write had no reader, and it would have stayed in a kept data partition after the boot-arg was gone.
+ * sms_sim_filter_state() (the probes) still says what the filter answers -- its call can be that first call, which
+ * then fixes the answer for the rest of the process.
  */
-static BOOL
-sms_boot_arg_on(const char *name)
-{
-	char args[1024] = "";
-	size_t size = sizeof(args) - 1;
-	size_t length = strlen(name);
-	const char *p;
-
-	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
-		return NO;
-	}
-	for (p = args; (p = strstr(p, name)) != NULL; p += length) {
-		if ((p == args || p[-1] == ' ') && p[length] == '=' && p[length + 1] == '1' &&
-		    (p[length + 2] == ' ' || p[length + 2] == '\0')) {
-			return YES;
-		}
-	}
-	return NO;
-}
-
-static void
-sms_force_sim_filtering(void)
-{
-	Class defaults = objc_getClass("NSUserDefaults");
-	Class string = objc_getClass("NSString");
-	id key, standard;
-	BOOL before;
-
-	if (defaults == Nil || string == Nil) {
-		say("sms: no NSUserDefaults\n");
-		return;
-	}
-	key = ((id (*)(id, SEL, const char *))objc_msgSend)((id)string,
-	    sel_registerName("stringWithUTF8String:"), "forceEnableSIMFiltering");
-	standard = ((id (*)(id, SEL))objc_msgSend)((id)defaults, sel_registerName("standardUserDefaults"));
-	if (standard == nil || key == nil) {
-		say("sms: no standardUserDefaults\n");
-		return;
-	}
-	before = ((BOOL (*)(id, SEL, id))objc_msgSend)(standard, sel_registerName("boolForKey:"), key);
-	if (!sms_boot_arg_on("simfilter")) {
-		say("sms: forceEnableSIMFiltering=%d (simfilter=1 not given)\n", (int)before);
-		return;
-	}
-	((void (*)(id, SEL, BOOL, id))objc_msgSend)(standard, sel_registerName("setBool:forKey:"), YES, key);
-	((BOOL (*)(id, SEL))objc_msgSend)(standard, sel_registerName("synchronize"));
-	say("sms: forceEnableSIMFiltering %d -> %d\n", (int)before,
-	    (int)((BOOL (*)(id, SEL, id))objc_msgSend)(standard, sel_registerName("boolForKey:"), key));
-}
 
 static void
 sms_line_probe(void)
@@ -3223,7 +3188,6 @@ sms_line_probe(void)
 		return;
 	}
 	say("sms: probing %s\n", program);
-	sms_force_sim_filtering();
 	sms_probe();
 }
 
