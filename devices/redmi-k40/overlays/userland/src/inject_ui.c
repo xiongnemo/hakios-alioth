@@ -2612,6 +2612,246 @@ sms_badge(void)
 	sms_methods(conv, "SIM");
 }
 
+/* --- (12-10) where the badge text actually lives in this build -------------------------------
+ *
+ * The badge getters the Messages-side work assumed (-[IMChat simLabel], -[CKConversation shortSIMLabel])
+ * are not on those classes in iOS 16.5's MobileSMS: the probes say "not found", while the shared cache
+ * carries the names. Find the classes at runtime: log every method whose name mentions a SIM label or a
+ * badge on the telephony/chat classes, and wrap the no-argument getters so the log says who reads them
+ * and what they answer. A nil answer is then filled in from lastAddressedSIMID, as the compose line is.
+ */
+
+
+#define SMS_BADGE_MAX 32
+static Method sms_badge_method[SMS_BADGE_MAX];
+static IMP sms_badge_orig[SMS_BADGE_MAX];
+static int sms_badge_n;
+static int sms_badge_said;
+
+static id
+sms_badge_get_fn(id self, SEL _cmd)
+{
+	int i, slot;
+	id value = nil;
+
+	for (i = 0; i < sms_badge_n; i++) {
+		if (method_getName(sms_badge_method[i]) == _cmd) {
+			value = ((id (*)(id, SEL))sms_badge_orig[i])(self, _cmd);
+			break;
+		}
+	}
+	if (sms_badge_said++ < 24) {
+		say("sms: badge get %s-%s = \"%s\"\n", class_getName(object_getClass(self)),
+		    sel_getName(_cmd), sms_text(value));
+	}
+	if (value == nil) {
+		slot = sms_sim_slot(sms_value(self, "lastAddressedSIMID"));
+		if (slot != 0) {
+			return sms_line_name(slot);
+		}
+	}
+	return value;
+}
+
+/* --- (12-10) the dump goes to a file, not the console -----------------------------------------
+ *
+ * The console and the kernel's log share the UART character by character, so a long selector list arrives
+ * with characters eaten (DSDS49 said "sms: CKConversationListCell SIM:" for names twice that long). Here the
+ * whole picture is written to /var/tmp (the place say() already keeps MediaRemoteUI's lines) and read back
+ * over usbsh's cat: who has the label, what the cell and the chat really implement, and what the app's own
+ * telephony state carries. Two passes, 20 s and 60 s apart, so a class taught later still shows up.
+ */
+static const char *
+sms_dump_path(void)
+{
+	static char path[512];
+
+	if (path[0] != 0) {
+		return path;
+	}
+	/* an app has its own container: /var/tmp is writable where the app is not sandboxed (MediaRemoteUI's
+	 * lines already go there), the container's tmp is the fallback */
+	if (access("/var/tmp", W_OK) == 0) {
+		snprintf(path, sizeof path, "/var/tmp/hakios-sms.txt");
+	} else {
+		const char *tmp = getenv("TMPDIR");
+
+		snprintf(path, sizeof path, "%s/hakios-sms.txt", tmp != NULL ? tmp : "/tmp");
+	}
+	return path;
+}
+
+/* (12-10) the console is the one way out that needs no shell, and the console races the kernel's own log
+ * character by character: every line carries a number and the pass takes its time, so a line lost to a
+ * collision is known by its number and can be asked for again. The file is written too (see above). */
+static FILE *sms_file;
+static int sms_lines;
+
+static void
+sms_note(const char *format, ...)
+{
+	char text[420];
+	va_list arguments;
+
+	va_start(arguments, format);
+	vsnprintf(text, sizeof text, format, arguments);
+	va_end(arguments);
+	if (sms_file != NULL) {
+		fprintf(sms_file, "%s\n", text);
+	}
+	if (sms_lines++ < 1200) {
+		say("sms: %04d %s\n", sms_lines, text);
+		usleep(15000);
+	}
+}
+
+static void
+sms_dump_class(const char *name, int chain, const char *only)
+{
+	Class cls = objc_getClass(name);
+	unsigned int count = 0, j;
+	objc_property_t *properties;
+	Ivar *ivars;
+	Method *methods;
+	int level;
+
+	if (cls == Nil) {
+		sms_note("[%s] absent", name);
+		return;
+	}
+	for (level = 0; cls != Nil && level < (chain ? 4 : 1); level++, cls = class_getSuperclass(cls)) {
+		sms_note("[%s] <- %s", class_getName(cls), class_getName(class_getSuperclass(cls)));
+		properties = class_copyPropertyList(cls, &count);
+		for (j = 0; j < count; j++) {
+			const char *pname = property_getName(properties[j]);
+
+			if (only == NULL || strcasestr(pname, only) != NULL) {
+				sms_note("P %s %s", pname, property_getAttributes(properties[j]));
+			}
+		}
+		free(properties);
+		ivars = class_copyIvarList(cls, &count);
+		for (j = 0; j < count; j++) {
+			const char *iname = ivar_getName(ivars[j]);
+
+			if (only == NULL || strcasestr(iname, only) != NULL) {
+				sms_note("I %s %s", iname, ivar_getTypeEncoding(ivars[j]));
+			}
+		}
+		free(ivars);
+		methods = class_copyMethodList(cls, &count);
+		for (j = 0; j < count; j++) {
+			const char *sel = sel_getName(method_getName(methods[j]));
+			char type[16] = "";
+
+			if (only != NULL && strcasestr(sel, only) == NULL) {
+				continue;
+			}
+			method_getReturnType(methods[j], type, sizeof type);
+			sms_note("M %s-%s -> %s", class_getName(cls), sel, type);
+		}
+		free(methods);
+	}
+}
+
+static void
+sms_dump_names(void)
+{
+	static const char *const wanted[] = {
+		"simLabel", "SIMLabel", "shortSIMLabel", "simLabelID", "badgeText", "simLabelText",
+		"setSimLabel:", "setShortSIMLabel:", "subscriptionLabel", "labelNameForLabelID:",
+		"getSimLabel:completion:", "resolveSimLabel:completion:", "simFilterIndex",
+	};
+	int total = objc_getClassList(NULL, 0), i, listed = 0;
+	Class *classes;
+	size_t w;
+
+	if (total <= 0) {
+		return;
+	}
+	classes = calloc((size_t)total, sizeof(Class));
+	if (classes == NULL) {
+		return;
+	}
+	total = objc_getClassList(classes, total);
+	for (i = 0; i < total; i++) {
+		unsigned int count = 0, j;
+		Method *methods = class_copyMethodList(classes[i], &count);
+
+		for (j = 0; methods != NULL && j < count; j++) {
+			const char *sel = sel_getName(method_getName(methods[j]));
+
+			for (w = 0; w < sizeof wanted / sizeof wanted[0]; w++) {
+				if (strcmp(sel, wanted[w]) == 0) {
+					sms_note("G %s-%s", class_getName(classes[i]), sel);
+					listed++;
+				}
+			}
+		}
+		free(methods);
+	}
+	free(classes);
+	sms_note("-- %d (%d classes)", listed, total);
+}
+
+static void
+sms_dump_classes(void)
+{
+	int total, i, listed = 0;
+
+	sms_file = fopen(sms_dump_path(), "w");
+	if (sms_file == NULL) {
+		say("sms: no dump file: %s\n", sms_dump_path());
+	}
+	sms_note("== dump %s ==", sms_dump_path());
+	sms_dump_names();
+	sms_dump_class("CKConversationListCell", 1, NULL);
+	sms_dump_class("CKConversationListCellConfiguration", 0, NULL);
+	sms_dump_class("CKConversation", 0, "sim");
+	sms_dump_class("CKConversation", 0, "label");
+	sms_dump_class("CKConversation", 0, "badge");
+	sms_dump_class("CKConversationList", 0, "sim");
+	sms_dump_class("CKConversationListController", 0, "sim");
+	sms_dump_class("CKChatController", 0, "sim");
+	sms_dump_class("IMChat", 0, "sim");
+	sms_dump_class("IMChatRegistry", 0, "sim");
+	sms_dump_class("STTelephonyStateProvider", 0, NULL);
+
+	total = objc_getClassList(NULL, 0);
+	if (total > 0) {
+		Class *all = calloc((size_t)total, sizeof(Class));
+
+		if (all != NULL) {
+			total = objc_getClassList(all, total);
+			for (i = 0; i < total; i++) {
+				const char *name = class_getName(all[i]);
+
+				if (strstr(name, "STTelephony") != NULL || strstr(name, "SimLabel") != NULL ||
+				    strstr(name, "SIMBadge") != NULL || strstr(name, "SimBadge") != NULL) {
+					if (listed++ < 40) {
+						sms_note("N %s", name);
+					}
+				}
+			}
+			free(all);
+		}
+	}
+	if (sms_file != NULL) {
+		fclose(sms_file);
+		sms_file = NULL;
+	}
+	say("sms: dump done, %d lines\n", sms_lines);
+}
+
+static void
+sms_dump_later(void)
+{
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)),
+	    dispatch_get_main_queue(), ^{ sms_dump_classes(); });
+}
+
+
+
 /* --- where a SIM label could come from: who implements the label SPI ------------------------ */
 
 static const char *sms_label_spi[] = {
@@ -2664,9 +2904,105 @@ sms_scan(void)
 			say("sms: %s ... %d classes total\n", sms_label_spi[w], found[w]);
 		}
 	}
+
+	/* (12-10) the class list's order put a UIKit class first (UIKeyboardCandidateViewStyle); the one that
+	 * matters is the client Messages already talks to: hook it by name, whatever the scan found */
+	if (sms_getsimlabel_orig == NULL) {
+		sms_hook_any(objc_getClass("CoreTelephonyClient"), "getSimLabel:completion:",
+		    (IMP)sms_getsimlabel_fn, &sms_getsimlabel_orig);
+	}
 	free(classes);
 }
 
+static void
+sms_sim_filter_state(void)
+{
+	Class cls = objc_getClass("CKConversationList");
+	SEL s_msfe = sel_registerName("_messageSIMFilteringEnabled");
+	SEL s_index = sel_registerName("simFilterIndex");
+	SEL s_acts = sel_registerName("_simFilterActionsForActiveSubscriptions");
+	id list;
+	BOOL on = NO;
+	long index = 0;
+	id actions = nil;
+	unsigned long acts = 0;
+	int r_msfe = 0, r_index = 0, r_acts = 0;
+
+	if (cls == Nil) {
+		say("sms: msfe no class\n");
+		return;
+	}
+	list = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("sharedConversationList"));
+	if (list == nil) {
+		say("sms: msfe no list\n");
+		return;
+	}
+	r_msfe = (int)((BOOL (*)(id, SEL, SEL))objc_msgSend)(list, sel_registerName("respondsToSelector:"), s_msfe);
+	r_index = (int)((BOOL (*)(id, SEL, SEL))objc_msgSend)(list, sel_registerName("respondsToSelector:"), s_index);
+	r_acts = (int)((BOOL (*)(id, SEL, SEL))objc_msgSend)(list, sel_registerName("respondsToSelector:"), s_acts);
+	say("sms: msfe r=%d%d%d\n", r_msfe, r_index, r_acts);
+	if (r_msfe != 0) {
+		on = ((BOOL (*)(id, SEL))objc_msgSend)(list, s_msfe);
+		say("sms: msfe on=%d\n", (int)on);
+	}
+	if (r_index != 0) {
+		index = ((long (*)(id, SEL))objc_msgSend)(list, s_index);
+		say("sms: msfe idx=%ld\n", index);
+	}
+	if (r_acts != 0) {
+		actions = ((id (*)(id, SEL))objc_msgSend)(list, s_acts);
+		if (actions != nil) {
+			acts = ((unsigned long (*)(id, SEL))objc_msgSend)(actions, sel_registerName("count"));
+		}
+		say("sms: msfe acts=%lu\n", acts);
+	}
+	say("sms: msfe imp=%lx\n",
+	    (unsigned long)(uintptr_t)class_getMethodImplementation(cls, s_msfe));
+}
+static void
+sms_sim_selectors(void)
+{
+	static const char *names[] = { "CKConversationList", "CKConversationListController",
+	    "CKConversationListCell", "CKDetailsController", "CKComposeChatController" };
+	unsigned long n, total = 0;
+
+	for (n = 0; n < sizeof(names) / sizeof(names[0]); n++) {
+		Class cls = objc_getClass(names[n]);
+		Method *methods;
+		unsigned int count = 0, i, shown = 0;
+
+		if (cls == Nil) {
+			say("sms: sel %s absent\n", names[n]);
+			continue;
+		}
+		methods = class_copyMethodList(cls, &count);
+		say("sms: sel %s count=%u\n", names[n], count);
+		for (i = 0; methods != NULL && i < count; i++) {
+			const char *sel = sel_getName(method_getName(methods[i]));
+			const char *p = sel;
+
+			for (; *p != '\0'; p++) {
+				if ((p[0] == 's' || p[0] == 'S') && (p[1] == 'i' || p[1] == 'I') &&
+				    (p[2] == 'm' || p[2] == 'M')) {
+					break;
+				}
+				if ((p[0] == 'f' || p[0] == 'F') && strncmp(p, "filter", 6) == 0) {
+					break;
+				}
+				if ((p[0] == 'l' || p[0] == 'L') && strncmp(p, "label", 5) == 0) {
+					break;
+				}
+			}
+			if (*p == '\0') {
+				continue;
+			}
+			say("sms: sel[%lu] %s\n", ++total, sel);
+			shown++;
+		}
+		free(methods);
+		say("sms: sel %s shown=%u\n", names[n], shown);
+	}
+}
 static void
 sms_chats(void)
 {
@@ -2729,6 +3065,11 @@ sms_chats_later(void)
 }
 
 static void
+sms_sim_selectors(void);
+static void
+sms_sim_filter_state(void);
+
+static void
 sms_probe(void);
 
 static void
@@ -2753,6 +3094,8 @@ sms_probe(void)
 		return;
 	}
 	say("sms: ChatKit subscription selector present\n");
+	sms_sim_selectors();
+	sms_sim_filter_state();
 	sms_state();
 	sms_methods(button, NULL);
 	sms_hook_self(button, "initWithFrame:", (IMP)sms_init_fn, &sms_init);
@@ -2764,6 +3107,7 @@ sms_probe(void)
 	sms_methods(objc_getClass("CKConversation"), "ubscription");
 	sms_badge();
 	sms_scan();
+	sms_dump_later();
 	sms_hook_self(objc_getClass("CKComposeChatController"), "_deviceHasMultipleActiveSubscriptions",
 	    (IMP)sms_multi_fn, &sms_multi);
 	sms_hook_self(objc_getClass("CKComposeRecipientSelectionController"), "deviceHasMultipleSubscriptions",
@@ -2784,6 +3128,66 @@ sms_probe(void)
 	sms_methods(objc_getClass("CKChatController"), "SubscriptionSelector");
 	sms_hook_self(objc_getClass("IMChat"), "setLastAddressedSIMID:", (IMP)sms_set_sim_fn, &sms_set_sim);
 	sms_chats_later();
+}
+
+/* (2026-12-10, issue #6) The native per-conversation SIM UI of iOS 16.5 is the "From:" selector of the compose
+ * screen and the SIM filter of the conversation list (CKConversationList's simFilterIndex); there is no badge on a
+ * conversation list cell (2026-12-10, the cache's own metadata: CKConversationListCell has no SIM ivar, and
+ * CKConversationListCellLayout no SIM frame). ChatKit's -[CKConversationList _messageSIMFilteringEnabled] reads the
+ * NSUserDefaults boolean "forceEnableSIMFiltering" -- ChatKit's log for it is "Force enabling Message SIM Filtering",
+ * in the same __cstring group as MMSShowSubject and com.apple.MobileSMS.*.changed -- which is off on a phone ChatKit
+ * believes has one subscription. Set it here, in this application's own preferences domain, before ChatKit is
+ * initialized, and say what it answers: with it on, the label of CTSimLabel Primary/Secondary is what the filter and
+ * "From:" show.
+ */
+static BOOL
+sms_boot_arg_on(const char *name)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	size_t length = strlen(name);
+	const char *p;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return NO;
+	}
+	for (p = args; (p = strstr(p, name)) != NULL; p += length) {
+		if ((p == args || p[-1] == ' ') && p[length] == '=' && p[length + 1] == '1' &&
+		    (p[length + 2] == ' ' || p[length + 2] == '\0')) {
+			return YES;
+		}
+	}
+	return NO;
+}
+
+static void
+sms_force_sim_filtering(void)
+{
+	Class defaults = objc_getClass("NSUserDefaults");
+	Class string = objc_getClass("NSString");
+	id key, standard;
+	BOOL before;
+
+	if (defaults == Nil || string == Nil) {
+		say("sms: no NSUserDefaults\n");
+		return;
+	}
+	key = ((id (*)(id, SEL, const char *))objc_msgSend)((id)string,
+	    sel_registerName("stringWithUTF8String:"), "forceEnableSIMFiltering");
+	standard = ((id (*)(id, SEL))objc_msgSend)((id)defaults, sel_registerName("standardUserDefaults"));
+	if (standard == nil || key == nil) {
+		say("sms: no standardUserDefaults\n");
+		return;
+	}
+	before = ((BOOL (*)(id, SEL, id))objc_msgSend)(standard, sel_registerName("boolForKey:"), key);
+	if (!sms_boot_arg_on("simfilter")) {
+		say("sms: forceEnableSIMFiltering=%d (simfilter=1 not given)\n", (int)before);
+		return;
+	}
+	((void (*)(id, SEL, BOOL, id))objc_msgSend)(standard, sel_registerName("setBool:forKey:"), YES, key);
+	((BOOL (*)(id, SEL))objc_msgSend)(standard, sel_registerName("synchronize"));
+	say("sms: forceEnableSIMFiltering %d -> %d\n", (int)before,
+	    (int)((BOOL (*)(id, SEL, id))objc_msgSend)(standard, sel_registerName("boolForKey:"), key));
 }
 
 static void
@@ -2819,6 +3223,7 @@ sms_line_probe(void)
 		return;
 	}
 	say("sms: probing %s\n", program);
+	sms_force_sim_filtering();
 	sms_probe();
 }
 
