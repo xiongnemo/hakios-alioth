@@ -781,7 +781,11 @@ enum { RC_ROG, RC_ROG_REFUSED, RC_SATALPHA_REFUSED, RC_SATALPHA_PROBE, RC_SATALP
 static void alioth_refused_line(void);
 enum { BC_DRAWS, BC_CB, BC_CB_SAME, BC_CB_SKIPPED, BC_COPY_OFFSET, BC_COPY_OFFSET_BYTES, BC_COPY_REST, BC_COPY_REST_BYTES,
 	BC_COPY_OTHER, BC_COPY_OTHER_BYTES, BC_COPY_TRIMMED_BYTES, BC_SB, BC_SB_SAME, BC_SB_SKIPPED, BC_VB, BC_VB_SAME,
-	BC_VB_SKIPPED, BC_VIEWS, BC_VIEWS_SAME, BC_SAMPLERS, BC_SAMPLERS_SAME, BC_N };
+	BC_VB_SKIPPED, BC_VIEWS, BC_VIEWS_SAME, BC_SAMPLERS, BC_SAMPLERS_SAME,
+	/* (2026-12-10, W11 A2) metal_draw_lean=1's, then freedreno's (metal_state_stream=1, metal_keep_desc=1) */
+	BC_LEAN_ATTACH, BC_LEAN_CHECKS, BC_LEAN_SCISSOR, BC_LEAN_IMAGES, BC_LEAN_IMAGES_SAME, BC_FD_STREAM_RINGS,
+	BC_FD_STREAM_SKIPS, BC_FD_STREAM_BOS, BC_FD_STREAM_BO_BYTES, BC_FD_TABLE_RESERVED, BC_FD_DESC_SETS, BC_FD_DESC_KEPT,
+	BC_N };
 
 /* (2026-12-09, W10 P0.3) a mirror's copy counted: `which` 2 a fill from the caller's memory, 4 a copy back */
 static int alioth_work_lazy(void);      /* (W10 P2a, with the work pool) */
@@ -875,6 +879,10 @@ alioth_stat_avg(const uint64_t *t, const uint64_t *n, unsigned which)
  *                       block, not one each (-aliothDeliverAll:)
  */
 static struct { BOOL nodefer, submit_now, wait_batch, few_hops; } alioth_w11;
+
+/* (2026-12-10, W11 A2) metal_draw_lean=1 (mesa_available, with the library's HAKIOS_METAL_DRAW_LEAN): -runDraw: reads
+ * the rwa_* pointers out of our own objects' ivars (alioth_rwa_*), a message only for any other class */
+static BOOL alioth_draw_lean;
 
 static void
 alioth_w11_setup(void)
@@ -1106,6 +1114,18 @@ alioth_stats_commit(void)
 		    (unsigned long long)bc[BC_VB_SAME], (unsigned long long)bc[BC_VB_SKIPPED],
 		    (unsigned long long)bc[BC_VIEWS], (unsigned long long)bc[BC_VIEWS_SAME],
 		    (unsigned long long)bc[BC_SAMPLERS], (unsigned long long)bc[BC_SAMPLERS_SAME]);
+		/* (2026-12-10, W11 A2) what the per-draw switches skipped; a library without them fills fewer and these read 0.
+		 * The descriptor sets freedreno made are counted whatever the switches say (the baseline for metal_keep_desc) */
+		rw_print("stats: per draw: attachment checks skipped %llu, stages' binding checks skipped %llu, scissors not "
+		    "set again %llu, images %llu (%llu kept) [metal_draw_lean]; freedreno: %llu state rings without a BO "
+		    "reference, %llu BO lookups skipped, %llu streaming BOs (%.1f KB), %llu submits with tables made their "
+		    "size [metal_state_stream]; descriptor sets made %llu, slots kept %llu [metal_keep_desc]\n",
+		    (unsigned long long)bc[BC_LEAN_ATTACH], (unsigned long long)bc[BC_LEAN_CHECKS],
+		    (unsigned long long)bc[BC_LEAN_SCISSOR], (unsigned long long)bc[BC_LEAN_IMAGES],
+		    (unsigned long long)bc[BC_LEAN_IMAGES_SAME], (unsigned long long)bc[BC_FD_STREAM_RINGS],
+		    (unsigned long long)bc[BC_FD_STREAM_SKIPS], (unsigned long long)bc[BC_FD_STREAM_BOS],
+		    bc[BC_FD_STREAM_BO_BYTES] / 1024.0, (unsigned long long)bc[BC_FD_TABLE_RESERVED],
+		    (unsigned long long)bc[BC_FD_DESC_SETS], (unsigned long long)bc[BC_FD_DESC_KEPT]);
 	}
 	if (bc[BC_COPY_OFFSET] + bc[BC_COPY_OTHER] != 0) {
 		rw_print("stats: constant copies: %llu for their offset (%.1f KB), %llu of them the rest of the buffer "
@@ -1741,6 +1761,35 @@ mesa_available(void)
 			setenv("HAKIOS_METAL_BIND_FILTER", "1", 0);
 			rw_print("metal_bind_filter=1: buffers a draw binds as the context holds them already are not bound "
 			    "again\n");
+		}
+		/* (2026-12-10, W11 A2) THE PER-DRAW REPLAY, three switches, off by default:
+		 *   metal_state_stream=1  freedreno streams a draw's state groups out of the submit's own BOs -- no BO
+		 *                         reference and release per group, no table lookup for a BO it just appended, tables made
+		 *                         their size at once (tools/mesa/fd-state-stream.patch, HAKIOS_FD_STATE_STREAM; the GL
+		 *                         compositor's is gl_state_stream=1)
+		 *   metal_keep_desc=1     a shader buffer or image slot bound again as it is keeps its descriptor, so its
+		 *                         descriptor set is not made again (tools/mesa/metal/fd6-keep-desc.patch,
+		 *                         HAKIOS_FD_KEEP_DESC)
+		 *   metal_draw_lean=1     a draw does again only what can differ from the draw before (air_metal.c
+		 *                         rwa_device.draw_lean, HAKIOS_METAL_DRAW_LEAN), and -runDraw: reads the library's
+		 *                         pointers out of our objects instead of sending a message for each (alioth_draw_lean)
+		 * Read at freedreno's first submit and at device_open, both after this. */
+		if ((at = strstr(args, "metal_state_stream=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_FD_STATE_STREAM") == NULL) {
+			setenv("HAKIOS_FD_STATE_STREAM", "1", 0);
+			rw_print("metal_state_stream=1: freedreno streams each draw's state out of the submit's own buffers\n");
+		}
+		if ((at = strstr(args, "metal_keep_desc=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_FD_KEEP_DESC") == NULL) {
+			setenv("HAKIOS_FD_KEEP_DESC", "1", 0);
+			rw_print("metal_keep_desc=1: a shader buffer or image bound again as it is keeps its descriptor\n");
+		}
+		if ((at = strstr(args, "metal_draw_lean=1")) != NULL && (at == args || at[-1] == ' ')) {
+			alioth_draw_lean = YES;
+			if (getenv("HAKIOS_METAL_DRAW_LEAN") == NULL) {
+				setenv("HAKIOS_METAL_DRAW_LEAN", "1", 0);
+			}
+			rw_print("metal_draw_lean=1: a draw checks and binds again only what can differ from the draw before\n");
 		}
 		/* (11-21) metal_upload=1: -replaceRegion:'s copy outside the library's lock (locked_texture_write) */
 		if ((at = strstr(args, "metal_upload=1")) != NULL && (at == args || at[-1] == ' ')) {
@@ -5674,6 +5723,20 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 	return _mesa;
 }
 
+/* (2026-12-10, W11 A2) metal_draw_lean=1: -runDraw:'s read of a buffer's rwa_buffer -- for this class (it has no
+ * subclass) the ivar -mesaBuffer returns, set once in -init, read where a message was sent; any other object gets the
+ * message as before */
+static struct rwa_buffer *
+alioth_rwa_buffer(id b)
+{
+	static Class cls;
+
+	if (cls == Nil) {
+		cls = [AliothMetalBuffer class];
+	}
+	return b != nil && object_getClass(b) == cls ? ((AliothMetalBuffer *)b)->_mesa : [b mesaBuffer];
+}
+
 - (void)dealloc
 {
 	/* (12-10, W10 P4.3) out of the argument buffers' sets before anything of it goes: an argument buffer's own set, a
@@ -6550,6 +6613,27 @@ alioth_tile_depth_on(void)
 	return t;
 }
 
+/* (2026-12-10, W11 A2) metal_draw_lean=1: -runDraw:'s read of a texture's rwa_texture -- for this class (no subclass)
+ * the ivar -mesaTexture loads, once it is set (set once: at -init, or a memoryless one's at its first use, which is
+ * -mesaTexture's own work); a texture whose memory is still to be made, and any other object, get the message */
+static struct rwa_texture *
+alioth_rwa_texture(id t)
+{
+	static Class cls;
+
+	if (cls == Nil) {
+		cls = [AliothMetalTexture class];
+	}
+	if (t != nil && object_getClass(t) == cls) {
+		struct rwa_texture *r = __atomic_load_n(&((AliothMetalTexture *)t)->_texture, __ATOMIC_ACQUIRE);
+
+		if (r != NULL) {
+			return r;
+		}
+	}
+	return [t mesaTexture];
+}
+
 - (id)device                       { return _owner; }
 - (NSUInteger)width                { return _shape.width; }
 - (NSUInteger)height               { return _shape.height; }
@@ -7103,6 +7187,18 @@ alioth_view_shape(struct rwa_texture_shape *shape, const struct rwa_texture_shap
 
 - (struct rwa_sampler *)mesaSampler { return _sampler; }
 
+/* (2026-12-10, W11 A2) metal_draw_lean=1: -runDraw:'s read of a sampler's rwa_sampler (set once in -init; no subclass) */
+static struct rwa_sampler *
+alioth_rwa_sampler(id s)
+{
+	static Class cls;
+
+	if (cls == Nil) {
+		cls = [AliothMetalSampler class];
+	}
+	return s != nil && object_getClass(s) == cls ? ((AliothMetalSampler *)s)->_sampler : [s mesaSampler];
+}
+
 /*
  * (the K40's) -set...SamplerState:lodMinClamp:lodMaxClamp:atIndex: replaces the sampler's own lod range for that one
  * binding. The compiler library takes the range when a sampler is made, so a binding with a range of its own gets a
@@ -7208,6 +7304,18 @@ alioth_view_shape(struct rwa_texture_shape *shape, const struct rwa_texture_shap
 }
 
 - (struct rwa_depth_stencil *)mesaDepthStencil { return _state; }
+
+/* (2026-12-10, W11 A2) metal_draw_lean=1: -runDraw:'s read of a depth/stencil state's (set once in -init; no subclass) */
+static struct rwa_depth_stencil *
+alioth_rwa_depth_stencil(id d)
+{
+	static Class cls;
+
+	if (cls == Nil) {
+		cls = [AliothMetalDepthStencilState class];
+	}
+	return d != nil && object_getClass(d) == cls ? ((AliothMetalDepthStencilState *)d)->_state : [d mesaDepthStencil];
+}
 
 - (BOOL)readsDepth    { return _readsDepth; }
 - (BOOL)writesDepth   { return _writesDepth; }
@@ -7755,6 +7863,16 @@ out:
 - (BOOL)writesDepth           { return _info.fragment_writes_depth != 0; }
 - (unsigned)vertexStreamMask  { return _info.vertex_stream_mask; }
 - (unsigned)vertexStreamCount { return _info.vertex_streams; }
+
+/* (2026-12-10, W11 A2) metal_draw_lean=1: -runDraw:'s three reads of its pipeline (-render, -vertexStreamMask,
+ * -vertexStreamCount) in one, the ivars themselves (set in -init; no subclass); nil reads as the messages would */
+static struct rwa_render *
+alioth_render_parts(AliothMetalRenderPipeline *p, unsigned *mask, unsigned *count)
+{
+	*mask = p != nil ? p->_info.vertex_stream_mask : 0;
+	*count = p != nil ? p->_info.vertex_streams : 0;
+	return p != nil ? p->_render : NULL;
+}
 - (unsigned)vertexElementCount { return _info.vertex_attribute_count; }
 - (unsigned)vertexElementAttribute:(unsigned)index
 {
@@ -10434,7 +10552,18 @@ alioth_tile_skip_any(void)
 	 * vertex table's indices, and the streams up to the larger count. Until 11-18 all ten tables, ~3 KB, were zeroed
 	 * at every draw (~31700 a second in Flutter's frame test). The pipeline's stream mask and count: asked once.
 	 */
-	unsigned stream_mask = [work->render vertexStreamMask], stream_count = [work->render vertexStreamCount];
+	/* (2026-12-10, W11 A2) metal_draw_lean=1: the pipeline's and every resource's library pointer read out of our own
+	 * objects (alioth_render_parts, alioth_rwa_*: one load each where a message was) */
+	const BOOL lean = alioth_draw_lean;
+	unsigned stream_mask, stream_count;
+	struct rwa_render *lib_render = NULL;
+
+	if (lean) {
+		lib_render = alioth_render_parts(work->render, &stream_mask, &stream_count);
+	} else {
+		stream_mask = [work->render vertexStreamMask];
+		stream_count = [work->render vertexStreamCount];
+	}
 
 	if (stream_count > RW_MAX_BUFFERS) {
 		snprintf(why, size, "this pipeline fetches from %u vertex stream slots and this driver's table holds %u",
@@ -10517,7 +10646,7 @@ alioth_tile_skip_any(void)
 		work->indirectBuffer = nil;     /* (read once: a second -commit of this work is not Metal's) */
 	}
 	for (unsigned i = 0; i < work->colorCount; i++) {
-		color[i] = [work->color[i] mesaTexture];
+		color[i] = lean ? alioth_rwa_texture(work->color[i]) : [work->color[i] mesaTexture];
 	}
 	/*
 	 * Metal's one vertex buffer table, split in two by the pipeline's own mask: an index
@@ -10538,12 +10667,15 @@ alioth_tile_skip_any(void)
 		 * block). The library takes it from here and judges it there, where the
 		 * shader's own address space is in hand; a stream's offset is the stream
 		 * array's below and an index is never both. */
+		/* (W11 A2: one read for the three uses below, metal_draw_lean=1) */
+		struct rwa_buffer *vb = lean ? alioth_rwa_buffer(work->vertexBuffers[i]) : NULL;
+
 		if (!(stream_mask & (1u << i))) {
-			vertex_table[i].buffer = [work->vertexBuffers[i] mesaBuffer];
+			vertex_table[i].buffer = lean ? vb : [work->vertexBuffers[i] mesaBuffer];
 			vertex_table[i].offset = work->vertexBufferOffsets[i];
 		}
 		if (i < RWA_MAX_VERTEX_BUFFERS && (stream_mask & (1u << i))) {
-			vertex_streams[i].buffer = [work->vertexBuffers[i] mesaBuffer];
+			vertex_streams[i].buffer = lean ? vb : [work->vertexBuffers[i] mesaBuffer];
 			vertex_streams[i].offset = work->vertexBufferOffsets[i];
 			if (work->vertexBuffers[i] != nil &&
 			    vertex_streams[i].buffer == NULL) {
@@ -10556,10 +10688,10 @@ alioth_tile_skip_any(void)
 			}
 			continue;
 		}
-		vertex_buffers[i] = [work->vertexBuffers[i] mesaBuffer];
+		vertex_buffers[i] = lean ? vb : [work->vertexBuffers[i] mesaBuffer];
 	}
 	for (unsigned i = 0; i < work->count; i++) {
-		fragment_buffers[i] = [work->buffers[i] mesaBuffer];
+		fragment_buffers[i] = lean ? alioth_rwa_buffer(work->buffers[i]) : [work->buffers[i] mesaBuffer];
 		fragment_table[i].buffer = fragment_buffers[i];
 		fragment_table[i].offset = work->bufferOffsets[i];
 		if (work->buffers[i] != nil && fragment_buffers[i] == NULL) {
@@ -10571,16 +10703,18 @@ alioth_tile_skip_any(void)
 		}
 	}
 	for (unsigned i = 0; i < work->textureCount; i++) {
-		fragment_textures[i] = [work->textures[i] mesaTexture];
+		fragment_textures[i] = lean ? alioth_rwa_texture(work->textures[i]) : [work->textures[i] mesaTexture];
 	}
 	for (unsigned i = 0; i < work->samplerCount; i++) {
-		fragment_samplers[i] = [work->samplers[i] mesaSampler];
+		fragment_samplers[i] = lean ? alioth_rwa_sampler(work->samplers[i]) : [work->samplers[i] mesaSampler];
 	}
 	for (unsigned i = 0; i < work->vertexTextureCount; i++) {
-		vertex_textures[i] = [work->vertexTextures[i] mesaTexture];
+		vertex_textures[i] = lean ? alioth_rwa_texture(work->vertexTextures[i]) :
+		    [work->vertexTextures[i] mesaTexture];
 	}
 	for (unsigned i = 0; i < work->vertexSamplerCount; i++) {
-		vertex_samplers[i] = [work->vertexSamplers[i] mesaSampler];
+		vertex_samplers[i] = lean ? alioth_rwa_sampler(work->vertexSamplers[i]) :
+		    [work->vertexSamplers[i] mesaSampler];
 	}
 	struct rwa_draw draw = {
 		.color = color,
@@ -10591,10 +10725,11 @@ alioth_tile_skip_any(void)
 		 * comes from, the generated vertex stage putting every corner at clip z = 0
 		 * (-setViewport: has the whole of it). Without a viewport the contract's
 		 * default [0, 1] applies and the quad sits at 0, the near plane. */
-		.depth = [work->depth mesaTexture],
+		.depth = lean ? alioth_rwa_texture(work->depth) : [work->depth mesaTexture],
 		.clear_depth = work->clearsDepth ? &work->clearDepth : NULL,
 		.clear_stencil = work->clearsStencil ? &work->clearStencil : NULL,
-		.depth_stencil = [work->depthStencilState mesaDepthStencil],
+		.depth_stencil = lean ? alioth_rwa_depth_stencil(work->depthStencilState) :
+		    [work->depthStencilState mesaDepthStencil],
 		.stencil_reference = { work->stencilReference[0], work->stencilReference[1] },
 		.depth_range = work->hasDepthRange ? work->depthRange : NULL,
 		.vertex = {
@@ -10622,7 +10757,7 @@ alioth_tile_skip_any(void)
 		 * the library reads as non-indexed -- the vertices in the wrong order, which
 		 * is the one outcome worse than an error. So it is caught where the mapping
 		 * fails and not left to the library, which has no way to tell the two apart. */
-		.index_buffer = [work->indexBuffer mesaBuffer],
+		.index_buffer = lean ? alioth_rwa_buffer(work->indexBuffer) : [work->indexBuffer mesaBuffer],
 		.index_type = work->indexType,
 		.index_buffer_offset = work->indexBufferOffset,
 		.base_vertex = work->baseVertex,
@@ -10668,7 +10803,7 @@ alioth_tile_skip_any(void)
 	/* (2026-12-10, W11 A1: the clock read only for metal_stats=1 -- it was one read a draw whatever the switch said) */
 	uint64_t drawn = alioth_stat_now();
 
-	if (mesa.render_draw([work->render render], &draw, why, size) != 0) {
+	if (mesa.render_draw(lean ? lib_render : [work->render render], &draw, why, size) != 0) {
 		rw_print("the draw failed: %s\n", why);
 		[self failWith:why];
 		return NO;
