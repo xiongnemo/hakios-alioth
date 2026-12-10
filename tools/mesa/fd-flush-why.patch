@@ -1,0 +1,539 @@
+freedreno: HAKIOS_FD_FLUSH_WHY -- why batches are flushed in the middle of a frame (W11 A3, a diagnostic; gl_osmesa.c sets it for the boot-arg gl_flush_why=1 or =NAME).
+
+Every flush of a writer batch forced by another batch reading (fd_batch_resource_read_slowpath: a draw sampling it, a
+blit copying from it) or writing (fd_batch_resource_write) what it draws, and every batch cut from the cache by a later
+writer, is kept in a 32-entry table by (site, writer framebuffer, resource, reader); every batch flushed is counted by
+kind (GMEM with bins and colour restores, sysmem, empty, nondraw) and cause, and a batch drawing on a colour buffer
+whose earlier batch was force-flushed in the same frame is counted as reopened. About every 5 s: "fd-flush-why:" lines
+on /dev/console (a summary, the causes, the top 8 triples). Frames: fd_hakios_flush_why_frame(), called by eagl.c's
+frame end through gl_osmesa.c (weakly imported). Nothing is drawn differently; off, each hook is one load and branch.
+
+--- a/src/gallium/drivers/freedreno/freedreno_batch.c
++++ b/src/gallium/drivers/freedreno/freedreno_batch.c
+@@ -17,6 +17,370 @@
+ #include "freedreno_query_hw.h"
+ #include "freedreno_resource.h"
+ 
++/*
++ * (hakios, W11 A3 -- the K40's compositor) HAKIOS_FD_FLUSH_WHY=1 (userland gl_osmesa.c sets it for the boot-arg
++ * gl_flush_why=1, or =NAME for the processes whose name has NAME in it): why batches are flushed in the middle of a
++ * frame. A batch is flushed -- its tiles rendered, its submit closed -- when another batch reads what it draws
++ * (fd_batch_resource_read_slowpath: a draw samples it, or a blit copies from it) or writes it as well
++ * (fd_batch_resource_write); a batch that reads a resource another one then writes is cut from the cache instead
++ * (its framebuffer's next draw opens a new batch). Each such event is kept in a small table by its site and the
++ * triple (the writer batch's framebuffer, the resource, the reader); every batch flushed is counted by kind (GMEM with
++ * its bins and colour restores, sysmem, empty, nondraw) and cause; a batch that draws on a colour buffer whose earlier
++ * batch was force-flushed in the same frame, and needs its contents, is "reopened" -- the split that costs a second
++ * pass with a restore. About every 5 s a summary and the top triples go to the console ("fd-flush-why:" lines).
++ * Frames are counted by fd_hakios_flush_why_frame(), which eagl.c calls at each frame end (through gl_osmesa.c); a
++ * process without it gets totals per window. A diagnostic: nothing is drawn differently; off, a hook is a load and a
++ * branch.
++ */
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include "util/format/u_format.h"
++#include "util/os_time.h"
++#include "util/u_process.h"
++
++int fd_hakios_fw = -1;
++
++int
++fd_hakios_fw_init(void)
++{
++   const char *e = getenv("HAKIOS_FD_FLUSH_WHY");
++
++   fd_hakios_fw = e != NULL && e[0] != 0 && strcmp(e, "0") != 0;
++   return fd_hakios_fw;
++}
++
++/* where: a draw read what another batch writes, a blit (or other nondraw batch) read it, a batch wrote what another
++ * batch writes, a batch wrote what another one reads (that one cut from the cache, not flushed) */
++enum { HFW_READ, HFW_BLIT_READ, HFW_WRITE, HFW_CUT, HFW_SITES };
++static const char *const hfw_site_name[HFW_SITES] = { "read", "blit-read", "write", "cut" };
++
++/* why the batch being flushed is (per thread, set around the flushes this sees; other = glFlush, a fence, a size) */
++enum { HFW_C_OTHER, HFW_C_READ, HFW_C_BLIT_READ, HFW_C_WRITE, HFW_C_DEP, HFW_CAUSES };
++static __thread uint8_t hfw_cause;
++static __thread struct pipe_resource *hfw_blit_dst;     /* the destination of the blit in progress (fd6_blitter) */
++
++enum { HFW_RT = 1, HFW_TEX = 2, HFW_SHARED = 4, HFW_UBWC = 8, HFW_LINEAR = 16, HFW_ZS = 32, HFW_MRT = 64 };
++enum { HFW_K_NONE, HFW_K_FB, HFW_K_NONDRAW, HFW_K_BLIT, HFW_K_RSC };
++
++struct hfw_desc {
++   uint16_t w, h, format;
++   uint8_t flags, kind;
++   uint32_t handle;     /* a shared buffer's GEM handle: an IOSurface's imports are one handle */
++};
++
++struct hfw_entry {
++   uint8_t site, same;  /* same: the resource is the writer's colour buffer 0 */
++   uint8_t pad[2];
++   struct hfw_desc writer, rsc, reader;
++   uint32_t count, draws, reopened;     /* (not part of the key) */
++};
++#define HFW_KEY_SIZE offsetof(struct hfw_entry, count)
++#define HFW_ENTRIES 32
++#define HFW_SPLITS 16
++#define HFW_TOP 8
++#define HFW_WINDOW_NS 5000000000ull
++
++static struct {
++   pthread_mutex_t lock;
++   struct hfw_entry e[HFW_ENTRIES];
++   unsigned used, dropped;
++   uint64_t window_ns;
++   uint32_t frames, window_frames;      /* frame ends ever, and at the window's start */
++   uint32_t site[HFW_SITES], cause[HFW_CAUSES];
++   uint32_t gmem, sysmem, empty, nondraw, bins, restoring, reopened;
++   uint32_t frame_forced, forced_max, frames_clean;
++   /* colour buffers whose batch was force-flushed: pointers compared only, never followed (the resource may be gone) */
++   struct {
++      const void *cb0;
++      uint32_t frame;
++      int entry;
++   } split[HFW_SPLITS];
++   unsigned next_split;
++   int console;
++} hfw = { .lock = PTHREAD_MUTEX_INITIALIZER, .console = -2 };
++
++static void
++hfw_say(const char *format, ...)
++{
++   char line[256];
++   va_list ap;
++   int n;
++
++   if (hfw.console == -2)
++      hfw.console = open("/dev/console", O_WRONLY);
++   va_start(ap, format);
++   n = vsnprintf(line, sizeof(line), format, ap);
++   va_end(ap);
++   if (n <= 0)
++      return;
++   if (n >= (int)sizeof(line)) {
++      n = sizeof(line) - 1;
++      line[n - 1] = '\n';
++   }
++   ssize_t written = write(hfw.console >= 0 ? hfw.console : 2, line, n);
++   (void)written;
++}
++
++static void
++hfw_desc_rsc(struct hfw_desc *d, struct pipe_resource *prsc, uint8_t kind)
++{
++   struct fd_resource *rsc = fd_resource(prsc);
++
++   d->kind = kind;
++   if (!prsc)
++      return;
++   d->w = MIN2(prsc->width0, 0xffff);
++   d->h = MIN2(prsc->height0, 0xffff);
++   d->format = prsc->format;
++   d->flags = ((prsc->bind & PIPE_BIND_RENDER_TARGET) ? HFW_RT : 0) |
++              ((prsc->bind & PIPE_BIND_SAMPLER_VIEW) ? HFW_TEX : 0) |
++              (rsc->b.is_shared ? HFW_SHARED : 0) | (rsc->layout.ubwc ? HFW_UBWC : 0) |
++              (rsc->layout.tile_mode == 0 ? HFW_LINEAR : 0);
++   d->handle = rsc->b.is_shared && rsc->bo ? rsc->bo->handle : 0;
++}
++
++/* a batch: its framebuffer (colour buffer 0, at the framebuffer's size), or the blit in progress if it is that one */
++static void
++hfw_desc_batch(struct hfw_desc *d, struct fd_batch *batch, struct fd_batch *current)
++{
++   const struct pipe_framebuffer_state *pfb = &batch->framebuffer;
++
++   if (batch->nondraw) {
++      if (batch == current && hfw_blit_dst)
++         hfw_desc_rsc(d, hfw_blit_dst, HFW_K_BLIT);
++      else
++         d->kind = HFW_K_NONDRAW;
++      return;
++   }
++   if (pfb->nr_cbufs > 0 && pfb->cbufs[0])
++      hfw_desc_rsc(d, pfb->cbufs[0]->texture, HFW_K_FB);
++   else if (pfb->zsbuf)
++      hfw_desc_rsc(d, pfb->zsbuf->texture, HFW_K_FB);
++   else
++      d->kind = HFW_K_FB;
++   d->w = MIN2(pfb->width, 0xffff);
++   d->h = MIN2(pfb->height, 0xffff);
++   if (pfb->zsbuf)
++      d->flags |= HFW_ZS;
++   if (pfb->nr_cbufs > 1)
++      d->flags |= HFW_MRT;
++}
++
++static const void *
++hfw_cb0(struct fd_batch *batch)
++{
++   const struct pipe_framebuffer_state *pfb = &batch->framebuffer;
++
++   return !batch->nondraw && pfb->nr_cbufs > 0 && pfb->cbufs[0] ? pfb->cbufs[0]->texture : NULL;
++}
++
++static void
++hfw_window_start(uint64_t now)
++{
++   hfw.window_ns = now;
++   hfw.window_frames = hfw.frames;
++}
++
++static const char *
++hfw_desc_text(char *out, size_t size, const struct hfw_desc *d)
++{
++   char fl[8];
++   unsigned n = 0;
++   const char *what;
++
++   if (d->kind == HFW_K_NONE)
++      return "-";
++   if (d->kind == HFW_K_NONDRAW)
++      return "nondraw";
++   if (d->flags & HFW_RT)
++      fl[n++] = 'r';
++   if (d->flags & HFW_TEX)
++      fl[n++] = 't';
++   if (d->flags & HFW_UBWC)
++      fl[n++] = 'u';
++   if (d->flags & HFW_LINEAR)
++      fl[n++] = 'l';
++   if (d->flags & HFW_ZS)
++      fl[n++] = 'z';
++   if (d->flags & HFW_MRT)
++      fl[n++] = 'm';
++   if (d->flags & HFW_SHARED)
++      fl[n++] = 's';
++   fl[n] = 0;
++   what = d->kind == HFW_K_FB ? "fb " : d->kind == HFW_K_BLIT ? "blit->" : "";
++   if (d->handle)
++      snprintf(out, size, "%s%ux%u %s %s#%u", what, d->w, d->h, util_format_short_name((enum pipe_format)d->format),
++               fl, d->handle);
++   else
++      snprintf(out, size, "%s%ux%u %s %s", what, d->w, d->h, util_format_short_name((enum pipe_format)d->format), fl);
++   return out;
++}
++
++/* the window's summary and its top triples, then a new window (with hfw.lock held) */
++static void
++hfw_report_locked(uint64_t now)
++{
++   uint32_t frames = hfw.frames - hfw.window_frames;
++   double f = frames ? (double)frames : 1.0;
++   unsigned order[HFW_ENTRIES], n = hfw.used;
++   uint32_t batches = hfw.gmem + hfw.sysmem + hfw.empty + hfw.nondraw;
++
++   hfw_say("fd-flush-why: %s[%d] %.1f s, %u frames, %s: batches %.2f = gmem %.2f (bins %.1f, restoring %.2f) + sysmem "
++           "%.2f + empty %.2f + nondraw %.2f; reopened %.2f\n", util_get_process_name(), (int)getpid(),
++           (double)(now - hfw.window_ns) / 1e9, frames, frames ? "per frame" : "totals (no frame ends)", batches / f,
++           hfw.gmem / f, hfw.bins / f, hfw.restoring / f, hfw.sysmem / f, hfw.empty / f, hfw.nondraw / f,
++           hfw.reopened / f);
++   hfw_say("fd-flush-why:   flushed for: read %.2f, blit-read %.2f, write %.2f, dependency %.2f, other %.2f; cuts %.2f; "
++           "forced a frame: max %u, none in %u frames; %u triples, %u not kept\n", hfw.cause[HFW_C_READ] / f,
++           hfw.cause[HFW_C_BLIT_READ] / f, hfw.cause[HFW_C_WRITE] / f, hfw.cause[HFW_C_DEP] / f,
++           hfw.cause[HFW_C_OTHER] / f, hfw.site[HFW_CUT] / f, hfw.forced_max, hfw.frames_clean, n, hfw.dropped);
++   for (unsigned i = 0; i < n; i++)
++      order[i] = i;
++   for (unsigned i = 0; i < n && i < HFW_TOP; i++) {
++      unsigned best = i;
++
++      for (unsigned k = i + 1; k < n; k++)
++         if (hfw.e[order[k]].count > hfw.e[order[best]].count)
++            best = k;
++      unsigned t = order[i];
++      order[i] = order[best];
++      order[best] = t;
++
++      const struct hfw_entry *e = &hfw.e[order[i]];
++      char w[80], r[80], x[80];
++
++      hfw_say("fd-flush-why:   #%u %.2f %s: W %s d%.1f | T %s | R %s | reopened %.2f\n", i + 1, e->count / f,
++              hfw_site_name[e->site], hfw_desc_text(w, sizeof(w), &e->writer), (double)e->draws / e->count,
++              e->same ? "=W" : hfw_desc_text(x, sizeof(x), &e->rsc), hfw_desc_text(r, sizeof(r), &e->reader),
++              e->reopened / f);
++   }
++
++   memset(hfw.e, 0, sizeof(hfw.e));
++   memset(hfw.site, 0, sizeof(hfw.site));
++   memset(hfw.cause, 0, sizeof(hfw.cause));
++   memset(hfw.split, 0, sizeof(hfw.split));
++   hfw.used = hfw.dropped = hfw.next_split = 0;
++   hfw.gmem = hfw.sysmem = hfw.empty = hfw.nondraw = hfw.bins = hfw.restoring = hfw.reopened = 0;
++   hfw.forced_max = hfw.frames_clean = 0;
++   hfw_window_start(now);
++}
++
++/* one event into the table; its entry (-1: the table is full) */
++static int
++hfw_note(unsigned site, struct fd_batch *writer, struct fd_batch *reader, struct fd_batch *current,
++         struct fd_resource *rsc, struct fd_batch *victim)
++{
++   struct hfw_entry key;
++   int i;
++
++   memset(&key, 0, sizeof(key));
++   key.site = site;
++   hfw_desc_batch(&key.writer, writer, current);
++   hfw_desc_batch(&key.reader, reader, current);
++   key.same = hfw_cb0(writer) == &rsc->b.b;
++   if (!key.same)
++      hfw_desc_rsc(&key.rsc, &rsc->b.b, HFW_K_RSC);
++
++   pthread_mutex_lock(&hfw.lock);
++   if (hfw.window_ns == 0)
++      hfw_window_start(os_time_get_nano());
++   for (i = 0; i < (int)hfw.used; i++)
++      if (memcmp(&hfw.e[i], &key, HFW_KEY_SIZE) == 0)
++         break;
++   if (i == (int)hfw.used) {
++      if (hfw.used < HFW_ENTRIES)
++         hfw.e[hfw.used++] = key;
++      else
++         i = -1;
++   }
++   if (i >= 0) {
++      hfw.e[i].count++;
++      hfw.e[i].draws += victim->num_draws;
++   } else {
++      hfw.dropped++;
++   }
++   hfw.site[site]++;
++   if (site != HFW_CUT)
++      hfw.frame_forced++;
++   pthread_mutex_unlock(&hfw.lock);
++   return i;
++}
++
++/* the frame's end, from the GL layer (userland gl_osmesa.c hakios_gl_frame_done(), weakly imported) */
++__attribute__((visibility("default"))) void fd_hakios_flush_why_frame(void);
++
++void
++fd_hakios_flush_why_frame(void)
++{
++   uint64_t now;
++
++   if (!fd_hakios_fw_on())
++      return;
++   now = os_time_get_nano();
++   pthread_mutex_lock(&hfw.lock);
++   hfw.frames++;
++   if (hfw.frame_forced > hfw.forced_max)
++      hfw.forced_max = hfw.frame_forced;
++   if (hfw.frame_forced == 0)
++      hfw.frames_clean++;
++   hfw.frame_forced = 0;
++   if (hfw.window_ns == 0)
++      hfw_window_start(now);
++   else if (now - hfw.window_ns >= HFW_WINDOW_NS)
++      hfw_report_locked(now);
++   pthread_mutex_unlock(&hfw.lock);
++}
++
++/* every batch flushed (fd_gmem_render_tiles, before its submit is closed) */
++void
++fd_hakios_fw_batch(struct fd_batch *batch, bool sysmem, unsigned bins)
++{
++   const void *cb0 = hfw_cb0(batch);
++   bool empty = !batch->nondraw && !(batch->cleared || batch->num_draws);
++   uint64_t now = os_time_get_nano();
++
++   pthread_mutex_lock(&hfw.lock);
++   hfw.cause[hfw_cause < HFW_CAUSES ? hfw_cause : HFW_C_OTHER]++;
++   if (batch->nondraw) {
++      hfw.nondraw++;
++   } else if (empty) {
++      hfw.empty++;
++   } else if (sysmem) {
++      hfw.sysmem++;
++   } else {
++      hfw.gmem++;
++      hfw.bins += bins;
++      if (batch->restore & FD_BUFFER_COLOR)
++         hfw.restoring++;
++   }
++   if (cb0 && !empty && (batch->restore & FD_BUFFER_COLOR)) {
++      for (unsigned s = 0; s < HFW_SPLITS; s++) {
++         if (hfw.split[s].cb0 == cb0 && hfw.split[s].frame == hfw.frames) {
++            hfw.reopened++;
++            if (hfw.split[s].entry >= 0 && hfw.split[s].entry < (int)hfw.used)
++               hfw.e[hfw.split[s].entry].reopened++;
++            break;
++         }
++      }
++   }
++   if (hfw.window_ns == 0)
++      hfw_window_start(now);
++   else if (now - hfw.window_ns >= 2 * HFW_WINDOW_NS)
++      hfw_report_locked(now);   /* (a process whose frame ends nobody tells) */
++   pthread_mutex_unlock(&hfw.lock);
++}
++
++void
++fd_hakios_fw_blit(struct pipe_resource *dst)
++{
++   hfw_blit_dst = dst;
++}
++
+ static struct fd_ringbuffer *
+ alloc_ring(struct fd_batch *batch, unsigned sz, enum fd_ringbuffer_flags flags)
+ {
+@@ -213,12 +577,18 @@
+ {
+    struct fd_batch_cache *cache = &batch->ctx->screen->batch_cache;
+    struct fd_batch *dep;
++   bool hakios_why = fd_hakios_fw_on();
++   uint8_t hakios_cause = hakios_why ? hfw_cause : 0;
+ 
++   if (hakios_why)
++      hfw_cause = HFW_C_DEP;
+    foreach_batch (dep, cache, batch->dependents_mask) {
+       assert(dep->ctx == batch->ctx);
+       fd_batch_flush(dep);
+       fd_batch_reference(&dep, NULL);
+    }
++   if (hakios_why)
++      hfw_cause = hakios_cause;
+ 
+    batch->dependents_mask = 0;
+ }
+@@ -474,6 +844,36 @@
+    fd_batch_reference_locked(&b, NULL);
+ }
+ 
++/* (hakios, W11 A3) flush_write_batch() told to the diagnostic: the event, the cause, and afterwards the writer's
++ * colour buffer remembered as split in this frame (by its address only) */
++static void
++hfw_forced(unsigned site, struct fd_batch *batch, struct fd_resource *rsc) assert_dt
++{
++   struct fd_batch *writer = rsc->track->write_batch;
++   const void *cb0 = hfw_cb0(writer);
++   int entry = hfw_note(site, writer, batch, batch, rsc, writer);
++   uint8_t cause = hfw_cause;
++
++   hfw_cause = site == HFW_WRITE ? HFW_C_WRITE : site == HFW_BLIT_READ ? HFW_C_BLIT_READ : HFW_C_READ;
++   flush_write_batch(rsc);
++   hfw_cause = cause;
++   if (cb0) {
++      unsigned s;
++
++      pthread_mutex_lock(&hfw.lock);
++      for (s = 0; s < HFW_SPLITS && hfw.split[s].cb0 != cb0; s++)
++         ;
++      if (s == HFW_SPLITS) {
++         s = hfw.next_split;
++         hfw.next_split = (s + 1) % HFW_SPLITS;
++      }
++      hfw.split[s].cb0 = cb0;
++      hfw.split[s].frame = hfw.frames;
++      hfw.split[s].entry = entry;
++      pthread_mutex_unlock(&hfw.lock);
++   }
++}
++
+ static void
+ fd_batch_add_resource(struct fd_batch *batch, struct fd_resource *rsc)
+ {
+@@ -536,13 +936,18 @@
+             return;
+          }
+ 
+-         flush_write_batch(rsc);
++         if (fd_hakios_fw_on())
++            hfw_forced(HFW_WRITE, batch, rsc);
++         else
++            flush_write_batch(rsc);
+       }
+ 
+       foreach_batch (dep, cache, track->batch_mask) {
+          struct fd_batch *b = NULL;
+          if ((dep == batch) || (dep->ctx != batch->ctx))
+             continue;
++         if (fd_hakios_fw_on())
++            hfw_note(HFW_CUT, batch, dep, batch, rsc, dep);
+          /* note that batch_add_dep could flush and unref dep, so
+           * we need to hold a reference to keep it live for the
+           * fd_bc_invalidate_batch()
+@@ -587,7 +992,10 @@
+          return;
+       }
+ 
+-      flush_write_batch(rsc);
++      if (fd_hakios_fw_on())
++         hfw_forced(batch->nondraw ? HFW_BLIT_READ : HFW_READ, batch, rsc);
++      else
++         flush_write_batch(rsc);
+    }
+ 
+    fd_batch_add_resource(batch, rsc);
+--- a/src/gallium/drivers/freedreno/freedreno_batch.h
++++ b/src/gallium/drivers/freedreno/freedreno_batch.h
+@@ -320,6 +320,20 @@
+                                      struct fd_resource *rsc) assert_dt;
+ void fd_batch_check_size(struct fd_batch *batch) assert_dt;
+ 
++/* (hakios, W11 A3) HAKIOS_FD_FLUSH_WHY: why batches are flushed mid-frame -- see freedreno_batch.c */
++extern int fd_hakios_fw;
++int fd_hakios_fw_init(void);
++static inline bool
++fd_hakios_fw_on(void)
++{
++   int on = fd_hakios_fw;
++   if (unlikely(on < 0))
++      on = fd_hakios_fw_init();
++   return unlikely(on > 0);
++}
++void fd_hakios_fw_batch(struct fd_batch *batch, bool sysmem, unsigned bins);
++void fd_hakios_fw_blit(struct pipe_resource *dst);
++
+ uint32_t fd_batch_key_hash(const void *_key);
+ bool fd_batch_key_equals(const void *_a, const void *_b);
+ struct fd_batch_key *fd_batch_key_clone(void *mem_ctx,
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -699,6 +699,7 @@
+    struct fd_context *ctx = batch->ctx;
+    struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+    bool sysmem = false;
++   unsigned hakios_bins = 0;
+ 
+    ctx->submit_count++;
+ 
+@@ -789,6 +790,7 @@
+       render_tiles(batch, gmem);
+       trace_end_render_pass(&batch->trace, batch->gmem);
+       batch->gmem_state = NULL;
++      hakios_bins = gmem->nbins_x * gmem->nbins_y;
+ 
+       fd_screen_lock(ctx->screen);
+       fd_gmem_reference(&gmem, NULL);
+@@ -797,6 +799,10 @@
+       ctx->stats.batch_gmem++;
+    }
+ 
++   /* (hakios, W11 A3) HAKIOS_FD_FLUSH_WHY: every batch counted by kind, bins and restores (freedreno_batch.c) */
++   if (fd_hakios_fw_on())
++      fd_hakios_fw_batch(batch, sysmem, hakios_bins);
++
+    flush_ring(batch);
+ 
+    u_trace_flush(&batch->trace, NULL, U_TRACE_FRAME_UNKNOWN, false);
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc
+@@ -1213,8 +1213,13 @@
+ 
+    fd_screen_lock(ctx->screen);
+ 
++   /* (hakios, W11 A3) HAKIOS_FD_FLUSH_WHY: a flush forced here is told with the blit's destination */
++   if (fd_hakios_fw_on())
++      fd_hakios_fw_blit(info->dst.resource);
+    fd_batch_resource_read(batch, src);
+    fd_batch_resource_write(batch, dst);
++   if (fd_hakios_fw_on())
++      fd_hakios_fw_blit(NULL);
+ 
+    fd_screen_unlock(ctx->screen);
+ 

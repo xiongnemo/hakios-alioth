@@ -46,6 +46,7 @@ extern void _mesa_glapi_set_context(void *context);
 extern void _mesa_glapi_set_dispatch(void *dispatch);
 extern unsigned char OSMesaHakiosCopy(unsigned renderbuffer, unsigned texture, unsigned char flip)
     __attribute__((weak_import));      /* tools/mesa/osmesa-hakios-copy.patch */
+extern void fd_hakios_flush_why_frame(void) __attribute__((weak_import));     /* tools/mesa/fd-flush-why.patch */
 extern const unsigned char *glGetString(unsigned name);
 extern unsigned glGetError(void);
 
@@ -72,6 +73,7 @@ struct hakios_gl {
  */
 static uint64_t gl_serials;
 static __thread uint64_t thread_serial;
+static int flush_why;                   /* (W11 A3) HAKIOS_FD_FLUSH_WHY is set: frame ends are told to freedreno */
 
 /*
  * Every context alive, by Mesa's own pointer (what the thread's current one is). A thread whose current context is
@@ -194,6 +196,27 @@ shader_cache_env_once(void)
 			setenv("HAKIOS_IR3_THREADS", value, 0);
 		}
 	}
+	/* (2026-12-10, W11 A3) gl_flush_why=1 (every process with our OpenGL ES) or gl_flush_why=NAME (the processes whose
+	 * name has NAME in it, as gl_gpu_trace): freedreno says about every 5 s why batches were flushed in the middle of
+	 * frames -- which batch drew what another one read -- in "fd-flush-why:" lines on the console
+	 * (tools/mesa/fd-flush-why.patch, HAKIOS_FD_FLUSH_WHY); frames are counted at eagl.c's frame ends
+	 * (hakios_gl_frame_done()). A diagnostic: nothing is drawn differently. Off by default */
+	const char *why = strstr(args, "gl_flush_why=");
+	if (why != NULL && (why == args || why[-1] == ' ')) {
+		char name[64] = "";
+		size_t n = 0;
+
+		why += strlen("gl_flush_why=");
+		while (n + 1 < sizeof(name) && why[n] != 0 && why[n] != ' ') {
+			name[n] = why[n];
+			n++;
+		}
+		name[n] = 0;
+		if (strcmp(name, "1") == 0 || (n != 0 && strcmp(name, "0") != 0 && strstr(getprogname(), name) != NULL)) {
+			setenv("HAKIOS_FD_FLUSH_WHY", "1", 0);
+		}
+	}
+	flush_why = getenv("HAKIOS_FD_FLUSH_WHY") != NULL;
 	if (strstr(args, "mesa_cache=0") != NULL) {
 		setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
 		return;
@@ -342,4 +365,12 @@ hakios_gl_copy(struct hakios_gl *gl, unsigned renderbuffer, unsigned texture, in
 {
 	(void)gl;
 	return OSMesaHakiosCopy != NULL && OSMesaHakiosCopy(renderbuffer, texture, flip != 0);
+}
+
+void
+hakios_gl_frame_done(void)
+{
+	if (flush_why && fd_hakios_flush_why_frame != NULL) {
+		fd_hakios_flush_why_frame();
+	}
 }

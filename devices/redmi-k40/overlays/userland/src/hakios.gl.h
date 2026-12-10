@@ -31,6 +31,12 @@ int hakios_gl_surface_texture(struct hakios_gl *gl, uint32_t surface);
 int hakios_gl_copy(struct hakios_gl *gl, unsigned renderbuffer, unsigned texture, int flip);
 
 /*
+ * (the K40's, W11 A3) A frame of the window server's has ended (its glFlush done): for the library's own counts per
+ * frame -- freedreno's flush diagnostic, boot-arg gl_flush_why. Nothing when that is off.
+ */
+void hakios_gl_frame_done(void);
+
+/*
  * CoreAnimation draws a layer's pixels with one of ninety "functions" (a fragment shader each); these
  * are the names its Metal renderer has for them, four characters a function, in their order.
  */
