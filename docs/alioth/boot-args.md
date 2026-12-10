@@ -330,17 +330,22 @@ voice_mailbox_early=1 voice_servreg_fwd=1 voice_codec_diag=1 voice_route_ios=1`.
 
 ### Dual SIM (the community port, [issue #6](https://github.com/xiongnemo/hakios-alioth/issues/6))
 
-From edi194's dual-SIM commit, with the dual-SIM personality approach of
+From edi194's dual-SIM commits, with the dual-SIM personality approach of
 [printlndarling/hakios-thyme](https://github.com/printlndarling/hakios-thyme). Off unless `dualsim` is given with
 `mdm_cc=1`; the CommCenter library is in `MODEM=1` packages only. The contributor's report on a POCO F3 with two
 physical SIMs (2026-12-09): both registered, also on 5G; cellular data on the selected line; SMS sent and received on
-both lines, the line picked in Messages' compose screen; the per-conversation SIM badge in Messages still missing.
-Not tried here (no SIM). Their line: the cellular line above plus `dualsim=1`; they also ran `abm_owns=1 sbmg=1`,
-which are not in this repository ([dualsim.md](dualsim.md)).
+both lines, the line picked in Messages' compose screen. iOS 16.5's Messages has no per-conversation SIM badge (their
+finding, 2026-12-10). Not tried here (no SIM). Their line: the cellular line above plus `dualsim=1`; they also ran
+`abm_owns=1 sbmg=1`, which are not in this repository ([dualsim.md](dualsim.md)).
 
 | boot-arg | values (default: off) | what it does | measured |
 |---|---|---|---|
-| `dualsim=N` | 1/2 (0) | with `mdm_cc=1`: 1 CommCenter treats the phone as a dual-SIM one -- inside CommCenter only: RegionInfo CH/A, the radio personality of hardware configuration 28 (D53gAP, the SDX55M's), a carrier bundle's D53g overrides where it has them and D22 otherwise; ProductType stays iPhone10,3 and no other program sees a change -- and Settings > Messages shows its page (it was empty); 2 that and the contributor's probes in the console: Settings' panes and the Messages page, ChatKit's line selector and the conversations' SIM in Messages | the contributor's report: two SIMs registered, 5G, data, SMS on both lines; not tried here |
+| `dualsim=N` | 1/2 (0) | with `mdm_cc=1`: 1 CommCenter treats the phone as a dual-SIM one -- inside CommCenter only: RegionInfo CH/A, the radio personality of hardware configuration 28 (D53gAP, the SDX55M's), a carrier bundle's D53g overrides where it has them and D22 otherwise; ProductType stays iPhone10,3 and no other program sees a change -- plus a fixed label ID per slot (`A1F00000-0000-4000-8000-000000000001` / `...0002`) and CommCenter's answer of their labels ("Primary" / "Secondary"), and Settings > Messages shows its page (it was empty); 2 that and the contributor's probes in the console: Settings' panes and the Messages page; in Messages ChatKit's line selector, the conversations' SIM, the SIM UI's classes and the list filter's state, a class dump to `/var/tmp/hakios-sms.txt`; in CommCenter who has the label methods | the contributor's report: two SIMs registered, 5G, data, SMS on both lines; the label IDs seen over XPC (2026-12-10; the label answer as changed here not run yet); not tried here |
+
+`simfilter=1` from the contributor's 3b2f496 is not in this build. It wrote ChatKit's `forceEnableSIMFiltering` into
+Messages' own preferences (`com.apple.MobileSMS`), where it would have stayed on a kept data partition, and with it they
+saw the compose screen's "From:" selector disappear. In iOS 16.5's ChatKit that key is read from another domain and
+only logged; the list filter follows whether the phone has several active subscriptions ([dualsim.md](dualsim.md)).
 
 ## Haptics
 

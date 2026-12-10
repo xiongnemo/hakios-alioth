@@ -148,8 +148,8 @@ incoming calls connect (2026-12-08), and with his call-audio patches ([issue #7]
 2026-12-09) he reports two-way audio on his POCO F3: loudspeaker, earpiece and the call screen's Speaker button. Those patches
 are in this repository, off by default (the `voice_*` boot-args, [Call audio](docs/alioth/boot-args.md#call-audio-the-community-port-issue-7));
 not tried here (no SIM). Dual SIM: on [@edi194](https://github.com/edi194)'s POCO F3 with two physical SIMs (2026-12-09), both
-lines register on the stock CommCenter, also on 5G, with cellular data on the selected line and SMS on both; the
-per-conversation SIM badge in Messages is still missing. That commit is in this repository too, off by default (`dualsim=1`
+lines register on the stock CommCenter, also on 5G, with cellular data on the selected line and SMS on both; the line
+is picked in Messages' compose screen (iOS 16.5 has no per-conversation SIM badge). That commit is in this repository too, off by default (`dualsim=1`
 in a `MODEM=1` package, [Dual SIM](docs/alioth/dualsim.md)); not tried here (no SIM). eSIM is answered "not supported". Before kit 1.11, iOS never opened the baseband driver (Settings: "An update is required to use
 cellular data"): its updater found no images.
 

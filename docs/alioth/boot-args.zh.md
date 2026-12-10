@@ -319,12 +319,17 @@ voice_mailbox_early=1 voice_servreg_fwd=1 voice_codec_diag=1 voice_route_ios=1`�
 来自 edi194 的双卡提交，双卡「机型配置」的做法来自 [printlndarling/hakios-thyme](https://github.com/printlndarling/hakios-thyme)。
 不和 `mdm_cc=1` 一起写 `dualsim` 就不起作用；CommCenter 里的那个库只在 `MODEM=1` 的包里。贡献者在插了两张实体 SIM 卡的
 POCO F3 上的报告（2026-12-09）：两张卡都注册上了，5G 也行；蜂窝数据走选中的那条线路；两条线路都能收发短信，在「信息」
-的新信息界面里选线路；「信息」里每个对话的 SIM 标记还没有。我们这边没测过（没有 SIM 卡）。他的参数：上面的蜂窝测试参数
-加 `dualsim=1`；他还开了 `abm_owns=1 sbmg=1`，这两个不在本仓库里（见 [dualsim.md](dualsim.md)）。
+的新信息界面里选线路。iOS 16.5 的「信息」本来就没有每个对话的 SIM 标记（他 2026-12-10 的发现）。我们这边没测过（没有 SIM 卡）。
+他的参数：上面的蜂窝测试参数加 `dualsim=1`；他还开了 `abm_owns=1 sbmg=1`，这两个不在本仓库里（见 [dualsim.md](dualsim.md)）。
 
 | 参数 | 取值（默认关） | 作用 | 实测 |
 |---|---|---|---|
-| `dualsim=N` | 1/2（0） | 配合 `mdm_cc=1`：1 CommCenter 把这台手机当成双卡手机——只在 CommCenter 进程里：RegionInfo 是 CH/A，无线电配置用硬件配置 28（D53gAP，SDX55M 的那种），运营商配置包里有 D53g 覆盖项就用它、否则用 D22；ProductType 仍是 iPhone10,3，别的程序看不到任何变化——另外「设置 › 信息」能打开它的页面（原来是空白）；2 再加贡献者的探测输出到控制台：设置的各个页面和「信息」页面、「信息」里 ChatKit 的线路选择器和各个对话的 SIM | 贡献者的报告：两张卡都注册上、5G、数据、两条线路的短信；我们这边没测过 |
+| `dualsim=N` | 1/2（0） | 配合 `mdm_cc=1`：1 CommCenter 把这台手机当成双卡手机——只在 CommCenter 进程里：RegionInfo 是 CH/A，无线电配置用硬件配置 28（D53gAP，SDX55M 的那种），运营商配置包里有 D53g 覆盖项就用它、否则用 D22；ProductType 仍是 iPhone10,3，别的程序看不到任何变化——外加每个卡槽一个固定的标签 ID（`A1F00000-0000-4000-8000-000000000001` / `...0002`），由 CommCenter 回答它们的标签（「Primary」/「Secondary」）；另外「设置 › 信息」能打开它的页面（原来是空白）；2 再加贡献者的探测输出到控制台：设置的各个页面和「信息」页面；「信息」里 ChatKit 的线路选择器、各个对话的 SIM、SIM 界面相关的类和列表筛选的状态，以及写到 `/var/tmp/hakios-sms.txt` 的类清单；CommCenter 里哪些类有标签方法 | 贡献者的报告：两张卡都注册上、5G、数据、两条线路的短信；标签 ID 他通过 XPC 看到了（2026-12-10；这里改过的标签回答还没运行过）；我们这边没测过 |
+
+贡献者 3b2f496 里的 `simfilter=1` 没有收进这个构建。它把 ChatKit 的 `forceEnableSIMFiltering` 写进「信息」自己的偏好设置
+（`com.apple.MobileSMS`），保留数据分区的话这个设置会一直留着；他开了它以后，新信息界面的「发件人:」线路选择器不见了。
+在 iOS 16.5 的 ChatKit 里，这个键是从另一个域读的，而且只写一行日志；列表的 SIM 筛选开不开，看手机有没有多张在用的
+SIM 卡（见 [dualsim.md](dualsim.md)）。
 
 ## 振动
 
