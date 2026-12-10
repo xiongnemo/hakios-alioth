@@ -10,7 +10,7 @@ frame end through gl_osmesa.c (weakly imported). Nothing is drawn differently; o
 
 --- a/src/gallium/drivers/freedreno/freedreno_batch.c
 +++ b/src/gallium/drivers/freedreno/freedreno_batch.c
-@@ -17,6 +17,370 @@
+@@ -17,6 +17,417 @@
  #include "freedreno_query_hw.h"
  #include "freedreno_resource.h"
  
@@ -98,6 +98,13 @@ frame end through gl_osmesa.c (weakly imported). Nothing is drawn differently; o
 +      int entry;
 +   } split[HFW_SPLITS];
 +   unsigned next_split;
++   /* batches cut by a writer, and their cut's entry (by address only: for the split mark when one is flushed as a
++    * dependency of that writer) */
++   struct {
++      const void *batch;
++      int entry;
++   } cut[HFW_SPLITS];
++   unsigned next_cut;
 +   int console;
 +} hfw = { .lock = PTHREAD_MUTEX_INITIALIZER, .console = -2 };
 +
@@ -183,6 +190,40 @@ frame end through gl_osmesa.c (weakly imported). Nothing is drawn differently; o
 +   hfw.window_frames = hfw.frames;
 +}
 +
++/* a batch drawing into cb0 has been flushed mid-frame: the next batch on cb0 this frame that needs its contents is a
++ * reopened one (entry: the table's event behind it, -1 none) */
++static void
++hfw_split_mark(const void *cb0, int entry)
++{
++   unsigned s;
++
++   pthread_mutex_lock(&hfw.lock);
++   for (s = 0; s < HFW_SPLITS && hfw.split[s].cb0 != cb0; s++)
++      ;
++   if (s == HFW_SPLITS) {
++      s = hfw.next_split;
++      hfw.next_split = (s + 1) % HFW_SPLITS;
++   }
++   hfw.split[s].cb0 = cb0;
++   hfw.split[s].frame = hfw.frames;
++   hfw.split[s].entry = entry;
++   pthread_mutex_unlock(&hfw.lock);
++}
++
++/* ... flushed as a dependency of another batch: the cut that made it one, if it is known */
++static void
++hfw_split_mark_dep(const void *cb0, const void *batch)
++{
++   int entry = -1;
++
++   pthread_mutex_lock(&hfw.lock);
++   for (unsigned s = 0; s < HFW_SPLITS; s++)
++      if (hfw.cut[s].batch == batch)
++         entry = hfw.cut[s].entry;
++   pthread_mutex_unlock(&hfw.lock);
++   hfw_split_mark(cb0, entry);
++}
++
 +static const char *
 +hfw_desc_text(char *out, size_t size, const struct hfw_desc *d)
 +{
@@ -261,7 +302,8 @@ frame end through gl_osmesa.c (weakly imported). Nothing is drawn differently; o
 +   memset(hfw.site, 0, sizeof(hfw.site));
 +   memset(hfw.cause, 0, sizeof(hfw.cause));
 +   memset(hfw.split, 0, sizeof(hfw.split));
-+   hfw.used = hfw.dropped = hfw.next_split = 0;
++   memset(hfw.cut, 0, sizeof(hfw.cut));
++   hfw.used = hfw.dropped = hfw.next_split = hfw.next_cut = 0;
 +   hfw.gmem = hfw.sysmem = hfw.empty = hfw.nondraw = hfw.bins = hfw.restoring = hfw.reopened = 0;
 +   hfw.forced_max = hfw.frames_clean = 0;
 +   hfw_window_start(now);
@@ -302,8 +344,13 @@ frame end through gl_osmesa.c (weakly imported). Nothing is drawn differently; o
 +      hfw.dropped++;
 +   }
 +   hfw.site[site]++;
-+   if (site != HFW_CUT)
++   if (site != HFW_CUT) {
 +      hfw.frame_forced++;
++   } else {
++      hfw.cut[hfw.next_cut].batch = victim;
++      hfw.cut[hfw.next_cut].entry = i;
++      hfw.next_cut = (hfw.next_cut + 1) % HFW_SPLITS;
++   }
 +   pthread_mutex_unlock(&hfw.lock);
 +   return i;
 +}
@@ -381,7 +428,7 @@ frame end through gl_osmesa.c (weakly imported). Nothing is drawn differently; o
  static struct fd_ringbuffer *
  alloc_ring(struct fd_batch *batch, unsigned sz, enum fd_ringbuffer_flags flags)
  {
-@@ -213,12 +577,18 @@
+@@ -213,12 +624,22 @@
  {
     struct fd_batch_cache *cache = &batch->ctx->screen->batch_cache;
     struct fd_batch *dep;
@@ -391,8 +438,12 @@ frame end through gl_osmesa.c (weakly imported). Nothing is drawn differently; o
 +   if (hakios_why)
 +      hfw_cause = HFW_C_DEP;
     foreach_batch (dep, cache, batch->dependents_mask) {
++      const void *hakios_cb0 = hakios_why && !dep->flushed ? hfw_cb0(dep) : NULL;
++
        assert(dep->ctx == batch->ctx);
        fd_batch_flush(dep);
++      if (hakios_cb0)
++         hfw_split_mark_dep(hakios_cb0, dep);
        fd_batch_reference(&dep, NULL);
     }
 +   if (hakios_why)
@@ -400,7 +451,7 @@ frame end through gl_osmesa.c (weakly imported). Nothing is drawn differently; o
  
     batch->dependents_mask = 0;
  }
-@@ -474,6 +844,36 @@
+@@ -474,6 +895,23 @@
     fd_batch_reference_locked(&b, NULL);
  }
  
@@ -417,27 +468,14 @@ frame end through gl_osmesa.c (weakly imported). Nothing is drawn differently; o
 +   hfw_cause = site == HFW_WRITE ? HFW_C_WRITE : site == HFW_BLIT_READ ? HFW_C_BLIT_READ : HFW_C_READ;
 +   flush_write_batch(rsc);
 +   hfw_cause = cause;
-+   if (cb0) {
-+      unsigned s;
-+
-+      pthread_mutex_lock(&hfw.lock);
-+      for (s = 0; s < HFW_SPLITS && hfw.split[s].cb0 != cb0; s++)
-+         ;
-+      if (s == HFW_SPLITS) {
-+         s = hfw.next_split;
-+         hfw.next_split = (s + 1) % HFW_SPLITS;
-+      }
-+      hfw.split[s].cb0 = cb0;
-+      hfw.split[s].frame = hfw.frames;
-+      hfw.split[s].entry = entry;
-+      pthread_mutex_unlock(&hfw.lock);
-+   }
++   if (cb0)
++      hfw_split_mark(cb0, entry);
 +}
 +
  static void
  fd_batch_add_resource(struct fd_batch *batch, struct fd_resource *rsc)
  {
-@@ -536,13 +936,18 @@
+@@ -536,13 +974,18 @@
              return;
           }
  
@@ -457,7 +495,7 @@ frame end through gl_osmesa.c (weakly imported). Nothing is drawn differently; o
           /* note that batch_add_dep could flush and unref dep, so
            * we need to hold a reference to keep it live for the
            * fd_bc_invalidate_batch()
-@@ -587,7 +992,10 @@
+@@ -587,7 +1030,10 @@
           return;
        }
  
