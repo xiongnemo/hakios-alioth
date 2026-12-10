@@ -34,6 +34,9 @@
  *   usage: metal_test
  *          metal_test classes    what a Metal driver over Metal's private classes stands on (the K40's M0)
  *          metal_test gpu        the GPU's kernel service, and what it says of the GPU (the K40's M0)
+ *          metal_test draws200 [N] [ROUNDS]
+ *                                hakios-metal's own microbenchmark (the K40's W11): N additive draws (200) into one
+ *                                64x64 target, as one command buffer and as N, each timed over ROUNDS rounds (10)
  */
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreImage/CoreImage.h>
@@ -44,6 +47,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
+#import <mach/mach_time.h>
 #import <signal.h>
 #import <stdio.h>
 #import <stdlib.h>
@@ -676,6 +680,583 @@ gpu_params(void)
 	    sizeof(params) / sizeof(params[0]));
 }
 
+/*
+ * (the K40's W11, 2026-12-11) draws200: hakios-metal's own microbenchmark, run on this port's Metal. Upstream HakiOS's
+ * Metal core (oosexgang/hakios-metal) says of it in its README: 200 identical additive draws into one 64x64 target
+ * leave every pixel at exactly 200, in 591 us of GPU time as one command buffer against 8576 us as 200 command
+ * buffers, and the 200 take 2.6 ms from the first call to the last pixel read, 419 us of it the GPU's -- so no more
+ * than about 11 us of CPU a draw. Whether this stack (our runtime, src/alioth_metal.m, over Gallium and freedreno) is
+ * at or under that is the question work/out/w11/b-pm4-eval.md section 6 asks before a second backend is worth porting.
+ *
+ * The same case here: one triangle over the whole target, a fragment of 1/255 in every channel, blending on (add,
+ * one + one), RGBA8Unorm, 64x64. Case A draws N times into one command buffer (one encoder, cleared to 0, N times
+ * -setRenderPipelineState: and a draw); case B the same N draws as N command buffers of one draw each, into the same
+ * texture (the first clears, the others load), each committed, the last waited for. Per round, in mach_absolute_time:
+ *
+ *   encode   the first call (-commandBuffer) to -endEncoding returned. Only a RECORDING here: this runtime replays
+ *            the draws into Gallium at -commit (-[AliothMetalCommandBuffer aliothRun]), so
+ *   commit   -commit called to returned holds the replay, freedreno's flush and the submit -- the CPU work
+ *            hakios-metal does while encoding. "cpu" below is the two together;
+ *   wait     -commit returned to -waitUntilCompleted returned;
+ *   total    the first call to the last pixel read and checked (hakios-metal's "first call to last pixel read");
+ *   GPU      GPUEndTime - GPUStartTime, when the runtime fills them in ("n/a" when 0). Ours are host times -- the
+ *            flush, or the queue's buffer before seen done, to this one seen done (alioth_metal.m) -- not the GPU's
+ *            own counters; for B the buffers' own summed, and the first start to the last end beside it.
+ *
+ * One warm-up round of each case is not counted (the pipeline's first use makes its variants); then the median and
+ * the minimum over ROUNDS. Every round's pixels are checked: all four channels of every pixel equal to min(N, 255),
+ * N additions of 1/255. Exit 0 when every pixel of every round was right, 1 when not, 2 when it could not run.
+ */
+#define DRAWS_SIZE              64      /* the target's width and height */
+#define DRAWS_PIXELS            (DRAWS_SIZE * DRAWS_SIZE)
+#define DRAWS_METAL_DRIVER      "/redwood/lib/libhakios.metal.dylib"
+#define DRAWS_GL_LIBRARY        "/System/Library/Extensions/AppleMetalGLRenderer.bundle/default.metallib"
+
+/* sent by name to the port's driver, which has no header here (as src/ca_metal_probe.m does) */
+@interface NSObject (MetalTestDriver)
+- (instancetype)initWithAcceleratorPort:(io_service_t)port;    /* AliothMetalDevice (libhakios.metal.dylib) */
+- (void *)mesaDevice;                                           /* its compiler library's device, NULL without one */
+@end
+
+/* the vertex stage makes its one triangle out of the vertex number: (-1,-1) (3,-1) (-1,3) covers the target */
+static NSString *const draws_source = @
+	"#include <metal_stdlib>\n"
+	"using namespace metal;\n"
+	"struct DrawsOut { float4 position [[position]]; };\n"
+	"vertex DrawsOut draws_vertex(uint vid [[vertex_id]]) {\n"
+	"    DrawsOut o;\n"
+	"    float2 p = float2((vid << 1) & 2, vid & 2);\n"
+	"    o.position = float4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+	"    return o;\n"
+	"}\n"
+	"fragment float4 draws_fragment() { return float4(1.0 / 255.0); }\n";
+
+static id<MTLDevice> draws_dev;
+static id draws_registered;                     /* the port's device, when this process registered it */
+static id<MTLCommandQueue> draws_queue;
+static id<MTLRenderPipelineState> draws_pipeline;
+static id<MTLTexture> draws_target;
+static id<MTLBuffer> draws_readback;            /* a private target is read through a blit into this */
+static id<MTLBuffer> draws_colour;              /* the fallback's: clearFragment01 fills with the float4 of its buffer */
+static MTLRenderPassDescriptor *draws_clear, *draws_load;
+static MTLPrimitiveType draws_primitive = MTLPrimitiveTypeTriangle;
+static NSUInteger draws_vertices = 3;
+static unsigned draws_n, draws_want;
+static mach_timebase_info_data_t draws_tb;
+
+/* one round's numbers, in microseconds */
+struct draws_round {
+	double total, cpu, encode, commit, wait;
+	double gpu, span;                       /* < 0: the runtime did not fill them in */
+	unsigned good;                          /* pixels at the value wanted */
+	unsigned char bad[4];                   /* the first that was not */
+	int failed;                             /* a command buffer did not end Completed */
+};
+
+/* the rounds of one case: medians, and the minima of the two that matter */
+struct draws_summary {
+	double total, cpu, encode, commit, wait, gpu, span;
+	double total_min, cpu_min;
+	unsigned good, failed;                  /* the fewest right pixels of a round; rounds that failed */
+	unsigned char bad[4];                   /* a wrong pixel, of the first round that had one */
+};
+
+static double
+draws_us(uint64_t from, uint64_t to)
+{
+	return (double)(to - from) * draws_tb.numer / draws_tb.denom / 1000.0;
+}
+
+/*
+ * The device. MTLCreateSystemDefaultDevice() first, and that is what a program of /redwood/bin usually gets nil from:
+ * the port's driver is registered only in the applications inject_ui.c allows (metal_for_allowed) and, with ca_metal=1,
+ * in backboardd. Then it is registered in this process the same way ca_metal_probe does it -- Metal's own discovery
+ * asked first (MTLAddDevice asserts the array it makes: the call above), libhakios.metal.dylib's AliothMetalDevice
+ * started on IOAcceleratorES and handed to MTLAddDevice -- and MTLCreateSystemDefaultDevice() asked again.
+ */
+static id<MTLDevice>
+draws_device(void)
+{
+	id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+	void (*add)(id);
+	io_service_t service;
+	Class cls;
+	id mine;
+
+	if (device != nil) {
+		printf("metal_test: draws200: device \"%s\" (%s), Metal's own answer\n", [[device name] UTF8String],
+		    class_getName([(id)device class]));
+		return device;
+	}
+	if (dlopen(DRAWS_METAL_DRIVER, RTLD_NOW) == NULL) {
+		printf("metal_test: draws200: MTLCreateSystemDefaultDevice() = nil, and %s will not load (%s): no Metal "
+		    "here (an image without METAL=1?)\n", DRAWS_METAL_DRIVER, dlerror());
+		return nil;
+	}
+	if ((cls = objc_getClass("AliothMetalDevice")) == Nil ||
+	    (add = (void (*)(id))dlsym(RTLD_DEFAULT, "MTLAddDevice")) == NULL) {
+		printf("metal_test: draws200: MTLCreateSystemDefaultDevice() = nil, and %s\n", cls == Nil ?
+		    DRAWS_METAL_DRIVER " has no AliothMetalDevice" : "Metal has no MTLAddDevice");
+		return nil;
+	}
+	if ((service = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("IOAcceleratorES"))) == IO_OBJECT_NULL) {
+		printf("metal_test: draws200: MTLCreateSystemDefaultDevice() = nil, and no IOAcceleratorES service to hand "
+		    "the port's device (the kernel started no GPU?)\n");
+		return nil;
+	}
+	mine = [[cls alloc] initWithAcceleratorPort:service];
+	IOObjectRelease(service);       /* (the device keeps its own reference) */
+	if (mine == nil || ([mine respondsToSelector:@selector(mesaDevice)] && [mine mesaDevice] == NULL)) {
+		printf("metal_test: draws200: MTLCreateSystemDefaultDevice() = nil, and the port's device %s\n", mine == nil ?
+		    "would not start (-initWithAcceleratorPort: gave nil)" :
+		    "has no compiler library (libhakios.air, a started GPU: boot-arg gpu=1)");
+		return nil;
+	}
+	add(mine);
+	draws_registered = mine;        /* (kept for the process's life, as in an application) */
+	device = MTLCreateSystemDefaultDevice();
+	printf("metal_test: draws200: device \"%s\" (%s), the port's driver registered in this process (MTLAddDevice); "
+	    "MTLCreateSystemDefaultDevice() now answers %s\n", [[(id<MTLDevice>)mine name] UTF8String],
+	    class_getName([mine class]), device == nil ? "nil still: the device itself is used" :
+	    device == (id<MTLDevice>)mine ? "it" : "ANOTHER object: that one is used");
+	return device != nil ? device : (id<MTLDevice>)mine;
+}
+
+/*
+ * The pipeline: the shaders compiled here from MSL (-newLibraryWithSource:, Metal's compiler service -- System Check's
+ * source-built tests and src/alioth_mps.m's kernels use it every round). If that is not to be had in this process,
+ * the road System Check took before it was (its triangle_pipeline): Apple's clearFragment01 out of
+ * AppleMetalGLRenderer's library, which fills with the float4 at the start of its buffer 14, and no vertex function --
+ * the driver's cue to supply its full-screen quad, drawn as a strip of its four corners. Blending: add, one + one.
+ */
+static BOOL
+draws_make_pipeline(void)
+{
+	MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+	MTLRenderPipelineColorAttachmentDescriptor *c;
+	id<MTLLibrary> library;
+	NSError *error = nil;
+
+	library = [draws_dev newLibraryWithSource:draws_source options:nil error:&error];
+	if (library != nil) {
+		d.vertexFunction = [library newFunctionWithName:@"draws_vertex"];
+		d.fragmentFunction = [library newFunctionWithName:@"draws_fragment"];
+		if (d.vertexFunction == nil || d.fragmentFunction == nil) {
+			printf("metal_test: draws200: the library compiled, but has no draws_vertex / draws_fragment\n");
+			return NO;
+		}
+		printf("metal_test: draws200: shaders compiled here from MSL (-newLibraryWithSource:)\n");
+	} else {
+		NSData *data = [NSData dataWithContentsOfFile:@DRAWS_GL_LIBRARY];
+		id<MTLFunction> fragment = nil;
+		float *f;
+
+		printf("metal_test: draws200: run-time MSL is NOT available in this process (-newLibraryWithSource: gave nil: "
+		    "%s) -- falling back to AppleMetalGLRenderer's clearFragment01 and the driver's own full-screen quad\n",
+		    error != nil ? [[error localizedDescription] UTF8String] : "no error");
+		error = nil;
+		library = data == nil ? nil : [draws_dev newLibraryWithData:dispatch_data_create([data bytes], [data length],
+		    NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT) error:&error];
+		if (library != nil) {
+			fragment = [library newFunctionWithName:@"clearFragment01"];
+		}
+		if (fragment == nil) {
+			printf("metal_test: draws200: and the fallback is not there either (%s): no shaders, nothing drawn\n",
+			    data == nil ? "no " DRAWS_GL_LIBRARY : library == nil ? "-newLibraryWithData: gave nil" :
+			    "no clearFragment01 in it");
+			return NO;
+		}
+		d.vertexFunction = nil;
+		d.fragmentFunction = fragment;
+		draws_primitive = MTLPrimitiveTypeTriangleStrip;
+		draws_vertices = 4;
+		draws_colour = [draws_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+		if (draws_colour == nil || (f = [draws_colour contents]) == NULL) {
+			printf("metal_test: draws200: no buffer for the fallback's colour\n");
+			return NO;
+		}
+		memset(f, 0, 256);
+		f[0] = f[1] = f[2] = f[3] = 1.0f / 255.0f;
+	}
+	c = d.colorAttachments[0];
+	c.pixelFormat = MTLPixelFormatRGBA8Unorm;
+	c.blendingEnabled = YES;
+	c.rgbBlendOperation = MTLBlendOperationAdd;
+	c.alphaBlendOperation = MTLBlendOperationAdd;
+	c.sourceRGBBlendFactor = MTLBlendFactorOne;
+	c.sourceAlphaBlendFactor = MTLBlendFactorOne;
+	c.destinationRGBBlendFactor = MTLBlendFactorOne;
+	c.destinationAlphaBlendFactor = MTLBlendFactorOne;
+	@try {
+		draws_pipeline = [draws_dev newRenderPipelineStateWithDescriptor:d error:&error];
+	} @catch (NSException *exception) {
+		printf("metal_test: draws200: the pipeline was refused: %s\n", [[exception reason] UTF8String]);
+		return NO;
+	}
+	if (draws_pipeline == nil) {
+		printf("metal_test: draws200: no pipeline (%s)\n", error != nil ? [[error localizedDescription] UTF8String] :
+		    "nil, no error");
+		return NO;
+	}
+	return YES;
+}
+
+/* the fallback's colour at every fragment buffer index of an encoder (the shader's is 14; every one, as System Check) */
+static void
+draws_bind(id<MTLRenderCommandEncoder> encoder)
+{
+	if (draws_colour == nil) {
+		return;
+	}
+	for (NSUInteger i = 0; i < 16; i++) {
+		[encoder setFragmentBuffer:draws_colour offset:0 atIndex:i];
+	}
+}
+
+/* 1 when a command buffer did not end Completed (the first few said) */
+static int
+draws_failed(id<MTLCommandBuffer> buffer)
+{
+	static unsigned said;
+
+	if ([buffer status] == MTLCommandBufferStatusCompleted) {
+		return 0;
+	}
+	if (said++ < 5) {
+		printf("metal_test: draws200:   a command buffer ended with status %ld%s%s\n", (long)[buffer status],
+		    [buffer error] != nil ? ": " : "", [buffer error] != nil ? [[[buffer error] localizedDescription] UTF8String] :
+		    "");
+	}
+	return 1;
+}
+
+/* every pixel of the target read back and checked: how many have draws_want in all four channels */
+static unsigned
+draws_pixels(unsigned char bad[4])
+{
+	static unsigned char px[DRAWS_SIZE * DRAWS_SIZE * 4];
+	unsigned good = 0, first = 1;
+
+	if (draws_readback != nil) {
+		id<MTLCommandBuffer> buffer = [draws_queue commandBuffer];
+		id<MTLBlitCommandEncoder> blit = [buffer blitCommandEncoder];
+
+		[blit copyFromTexture:draws_target sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+		    sourceSize:MTLSizeMake(DRAWS_SIZE, DRAWS_SIZE, 1) toBuffer:draws_readback destinationOffset:0
+		    destinationBytesPerRow:DRAWS_SIZE * 4 destinationBytesPerImage:sizeof(px)];
+		[blit endEncoding];
+		[buffer commit];
+		[buffer waitUntilCompleted];
+		memcpy(px, [draws_readback contents], sizeof(px));
+	} else {
+		[draws_target getBytes:px bytesPerRow:DRAWS_SIZE * 4 fromRegion:MTLRegionMake2D(0, 0, DRAWS_SIZE, DRAWS_SIZE)
+		    mipmapLevel:0];
+	}
+	for (unsigned i = 0; i < DRAWS_SIZE * DRAWS_SIZE; i++) {
+		const unsigned char *p = px + i * 4;
+
+		if (p[0] == draws_want && p[1] == draws_want && p[2] == draws_want && p[3] == draws_want) {
+			good++;
+		} else if (first) {
+			memcpy(bad, p, 4);
+			first = 0;
+		}
+	}
+	return good;
+}
+
+/* a command buffer's GPUEndTime - GPUStartTime in us, or -1 when the runtime left them 0 */
+static double
+draws_gpu_us(id<MTLCommandBuffer> buffer)
+{
+	CFTimeInterval start = [buffer GPUStartTime], end = [buffer GPUEndTime];
+
+	return start > 0 && end >= start ? (end - start) * 1e6 : -1;
+}
+
+/* case A: the N draws in one command buffer */
+static void
+draws_one_buffer(struct draws_round *r)
+{
+	memset(r, 0, sizeof(*r));
+	@autoreleasepool {
+		uint64_t t0, t1, t2, t3, t4;
+		id<MTLCommandBuffer> buffer;
+		id<MTLRenderCommandEncoder> encoder;
+
+		t0 = mach_absolute_time();
+		buffer = [draws_queue commandBuffer];
+		encoder = [buffer renderCommandEncoderWithDescriptor:draws_clear];
+		if (encoder == nil) {
+			printf("metal_test: draws200:   no command buffer or render encoder\n");
+			r->failed = 1;
+			r->gpu = r->span = -1;
+			return;
+		}
+		draws_bind(encoder);
+		for (unsigned i = 0; i < draws_n; i++) {
+			[encoder setRenderPipelineState:draws_pipeline];
+			[encoder drawPrimitives:draws_primitive vertexStart:0 vertexCount:draws_vertices];
+		}
+		[encoder endEncoding];
+		t1 = mach_absolute_time();
+		[buffer commit];
+		t2 = mach_absolute_time();
+		[buffer waitUntilCompleted];
+		t3 = mach_absolute_time();
+		r->good = draws_pixels(r->bad);
+		t4 = mach_absolute_time();
+		r->failed = draws_failed(buffer);
+		r->encode = draws_us(t0, t1);
+		r->commit = draws_us(t1, t2);
+		r->cpu = draws_us(t0, t2);
+		r->wait = draws_us(t2, t3);
+		r->total = draws_us(t0, t4);
+		r->gpu = r->span = draws_gpu_us(buffer);
+	}
+}
+
+/* case B: the same N draws as N command buffers of one draw each, the last one waited for (one queue, in order) */
+static void
+draws_many_buffers(struct draws_round *r)
+{
+	memset(r, 0, sizeof(*r));
+	@autoreleasepool {
+		NSMutableArray<id<MTLCommandBuffer>> *buffers = [NSMutableArray arrayWithCapacity:draws_n];
+		uint64_t t0, t1, t2, t3, encode = 0, commit = 0;
+		CFTimeInterval first = 0, last = 0;
+		double sum = 0;
+		int known = 1;
+
+		t0 = mach_absolute_time();
+		for (unsigned i = 0; i < draws_n; i++) {
+			uint64_t a = mach_absolute_time(), b, c;
+			id<MTLCommandBuffer> buffer = [draws_queue commandBuffer];
+			id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:i == 0 ? draws_clear :
+			    draws_load];
+
+			if (encoder == nil) {
+				printf("metal_test: draws200:   no command buffer or render encoder for draw %u\n", i);
+				r->failed = 1;
+				break;
+			}
+			draws_bind(encoder);
+			[encoder setRenderPipelineState:draws_pipeline];
+			[encoder drawPrimitives:draws_primitive vertexStart:0 vertexCount:draws_vertices];
+			[encoder endEncoding];
+			b = mach_absolute_time();
+			[buffer commit];
+			c = mach_absolute_time();
+			encode += b - a;
+			commit += c - b;
+			[buffers addObject:buffer];
+		}
+		t1 = mach_absolute_time();
+		[[buffers lastObject] waitUntilCompleted];
+		t2 = mach_absolute_time();
+		r->good = draws_pixels(r->bad);
+		t3 = mach_absolute_time();
+		r->encode = draws_us(0, encode);
+		r->commit = draws_us(0, commit);
+		r->cpu = draws_us(t0, t1);
+		r->wait = draws_us(t1, t2);
+		r->total = draws_us(t0, t3);
+		/* (done already, the last one being: waited for again only so that a status is final) */
+		for (id<MTLCommandBuffer> buffer in buffers) {
+			CFTimeInterval start, end;
+
+			[buffer waitUntilCompleted];
+			r->failed |= draws_failed(buffer);
+			start = [buffer GPUStartTime];
+			end = [buffer GPUEndTime];
+			if (start <= 0 || end < start) {
+				known = 0;
+				continue;
+			}
+			sum += end - start;
+			first = first == 0 || start < first ? start : first;
+			last = end > last ? end : last;
+		}
+		r->gpu = known && [buffers count] != 0 ? sum * 1e6 : -1;
+		r->span = known && [buffers count] != 0 ? (last - first) * 1e6 : -1;
+	}
+}
+
+static int
+draws_by_value(const void *a, const void *b)
+{
+	double x = *(const double *)a, y = *(const double *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+/* the median of one field of the rounds (its minimum into *min); -1 if any round has it < 0 (not filled in) */
+static double
+draws_median(const struct draws_round *rounds, unsigned count, size_t field, double *min)
+{
+	double *v = calloc(count, sizeof(double)), median;
+
+	for (unsigned i = 0; i < count; i++) {
+		v[i] = *(const double *)((const char *)&rounds[i] + field);
+	}
+	qsort(v, count, sizeof(double), draws_by_value);
+	median = count % 2 != 0 ? v[count / 2] : (v[count / 2 - 1] + v[count / 2]) / 2;
+	if (min != NULL) {
+		*min = v[0];
+	}
+	if (v[0] < 0) {
+		median = -1;
+	}
+	free(v);
+	return median;
+}
+
+/* one warm-up round (not counted), then `count` rounds of a case, summed up */
+static void
+draws_case(void (*run)(struct draws_round *), unsigned count, struct draws_summary *s)
+{
+	struct draws_round warm, *rounds = calloc(count, sizeof(*rounds));
+
+	memset(s, 0, sizeof(*s));
+	run(&warm);
+	s->good = DRAWS_PIXELS;
+	for (unsigned i = 0; i < count; i++) {
+		run(&rounds[i]);
+		s->failed += rounds[i].failed != 0;
+		if (rounds[i].good < DRAWS_PIXELS && s->good == DRAWS_PIXELS) {
+			memcpy(s->bad, rounds[i].bad, 4);
+		}
+		s->good = rounds[i].good < s->good ? rounds[i].good : s->good;
+	}
+	s->total = draws_median(rounds, count, offsetof(struct draws_round, total), &s->total_min);
+	s->cpu = draws_median(rounds, count, offsetof(struct draws_round, cpu), &s->cpu_min);
+	s->encode = draws_median(rounds, count, offsetof(struct draws_round, encode), NULL);
+	s->commit = draws_median(rounds, count, offsetof(struct draws_round, commit), NULL);
+	s->wait = draws_median(rounds, count, offsetof(struct draws_round, wait), NULL);
+	s->gpu = draws_median(rounds, count, offsetof(struct draws_round, gpu), NULL);
+	s->span = draws_median(rounds, count, offsetof(struct draws_round, span), NULL);
+	free(rounds);
+}
+
+/* a case's one line */
+static void
+draws_say(const char *name, unsigned buffers, unsigned count, const struct draws_summary *s)
+{
+	char gpu[128], pixels[128], failed[32] = "";
+
+	if (s->gpu < 0) {
+		snprintf(gpu, sizeof(gpu), "n/a");
+	} else if (buffers > 1) {
+		snprintf(gpu, sizeof(gpu), "%.0f us (the buffers' own, summed; first start to last end %.0f us)", s->gpu,
+		    s->span);
+	} else {
+		snprintf(gpu, sizeof(gpu), "%.0f us", s->gpu);
+	}
+	if (s->good == DRAWS_PIXELS) {
+		snprintf(pixels, sizeof(pixels), "%u/%d = %u", s->good, DRAWS_PIXELS, draws_want);
+	} else {
+		snprintf(pixels, sizeof(pixels), "%u/%d = %u -- WRONG (one read %u %u %u %u)", s->good, DRAWS_PIXELS,
+		    draws_want, s->bad[0], s->bad[1], s->bad[2], s->bad[3]);
+	}
+	if (s->failed != 0) {
+		snprintf(failed, sizeof(failed), ", %u FAILED", s->failed);
+	}
+	printf("metal_test: draws200 %s: %u draws, %u cb%s: total median %.0f us (%.1f us/draw), cpu %.0f us "
+	    "(%.1f us/draw: encode %.0f, commit %.0f), wait %.0f us, GPU %s, pixels %s; min total %.0f us, cpu %.0f us "
+	    "(%u rounds%s)\n", name, draws_n, buffers, buffers > 1 ? "s" : "", s->total, s->total / draws_n, s->cpu,
+	    s->cpu / draws_n, s->encode, s->commit, s->wait, gpu, pixels, s->total_min, s->cpu_min, count, failed);
+}
+
+static int
+draws200(const char *n_text, const char *rounds_text)
+{
+	unsigned long n = 200, rounds = 10;
+	struct draws_summary a, b;
+	MTLTextureDescriptor *t;
+	char *end, gpu_a[32] = "n/a", gpu_b[32] = "n/a";
+	double per_draw;
+
+	if (n_text != NULL && ((n = strtoul(n_text, &end, 10)) < 1 || n > 100000 || *end != '\0')) {
+		printf("metal_test: draws200: N is a number of draws, 1 to 100000 (not %s)\n", n_text);
+		return 2;
+	}
+	if (rounds_text != NULL && ((rounds = strtoul(rounds_text, &end, 10)) < 1 || rounds > 1000 || *end != '\0')) {
+		printf("metal_test: draws200: ROUNDS is 1 to 1000 (not %s)\n", rounds_text);
+		return 2;
+	}
+	draws_n = (unsigned)n;
+	draws_want = n > 255 ? 255 : (unsigned)n;
+	mach_timebase_info(&draws_tb);
+	printf("metal_test: draws200: %u additive draws (one + one, 1/255 a draw) of a triangle over a %dx%d RGBA8 target, "
+	    "as 1 command buffer (A) and as %u (B); %lu rounds each after one warm-up\n", draws_n, DRAWS_SIZE, DRAWS_SIZE,
+	    draws_n, rounds);
+	@autoreleasepool {
+		if ((draws_dev = draws_device()) == nil) {
+			return 2;
+		}
+		/* room for all of B's buffers at once: the queue's 64 by default would hold the 65th -commandBuffer until
+		 * the first was done, and time Metal's own throttle instead of the driver */
+		draws_queue = [draws_dev newCommandQueueWithMaxCommandBufferCount:draws_n + 2 > 64 ? draws_n + 2 : 64];
+		if (draws_queue == nil) {
+			printf("metal_test: draws200: no command queue\n");
+			return 2;
+		}
+		if (!draws_make_pipeline()) {
+			return 2;
+		}
+		t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:DRAWS_SIZE
+		    height:DRAWS_SIZE mipmapped:NO];
+		t.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+		t.storageMode = MTLStorageModeShared;
+		if ((draws_target = [draws_dev newTextureWithDescriptor:t]) == nil) {
+			t.storageMode = MTLStorageModePrivate;
+			draws_target = [draws_dev newTextureWithDescriptor:t];
+			draws_readback = [draws_dev newBufferWithLength:DRAWS_SIZE * DRAWS_SIZE * 4
+			    options:MTLResourceStorageModeShared];
+		}
+		if (draws_target == nil || (t.storageMode == MTLStorageModePrivate && draws_readback == nil)) {
+			printf("metal_test: draws200: no %dx%d RGBA8 target (or no buffer to read it back through)\n", DRAWS_SIZE,
+			    DRAWS_SIZE);
+			return 2;
+		}
+		draws_clear = [MTLRenderPassDescriptor renderPassDescriptor];
+		draws_clear.colorAttachments[0].texture = draws_target;
+		draws_clear.colorAttachments[0].loadAction = MTLLoadActionClear;
+		draws_clear.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+		draws_clear.colorAttachments[0].storeAction = MTLStoreActionStore;
+		draws_load = [MTLRenderPassDescriptor renderPassDescriptor];
+		draws_load.colorAttachments[0].texture = draws_target;
+		draws_load.colorAttachments[0].loadAction = MTLLoadActionLoad;
+		draws_load.colorAttachments[0].storeAction = MTLStoreActionStore;
+		printf("metal_test: draws200: target %s; %s a draw; GPU = the runtime's GPUStartTime..GPUEndTime (this "
+		    "port's: host times, the flush to the fence seen done)\n", draws_readback != nil ?
+		    "private, read back through a blit" : "shared, read back with -getBytes:", draws_colour != nil ?
+		    "a triangle strip of the driver's 4 corners (and 16 -setFragmentBuffer: an encoder)" :
+		    "1 triangle of 3 vertices");
+
+		draws_case(draws_one_buffer, (unsigned)rounds, &a);
+		draws_say("A", 1, (unsigned)rounds, &a);
+		draws_case(draws_many_buffers, (unsigned)rounds, &b);
+		draws_say("B", draws_n, (unsigned)rounds, &b);
+	}
+	/*
+	 * Against hakios-metal's figure: its 2.6 ms from the first call to the last pixel read, less its 419 us on the GPU,
+	 * over 200 draws -- the same subtraction made here with A's medians (cpu / N where the runtime gave no GPU times).
+	 */
+	per_draw = (a.gpu >= 0 ? a.total - a.gpu : a.cpu) / draws_n;
+	if (a.gpu >= 0) {
+		snprintf(gpu_a, sizeof(gpu_a), "%.0f us", a.gpu);
+	}
+	if (b.gpu >= 0) {
+		snprintf(gpu_b, sizeof(gpu_b), "%.0f us", b.gpu);
+	}
+	printf("metal_test: draws200: A against B: total %.0f vs %.0f us (B %.1fx A), GPU %s vs %s; one cb, %s / draws = "
+	    "%.1f us a draw, %s hakios-metal's README for the same case: (2600 - 419) / 200 = 10.9 us, GPU 591 us in 1 cb "
+	    "vs 8576 us in 200\n", a.total, b.total, a.total > 0 ? b.total / a.total : 0, gpu_a, gpu_b,
+	    a.gpu >= 0 ? "(total - GPU)" : "cpu (no GPU times)", per_draw, per_draw <= 10.9 ? "AT OR UNDER" : "OVER");
+	return a.good == DRAWS_PIXELS && b.good == DRAWS_PIXELS && a.failed == 0 && b.failed == 0 ? 0 : 1;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -716,6 +1297,8 @@ main(int argc, char **argv)
 			gpu_params();
 			printf("metal_test: the device a program gets\n");
 			the_device();
+		} else if (strcmp(argv[1], "draws200") == 0) {
+			return draws200(argc > 2 ? argv[2] : NULL, argc > 3 ? argv[3] : NULL);
 		} else {
 			printf("metal_test: no such question: %s\n", argv[1]);
 			return 2;
