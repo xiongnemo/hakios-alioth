@@ -294,7 +294,9 @@ package manager's bash) and [NFC Reader](https://github.com/xiongnemo/ios-nfc-re
   which an iPhone's Broadcom Wi-Fi provides. This phone's Wi-Fi is a Qualcomm QCA6390, and its closed firmware has
   no monitor mode (Linux turned it off for this chip: "QCA6390 does not support monitor mode", commit 3f6e6c3291ed)
   and decides by itself when to change channels -- so AWDL cannot be built on it. Only an external USB Wi-Fi
-  adapter could carry AWDL, which would be months of work; not planned.
+  adapter could carry AWDL, which would be months of work; not planned. For files between devices on the same Wi-Fi
+  the kit's `apps/` has [LocalSend](https://github.com/localsend/localsend) (Apache-2.0), built from its source by
+  [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools); not tried here yet.
 - Power: with the screen off the panel sleeps and the GPU is powered off, but the display engine stays powered and the
   cores have no deep idle yet: about 450 mA from the battery with the screen off (2026-12-05), about 10 hours from full.
 

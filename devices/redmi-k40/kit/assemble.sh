@@ -368,6 +368,13 @@ for app in ios-system-check:SystemCheck ios-map:Map; do
 	url=$(curl -fsSL "https://api.github.com/repos/xiongnemo/$repo/releases/latest" | grep -o "https://[^\"]*/$ipa-[^\"]*\.ipa" | head -1 || true)
 	[ -n "$url" ] && curl -fsSL -o "$OUT/apps/$(basename "$url")" "$url" && echo "apps/$(basename "$url")" || echo "($repo: no release to fetch)"
 done
+# LocalSend (https://github.com/localsend/localsend, Apache-2.0): files between devices on the same Wi-Fi, since AirDrop
+# cannot work here (no AWDL on this Wi-Fi). Its releases have no IPA (iOS: App Store only), so ios-alioth-devtools'
+# localsend workflow builds it from LocalSend's source at a pinned tag; its licence goes beside it.
+LS=https://github.com/xiongnemo/ios-alioth-devtools/releases/download/localsend-1.19.0
+curl -fsSL -o "$OUT/apps/LocalSend-1.19.0.ipa" "$LS/LocalSend-1.19.0.ipa" &&
+	curl -fsSL -o "$OUT/apps/LocalSend-LICENSE.txt" "$LS/LocalSend-LICENSE.txt" && echo "apps/LocalSend-1.19.0.ipa" ||
+	echo "(LocalSend: no release to fetch)"
 echo
 echo "assemble: the package is $OUT"
 echo "  With the phone in Android and connected, run start.bat (启动.bat) there -- on macOS or Linux, ./start.sh. Nothing is flashed; a reboot brings Android back."

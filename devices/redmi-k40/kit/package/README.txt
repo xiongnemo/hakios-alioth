@@ -18,8 +18,10 @@ cellular -- and shows whether the modem driver is what hung the boot.
 With start.bat nothing on the phone is flashed, erased or written; Android and its data are untouched. iOS keeps its
 own data in RAM, so every boot starts fresh. apps\: IPAs installed at every boot (see apps\说明.txt); assemble put
 System Check (GPU Check, Sensor Check and Motion Test in one, with Metal, Video, GPS and Effects tabs) and Map
-(OpenStreetMap) there, from their GitHub releases. To keep iOS's data between boots instead, see "Keeping iOS's data
-(optional)" below.
+(OpenStreetMap) there, from their GitHub releases, and LocalSend (https://github.com/localsend/localsend, Apache-2.0,
+licence in apps\LocalSend-LICENSE.txt: files between devices on the same Wi-Fi, as AirDrop cannot work here; built from
+its source by ios-alioth-devtools, not tried here yet). To keep iOS's data between boots instead, see "Keeping iOS's
+data (optional)" below.
 
 The phone's whole console log
 -----------------------------

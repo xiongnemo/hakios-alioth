@@ -112,7 +112,8 @@ iOS 的数据保留。（先「删除DSU.bat」再「安装DSU.bat」也行，�
   · 放进这个包的 apps 文件夹：每次启动时电脑通过局域网把它们装到手机上（见 apps\说明.txt）
   · 手机上的「IPA 安装」App：输入下载地址，或者在 Safari /「文件」里打开 .ipa →「共享」→「IPA 安装」
   实测：开源天气应用 OSS Weather 2.14.0 能装、能联网显示天气。手机重启后装的应用会消失
-  （apps 文件夹里自带 System Check 和 Map，组装时从它们的 GitHub Releases 下载，所以每次启动都会自动装上；
+  （apps 文件夹里自带 System Check、Map 和 LocalSend（同一 Wi-Fi 下传文件，见 apps\说明.txt），组装时从
+  GitHub Releases 下载，所以每次启动都会自动装上；
   从小到大依次装，几百 MB 的游戏最后装）
 - Map（自带）：OpenStreetMap 地图，2.0 起是矢量地图，用 GPU 绘制（OpenGL ES 或 Metal；苹果地图已从系统里去掉）。拖动、双指缩放、
   定位蓝点和精度圈；右下角按钮依次切换 不跟随 / 跟随 / 跟随并显示朝向（真北）；顶上可以搜地名

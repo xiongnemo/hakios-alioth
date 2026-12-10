@@ -272,7 +272,9 @@ IPA 在各个仓库的 Releases 页面。
 - **不支持 AirDrop。** AirDrop 两台设备之间的连接用的是 AWDL，苹果自己的 Wi-Fi 点对点协议，iPhone 上由博通的
   Wi-Fi 芯片提供。这台手机的 Wi-Fi 是高通 QCA6390，它的固件不开放：没有监听模式（Linux 也因此对
   这颗芯片关掉了监听模式，提交 3f6e6c3291ed），换信道也由固件自己决定，所以在它上面做不出 AWDL。只有外接
-  USB 无线网卡才有可能，那要几个月的工作，目前不打算做。
+  USB 无线网卡才有可能，那要几个月的工作，目前不打算做。同一 Wi-Fi 下的设备之间传文件：kit 的 `apps/` 里带了
+  [LocalSend](https://github.com/localsend/localsend)（Apache-2.0），由 [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools)
+  从它的源码编译；还没在这里试过。
 - 功耗：熄屏后面板睡眠、GPU 断电，但显示引擎还没有断电，处理器核心也还没有深度空闲：熄屏耗电约 450 mA（2026-12-05），
   满电约 10 小时。
 

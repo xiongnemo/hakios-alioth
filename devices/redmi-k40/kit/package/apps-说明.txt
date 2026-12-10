@@ -8,3 +8,6 @@
 - 不用电脑也能装：手机上的「IPA 安装」App（输入下载地址，或在 Safari /「文件」里打开 .ipa →「共享」）。
 - 试过能用：OSS Weather 2.14.0（开源天气应用，github.com/ossappscollective/oss-weather）。
   它的 3.x 版本标明要求 iOS 17，这里是 iOS 16.5，请用 2.14.0。
+- 自带 LocalSend 1.19.0（开源，github.com/localsend/localsend，Apache-2.0 许可，见 LocalSend-LICENSE.txt）：
+  同一 Wi-Fi 下和电脑、手机互传文件（这台手机做不了 AirDrop）。由 ios-alioth-devtools 从它的源码编译，
+  去掉了应用内购买；还没在这里试过。
