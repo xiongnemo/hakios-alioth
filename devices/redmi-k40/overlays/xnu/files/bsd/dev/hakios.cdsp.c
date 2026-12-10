@@ -1373,15 +1373,16 @@ step_header(void)
 	if (image.segments == 0) {
 		return false;
 	}
-	/* (asked first, and only read: whether TrustZone knows image 18 at all -- the upstream scm.h's PAS_IS_SUPPORTED) */
-	announce("ask TrustZone whether it supports image 18 (read only)");
+	/*
+	 * (asked first, and only read: whether TrustZone knows image 18 -- the upstream scm.h's PAS_IS_SUPPORTED. Told, never
+	 * a reason to stop: this phone's TrustZone answers 0 for EVERY image, the ones it starts too -- hakios.adreno.c's
+	 * step 11 on every boot: audio, modem, video, GPU all 0 -- and 0 for 18 on the first boot, 2026-12-10. INIT_IMAGE
+	 * below is the real question: it refuses an image TrustZone does not take, as for the audio and sensor DSPs.)
+	 */
+	announce("ask TrustZone whether it supports image 18 (read only; told, not a gate: this TrustZone says 0 for every image)");
 	result = scm("whether it supports image 18", SCM_PAS_IS_SUPPORTED, SCM_ONE_VALUE, PAS_CDSP, 0, 0, &answer);
-	if (result != 0 || answer != 1) {
-		printf("cdsp: %u: TRUSTZONE DOES NOT SAY IT SUPPORTS IMAGE 18: the call returns %d, its answer is %#llx\n", step, result,
-		    answer);
-		tell("cdsp: PAS_IS_SUPPORTED(18): %d, answer %#llx: not started\n", result, answer);
-		return false;
-	}
+	tell("cdsp: PAS_IS_SUPPORTED(18): %d, answer %#llx%s\n", result, answer, result == 0 && answer == 1 ? "" :
+	    " (this TrustZone says 0 for every image, those it starts too: INIT_IMAGE decides)");
 	if (dsp_words(&words)) {
 		show_words("the DSP has left words in the shared memory", &words);
 		announce("ask TrustZone to shut down a compute DSP that a kernel before this one may have left running");
