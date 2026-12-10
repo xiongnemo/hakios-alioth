@@ -1672,15 +1672,13 @@ mesa_available(void)
 		 * links a vertex output from a full register only, and ir3 left Impeller's porter-duff v_color (every
 		 * ColorFilter.mode over a layer) in a half one (air_finalize.c widen_vs_outputs16, HAKIOS_AIR_VS_OUT32).
 		 * metal_quad_helpers=1: helper invocations for a fragment stage that samples with an implicit LOD or takes
-		 * dfdx/dfdy (PIXLODENABLE; air_finalize.c fs_takes_derivatives, HAKIOS_AIR_QUAD_HELPERS). Off by default
-		 * until the phone has run them (LocalSend's Receive logo) */
-		if ((at = strstr(args, "metal_vs_out32=1")) != NULL && (at == args || at[-1] == ' ') &&
-		    getenv("HAKIOS_AIR_VS_OUT32") == NULL) {
+		 * dfdx/dfdy (PIXLODENABLE; air_finalize.c fs_takes_derivatives, HAKIOS_AIR_QUAD_HELPERS). DEFAULTS since
+		 * 2026-12-10 (the owner; the phone: LocalSend's logo right, G-PHONE unchanged): =0 turns each off */
+		if (!bootarg_off(args, "metal_vs_out32") && getenv("HAKIOS_AIR_VS_OUT32") == NULL) {
 			setenv("HAKIOS_AIR_VS_OUT32", "1", 0);
 			rw_print("metal_vs_out32=1: vertex stages' 16-bit outputs stored as 32 bits\n");
 		}
-		if ((at = strstr(args, "metal_quad_helpers=1")) != NULL && (at == args || at[-1] == ' ') &&
-		    getenv("HAKIOS_AIR_QUAD_HELPERS") == NULL) {
+		if (!bootarg_off(args, "metal_quad_helpers") && getenv("HAKIOS_AIR_QUAD_HELPERS") == NULL) {
 			setenv("HAKIOS_AIR_QUAD_HELPERS", "1", 0);
 			rw_print("metal_quad_helpers=1: helper invocations for fragment stages that take derivatives\n");
 		}
