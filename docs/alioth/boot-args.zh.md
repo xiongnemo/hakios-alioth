@@ -112,6 +112,7 @@ umi_bt=1 cam=5 torch=3 usb=3`；日常行里其余的都成了代码自己的默
 | `mesa_cache_files=1` | 1（默认关） | OpenGL ES 和 Metal 的着色器缓存（Mesa 的，在每个程序的 Library/Caches/hakios-mesa）改成每条一个文件，不用 Mesa 的数据库——数据库每次读写都要一把进程锁和两把文件锁：六个着色器编译线程不再排队等它 | 还没在手机上跑过 |
 | `gl_nodefer=1` | 1（默认关） | OpenGL ES：freedreno 每次提交都马上交给内核，不再把小的提交攒在一起（`tools/mesa/fd-nodefer.patch`）；为了合成器每帧结束时少等，代价是每帧多几次进内核的调用 | 还没在手机上跑过 |
 | `gl_ir3_threads=N` | 1–16（默认：在线处理器的一半，3） | OpenGL ES：这么多个着色器编译线程（`tools/mesa/ir3-compile-threads.patch`，和 Metal 的 `metal_ir3_threads` 一样） | 还没在手机上跑过 |
+| `gl_state_stream=1` | 1（默认关） | OpenGL ES：freedreno 从这次提交自己的缓冲区里切出每次绘制的状态（`tools/mesa/fd-state-stream.patch`，和 Metal 的 `metal_state_stream=1` 一样）：每个状态组不再对它的缓冲区加一次引用再放掉，提交刚加过的缓冲区不再去表里查一遍，表一开始就是上一次提交的大小——合成器这部分记账约占 backboardd 的 7%。交给 GPU 的命令不变 | 2026-12-10 写好，能编译；还没在手机上跑过 |
 | `appgl_wait_ms=N` | 毫秒（和 `appgl_fps` 一起） | GL App 提交画面时，等它下一块表面不在屏幕上了再交，让 App 按屏幕能接的速度跑，不用固定的上限 | 地图 App 原来卡在 60，开了约 85 帧/秒，但间隔不均匀 |
 | `metal_upload=1` | 1 | Metal 的 `replaceRegion` 在库锁外面拷贝数据 | 结果正确，量不出提升（时间花在暂存内存的分配上） |
 | `metal_ptr_slots=1` | 1 | Metal 翻译器接受存进局部变量的指针（变量里存字节偏移，指向哪里在翻译时记住），以及纹理数组（`array<texture2d<T>, N>` 绑成 N 个纹理，运行时选元素） | 电脑上的语料：能翻译的 3,499 → 3,501（照片的网格渲染、一个人像着色器），没有丢的；还没在手机上跑 |
@@ -136,6 +137,9 @@ umi_bt=1 cam=5 torch=3 usb=3`；日常行里其余的都成了代码自己的默
 | `metal_submit_now=1` | 1（关） | Metal：命令缓冲运行时（提交时）它的工作就交给内核：刷新之后驱动马上不等待地问一下它的围栏（`rwa_fence_peek`），这会让 freedreno 把压着的提交合成一次调用发出去。不开时要等完成队列去等这个缓冲时才发。顺序、围栏和等待都和以前一样。metal_stats=1 的 `submit/wait` 一行会数刷新和发送 | 2026-12-10 写好，能编译；还没在手机上跑过 |
 | `metal_wait_batch=1` | 1（关） | Metal：完成队列只等一次——等到目前已刷新的最新一个命令缓冲——然后按提交顺序把它前面的缓冲都完成，每个用的仍是它自己围栏的结果（GPU 只有一个环、按顺序执行，所以那时它们都已做完；这个检查只读内存，不进内核）。进内核的等待和队列之间的跳转都变少。代价：一个缓冲的完成（completed 回调、`waitUntilCompleted`、状态、GPUEndTime）最多会晚它后面那些缓冲的 GPU 时间才告知；开着 `metal_present_after_gpu=1` 时，要上屏的缓冲会结束一批。metal_stats=1 会数成批完成的缓冲 | 2026-12-10 写好，能编译；还没在手机上跑过 |
 | `metal_few_hops=1` | 1（关） | Metal：队列之间少跳几次：运行队列正在跑缓冲时，提交不再往它上面放块；App 指定了完成队列时，同一个命令缓冲的两个以上回调作为一个块按原顺序放过去 | 2026-12-10 写好，能编译；还没在手机上跑过 |
+| `metal_state_stream=1` | 1（关） | Metal：和 OpenGL ES 的 `gl_state_stream=1` 一样——freedreno 从提交自己的缓冲区里切出每次绘制的状态组，每组不再加引用、放引用，刚加过的缓冲区不再查表（`tools/mesa/fd-state-stream.patch`，HAKIOS_FD_STATE_STREAM）；Flutter 的 Runner 约 4% 花在这些记账上。metal_stats=1 的 `per draw` 一行会数状态环、省掉的查表和流式缓冲区 | 2026-12-10 写好，能编译；还没在手机上跑过 |
+| `metal_keep_desc=1` | 1（关） | Metal：着色器（device）缓冲区或图像原样再绑一次（同一个资源、同样的偏移和大小）时，freedreno 保留它的描述符，下次绘制不再重做一个 4 KB 的描述符集再整份拷贝（`tools/mesa/metal/fd6-keep-desc.patch`，HAKIOS_FD_KEEP_DESC）。Flutter 不绑着色器缓冲区（计数是 0），这是给绑的 App 用的。metal_stats=1 会数做了多少描述符集、保留了多少槽 | 2026-12-10 写好，能编译；还没在手机上跑过 |
+| `metal_draw_lean=1` | 1（关） | Metal：一次绘制只重做和上一次可能不同的部分：同一个管线、同样的附件就跳过附件检查；一个阶段绑的还是同样的对象就跳过绑定检查（缓冲区的偏移每次照样检查）；裁剪框变了才设；一个渲染过程的图像像纹理一样留着不解绑；参数缓冲区的成员只查一次（拒绝时才拼出名字）；库的指针直接从驱动自己的对象里读，不再每个发一条消息。拒绝的情况和说法都不变。metal_stats=1 的 `per draw` 一行会数省掉了什么 | 2026-12-10 写好，能编译；还没在手机上跑过 |
 | `gpu_fixes=MASK` | 0–0x1ff（默认 0：和以前一样） | 上游对 GPU 驱动的审查修复，每项一位。0x1：一次提交里重复出现的缓冲区只刷一次缓存。0x2：客户端关闭时只等它自己的最后一次提交。0x4：超过 2^20 个字的命令缓冲区拒收。0x8：已关闭的客户端不再创建任何东西。0x10：SMMU TLB 可能还缓存着的页留给 GPU；GPU 交回以后不再碰它的寄存器。0x20：GPU 可能还在写的缓冲区保留它自己的内存和它的 surface。0x40：拒绝请求的日志每次开机只记 64 条。0x80：adreno 的边界检查（大小为 0 的地址、zap 文件的打印、GMU 队列、运行结束时把 SMMU 流设成 fault）。0x100：kHakiosShow 只给 root。来自上游 d502c6c7、0afd3499、51fc677c、fc83e188、4b013877、7a9ecefe、840bad88、16254b65、b12ed454 | 还没跑（12-06：能编译） |
 | `gpu_ring_switch=1` | 1 | GPU 的命令环自己在各个 App 的页表之间切换（CP_SMMU_TABLE_UPDATE），处理器不用再等 GPU 做完一个 App 的工作才送下一个 App 的 | 还没在手机上跑过，不要用（第一次开机要有人在手机旁边） |
 
