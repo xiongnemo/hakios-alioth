@@ -6166,6 +6166,25 @@ rwa_fence_wait(struct rwa_device *device, void *fence, char *why, size_t why_siz
    return 0;
 }
 
+/* (2026-12-10, W11 A1) A fence asked about without waiting and without letting it go: the
+ * screen's fence_finish with a timeout of 0. On freedreno that call is more than a question --
+ * fence_flush hands the kernel every submit freedreno kept back to merge with later ones
+ * (should_defer: a submit of 30 buffers or fewer waits for the next one that is not, or for a
+ * wait), and only then reads the GPU's fence word in memory (no wait, no call into the kernel
+ * for that part). So right after rwa_flush this is "submit now": the command buffer's work
+ * reaches the GPU at its commit instead of when somebody next waits. No context is touched
+ * (the fence's batch was flushed by rwa_flush), as for rwa_fence_wait. 1: the GPU has passed
+ * the fence (or there is none), 0: not yet. */
+int
+rwa_fence_peek(struct rwa_device *device, void *fence)
+{
+   struct pipe_fence_handle *f = fence;
+
+   if (!device || !f)
+      return 1;
+   return device->screen->fence_finish(device->screen, NULL, f, 0) ? 1 : 0;
+}
+
 /*
  * ---------------------------------------------------------------------------------------
  * Drawing.

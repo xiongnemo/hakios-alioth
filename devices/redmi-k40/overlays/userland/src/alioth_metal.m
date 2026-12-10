@@ -667,6 +667,9 @@ static struct {
 	 * -aliothDeliverHandlers); looked up, not required */
 	void *(*flush)(struct rwa_device *, unsigned);
 	int (*fence_wait)(struct rwa_device *, void *, char *, size_t);
+	/* (2026-12-10, W11 A1) a fence asked about without a wait, freedreno's kept-back submits sent first (air_metal.h
+	 * rwa_fence_peek); looked up, not required: metal_submit_now=1 and metal_wait_batch=1 use it */
+	int (*fence_peek)(struct rwa_device *, void *);
 	/* (the K40's) what sampling a texture reads, channel by channel (air_metal.h rwa_texture_swizzle) */
 	int (*texture_swizzle)(struct rwa_texture *, const unsigned char *, char *, size_t);
 	/* (the K40's, 11-16) an attachment's contents let go: a pass's DontCare store (air_metal.h rwa_texture_discard) */
@@ -856,6 +859,113 @@ alioth_stat_avg(const uint64_t *t, const uint64_t *n, unsigned which)
 	return n[which] != 0 ? alioth_ms(t[which]) / (double)n[which] : 0.0;
 }
 
+/*
+ * (2026-12-10, W11 A1) THE SUBMIT / WAIT PATH, its switches -- each off by default, read once when the device is made
+ * (alioth_w11_setup; until then all off). Measured on Flutter Check's Runner (12-10): the path is ~25 % of the process,
+ * ~7 submits and ~2 waits a frame, every command buffer one submit, one WAIT_FENCE and two queue hops of ours.
+ *   metal_nodefer=1     the probe: HAKIOS_FD_NODEFER set in this process (tools/mesa/fd-nodefer.patch, as gl_nodefer=1
+ *                       sets it for OpenGL ES) -- freedreno sends every submit to the kernel at once and keeps none back
+ *                       to merge; one boot against one without says whether kept-back submits leave the GPU idle
+ *   metal_submit_now=1  a command buffer's work sent to the kernel at its commit: rwa_fence_peek right after rwa_flush
+ *                       (-aliothDeliverHandlers), so that no buffer's work waits for the wait queue to reach it
+ *   metal_wait_batch=1  the wait queue waits once for the newest fence of the buffers flushed so far and completes those
+ *                       before it in commit order (-[AliothMetalCommandQueue aliothAwait:device:cut:then:])
+ *   metal_few_hops=1    fewer queue hops: a commit puts no block on the run queue while its drain is running anyway
+ *                       (-aliothCommitInOrder:), and a buffer's handlers for a named completion queue go there as one
+ *                       block, not one each (-aliothDeliverAll:)
+ */
+static struct { BOOL nodefer, submit_now, wait_batch, few_hops; } alioth_w11;
+
+static void
+alioth_w11_setup(void)
+{
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		char args[1100] = "";
+		size_t len = sizeof(args) - 1;
+
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
+			return;
+		}
+		alioth_w11.nodefer = strstr(args, "metal_nodefer=1") != NULL;
+		alioth_w11.submit_now = strstr(args, "metal_submit_now=1") != NULL;
+		alioth_w11.wait_batch = strstr(args, "metal_wait_batch=1") != NULL;
+		alioth_w11.few_hops = strstr(args, "metal_few_hops=1") != NULL;
+		if (alioth_w11.nodefer) {
+			/* (read by freedreno at its first submit, after this: set before device_open) */
+			setenv("HAKIOS_FD_NODEFER", "1", 0);
+			rw_print("metal_nodefer=1: freedreno sends every submit of this process at once (HAKIOS_FD_NODEFER)\n");
+		}
+		if (alioth_w11.submit_now || alioth_w11.wait_batch || alioth_w11.few_hops) {
+			rw_print("W11 submit/wait switches:%s%s%s\n", alioth_w11.submit_now ? " metal_submit_now=1" : "",
+			    alioth_w11.wait_batch ? " metal_wait_batch=1" : "", alioth_w11.few_hops ? " metal_few_hops=1" : "");
+		}
+	});
+}
+
+/* (2026-12-10, W11 A1) metal_stats=1: the submit / wait path counted, said a second in the window's line -- flushes and
+ * of them sent at commit (metal_submit_now), fence waits and of them those that slept (50 us or more) and how long,
+ * blocks put on the wait queue and buffers completed in a batch without a sleep of their own (metal_wait_batch),
+ * handlers delivered and blocks put on completion queues for them, blocks put on the run queue */
+enum { SW_FLUSH, SW_SENT, SW_WAIT, SW_SLEPT, SW_SLEPT_T, SW_HOP, SW_BATCHED, SW_HANDLER, SW_HANDLER_HOP, SW_RUN_HOP,
+	SW_N };
+static uint64_t alioth_sw_counts[SW_N];
+
+static void
+alioth_sw_count(unsigned which, uint64_t n)
+{
+	if (alioth_stats_on) {
+		__atomic_fetch_add(&alioth_sw_counts[which], n, __ATOMIC_RELAXED);
+	}
+}
+
+/* (2026-12-10, W11 A1) a mach time for a metal_stats=1 measure only (0 when it is off: alioth_stat ignores it then) */
+static uint64_t
+alioth_stat_now(void)
+{
+	return alioth_stats_on ? mach_absolute_time() : 0;
+}
+
+/* (2026-12-10, W11 A1) rwa_fence_wait, counted with metal_stats=1: every wait, and those that slept */
+static int
+alioth_fence_wait(struct rwa_device *device, void *fence, char *why, size_t size)
+{
+	uint64_t t0 = alioth_stat_now();
+	int rc = mesa.fence_wait(device, fence, why, size);
+
+	if (alioth_stats_on) {
+		uint64_t took = mach_absolute_time() - t0;
+
+		alioth_sw_count(SW_WAIT, 1);
+		if (alioth_ms(took) >= 0.05) {
+			alioth_sw_count(SW_SLEPT, 1);
+			alioth_sw_count(SW_SLEPT_T, took);
+		}
+	}
+	return rc;
+}
+
+/* (2026-12-10, W11 A1) the window's submit / wait line, a second (alioth_stats_commit) */
+static void
+alioth_sw_line(double seconds)
+{
+	uint64_t c[SW_N];
+
+	for (unsigned i = 0; i < SW_N; i++) {
+		c[i] = __atomic_exchange_n(&alioth_sw_counts[i], 0, __ATOMIC_RELAXED);
+	}
+	if (seconds <= 0.0 || c[SW_FLUSH] + c[SW_WAIT] + c[SW_RUN_HOP] == 0) {
+		return;
+	}
+	rw_print("stats: submit/wait a second: %.1f flushes (%.1f sent at commit), %.1f fence waits (%.1f slept, %.2f ms "
+	    "each), %.1f blocks on the wait queue, %.1f buffers completed in a batch, %.1f handlers (%.1f blocks on "
+	    "completion queues), %.1f blocks on the run queue\n", c[SW_FLUSH] / seconds, c[SW_SENT] / seconds,
+	    c[SW_WAIT] / seconds, c[SW_SLEPT] / seconds, c[SW_SLEPT] ? alioth_ms(c[SW_SLEPT_T]) / (double)c[SW_SLEPT] : 0.0,
+	    c[SW_HOP] / seconds, c[SW_BATCHED] / seconds, c[SW_HANDLER] / seconds, c[SW_HANDLER_HOP] / seconds,
+	    c[SW_RUN_HOP] / seconds);
+}
+
 /* at each -commit: the window's line once 2 s have passed (whichever thread sees it first prints it) */
 static void
 alioth_stats_commit(void)
@@ -1006,6 +1116,7 @@ alioth_stats_commit(void)
 		    bc[BC_COPY_TRIMMED_BYTES] / 1024.0);
 	}
 	alioth_refused_line();          /* (2026-12-10, W10 P7.1) */
+	alioth_sw_line(alioth_ms(now - since) / 1000.0);        /* (2026-12-10, W11 A1) */
 	if (n[ST_BLIT] != 0) {
 		rw_print("stats: the processor's blits: %llu fill, %llu buffer to buffer, %llu buffer to texture, %llu texture "
 		         "to buffer, %llu texture to texture, %llu mipmaps\n", (unsigned long long)kinds[0],
@@ -1232,7 +1343,7 @@ static void
 alioth_gpu_lock(void)
 {
 	if (pthread_mutex_trylock(&alioth_gpu) != 0) {
-		uint64_t t0 = mach_absolute_time();
+		uint64_t t0 = alioth_stat_now();
 
 		pthread_mutex_lock(&alioth_gpu);
 		alioth_stat(ST_LOCK, t0);
@@ -1440,7 +1551,7 @@ alioth_flush_wait(struct rwa_device *device, char *why, size_t size)
 static int
 alioth_finish(struct rwa_device *device, char *why, size_t size)
 {
-	uint64_t t0 = mach_absolute_time();
+	uint64_t t0 = alioth_stat_now();
 	int rc = alioth_flush_wait(device, why, size);
 
 	alioth_stat(ST_FINISH, t0);
@@ -1739,6 +1850,7 @@ mesa_available(void)
 	*(void **)&mesa.buffer_wait = dlsym(mesa.handle, "rwa_buffer_wait");
 	*(void **)&mesa.flush = dlsym(mesa.handle, "rwa_flush");
 	*(void **)&mesa.fence_wait = dlsym(mesa.handle, "rwa_fence_wait");
+	*(void **)&mesa.fence_peek = dlsym(mesa.handle, "rwa_fence_peek");
 	*(void **)&mesa.texture_swizzle = dlsym(mesa.handle, "rwa_texture_swizzle");
 	*(void **)&mesa.texture_discard = dlsym(mesa.handle, "rwa_texture_discard");
 	*(void **)&mesa.query_begin = dlsym(mesa.handle, "rwa_query_begin");
@@ -2369,6 +2481,9 @@ struct gem_close { uint32_t handle, pad; };
 /* (the K40's) its buffers run in enqueue order: a place taken at -enqueue, the run at -commit once it is first */
 - (void)aliothEnqueue:(AliothMetalCommandBuffer *)buffer;
 - (void)aliothCommitInOrder:(AliothMetalCommandBuffer *)buffer;
+/* (2026-12-10, W11 A1, metal_wait_batch=1) a flushed buffer's wait for the GPU, batched with the others' */
+- (void)aliothAwait:(void *)fence device:(struct rwa_device *)device cut:(BOOL)cut
+	       then:(void (^)(int waited, const char *why, uint64_t end))complete;
 @end
 
 @interface AliothMetalCommandBuffer : _MTLCommandBuffer
@@ -3217,6 +3332,7 @@ alioth_mirror_texture(id device, MTLTextureDescriptor *d, char *base, NSUInteger
 		 * application's own Library/Caches, at most 64 MB -- the data volume is in memory. Boot-arg mesa_cache=0: none.
 		 * Read when the screen is made, so set before device_open. */
 		alioth_shader_cache_env();
+		alioth_w11_setup();     /* (2026-12-10, W11 A1: metal_nodefer's variable is read at freedreno's first submit) */
 		_mesa = mesa.device_open(why, sizeof(why));
 		alioth_stats_device = _mesa;   /* (11-17: its pipeline times in the metal_stats window) */
 		rw_print("the compiler library %s\n",
@@ -3729,17 +3845,30 @@ alioth_mirror_texture(id device, MTLTextureDescriptor *d, char *base, NSUInteger
  * programs this way. Metal's own form of it was never tried on this device; its synchronous form is, every round
  * (System Check's source-built kernels), so this one is made of that one and answers at once, like the pipelines above.
  */
+/*
+ * (2026-12-10, W11 A1) ... and now off the caller's thread, as Metal's own is (MTLCompilerService answers later, and the
+ * handler may be called on any thread -- Metal's contract): the synchronous form on a global queue, then the handler
+ * there. Answering at once held Flutter's raster thread 0.9-1.25 s in one compile at its launch (psample, 12-10). The
+ * source is copied (a mutable string may change after the call returns); the options, the handler and this device are
+ * kept by the block until it has run.
+ */
 - (void)newLibraryWithSource:(NSString *)source
 		     options:(id)options
 	   completionHandler:(void (^)(id, NSError *))handler
 {
-	NSError *error = nil;
-	id library = [self newLibraryWithSource:source options:options error:&error];
+	NSString *text = [[source copy] autorelease];
 
-	if (handler != NULL) {
-		handler(library, error);
-	}
-	[library release];
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+		@autoreleasepool {
+			NSError *error = nil;
+			id library = [self newLibraryWithSource:text options:options error:&error];
+
+			if (handler != NULL) {
+				handler(library, error);
+			}
+			[library release];
+		}
+	});
 }
 
 /*
@@ -8108,7 +8237,22 @@ alioth_clear_semaphore_debt(id commandBuffer)
 	}
 }
 
+/* (2026-12-10, W11 A1, metal_wait_batch=1) a buffer flushed with a fence and waiting to be seen done: its fence, the device
+ * it was flushed on, whether it ends a batch, and what is left of its completion once the fence is waited for */
+struct alioth_await {
+	void *fence;
+	struct rwa_device *device;
+	BOOL cut;
+	void (^complete)(int waited, const char *why, uint64_t end);      /* copied to the heap; let go once called */
+};
+
 @implementation AliothMetalCommandQueue {
+	/* (2026-12-10, W11 A1, metal_wait_batch=1) buffers flushed and not yet completed, in commit order; a drain of them is
+	 * on the wait queue (-aliothAwait:device:cut:then:) */
+	struct alioth_await *_awaits;
+	unsigned _awaitCount, _awaitRoom;
+	BOOL _awaitDraining;
+	os_unfair_lock _awaitLock;
 	AliothMetalDevice *_owner;
 	NSUInteger _outstanding;        /* buffers of this queue that still hold a slot */
 	NSUInteger _made, _returned;
@@ -8446,11 +8590,29 @@ alioth_run_thread(void)
 - (void)aliothCommitInOrder:(AliothMetalCommandBuffer *)buffer
 {
 	if (alioth_run_thread()) {
-		[self aliothEnqueue:buffer];
-		/* (the block keeps this queue, and the buffer is in _order, which keeps it, until it has run) */
-		dispatch_async([self aliothRunQueue], ^{
-			[self aliothDrainInOrder];
-		});
+		BOOL start = YES;
+
+		/*
+		 * (2026-12-10, W11 A1) metal_few_hops=1: no block when the run queue's drain is running -- it takes this buffer
+		 * in its turn. Decided under the lock the drain ends under: it ends (-aliothDrainInOrder: _draining NO) only
+		 * after seeing the list's head not committed or no head, and this buffer was committed (-commit) and is in the
+		 * list before the lock is taken here, so a drain seen running cannot miss it; one seen ended gets the block.
+		 */
+		if (alioth_w11.few_hops) {
+			@synchronized (self) {
+				[self aliothEnqueue:buffer];
+				start = !_draining;
+			}
+		} else {
+			[self aliothEnqueue:buffer];
+		}
+		if (start) {
+			alioth_sw_count(SW_RUN_HOP, 1);
+			/* (the block keeps this queue, and the buffer is in _order, which keeps it, until it has run) */
+			dispatch_async([self aliothRunQueue], ^{
+				[self aliothDrainInOrder];
+			});
+		}
 		return;
 	}
 	[self aliothEnqueue:buffer];
@@ -8482,8 +8644,115 @@ alioth_run_thread(void)
 	}
 }
 
+/*
+ * (2026-12-10, W11 A1) metal_wait_batch=1: THE BUFFERS' WAITS FOR THE GPU, BATCHED. Without the switch each buffer puts a
+ * block of its own on the wait queue that waits for its own fence -- a queue hop per buffer, and a WAIT_FENCE call into
+ * the kernel for each one the GPU has not passed yet. With it a flushed buffer goes on this list, and a drain on the wait
+ * queue -- put there only when none is there already -- takes the whole list, waits ONCE for the newest fence in it, and
+ * then completes the buffers in commit order, each with the wait for its own fence as before (-aliothAwaitBatch:), which
+ * by then freedreno answers from the GPU's fence word in memory without calling the kernel: each buffer's status and
+ * error are still its own fence's. Sound because there is one ring and it runs in order: HakiosGPU puts every client's
+ * submissions on the one ring, its fences one sequence (hakios_gpu_last(); a submit queue's priority is not kept), so the
+ * newest fence passed means every one before it was reached. The price: a buffer is told complete when the newest of its
+ * batch is, up to that one's GPU time later -- so a buffer whose presents wait for its GPU (metal_present_after_gpu=1)
+ * ends its batch (`cut`). Completed handlers, -waitUntilCompleted and the events keep their order and promises.
+ */
+- (void)aliothAwait:(void *)fence device:(struct rwa_device *)device cut:(BOOL)cut
+	       then:(void (^)(int waited, const char *why, uint64_t end))complete
+{
+	void (^kept)(int, const char *, uint64_t) = [complete copy];
+	BOOL start;
+
+	os_unfair_lock_lock(&_awaitLock);
+	if (_awaitCount == _awaitRoom) {
+		unsigned room = _awaitRoom != 0 ? _awaitRoom * 2 : 8;
+		struct alioth_await *grown = realloc(_awaits, room * sizeof(*grown));
+
+		if (grown == NULL) {
+			rw_print("out of memory for the list of command buffers waiting for the GPU\n");
+			abort();
+		}
+		_awaits = grown;
+		_awaitRoom = room;
+	}
+	_awaits[_awaitCount++] = (struct alioth_await) { .fence = fence, .device = device, .cut = cut, .complete = kept };
+	start = !_awaitDraining;
+	_awaitDraining = YES;
+	os_unfair_lock_unlock(&_awaitLock);
+	if (start) {
+		alioth_sw_count(SW_HOP, 1);
+		/* (the block keeps this queue until the list is empty) */
+		dispatch_async([self aliothWaitQueue], ^{
+			[self aliothAwaitDrain];
+		});
+	}
+}
+
+/* (W11 A1) on the wait queue: the list taken whole, again and again, until it is found empty under its lock */
+- (void)aliothAwaitDrain
+{
+	for (;;) {
+		struct alioth_await *batch;
+		unsigned count, room;
+
+		os_unfair_lock_lock(&_awaitLock);
+		if (_awaitCount == 0) {
+			_awaitDraining = NO;
+			os_unfair_lock_unlock(&_awaitLock);
+			return;
+		}
+		batch = _awaits;
+		count = _awaitCount;
+		room = _awaitRoom;
+		_awaits = NULL;
+		_awaitCount = _awaitRoom = 0;
+		os_unfair_lock_unlock(&_awaitLock);
+		[self aliothAwaitBatch:batch count:count];
+		/* (the array kept for the next batch when no other was made meanwhile) */
+		os_unfair_lock_lock(&_awaitLock);
+		if (_awaits == NULL) {
+			_awaits = batch;
+			_awaitRoom = room;
+			batch = NULL;
+		}
+		os_unfair_lock_unlock(&_awaitLock);
+		free(batch);
+	}
+}
+
+/* (W11 A1) one batch, in commit order: each run of it up to a `cut` waited for at its newest, then completed in order */
+- (void)aliothAwaitBatch:(struct alioth_await *)batch count:(unsigned)count
+{
+	unsigned first = 0;
+
+	while (first < count) {
+		unsigned last = first;
+		char why[512] = { 0 };
+
+		while (last + 1 < count && !batch[last].cut) {
+			last++;
+		}
+		int waited = alioth_fence_wait(batch[last].device, batch[last].fence, why, sizeof(why));
+		uint64_t end = mach_absolute_time();
+
+		for (unsigned i = first; i < last; i++) {
+			char own[512] = { 0 };
+			int w = alioth_fence_wait(batch[i].device, batch[i].fence, own, sizeof(own));
+
+			alioth_sw_count(SW_BATCHED, 1);
+			batch[i].complete(w, own, w == 0 ? end : mach_absolute_time());
+			[batch[i].complete release];
+		}
+		batch[last].complete(waited, why, end);
+		[batch[last].complete release];
+		first = last + 1;
+	}
+}
+
 - (void)dealloc
 {
+	/* (W11 A1: empty by now -- the drain's block keeps this queue until it is) */
+	free(_awaits);
 	/* Only the copy this driver keeps itself: the one in Apple's ivar belongs to
 	 * -[_MTLCommandQueue dealloc], and releasing it twice would be worse than leaking
 	 * one dispatch queue in the Metal where that dealloc does not. */
@@ -8581,6 +8850,7 @@ static void alioth_ca_metal_hung(void) __attribute__((noreturn));
 	/* (the K40's, 11-16) render passes made on it; the visibility step whose query runs now (-aliothQueryStep:) */
 	unsigned _passes;
 	AliothMetalQuery *_activeQuery;
+	BOOL _queriesBegun;             /* (2026-12-10, W11 A1) a query of its was begun (-aliothQueryStep:): results to read */
 	struct alioth_keep _keep;       /* (11-19) what its works refer to, kept once each until it goes */
 	/* (12-09, W9 A3.2) metal_nocopy=1: the mirrors its works name (retained), whether each may be written, and the serial
 	 * its run took (AliothMirror) */
@@ -8626,6 +8896,7 @@ static void alioth_ca_metal_hung(void) __attribute__((noreturn));
 		return;
 	}
 	_activeQuery = step;
+	_queriesBegun = YES;
 }
 
 /*
@@ -8638,6 +8909,12 @@ static void alioth_ca_metal_hung(void) __attribute__((noreturn));
 	unsigned count = 0;
 	char why[256] = "";
 
+	/* (2026-12-10, W11 A1) no query begun, nothing to read or let go: every work of every buffer was sent +class and
+	 * -isKindOfClass: here (2.1 % of Flutter Check's Runner) for the few buffers that count visibility. A query exists
+	 * only where -aliothQueryStep: began one, which says so -- the same work done, without the walk. */
+	if (!_queriesBegun) {
+		return;
+	}
 	for (id item in _work) {
 		if (![item isKindOfClass:[AliothMetalQuery class]] || ((AliothMetalQuery *)item)->query == NULL) {
 			continue;
@@ -8791,7 +9068,7 @@ static void alioth_ca_metal_hung(void) __attribute__((noreturn));
 	_status = RW_CB_ENQUEUED;   /* nothing is pending yet */
 	_owesSlot = YES;
 	[queue aliothTookSlot];
-	_created = mach_absolute_time();
+	_created = alioth_stat_now();   /* (W11 A1: read only by metal_stats=1) */
 	_ranGroup = dispatch_group_create();
 	dispatch_group_enter(_ranGroup);
 	return self;
@@ -9036,7 +9313,7 @@ alioth_half_texels(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t *
 		    [b->destination mesaBuffer] : NULL;
 
 		if (src != NULL && dst != NULL) {
-			alioth_stat(ST_BLIT_GPU, mach_absolute_time());
+			alioth_stat(ST_BLIT_GPU, alioth_stat_now());
 			if (mesa.buffer_copy(dst, b->destinationOffset, src, b->sourceOffset, b->length, why, size) != 0) {
 				[self failWith:why];
 				return NO;
@@ -9049,7 +9326,7 @@ alioth_half_texels(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t *
 		    [b->destination mesaBuffer] : NULL;
 
 		if (dst != NULL) {
-			alioth_stat(ST_BLIT_GPU, mach_absolute_time());
+			alioth_stat(ST_BLIT_GPU, alioth_stat_now());
 			if (mesa.buffer_fill(dst, b->destinationOffset, b->length, (unsigned char)b->value, why, size) != 0) {
 				[self failWith:why];
 				return NO;
@@ -9069,7 +9346,7 @@ alioth_half_texels(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t *
 			[self failWith:why];
 			return NO;
 		}
-		alioth_stat(ST_BLIT_GPU, mach_absolute_time());
+		alioth_stat(ST_BLIT_GPU, alioth_stat_now());
 		if (mesa.texture_resolve(device, [b->source mesaTexture], [b->destination mesaTexture], why, size) != 0) {
 			[self failWith:why];
 			return NO;
@@ -9106,7 +9383,7 @@ alioth_half_texels(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t *
 			const unsigned z[3] = { (unsigned)b->size.width, (unsigned)b->size.height,
 			    (unsigned)MAX(b->size.depth, 1) };
 
-			alioth_stat(ST_BLIT_GPU, mach_absolute_time());
+			alioth_stat(ST_BLIT_GPU, alioth_stat_now());
 			if (mesa.texture_copy(dst, (unsigned)b->destinationLevel, (unsigned)b->destinationSlice, dor, src,
 			    (unsigned)b->sourceLevel, (unsigned)b->sourceSlice, so, z, why, size) != 0) {
 				[self failWith:why];
@@ -9121,14 +9398,14 @@ alioth_half_texels(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t *
 	 * slice 0 of 8-bit formats only, after waiting for everything. If the library declines, that road.
 	 */
 	if (b->kind == ALIOTH_BLIT_MIPMAPS && mesa.texture_mipmaps != NULL && [b->destination mesaTexture] != NULL) {
-		alioth_stat(ST_BLIT_GPU, mach_absolute_time());
+		alioth_stat(ST_BLIT_GPU, alioth_stat_now());
 		if (mesa.texture_mipmaps([b->destination mesaTexture], why, size) == 0) {
 			return YES;
 		}
 		RW_AGAIN("mipmaps by the GPU: %s; by the processor instead\n", why);
 		why[0] = 0;
 	}
-	alioth_stat(ST_BLIT, mach_absolute_time());
+	alioth_stat(ST_BLIT, alioth_stat_now());
 	if (alioth_stats_on && b->kind < 8) {
 		__atomic_fetch_add(&alioth_blit_kinds[b->kind], 1, __ATOMIC_RELAXED);
 	}
@@ -9880,7 +10157,7 @@ alioth_strict(void)
 			 * order once its fence has been paid, off this thread (-aliothDeliverHandlers): later than the point
 			 * Metal names, never before the work it stands for.
 			 */
-			alioth_stat(ST_SIGNAL, mach_absolute_time());
+			alioth_stat(ST_SIGNAL, alioth_stat_now());
 			(void)device;
 			if (_signals == nil) {
 				_signals = [[NSMutableArray alloc] init];
@@ -10388,7 +10665,8 @@ alioth_tile_skip_any(void)
 		return NO;
 	}
 
-	uint64_t drawn = mach_absolute_time();
+	/* (2026-12-10, W11 A1: the clock read only for metal_stats=1 -- it was one read a draw whatever the switch said) */
+	uint64_t drawn = alioth_stat_now();
 
 	if (mesa.render_draw([work->render render], &draw, why, size) != 0) {
 		rw_print("the draw failed: %s\n", why);
@@ -10705,13 +10983,45 @@ alioth_tile_skip_any(void)
 {
 	dispatch_queue_t queue = [_queue aliothCompletionQueue];
 
+	alioth_sw_count(SW_HANDLER, 1);
 	if (queue != nil) {
+		alioth_sw_count(SW_HANDLER_HOP, 1);
 		/* dispatch_async copies the block, which retains both this buffer and the
 		 * handler it carries, so the buffer outlives its own completion. */
 		dispatch_async(queue, ^{ handler(self); });
 		return;
 	}
 	handler(self);
+}
+
+/*
+ * (2026-12-10, W11 A1) A buffer's handlers of one kind, in the order they were added. metal_few_hops=1: for a named
+ * completion queue, two or more of them go there as ONE block that calls them in that order -- the same queue, the same
+ * order, the same thread kind; one hop instead of one each (on a serial queue, as CoreAnimation's is, nothing else can
+ * differ: they ran one after another there before too).
+ */
+- (void)aliothDeliverAll:(NSArray *)handlers
+{
+	NSUInteger count = [handlers count];
+	dispatch_queue_t queue;
+
+	if (count == 0) {
+		return;
+	}
+	if (alioth_w11.few_hops && count > 1 && (queue = [_queue aliothCompletionQueue]) != nil) {
+		alioth_sw_count(SW_HANDLER, count);
+		alioth_sw_count(SW_HANDLER_HOP, 1);
+		/* (the copied block retains the array and this buffer, as -aliothDeliver:'s does the handler) */
+		dispatch_async(queue, ^{
+			for (id handler in handlers) {
+				((void (^)(id))handler)(self);
+			}
+		});
+		return;
+	}
+	for (id handler in handlers) {
+		[self aliothDeliver:(void (^)(id))handler];
+	}
 }
 
 - (void)addScheduledHandler:(void (^)(id))handler
@@ -10784,6 +11094,21 @@ alioth_tile_skip_any(void)
 
 	if (device != NULL && mesa.flush != NULL && _status != RW_CB_ERROR) {
 		fence = mesa.flush(device, async ? 1 : 0);
+		alioth_sw_count(SW_FLUSH, 1);
+		/*
+		 * (2026-12-10, W11 A1) metal_submit_now=1: THE WORK TO THE KERNEL NOW. rwa_flush flushes the context's batch,
+		 * but freedreno keeps a submit of 30 buffers or fewer back to merge it with the next (should_defer,
+		 * freedreno_ringbuffer_sp.c) and sends what it kept only at a larger submit or at a wait -- the wait queue's
+		 * fence_finish for this buffer, which comes after the previous buffer's WAIT_FENCE has returned: the GPU may
+		 * stand idle in between, and the send runs on the wait queue against this thread's next submit (psynch on
+		 * freedreno's submit lock). rwa_fence_peek sends it here (its fence_finish of 0 flushes the kept submits; the
+		 * question it then asks is answered from memory). Order is kept: the kept submits go in the order made, all
+		 * before any later one, on the one ring; the fence and its wait below are the same as without the switch.
+		 */
+		if (async && fence != NULL && alioth_w11.submit_now && mesa.fence_peek != NULL) {
+			(void)mesa.fence_peek(device, fence);
+			alioth_sw_count(SW_SENT, 1);
+		}
 		alioth_stat(ST_FLUSH, flushed);
 		flushed = mach_absolute_time();
 	}
@@ -10792,9 +11117,7 @@ alioth_tile_skip_any(void)
 	BOOL late = async && [scheduled count] > 0 && alioth_present_after_gpu();
 
 	if (!late) {
-		for (id handler in scheduled) {
-			[self aliothDeliver:(void (^)(id))handler];
-		}
+		[self aliothDeliverAll:scheduled];      /* (W11 A1: one by one as before, unless metal_few_hops=1) */
 		[scheduled release];
 		scheduled = nil;
 	}
@@ -10813,21 +11136,17 @@ alioth_tile_skip_any(void)
 
 		_done = done;
 		dispatch_group_enter(done);
-		dispatch_async([_queue aliothWaitQueue], ^{
-			char why[512] = { 0 };
-
-			int waited = mesa.fence_wait(device, fence, why, sizeof(why));
-			uint64_t end = mach_absolute_time();
-
+		/* (2026-12-10, W11 A1) what follows the GPU's wait, apart from it: after the wait made below, or after a batch's
+		 * (metal_wait_batch=1) -- `waited` and `why` are this buffer's own fence's either way, `end` when it was seen
+		 * done. On the wait queue, in commit order. */
+		void (^complete)(int, const char *, uint64_t) = ^(int waited, const char *why, uint64_t end) {
 			alioth_stat(ST_GPU, flushed);
 			/* (this queue's buffers are waited for in order, here: the one before was seen done at its end) */
 			_gpuStart = MAX(flushed, _queue.aliothLastGPUEnd);
 			_gpuEnd = end;
 			_queue.aliothLastGPUEnd = end;
 			if (late) {
-				for (id handler in scheduled) {
-					[self aliothDeliver:(void (^)(id))handler];
-				}
+				[self aliothDeliverAll:scheduled];
 				[scheduled release];
 			}
 			/* (the events first, in the buffer's order: the GPU reached them before it finished the buffer;
@@ -10850,11 +11169,23 @@ alioth_tile_skip_any(void)
 				_status = RW_CB_COMPLETED;
 			}
 			[self aliothQueriesBack:waited == 0];
-			for (id handler in completed) {
-				[self aliothDeliver:(void (^)(id))handler];
-			}
+			[self aliothDeliverAll:completed];
 			[completed release];
 			dispatch_group_leave(done);
+		};
+
+		if (alioth_w11.wait_batch) {
+			/* (copied there; a presenting buffer that waits for its GPU ends its batch: -aliothAwait:... says why) */
+			[_queue aliothAwait:fence device:device cut:late then:complete];
+			return;
+		}
+		alioth_sw_count(SW_HOP, 1);
+		dispatch_async([_queue aliothWaitQueue], ^{
+			char why[512] = { 0 };
+
+			int waited = alioth_fence_wait(device, fence, why, sizeof(why));
+
+			complete(waited, why, mach_absolute_time());
 		});
 		return;
 	}

@@ -1595,6 +1595,12 @@ void rwa_set_trace(void (*fn)(const char *line));
 void rwa_device_set_index_walk(struct rwa_device *device, unsigned walk);
 int rwa_fence_wait(struct rwa_device *device, void *fence, char *why, size_t why_size);
 
+/* (2026-12-10, W11 A1) A fence of rwa_flush asked about without a wait, the reference kept: every
+ * submit up to it handed to the kernel first (freedreno merges small submits and sends them only
+ * at the next large one or at a wait -- this is that send, now), then 1 when the GPU has passed
+ * it (or fence is NULL), 0 when not yet. No context is touched; any thread may call it. */
+int rwa_fence_peek(struct rwa_device *device, void *fence);
+
 /* (the K40's) A texture view over the whole of `texture`: a second texture sharing its
  * memory, in shape->pixel_format (one of the same texel size and kind) and shape->type (one
  * Metal allows, rwa_texture_subview); the rest of `shape` is ignored. Destroyed with
