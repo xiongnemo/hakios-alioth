@@ -175,6 +175,14 @@ shader_cache_env_once(void)
 	if (strstr(args, "gl_nodefer=1") != NULL) {
 		setenv("HAKIOS_FD_NODEFER", "1", 0);
 	}
+	/* (2026-12-10, W11 A2) gl_state_stream=1: freedreno streams each draw's state groups out of the submit's own BOs --
+	 * no BO reference and release per group, no table lookup for the BO it appended last, the BO tables made their
+	 * size at once (tools/mesa/fd-state-stream.patch, HAKIOS_FD_STATE_STREAM; Metal's metal_state_stream=1): the
+	 * compositor's BO churn, ~7 % of backboardd (12-10). Read at freedreno's first submit, after this. Off by default */
+	const char *stream = strstr(args, "gl_state_stream=1");
+	if (stream != NULL && (stream == args || stream[-1] == ' ')) {
+		setenv("HAKIOS_FD_STATE_STREAM", "1", 0);
+	}
 	/* (2026-12-08, W9 B3a) gl_ir3_threads=N (1-16): so many ir3 compile threads for OpenGL ES instead of half the
 	 * processors online (tools/mesa/ir3-compile-threads.patch, HAKIOS_IR3_THREADS; Metal's metal_ir3_threads) */
 	const char *thr = strstr(args, "gl_ir3_threads=");

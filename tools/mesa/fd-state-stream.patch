@@ -1,0 +1,246 @@
+freedreno: HAKIOS_FD_STATE_STREAM=1 -- per-draw state streamed out of the submit's own BOs (hakios, W11 A2; gl_osmesa.c
+sets it for gl_state_stream=1, the Metal driver for metal_state_stream=1). Off: as before.
+
+Every state group a draw builds is a streaming ring already, cut out of a BO the submit shares among them; but each
+took a reference on that BO when it was made and gave it back when fd6_state_emit let it go, and each emit looked the
+BO up in the submit's table again -- fd_bo_ref / fd_bo_del / fd_submit_append_bo, ~4 % of Flutter's Runner on the
+Metal driver and ~7 % of backboardd (psample, 2026-12-10). With it: the submit holds each streaming BO once
+(hk_stream_bos, released in fd_submit_sp_destroy after every ring cut from it -- freedreno_ringbuffer.h's contract),
+the rings borrow it (hk_borrowed: no ref, no del), a ring whose BO is the one this submit appended last for its kind of
+target is not looked up again (hk_last_bo: in the tables and referenced by them), the next streaming BO is twice the
+last up to 256 KB (fewer ring-heap allocations), and the BO tables start at the size the last submit's reached
+(_mesa_hash_table_reserve). Counters in hakios_fd_stat (freedreno_ringbuffer.h), read by libhakios.air.
+
+--- a/src/freedreno/drm/freedreno_ringbuffer.h
++++ b/src/freedreno/drm/freedreno_ringbuffer.h
+@@ -56,6 +56,21 @@ enum fd_ringbuffer_flags {
+    _FD_RINGBUFFER_OBJECT = 0x8,
+ };
+ 
++/* (hakios, W11 A2) what the K40 port's freedreno switches did, for its Metal driver's metal_stats=1 line: libhakios.air
++ * reads and zeroes these (rwa_device_bind_counts) under its lock, which is where every one is counted -- on the
++ * context's thread, and only while its switch is on. Nothing reads them in OpenGL ES. */
++enum hakios_fd_stat_index {
++   HAKIOS_FD_STREAM_RINGS,     /* streaming rings cut without a BO reference of their own (HAKIOS_FD_STATE_STREAM=1) */
++   HAKIOS_FD_STREAM_SKIPS,     /* rings emitted whose BO was the submit's last one appended, so not looked up again */
++   HAKIOS_FD_STREAM_BOS,       /* streaming BOs the submits made, and their bytes */
++   HAKIOS_FD_STREAM_BO_BYTES,
++   HAKIOS_FD_TABLE_RESERVED,   /* submits whose BO tables were made the size of the last submit's at once */
++   HAKIOS_FD_DESC_SETS,        /* descriptor-set BOs made (a6xx fd6_build_bindless_state), whatever the switches */
++   HAKIOS_FD_DESC_KEPT,        /* buffer and image slots bound as they were, their descriptors kept (HAKIOS_FD_KEEP_DESC=1) */
++   HAKIOS_FD_STAT_N
++};
++extern uint64_t hakios_fd_stat[HAKIOS_FD_STAT_N];
++
+ /* A submit object manages/tracks all the state buildup for a "submit"
+  * ioctl to the kernel.  Additionally, with the exception of long-lived
+  * non-STREAMING stateobj rb's, rb's are allocated from the submit.
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+@@ -30,6 +30,38 @@
+ static pthread_cond_t  flush_cnd = PTHREAD_COND_INITIALIZER;
+ static pthread_mutex_t flush_mtx = PTHREAD_MUTEX_INITIALIZER;
+ 
++/* (hakios, W11 A2) freedreno_ringbuffer.h */
++uint64_t hakios_fd_stat[HAKIOS_FD_STAT_N];
++
++/*
++ * (hakios, W11 A2) HAKIOS_FD_STATE_STREAM=1: per-draw state streamed out of the submit's own BOs. Every state group a
++ * draw builds (fd6_build_user_consts, the fd6_emit_3d_state groups, the bindless and texture states) is a streaming
++ * ring already, cut out of a 32 KB BO the submit shares among them -- but each took a reference on that BO when it was
++ * made and gave it back when fd6_state_emit let it go, and each emit looked the BO up in the submit's table again:
++ * fd_bo_ref / fd_bo_del / fd_submit_append_bo were ~4 % of Flutter's Runner on the Metal driver and ~7 % of backboardd
++ * (psample, 2026-12-10). With it, as turnip's cs and u_upload stream: the submit holds each streaming BO once
++ * (hk_stream_bos), the rings borrow it, a ring whose BO is the one appended last is not looked up again, the next
++ * streaming BO is twice the last (up to HK_STREAM_MAX: fewer heap allocations for a draw-heavy submit), and the BO
++ * tables start at the size the last submit's reached (no growing rehash). The GL compositor sets it for gl_state_stream=1
++ * (gl_osmesa.c), the Metal driver for metal_state_stream=1 (alioth_metal.m). Read once, the first time a submit is made.
++ */
++#define HK_STREAM_MAX (256 * 1024)
++
++static bool
++hakios_state_stream(void)
++{
++   static int on = -1;
++
++   if (on < 0) {
++      const char *e = getenv("HAKIOS_FD_STATE_STREAM");
++      on = e != NULL && e[0] == '1';
++   }
++   return on;
++}
++
++/* the last destroyed hk_stream submit's table sizes (set on whichever thread destroys it; a hint, never a limit) */
++static unsigned hakios_bo_hint, hakios_suballoc_hint;
++
+ static void finalize_current_cmd(struct fd_ringbuffer *ring);
+ static struct fd_ringbuffer *
+ fd_ringbuffer_sp_init(struct fd_ringbuffer_sp *fd_ring, uint32_t size,
+@@ -138,7 +170,26 @@ fd_submit_suballoc_ring_bo(struct fd_submit *submit,
+       }
+    }
+ 
+-   if (!suballoc_bo) {
++   if (fd_submit->hk_stream) {
++      /* (hakios) the ring borrows the submit's BO (struct fd_submit_sp); a new one is the submit's, its creation
++       * reference held in hk_stream_bos until fd_submit_sp_destroy */
++      if (!suballoc_bo) {
++         uint32_t want = MAX2(fd_submit->hk_stream_size, SUBALLOC_SIZE);
++
++         while (want < size)
++            want *= 2;
++         suballoc_bo = fd_bo_new_ring(submit->pipe->dev, want);
++         APPEND(fd_submit, hk_stream_bos, suballoc_bo);
++         fd_submit->hk_stream_size = MIN2(want * 2, HK_STREAM_MAX);
++         suballoc_offset = 0;
++         hakios_fd_stat[HAKIOS_FD_STREAM_BOS]++;
++         hakios_fd_stat[HAKIOS_FD_STREAM_BO_BYTES] += want;
++      }
++      fd_ring->ring_bo = suballoc_bo;
++      fd_ring->offset = suballoc_offset;
++      fd_ring->hk_borrowed = true;
++      hakios_fd_stat[HAKIOS_FD_STREAM_RINGS]++;
++   } else if (!suballoc_bo) {
+       // TODO possibly larger size for streaming bo?
+       fd_ring->ring_bo = fd_bo_new_ring(submit->pipe->dev, SUBALLOC_SIZE);
+       fd_ring->offset = 0;
+@@ -170,6 +221,7 @@ fd_submit_sp_new_ringbuffer(struct fd_submit *submit, uint32_t size,
+     * increment the refcnt of the current ring
+     */
+    fd_ring->base.refcnt = 1;
++   fd_ring->hk_borrowed = false;   /* (hakios: set by fd_submit_suballoc_ring_bo for a hk_stream submit) */
+ 
+    if (flags & FD_RINGBUFFER_STREAMING) {
+       fd_submit_suballoc_ring_bo(submit, fd_ring, size);
+@@ -458,6 +510,15 @@ fd_submit_sp_destroy(struct fd_submit *submit)
+    fd_bo_del_array(fd_submit->suballoc_bos, fd_submit->nr_suballoc_bos);
+    free(fd_submit->suballoc_bos);
+ 
++   /* (hakios, W11 A2) the streaming BOs' creation references, after every ring cut from them is gone; and how big
++    * the tables grew, for the next submit's */
++   if (fd_submit->hk_stream) {
++      p_atomic_set(&hakios_bo_hint, fd_submit->nr_bos);
++      p_atomic_set(&hakios_suballoc_hint, fd_submit->nr_suballoc_bos);
++      fd_bo_del_array(fd_submit->hk_stream_bos, fd_submit->nr_hk_stream_bos);
++      free(fd_submit->hk_stream_bos);
++   }
++
+    if (fd_submit->out_fence)
+       fd_fence_del(fd_submit->out_fence);
+ 
+@@ -479,6 +540,20 @@ fd_submit_sp_new(struct fd_pipe *pipe, flush_submit_list_fn flush_submit_list)
+    fd_submit->bo_table = _mesa_pointer_hash_table_create(NULL);
+    fd_submit->suballoc_bo_table = _mesa_pointer_hash_table_create(NULL);
+ 
++   /* (hakios, W11 A2) HAKIOS_FD_STATE_STREAM=1: the tables at the last submit's size from the start, rather than grown
++    * through every size below it (mesa_hash_table_rehash under fd_submit_append_bo, 2026-12-10) */
++   fd_submit->hk_stream = hakios_state_stream();
++   if (fd_submit->hk_stream) {
++      unsigned bos = p_atomic_read(&hakios_bo_hint), suballoc = p_atomic_read(&hakios_suballoc_hint);
++
++      if (bos > 4)
++         _mesa_hash_table_reserve(fd_submit->bo_table, MIN2(bos, 1024));
++      if (suballoc > 4)
++         _mesa_hash_table_reserve(fd_submit->suballoc_bo_table, MIN2(suballoc, 1024));
++      if (bos > 4 || suballoc > 4)
++         hakios_fd_stat[HAKIOS_FD_TABLE_RESERVED]++;
++   }
++
+    slab_create_child(&fd_submit->ring_pool, &pipe->ring_pool);
+ 
+    fd_submit->flush_submit_list = flush_submit_list;
+@@ -527,7 +602,10 @@ fd_ringbuffer_sp_grow(struct fd_ringbuffer *ring, uint32_t size)
+ 
+    finalize_current_cmd(ring);
+ 
+-   fd_bo_del(fd_ring->ring_bo);
++   if (fd_ring->hk_borrowed)
++      fd_ring->hk_borrowed = false;   /* (hakios: the submit's BO, not this ring's to release; the new one is) */
++   else
++      fd_bo_del(fd_ring->ring_bo);
+    fd_ring->ring_bo = fd_bo_new_ring(pipe->dev, size);
+ 
+    ring->start = fd_bo_map(fd_ring->ring_bo);
+@@ -646,7 +724,8 @@ fd_ringbuffer_sp_destroy(struct fd_ringbuffer *ring)
+ {
+    struct fd_ringbuffer_sp *fd_ring = to_fd_ringbuffer_sp(ring);
+ 
+-   fd_bo_del(fd_ring->ring_bo);
++   if (!fd_ring->hk_borrowed)   /* (hakios: a borrowed BO is the submit's, released with it) */
++      fd_bo_del(fd_ring->ring_bo);
+ 
+    if (ring->flags & _FD_RINGBUFFER_OBJECT) {
+       fd_bo_del_array(fd_ring->u.reloc_bos, fd_ring->u.nr_reloc_bos);
+@@ -780,6 +859,7 @@ fd_ringbuffer_sp_new_object(struct fd_pipe *pipe, uint32_t size)
+ 
+    fd_ring->u.pipe = pipe;
+    fd_ring->ring_bo = fd_bo_ref(dev->suballoc_bo);
++   fd_ring->hk_borrowed = false;   /* (hakios: an object ring holds its own reference, as always) */
+    fd_ring->base.refcnt = 1;
+    fd_ring->u.last_submit_seqno = 0;
+ 
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.h
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.h
+@@ -71,6 +71,18 @@ struct fd_submit_sp {
+    flush_submit_list_fn flush_submit_list;
+ 
+    uint32_t seqno;
++
++   /* (hakios, W11 A2) HAKIOS_FD_STATE_STREAM=1 when this submit was made: its streaming BOs are held here, one reference
++    * each until the submit is destroyed, and the streaming rings cut from them hold none of their own -- the BO
++    * reference and release every per-draw state group paid (fd_bo_ref under fd_submit_sp_new_ringbuffer, fd_bo_del
++    * under fd_ringbuffer_sp_destroy). A ring of the submit is released before the submit is (freedreno_ringbuffer.h),
++    * so the BO outlives every ring cut from it. hk_stream_size: the next streaming BO's size, doubled each time up to
++    * HK_STREAM_MAX. hk_last_bo: the last BO emit_reloc_ring appended to this submit for a streaming [0] and an object
++    * [1] target -- in the tables, referenced by them, so not looked up again while it comes round again. */
++   bool hk_stream;
++   uint32_t hk_stream_size;
++   DECLARE_ARRAY(struct fd_bo *, hk_stream_bos);
++   struct fd_bo *hk_last_bo[2];
+ };
+ FD_DEFINE_CAST(fd_submit, fd_submit_sp);
+ 
+@@ -116,6 +128,10 @@ struct fd_ringbuffer_sp {
+    } u;
+ 
+    struct fd_bo *ring_bo;
++
++   /* (hakios, W11 A2) a streaming ring of a hk_stream submit: ring_bo is the submit's (hk_stream_bos), not referenced
++    * by this ring, so not released by it */
++   bool hk_borrowed;
+ };
+ FD_DEFINE_CAST(fd_ringbuffer, fd_ringbuffer_sp);
+ 
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp_reloc.h
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp_reloc.h
+@@ -61,11 +61,25 @@ static uint32_t X(fd_ringbuffer_sp_emit_reloc_ring)(
+                 .offset = fd_target->offset,
+              });
+    } else {
+-      X(fd_ringbuffer_sp_emit_reloc_nonobj)(ring, &(struct fd_reloc){
+-                .bo = bo,
+-                .iova = bo->iova + fd_target->offset,
+-                .offset = fd_target->offset,
+-             });
++      /* (hakios, W11 A2) a hk_stream submit: a BO that is the last one appended here for this kind of target is in
++       * the submit's tables already, referenced by them (so no other BO can be at its address), and is not looked
++       * up again -- per-draw state groups come round to the same streaming BO, and the object rings to the same
++       * suballocated one, many times a submit (struct fd_submit_sp) */
++      struct fd_submit_sp *hk_submit = to_fd_submit_sp(to_fd_ringbuffer_sp(ring)->u.submit);
++      unsigned hk_k = (target->flags & _FD_RINGBUFFER_OBJECT) ? 1 : 0;
++
++      if (hk_submit->hk_stream && hk_submit->hk_last_bo[hk_k] == bo) {
++         X(emit_reloc_common)(ring, bo->iova + fd_target->offset);
++         hakios_fd_stat[HAKIOS_FD_STREAM_SKIPS]++;
++      } else {
++         X(fd_ringbuffer_sp_emit_reloc_nonobj)(ring, &(struct fd_reloc){
++                   .bo = bo,
++                   .iova = bo->iova + fd_target->offset,
++                   .offset = fd_target->offset,
++                });
++         if (hk_submit->hk_stream)
++            hk_submit->hk_last_bo[hk_k] = bo;
++      }
+    }
+ 
+    if (!(target->flags & _FD_RINGBUFFER_OBJECT))
