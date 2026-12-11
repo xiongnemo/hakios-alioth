@@ -46,6 +46,16 @@ jobs:
           ARM64_CC: aarch64-linux-gnu-gcc
           QEMU_AARCH64: qemu-aarch64-static
         run: bash devices/redmi-k40/dsp/build.sh "$RUNNER_TEMP/dsp"
+      # (12-12) the Android-side test: our skel through Android's own libcdsprpc on the phone (dlopen()ed there, nothing
+      # of Qualcomm's here) -- the loader's dlerror in logcat when it refuses the skel (devices/redmi-k40/dsp/android/)
+      - name: Android-side FastRPC test (the runner's NDK)
+        run: |
+          ndk=${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}
+          cc=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang
+          "$cc" --version | head -1
+          "$cc" -O2 -Wall -Werror -I devices/redmi-k40/dsp -o "$RUNNER_TEMP/dsp/hkdsp_fastrpc_test" \
+            devices/redmi-k40/dsp/android/hkdsp_fastrpc_test.c -ldl
+          file "$RUNNER_TEMP/dsp/hkdsp_fastrpc_test"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -53,5 +63,6 @@ jobs:
           path: |
             ${{ runner.temp }}/dsp/libhakios_hvx_skel.so
             ${{ runner.temp }}/dsp/compare.md
+            ${{ runner.temp }}/dsp/hkdsp_fastrpc_test
           if-no-files-found: warn
           retention-days: 30
