@@ -136,17 +136,17 @@ forget_dead_current(void)
 
 /*
  * (W11) Boot-arg KEY=1 (every process with our OpenGL ES) or KEY=NAME (the processes whose name has NAME in it): this
- * process is meant. KEY=0, or KEY not there: it is not. `key` ends in '='.
+ * process is meant. KEY=0: it is not. KEY not there: `dflt` (1 for a switch that is on by default). `key` ends in '='.
  */
 static int
-boot_arg_for_process(const char *args, const char *key)
+boot_arg_for_process(const char *args, const char *key, int dflt)
 {
 	const char *at = strstr(args, key);
 	char name[64] = "";
 	size_t n = 0;
 
 	if (at == NULL || (at != args && at[-1] != ' ')) {
-		return 0;
+		return dflt;
 	}
 	at += strlen(key);
 	while (n + 1 < sizeof(name) && at[n] != 0 && at[n] != ' ') {
@@ -226,7 +226,7 @@ shader_cache_env_once(void)
 	 * frames -- which batch drew what another one read -- in "fd-flush-why:" lines on the console
 	 * (tools/mesa/fd-flush-why.patch, HAKIOS_FD_FLUSH_WHY); frames are counted at eagl.c's frame ends
 	 * (hakios_gl_frame_done()). A diagnostic: nothing is drawn differently. Off by default */
-	if (boot_arg_for_process(args, "gl_flush_why=")) {
+	if (boot_arg_for_process(args, "gl_flush_why=", 0)) {
 		setenv("HAKIOS_FD_FLUSH_WHY", "1", 0);
 	}
 	flush_why = getenv("HAKIOS_FD_FLUSH_WHY") != NULL;
@@ -234,10 +234,11 @@ shader_cache_env_once(void)
 	 * whose name has NAME in it): a batch that goes on drawing on a colour buffer whose earlier batch was flushed in
 	 * this frame because another batch read or wrote what it drew -- and that needs those pixels -- is rendered in
 	 * system memory instead of GMEM: no restore of the buffer into the tiles, no second store, no binning pass
-	 * (tools/mesa/fd-reopen-sysmem.patch, HAKIOS_FD_REOPEN_SYSMEM; GMEM kept for multisampling and framebuffer
-	 * fetch). backboardd's main framebuffer is split ~5 times a frame by CoreAnimation's effects (gl_flush_why,
-	 * 2026-12-10). Frames end at eagl.c's frame ends (hakios_gl_frame_done()). Off by default */
-	if (boot_arg_for_process(args, "gl_reopen_sysmem=")) {
+	 * (tools/mesa/fd-reopen-sysmem.patch, HAKIOS_FD_REOPEN_SYSMEM; GMEM kept for multisampling, and for framebuffer
+	 * fetch unless gl_fbfetch_sysmem). backboardd's main framebuffer is split ~5 times a frame by CoreAnimation's effects (gl_flush_why,
+	 * 2026-12-10). Frames end at eagl.c's frame ends (hakios_gl_frame_done()). On by default since 2026-12-12 (the
+	 * owner; with gl_fbfetch_sysmem: pixels identical, the compositor's GPU time -5..-14 %); gl_reopen_sysmem=0 off */
+	if (boot_arg_for_process(args, "gl_reopen_sysmem=", 1)) {
 		setenv("HAKIOS_FD_REOPEN_SYSMEM", "1", 0);
 	}
 	reopen_sysmem = getenv("HAKIOS_FD_REOPEN_SYSMEM") != NULL;
@@ -249,8 +250,9 @@ shader_cache_env_once(void)
 	/* (2026-12-11, W11) gl_fbfetch_sysmem=1 or =NAME: a batch that reads the framebuffer in its shader (CoreAnimation's
 	 * blend modes; framebuffer fetch kept ~12 of Control Center's ~15 GMEM restores a frame in GMEM) may be moved to
 	 * system memory by gl_reopen_sysmem / gl_restore_sysmem_draws -- by nothing else, and not when multisampled
-	 * (tools/mesa/fd-reopen-sysmem.patch, HAKIOS_FD_FBFETCH_SYSMEM). Off by default */
-	if (boot_arg_for_process(args, "gl_fbfetch_sysmem=")) {
+	 * (tools/mesa/fd-reopen-sysmem.patch, HAKIOS_FD_FBFETCH_SYSMEM). On by default since 2026-12-12 (the owner);
+	 * gl_fbfetch_sysmem=0 off */
+	if (boot_arg_for_process(args, "gl_fbfetch_sysmem=", 1)) {
 		setenv("HAKIOS_FD_FBFETCH_SYSMEM", "1", 0);
 	}
 	const char *rsd = strstr(args, "gl_restore_sysmem_draws=");
