@@ -64,5 +64,6 @@ jobs:
             ${{ runner.temp }}/dsp/libhakios_hvx_skel.so
             ${{ runner.temp }}/dsp/compare.md
             ${{ runner.temp }}/dsp/hkdsp_fastrpc_test
+            ${{ runner.temp }}/dsp/libhakios_hvx_big_skel.so
           if-no-files-found: warn
           retention-days: 30
