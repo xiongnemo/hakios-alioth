@@ -3229,6 +3229,18 @@ rpc_wait(struct rpc_slot *slot, uint32_t timeout_ms)
  */
 static uint32_t rpc_call_ms = 5000;     /* cdsp_call_ms= */
 static uint32_t rpc_vadsp32;            /* cdsp_vadsp32=1: apps_mem gives the DSP the low 32 bits of its address (before 12-10) */
+/*
+ * (12-12) What Android's side does where ours differs -- check 4 fails under this kernel (remotectl open -> -1 once the
+ * loader has read our skel, after the DSP asked apps_mem for 16 KB and 80 KB more), and the SAME skel opens, answers
+ * INFO and adds 4096 bytes right under Android on this phone (dsp/android/hkdsp_fastrpc_test.c, 12-12 05:08):
+ *   cdsp_initmem_mb=N  the new process's memory, N MB (1..16; default 4, Linux's ALIGN(max(2 MB, 4 x the shell), 1 MB)).
+ *                      Android's adsprpc.c gives an unsigned process 2 MB more "because of the additional static heap
+ *                      initialized within the process": ALIGN(max(3 MB + 2 MB, 4 x the shell), 1 MB) = 5 MB here.
+ *   cdsp_vapps=1       apps_mem's answer to ADD_PAGES (rflags 0x1000) carries our address of the pages as vapps, as
+ *                      Android's apps_mem does (its buffer's address there); 0 until now.
+ */
+static uint32_t rpc_init_memory = RPC_INIT_MEMORY;
+static uint32_t rpc_vapps_ours;
 
 static int
 rpc_call(unsigned which, uint32_t handle, uint32_t scalars, struct rpc_arg *args, bool kernel, uint32_t timeout_ms,
@@ -4030,11 +4042,12 @@ rpc_serve(uint32_t handle, uint32_t scalars, const struct rpc_in *ins, struct rp
 			 * then apps_mem's *vadsp: the first boot's 0x180680000 has the stream in bit 32; its low 32 bits alone,
 			 * 0x80680000, were what this gave until 2026-12-10 -- cdsp_vadsp32=1 for those, to compare)
 			 */
-			uint64_t vapps = ring ? (uint64_t)(uintptr_t)memory : 0, vadsp = rpc_vadsp32 ? theirs & 0xffffffffu : theirs;
+			uint64_t vapps = ring || rpc_vapps_ours ? (uint64_t)(uintptr_t)memory : 0;
+			uint64_t vadsp = rpc_vadsp32 ? theirs & 0xffffffffu : theirs;
 
 			rpc_note("the DSP asks for %llu bytes of memory (heap %u, flags %#x): ours at %#llx, %s (%d, %d), at %#llx for "
-			    "it -> %#llx%s%s", length, rpc_word(&first, 0), rflags, address,
-			    error == 0 && result == 0 ? "MAPPED" : "NOT MAPPED", error, result, theirs, vadsp,
+			    "it -> %#llx, vapps %#llx%s%s", length, rpc_word(&first, 0), rflags, address,
+			    error == 0 && result == 0 ? "MAPPED" : "NOT MAPPED", error, result, theirs, vadsp, vapps,
 			    rpc_vadsp32 ? " (cdsp_vadsp32=1: low 32 bits)" : "", ring ? " -- adspmsgd's ring" : "");
 			if (error != 0 || result != 0) {
 				return AEE_EFAILED;
@@ -4630,11 +4643,11 @@ step_pd(void)
 			printf("cdsp: %u: slot %u's buffer: %u KB, at %#llx for the DSP\n", step, s, bytes[s] >> 10, at);
 		}
 	}
-	if ((init_memory = rpc_memory(RPC_INIT_MEMORY, &init_at)) == NULL) {
-		printf("cdsp: %u: no memory, or no room in the window, for the process's %u MB\n", step, RPC_INIT_MEMORY >> 20);
+	if ((init_memory = rpc_memory(rpc_init_memory, &init_at)) == NULL) {
+		printf("cdsp: %u: no memory, or no room in the window, for the process's %u MB\n", step, rpc_init_memory >> 20);
 		return false;
 	}
-	rpc_clean((vm_offset_t)init_memory, RPC_INIT_MEMORY);
+	rpc_clean((vm_offset_t)init_memory, rpc_init_memory);
 	shell = cdsp_file("fastrpc_shell_unsigned_3", &shell_size, &shell_ours);
 	if (shell == NULL || shell_size < 64 || shell_size > RPC_MAIN_BYTES - 64 * 1024 || memcmp(shell, "\177ELF", 4) != 0) {
 		printf("cdsp: %u: fw/cdsp/fastrpc_shell_unsigned_3 is %s (%llu bytes): the phone's /vendor/dsp/cdsp/ has it "
@@ -4655,7 +4668,7 @@ step_pd(void)
 			uint32_t namelen, filelen, pageslen, attrs, siglen;
 		} inbuf = { RPC_PID, 12, (uint32_t)shell_size, 1, RPC_ATTR_UNSIGNED, 0 };
 		static const char name[12] = "hakios_cdsp";
-		struct rpc_page pages = { init_at, RPC_INIT_MEMORY };
+		struct rpc_page pages = { init_at, rpc_init_memory };
 		struct rpc_arg args[6] = {
 			{ &inbuf, sizeof(inbuf), 0 }, { (void *)(uintptr_t)name, sizeof(name), 0 },
 			{ (void *)(uintptr_t)shell, (uint32_t)shell_size, 0 }, { &pages, sizeof(pages), 0 },
@@ -4664,7 +4677,7 @@ step_pd(void)
 
 		printf("cdsp: %u: about to ask the DSP for a new process: handle 1, method %u, %u inputs (client %#x, name \"%s\", shell "
 		    "%llu bytes, its memory %#llx + %u MB, attributes %#x)\n", step, RPC_INIT_CREATE_ATTR, create_inputs, RPC_PID, name,
-		    shell_size, init_at, RPC_INIT_MEMORY >> 20, RPC_ATTR_UNSIGNED);
+		    shell_size, init_at, rpc_init_memory >> 20, RPC_ATTR_UNSIGNED);
 		snprintf(last_write, sizeof(last_write), "step %u asked for INIT_CREATE", step);
 		hold();
 		error = rpc_call(RPC_SLOT_MAIN, RPC_INIT_HANDLE, RPC_SCALARS(RPC_INIT_CREATE_ATTR, create_inputs, 0), args, true,
@@ -4675,7 +4688,7 @@ step_pd(void)
 
 		kfree_data(mine, shell_size);   /* (it was copied into slot 0's buffer) */
 	}
-	tell("cdsp: INIT_CREATE unsigned \"hakios_cdsp\", shell %llu B, init %u MB: %d (%#x)%s\n", shell_size, RPC_INIT_MEMORY >> 20,
+	tell("cdsp: INIT_CREATE unsigned \"hakios_cdsp\", shell %llu B, init %u MB: %d (%#x)%s\n", shell_size, rpc_init_memory >> 20,
 	    error != 0 ? -error : result, (uint32_t)result, error != 0 ? " -- the call itself failed (errno)" :
 	    (uint32_t)result == 0x80000453u ? " -- AEE_EBADASID: the shell and the image are of different builds" : "");
 	if (error != 0 || result != 0) {
@@ -5193,6 +5206,10 @@ hakios_cdsp_init(void)
 	PE_parse_boot_argn("cdsp_cx", &cx_corner, sizeof(cx_corner));
 	PE_parse_boot_argn("cdsp_calls", &rpc_calls_n, sizeof(rpc_calls_n));
 	PE_parse_boot_argn("cdsp_vadsp32", &rpc_vadsp32, sizeof(rpc_vadsp32));
+	PE_parse_boot_argn("cdsp_vapps", &rpc_vapps_ours, sizeof(rpc_vapps_ours));
+	if (PE_parse_boot_argn("cdsp_initmem_mb", &value, sizeof(value)) && value >= 1 && value <= 16) {
+		rpc_init_memory = value << 20;
+	}
 	if (PE_parse_boot_argn("cdsp_call_ms", &value, sizeof(value)) && value >= 100 && value <= 60000) {
 		rpc_call_ms = value;
 	}
