@@ -237,6 +237,17 @@ DENY = ('watchdog', 'CommCenter-noncellular', 'wifi', 'WiFi', 'bluetooth', 'BTSe
         # core instead of 9.92 %, and no one looks it up (WEEK-1121, 11-21 21:41). ALLOW=amsengagementd brings it back.
         'com.apple.amsengagementd')
 
+# (2026-12-12) Jobs loaded only where CommCenter is: with the device tree's /baseband (the loader adds it with mdm_cc=1),
+# CommCenter's own gate (_LimitLoadToDeviceTree = baseband, kept below). vmd, Visual Voicemail's daemon, looks up
+# CommCenter's com.apple.commcenter.coretelephony.xpc over and over when CommCenter is not running: 98 % of a core and
+# launchd 26 % answering it, with the screen locked (2026-12-12, 550 failed lookups in one run). First seen in the runs
+# of 12-05, the day after the baseband merge -- the day gov_idle stopped napping; the big cores stayed 34-43 % busy in
+# the dark (power test 12-12: 381 mA). Gated so, the same locked phone: processes 130-134 % of a core -> 4-7 %, the
+# big cores idle 55-84 % -> 97-99 %, kernel wakes 8,100/s -> 2,400/s, failed lookups in a run 1,063 -> 46 (SpringBoard's
+# of com.apple.commcenter.xpc too: 469 -> 20), gov_idle napping after 86 % of its looks again (0 % since 12-05).
+# With the modem and mdm_cc=1 it is loaded as before.
+BASEBAND_ONLY = ('com.apple.voicemail.vmd',)
+
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())
 
@@ -333,6 +344,8 @@ if rest:
         for key in ('RunAtLoad', 'KeepAlive', 'StartInterval', 'StartCalendarInterval', 'WatchPaths',
                     'QueueDirectories', 'StartOnMount', 'LaunchEvents'):
             job.pop(key, None)
+        if label in BASEBAND_ONLY:
+            job['_LimitLoadToDeviceTree'] = 'baseband'
         job['StandardErrorPath'] = '/dev/console'
         if label in oslog:
             job.setdefault('EnvironmentVariables', {})['OS_ACTIVITY_DT_MODE'] = 'YES'
