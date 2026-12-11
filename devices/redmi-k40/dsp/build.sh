@@ -36,6 +36,14 @@ echo "== skel"
 "$LLD" -shared -soname libhakios_hvx_skel.so --hash-style=sysv -z max-page-size=4096 -z norelro --no-rosegment \
 	-z separate-loadable-segments -o "$out/libhakios_hvx_skel.so" "$out/skel.o" "$out/isp_hvx.pic.o"
 bash "$here/check-skel.sh" "$out/libhakios_hvx_skel.so" ${SHELL_SO:-}
+# (12-12) a test-only twin with 2 MB more .bss, libhakios_hvx_big_skel.so: its load makes the DSP's loader grow the
+# process's heap through apps_mem (ADD_PAGES) under Android too, as the kernel's 4 MB process did -- opened by
+# android/hkdsp_fastrpc_test.c with its own URI (file:///libhakios_hvx_big_skel.so?hakios_hvx_skel_handle_invoke&...)
+printf 'char hkdsp_pad[2 << 20] __attribute__((visibility("hidden"), used));\n' > "$out/pad.c"
+"$CLANG" "${hex[@]}" -fPIC -fvisibility=hidden -c "$out/pad.c" -o "$out/pad.o"
+"$LLD" -shared -soname libhakios_hvx_big_skel.so --hash-style=sysv -z max-page-size=4096 -z norelro --no-rosegment \
+	-z separate-loadable-segments -o "$out/libhakios_hvx_big_skel.so" "$out/skel.o" "$out/isp_hvx.pic.o" "$out/pad.o"
+bash "$here/check-skel.sh" "$out/libhakios_hvx_big_skel.so" ${SHELL_SO:-}
 
 echo "== qemu test"
 for f in test/isp_hvx_test.c test/qemu_crt.c skel/hakios_hvx_skel.c isp_hvx.c; do
