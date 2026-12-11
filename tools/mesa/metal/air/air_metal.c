@@ -76,6 +76,7 @@ struct ir3_shader *ir3_get_shader(struct ir3_shader_state *hwcso);
 #include <sys/stat.h>
 #include <unistd.h>
 #include "util/u_gen_mipmap.h"
+#include "util/u_dual_blend.h"
 
 /* Two seconds, the same wait air_run uses, and for the same reason: a dispatch nobody
  * waited for is not a result, and on this GPU one timeout wedges the core for the rest
@@ -288,6 +289,7 @@ struct rwa_device {
       const struct rwa_render *render;
       struct rwa_texture *color[PIPE_MAX_COLOR_BUFS], *depth;
       unsigned color_count, tile_mask, w, h;
+      unsigned unused;            /* (2026-12-11) rwa_draw.unused_mask: the attachments left out (NULL entries) */
    } lean_att;
    struct rwa_lean_check {
       uint64_t gen;
@@ -7695,6 +7697,8 @@ struct rwa_render {
     * e72c3edd: struct rwa_render.sw_fbfetch */
    nir_shader *sw_fs, *sw_vs;
    unsigned sw_fbfetch;
+   /* (2026-12-11, W11) the colour attachments its draws write or read (rwa_render_attachments_used) */
+   unsigned attachments_used;
 };
 
 /* Clone, finalise and compile one stage, handing the driver a copy it may steal. The
@@ -9373,6 +9377,9 @@ rwa_render_create(struct rwa_device *device,
     * (round b42) -- a frame lost on the run thread while the raster thread built a pipeline.
     */
    t_translated = os_time_get_nano();
+   /* (2026-12-11, W11) the attachments its fragment stage reads with a framebuffer fetch, read off the NIR before
+    * any lowering (make_stage_cso finalizes a clone): rwa_render_attachments_used, with the write masks below */
+   render->attachments_used = fbfetch_mask(fs);
    if (device->software) {
       /* (12-09) both under mem_ctx, as long as the pipeline (the generated stage has no constant data) */
       render->sw_fbfetch = fbfetch_mask(fs);
@@ -9434,6 +9441,14 @@ rwa_render_create(struct rwa_device *device,
    }
    if (satalpha)
       satalpha_log(vertex_entry, fragment_entry, satalpha);
+   /* (2026-12-11, W11) ... and the attachments it writes: any channel of the write mask (Gallium's nibbles, 4 bits an
+    * attachment); a second blend source fills the second slot, so every attachment counts as used then */
+   for (unsigned i = 0; i < 8; i++) {
+      if ((out.color_write_masks >> (4 * i)) & 0xf)
+         render->attachments_used |= 1u << i;
+   }
+   if (util_blend_state_is_dual(&blend, 0))
+      render->attachments_used = 0xffu;
    render->blend = device->pipe->create_blend_state(device->pipe, &blend);
    /* The pipeline's own depth/stencil state, and it is the ZEROED one on purpose: it is
     * what a draw gets when the caller passes no rwa_depth_stencil, which is Metal's
@@ -9770,7 +9785,15 @@ attachment_shape_fits(const struct rwa_texture *t, unsigned samples, const char 
 unsigned
 rwa_draw_features(void)
 {
-   return RWA_DRAW_INDIRECT | RWA_DRAW_CLEAR_EACH | RWA_DRAW_DEPTH_CLAMP | RWA_DRAW_TILE_RESOLVE;
+   return RWA_DRAW_INDIRECT | RWA_DRAW_CLEAR_EACH | RWA_DRAW_DEPTH_CLAMP | RWA_DRAW_TILE_RESOLVE | RWA_DRAW_UNUSED;
+}
+
+/* (2026-12-11, W11) air_metal.h: the colour attachments a pipeline's draws write or read (rwa_render.attachments_used,
+ * set when it was made); every bit for none */
+unsigned
+rwa_render_attachments_used(const struct rwa_render *render)
+{
+   return render ? render->attachments_used : 0xffu;
 }
 
 int
@@ -9820,7 +9843,17 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     */
    unsigned zs_format = render->shape.depth_format ? render->shape.depth_format
                                                    : render->shape.stencil_format;
-   if (!!draw->depth != !!zs_format) {
+   /* (2026-12-11, W11) the attachments the driver left out of this pass (rwa_draw.unused_mask): no surface, no check,
+    * their entries read as NULL from here on. The depth/stencil one only where the pipeline has one; and a pass keeps
+    * at least one colour attachment or its depth, for its size. */
+   unsigned unused = draw->unused_mask & (((1u << MIN2(draw->color_count, 8u)) - 1u) | RWA_UNUSED_DEPTH);
+   if (!zs_format)
+      unused &= ~RWA_UNUSED_DEPTH;
+   if ((unused & 0xffu) == ((1u << MIN2(draw->color_count, 8u)) - 1u) &&
+       (!zs_format || (unused & RWA_UNUSED_DEPTH)))
+      unused = 0;
+   struct rwa_texture *const depth_att = (unused & RWA_UNUSED_DEPTH) ? NULL : draw->depth;
+   if (!(unused & RWA_UNUSED_DEPTH) && !!draw->depth != !!zs_format) {
       say(why, why_size, "%s and %s", draw->depth ? "the pass has a depth attachment"
                                                   : "the pass has no depth attachment",
           zs_format ? "the pipeline was made with one" : "the pipeline was made without one");
@@ -10038,7 +10071,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    unsigned samples = render->shape.sample_count ? render->shape.sample_count : 1;
    unsigned w = 0, h = 0;
    /* (the K40's, 11-16) attachments resolved in the tiles: one-sample textures of a pass of draw->tile_samples */
-   unsigned tile_mask = draw->tile_resolve_mask & ((1u << draw->color_count) - 1);
+   unsigned tile_mask = draw->tile_resolve_mask & ((1u << draw->color_count) - 1) & ~unused;
    if (tile_mask) {
       if (draw->tile_samples != samples || samples < 2) {
          say(why, why_size, "a resolve in the tiles at %u samples and the pipeline was made for %u", draw->tile_samples,
@@ -10057,7 +10090,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * they found is the pass's (rwa_device.lean_att) */
    const bool att_known = device->draw_lean && device->lean_att.gen == device->lean_gen &&
                           device->lean_att.render == render && device->lean_att.color_count == draw->color_count &&
-                          device->lean_att.tile_mask == tile_mask && device->lean_att.depth == draw->depth &&
+                          device->lean_att.tile_mask == tile_mask && device->lean_att.depth == depth_att &&
+                          device->lean_att.unused == unused &&
                           draw->color_count <= PIPE_MAX_COLOR_BUFS && (draw->color || draw->color_count == 0) &&
                           (draw->color_count == 0 ||
                            memcmp(device->lean_att.color, draw->color, draw->color_count * sizeof(draw->color[0])) == 0);
@@ -10066,7 +10100,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       h = device->lean_att.h;
       device->bind_counts[RWA_BC_LEAN_ATTACH]++;
    }
+   bool sized = false;     /* (2026-12-11) w and h come from the first attachment not left out */
    for (unsigned i = 0; !att_known && i < draw->color_count; i++) {
+      if (unused & (1u << i))
+         continue;         /* (2026-12-11, W11) left out of the pass: nothing of it is used */
       struct rwa_texture *t = draw->color ? draw->color[i] : NULL;
       if (!t) {
          say(why, why_size, "colour attachment %u is not a texture", i);
@@ -10094,12 +10131,13 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
       unsigned tw = t->shape.width;
       unsigned th = t->shape.height ? t->shape.height : 1;
-      if (i == 0) {
+      if (!sized) {
          w = tw;
          h = th;
+         sized = true;
       } else if (tw != w || th != h) {
-         say(why, why_size, "colour attachment %u is %ux%u and attachment 0 is %ux%u", i,
-             tw, th, w, h);
+         say(why, why_size, "colour attachment %u is %ux%u and attachment %u is %ux%u", i,
+             tw, th, (unsigned)__builtin_ctz(((1u << draw->color_count) - 1u) & ~unused), w, h);
          return -1;
       }
    }
@@ -10109,8 +10147,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * without MTLTextureUsageRenderTarget has no PIPE_BIND_DEPTH_STENCIL and could not be
     * a zsbuf at all.
     */
-   if (draw->depth && !att_known) {
-      struct rwa_texture *t = draw->depth;
+   if (depth_att && !att_known) {
+      struct rwa_texture *t = depth_att;
       if (!attachment_shape_fits(t, samples, "the depth attachment", why, why_size))
          return -1;
       if (!format_is_depth_stencil(t->res->format)) {
@@ -10131,7 +10169,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
       unsigned tw = t->shape.width;
       unsigned th = t->shape.height ? t->shape.height : 1;
-      if (draw->color_count == 0) {
+      if (!sized) {
          w = tw;        /* a depth-only pass: the depth attachment is the pass's size */
          h = th;
       } else if (tw != w || th != h) {
@@ -10146,7 +10184,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       device->lean_att.color_count = draw->color_count;
       for (unsigned i = 0; i < draw->color_count; i++)
          device->lean_att.color[i] = draw->color[i];
-      device->lean_att.depth = draw->depth;
+      device->lean_att.depth = depth_att;
+      device->lean_att.unused = unused;
       device->lean_att.tile_mask = tile_mask;
       device->lean_att.w = w;
       device->lean_att.h = h;
@@ -10197,6 +10236,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * draw a pass of its own -- the whole attachment through the tiles and back each time
     */
    for (unsigned i = 0; i < draw->color_count; i++) {
+      /* (2026-12-11, W11) a NULL cbuf: freedreno writes no colour through its slot (no render components) and
+       * lays out no room for it in the tiles beyond what its gmem key gives a NULL one (fd-gmem-unused.patch) */
+      if (unused & (1u << i))
+         continue;
       surf[i] = tile_mask & (1u << i) ? texture_tile_surface(device, draw->color[i], samples)
                                       : texture_surface(device, draw->color[i]);
       if (!surf[i]) {
@@ -10206,10 +10249,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
       fb.cbufs[i] = surf[i];
    }
-   if (draw->depth) {
+   if (depth_att) {
       /* (the K40's, 11-17) a tile-only one at the pass's samples over its one-sample resource */
-      zsurf = draw->depth->tile_only_samples ? texture_tile_surface(device, draw->depth, samples)
-                                             : texture_surface(device, draw->depth);
+      zsurf = depth_att->tile_only_samples ? texture_tile_surface(device, depth_att, samples)
+                                           : texture_surface(device, depth_att);
       if (!zsurf) {
          say(why, why_size, "%s would not make a render surface of the depth attachment",
              rwa_device_name(device));
@@ -10287,9 +10330,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     */
    void *dsa = render->dsa;
    if (draw->depth_stencil) {
-      bool has_stencil = draw->depth && format_has_stencil(draw->depth->res->format);
-      bool has_depth = draw->depth && draw->depth->shape.pixel_format != METAL_STENCIL8 &&
-                       format_has_depth(draw->depth->res->format);
+      /* (2026-12-11: depth_att, NULL when the pass left it out -- a state with neither aspect) */
+      bool has_stencil = depth_att && format_has_stencil(depth_att->res->format);
+      bool has_depth = depth_att && depth_att->shape.pixel_format != METAL_STENCIL8 &&
+                       format_has_depth(depth_att->res->format);
       if (!(dsa = depth_stencil_for(draw->depth_stencil, has_depth, has_stencil))) {
          say(why, why_size, "%s would not make the depth/stencil state without the aspects "
                             "this pass's attachment has not got", rwa_device_name(device));
@@ -10555,9 +10599,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       /* (the K40's, 11-16) each attachment its own colour, or none (RWA_DRAW_CLEAR_EACH): one Gallium clear per
        * attachment, each with its own buffer bit -- freedreno keeps a clear value per colour buffer of the batch,
        * so these add up before the draw as one pass's load actions. Without them, one colour for all. */
+      /* (2026-12-11, W11) an attachment left out of the pass (`unused`) is not cleared: it has no surface */
       if (draw->clear_colors) {
          for (unsigned i = 0; i < draw->color_count && i < PIPE_MAX_COLOR_BUFS; i++) {
-            if (!(draw->clear_color_mask & (1u << i)) || !draw->color[i])
+            if (!(draw->clear_color_mask & (1u << i)) || !draw->color[i] || (unused & (1u << i)))
                continue;
             union pipe_color_union each;
             clear_value(draw->color[i]->view_format, &draw->clear_colors[4 * i], &each);
@@ -10566,7 +10611,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       } else if (draw->clear_color) {
          /* (12-09) one colour for all: the float attachments in the one clear below, an integer one on its own */
          for (unsigned i = 0; i < draw->color_count && i < PIPE_MAX_COLOR_BUFS; i++) {
-            if (!draw->color[i])
+            if (!draw->color[i] || (unused & (1u << i)))
                continue;
             if (util_format_is_pure_integer(draw->color[i]->view_format)) {
                union pipe_color_union each;
@@ -10582,10 +10627,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
        * ignore it or touch a plane that is not there, and neither is worth finding out
        * at a draw. The format decides, and the format was checked at creation.
        */
-      if (draw->clear_depth && draw->depth && format_has_depth(draw->depth->res->format))
+      if (draw->clear_depth && depth_att && format_has_depth(depth_att->res->format))
          mask |= PIPE_CLEAR_DEPTH;
-      if (draw->clear_stencil && draw->depth &&
-          format_has_stencil(draw->depth->res->format))
+      if (draw->clear_stencil && depth_att &&
+          format_has_stencil(depth_att->res->format))
          mask |= PIPE_CLEAR_STENCIL;
       if (mask)
          pipe->clear(pipe, mask, NULL, &clear,
@@ -10602,7 +10647,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    if (device->software && render->sw_fbfetch) {
       memcpy(sw_samplers, device->sw_frag_samplers, sizeof(device->sw_frag_samplers));
       for (unsigned i = 0; i < 8 && i < draw->color_count; i++) {
-         if (!(render->sw_fbfetch & (1u << i)) || !draw->color[i])
+         if (!(render->sw_fbfetch & (1u << i)) || !draw->color[i] || (unused & (1u << i)))
             continue;
          struct rwa_texture *ct = draw->color[i];
          struct pipe_resource *src = ct->res;

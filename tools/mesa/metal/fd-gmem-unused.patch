@@ -1,0 +1,28 @@
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -491,9 +491,25 @@
+    }
+ 
+    key->nr_cbufs = pfb->nr_cbufs;
++   /* (hakios, the K40's Metal, 2026-12-11) NO ROOM IN THE TILES FOR A NULL COLOUR BUFFER, on a6xx. A NULL cbuf in
++    * the middle of a framebuffer was given 4 bytes a pixel all the same, and a6xx never uses them: emit_mrt,
++    * the restores, resolves and clears all skip a NULL cbuf, and its render components are 0 (fd6_emit.cc), so
++    * nothing is written or read through its slot. The Metal runtime leaves out of a pass the attachments none of
++    * its draws write or read and whose load and store keep nothing (rwa_draw.unused_mask: CoreAnimation's second,
++    * memoryless attachment of 8 bytes a pixel in a pass of 16), and those bytes are the bins it saves. Other
++    * generations keep the 4, as upstream (not looked at here).
++    * HAKIOS_FD_GMEM_UNUSED=1 (boot-arg metal_gmem_unused=1); otherwise 4 bytes as upstream.
++    */
++   static int null_cpp = -1;
++   if (null_cpp < 0) {
++      const char *e = getenv("HAKIOS_FD_GMEM_UNUSED");
++      null_cpp = (e && e[0] == '1') ? 0 : 4;
++   }
+    for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
+       if (pfb->cbufs[i])
+          key->cbuf_cpp[i] = util_format_get_blocksize(pfb->cbufs[i]->format);
++      else if (is_a6xx(screen))
++         key->cbuf_cpp[i] = null_cpp;
+       else
+          key->cbuf_cpp[i] = 4;
+       /* if MSAA, color buffers are super-sampled in GMEM: */

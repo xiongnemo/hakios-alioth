@@ -1494,6 +1494,16 @@ struct rwa_draw {
 	 * and read back whole by the blit. RWA_DRAW_TILE_RESOLVE. Appended. */
 	unsigned tile_resolve_mask;
 	unsigned tile_samples;
+	/* (2026-12-11, W11) ATTACHMENTS LEFT OUT of the pass's framebuffer: bit i (0-7) colour attachment i, bit 8
+	 * (RWA_UNUSED_DEPTH) the depth/stencil one. A left-out attachment is not in pipe_framebuffer_state (a NULL
+	 * cbuf, no zsbuf), so freedreno gives it no room in the tiles, loads, clears and stores nothing of it, and its
+	 * texture is not touched at all; its entry in `color` (or `depth`) may be NULL and is not checked. The driver
+	 * says which, for every draw of a pass alike, and only for an attachment no draw of the pass writes or reads
+	 * and whose load and store actions keep nothing (not Load; DontCare store, no resolve) -- a draw's colour
+	 * outputs to one go nowhere, and a draw with the depth/stencil one left out gets no depth or stencil test (the
+	 * driver leaves it out only when no draw's state has one). rwa_render_attachments_used says what a pipeline
+	 * writes and reads. RWA_DRAW_UNUSED. Appended. */
+	unsigned unused_mask;
 };
 
 /* (the K40's) what this library's rwa_render_draw takes beyond the struct's first shape */
@@ -1501,7 +1511,15 @@ struct rwa_draw {
 #define RWA_DRAW_CLEAR_EACH 2u
 #define RWA_DRAW_DEPTH_CLAMP 4u
 #define RWA_DRAW_TILE_RESOLVE 8u
+#define RWA_DRAW_UNUSED 16u             /* (2026-12-11) rwa_draw.unused_mask */
+#define RWA_UNUSED_DEPTH (1u << 8)      /* rwa_draw.unused_mask's bit for the depth/stencil attachment */
 unsigned rwa_draw_features(void);
+
+/* (2026-12-11, W11) The colour attachments a render pipeline's draws USE, one bit each: written (a colour write mask
+ * that is not None) or read with a framebuffer fetch (`[[color(n)]]`); every bit for a pipeline that blends with a
+ * second source (its second colour is the blend's, in the second slot). What a driver may leave out of a pass
+ * (rwa_draw.unused_mask) is an attachment no draw of the pass uses. */
+unsigned rwa_render_attachments_used(const struct rwa_render *render);
 
 /* (the K40's, 11-16) The contents of an attachment let go: Metal's MTLStoreActionDontCare at a pass's end. The pass
  * that wrote it does not write it out of the GPU's tile memory, and the next one does not read it back in

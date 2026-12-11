@@ -366,6 +366,9 @@ struct rwa_draw {
 	 * resolved in the GPU's tiles (RWA_DRAW_TILE_RESOLVE) */
 	unsigned tile_resolve_mask;
 	unsigned tile_samples;
+	/* (2026-12-11, W11) attachments left out of the pass's framebuffer: bit i colour attachment i, RWA_UNUSED_DEPTH
+	 * the depth/stencil one; their entries may be NULL (RWA_DRAW_UNUSED, metal_gmem_unused=1) */
+	unsigned unused_mask;
 };
 /* (the K40's) Metal's pipeline reflection, air_metal.h's rwa_argument (rwa_render_arguments) */
 struct rwa_struct_member {
@@ -679,6 +682,9 @@ static struct {
 	int (*query_end)(struct rwa_query *, char *, size_t);
 	int (*query_result)(struct rwa_query *, unsigned, uint64_t *, char *, size_t);
 	void (*query_destroy)(struct rwa_query *);
+	/* (2026-12-11, W11) the colour attachments a pipeline's draws write or read (air_metal.h
+	 * rwa_render_attachments_used); looked up, not required: without it metal_gmem_unused leaves nothing out */
+	unsigned (*render_attachments_used)(const struct rwa_render *);
 } mesa;
 
 /* (the K40's) rwa_draw_features() bits, as air_metal.h has them */
@@ -686,6 +692,8 @@ static struct {
 #define RWA_DRAW_CLEAR_EACH     2u      /* (11-16) rwa_draw.clear_colors / clear_color_mask */
 #define RWA_DRAW_DEPTH_CLAMP    4u      /* (11-16) rwa_draw.depth_clamp */
 #define RWA_DRAW_TILE_RESOLVE   8u      /* (11-16) rwa_draw.tile_resolve_mask / tile_samples */
+#define RWA_DRAW_UNUSED         16u     /* (2026-12-11) rwa_draw.unused_mask */
+#define RWA_UNUSED_DEPTH        (1u << 8)
 
 /*
  * (the K40's) ONE LOCK FOR THE COMPILER LIBRARY. Its device is one Gallium pipe_context, which is not thread-safe,
@@ -884,6 +892,13 @@ static struct { BOOL nodefer, submit_now, wait_batch, few_hops; } alioth_w11;
  * the rwa_* pointers out of our own objects' ivars (alioth_rwa_*), a message only for any other class */
 static BOOL alioth_draw_lean;
 
+/* (2026-12-11, W11) metal_gmem_unused=1 (mesa_available, with freedreno's HAKIOS_FD_GMEM_UNUSED): a render pass's
+ * attachments that none of its draws write or read and whose load and store actions keep nothing are left out of its
+ * framebuffer (-[AliothMetalRenderEncoder aliothUnusedMask]); counted in the window's render-pass line: passes that
+ * left any out, colour attachments and depth/stencil ones left out */
+static BOOL alioth_gmem_unused;
+static uint64_t alioth_gmem_unused_counts[3];
+
 static void
 alioth_w11_setup(void)
 {
@@ -1064,12 +1079,20 @@ alioth_stats_commit(void)
 	for (unsigned i = 0; i < 4; i++) {
 		passes[i] = __atomic_exchange_n(&alioth_pass_counts[i], 0, __ATOMIC_RELAXED);
 	}
+	/* (2026-12-11, W11) metal_gmem_unused=1's: passes that left attachments out of the tiles, and how many */
+	uint64_t unused[3];
+
+	for (unsigned i = 0; i < 3; i++) {
+		unused[i] = __atomic_exchange_n(&alioth_gmem_unused_counts[i], 0, __ATOMIC_RELAXED);
+	}
 	if (passes[0] != 0) {
 		rw_print("stats: %llu render passes, %llu of them multisample: %llu resolved in the tiles, %llu by a blit; "
-		         "memoryless textures so far %llu, %llu of them given memory at a first use\n",
+		         "memoryless textures so far %llu, %llu of them given memory at a first use; %llu passes left "
+		         "attachments out of the tiles (%llu colour, %llu depth/stencil) [metal_gmem_unused]\n",
 		         (unsigned long long)passes[0], (unsigned long long)passes[1], (unsigned long long)passes[2],
 		         (unsigned long long)passes[3], (unsigned long long)alioth_memoryless_counts[0],
-		         (unsigned long long)alioth_memoryless_counts[1]);
+		         (unsigned long long)alioth_memoryless_counts[1], (unsigned long long)unused[0],
+		         (unsigned long long)unused[1], (unsigned long long)unused[2]);
 	}
 	uint64_t reused = __atomic_exchange_n(&alioth_work_counts[0], 0, __ATOMIC_RELAXED);
 	uint64_t fresh = __atomic_exchange_n(&alioth_work_counts[1], 0, __ATOMIC_RELAXED);
@@ -1805,6 +1828,22 @@ mesa_available(void)
 			}
 			rw_print("metal_draw_lean=1: a draw checks and binds again only what can differ from the draw before\n");
 		}
+		/* (2026-12-11, W11) metal_gmem_unused=1: an attachment of a render pass that none of its draws write or read,
+		 * loaded with DontCare or Clear and stored with DontCare (memoryless ones are), left out of the pass's
+		 * framebuffer -- no room in the tiles, so bigger and fewer bins: CoreAnimation's passes carry a second,
+		 * memoryless colour attachment of 8 bytes a pixel (-[AliothMetalRenderEncoder aliothUnusedMask]; air_metal.c
+		 * rwa_draw.unused_mask; freedreno gives a NULL cbuf no room, tools/mesa/metal/fd-gmem-unused.patch,
+		 * HAKIOS_FD_GMEM_UNUSED). The idea is upstream's Arcturus planner (oosexgang/hakios-xnu-kernel 50b8854d,
+		 * MIT): there a dead attachment is learned from the pass's earlier frames; here every draw of the pass is
+		 * recorded before it runs, so it is known. Off by default; not run on the phone yet. */
+		if ((at = strstr(args, "metal_gmem_unused=1")) != NULL && (at == args || at[-1] == ' ')) {
+			alioth_gmem_unused = YES;
+			if (getenv("HAKIOS_FD_GMEM_UNUSED") == NULL) {
+				setenv("HAKIOS_FD_GMEM_UNUSED", "1", 0);
+			}
+			rw_print("metal_gmem_unused=1: attachments a pass neither draws into nor reads, nor loads or stores, "
+			    "left out of the tiles\n");
+		}
 		/* (11-21) metal_upload=1: -replaceRegion:'s copy outside the library's lock (locked_texture_write) */
 		if ((at = strstr(args, "metal_upload=1")) != NULL && (at == args || at[-1] == ' ')) {
 			metal_upload_split = true;
@@ -1920,6 +1959,7 @@ mesa_available(void)
 	*(void **)&mesa.query_end = dlsym(mesa.handle, "rwa_query_end");
 	*(void **)&mesa.query_result = dlsym(mesa.handle, "rwa_query_result");
 	*(void **)&mesa.query_destroy = dlsym(mesa.handle, "rwa_query_destroy");
+	*(void **)&mesa.render_attachments_used = dlsym(mesa.handle, "rwa_render_attachments_used");
 	if (mesa.device_open == NULL || mesa.compute_create == NULL || mesa.dispatch == NULL ||
 	    mesa.texture_create == NULL || mesa.sampler_create == NULL) {
 		/* rwa_dispatch's arguments changed when textures were added to the contract, so
@@ -2561,6 +2601,10 @@ struct gem_close { uint32_t handle, pad; };
 - (id)aliothUpload:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
 /* (the K40's, 11-16) the number of the next render pass made on it, for its visibility results */
 - (unsigned)aliothNextPass;
+/* (2026-12-11, W11, metal_gmem_unused=1) how many items it has recorded so far, and the draws recorded since item
+ * `first` given the attachments their pass leaves out (AliothMetalWork.unusedMask) */
+- (NSUInteger)aliothWorkCount;
+- (void)aliothLeaveOut:(unsigned)mask from:(NSUInteger)first;
 /* (12-10, W10 P4.3) metal_nocopy=1: a resource an encoder of it names with -useResource:usage: (AliothMirror) */
 - (void)aliothMirrorUse:(id)resource usage:(NSUInteger)usage;
 @end
@@ -2773,6 +2817,9 @@ alioth_linked_functions(id device, SEL call, id descriptor)
 	struct rwa_render_info _info;
 	uint64_t _written[2][2];        /* (12-09, metal_nocopy=1) as the compute pipeline's, [stage][buffers, textures] */
 	int _writtenKnown;
+	/* (2026-12-11, W11) the colour attachments its draws write or read (rwa_render_attachments_used); all of them
+	 * when the library cannot say */
+	unsigned _attachmentsUsed;
 }
 - (struct rwa_render *)render;
 /* (the K40's) Metal's pipeline reflection of it, autoreleased; nil when the library has none */
@@ -2871,6 +2918,9 @@ alioth_keep_release(struct alioth_keep *k)
 	BOOL discard;
 	/* (the K40's, 11-16) colour attachments resolved in the tiles (rwa_draw.tile_resolve_mask), at tileSamples */
 	unsigned tileMask, tileSamples;
+	/* (2026-12-11, W11) metal_gmem_unused=1: the attachments its pass left out (rwa_draw.unused_mask), set on every
+	 * draw of the pass at its -endEncoding (-[AliothMetalCommandBuffer aliothLeaveOut:from:]) */
+	unsigned unusedMask;
 	/* the depth/stencil attachment of the pass, its two load actions and the state
 	 * bound when the draw was encoded. Separate flags per aspect because Metal keeps
 	 * two attachment descriptors over one texture and a pass that clears the depth and
@@ -7331,6 +7381,27 @@ alioth_rwa_depth_stencil(id d)
 	return d != nil && object_getClass(d) == cls ? ((AliothMetalDepthStencilState *)d)->_state : [d mesaDepthStencil];
 }
 
+/* (2026-12-11, W11) metal_gmem_unused=1: whether a draw with this depth/stencil state uses the attachment at all -- a
+ * test that reads it or a write. nil is Metal's default state: no test, no write. Anything not exactly this class: yes */
+static BOOL
+alioth_depth_stencil_used(id d)
+{
+	static Class cls;
+
+	if (cls == Nil) {
+		cls = [AliothMetalDepthStencilState class];
+	}
+	if (d == nil) {
+		return NO;
+	}
+	if (object_getClass(d) != cls) {
+		return YES;
+	}
+	AliothMetalDepthStencilState *s = (AliothMetalDepthStencilState *)d;
+
+	return s->_readsDepth || s->_writesDepth || s->_readsStencil || s->_writesStencil;
+}
+
 - (BOOL)readsDepth    { return _readsDepth; }
 - (BOOL)writesDepth   { return _writesDepth; }
 - (BOOL)readsStencil  { return _readsStencil; }
@@ -7785,6 +7856,7 @@ alioth_written_slots(const struct rwa_argument *args, unsigned count, uint64_t w
 	_owner = device;
 	_render = render;
 	_info = *info;
+	_attachmentsUsed = mesa.render_attachments_used != NULL ? mesa.render_attachments_used(render) : 0xffu;
 	if (info->generated_vertex_stage) {
 		rw_print("this pipeline's vertex stage was generated, so what it "
 		         "draws is the fragment shader over the whole attachment\n");
@@ -7886,6 +7958,19 @@ alioth_render_parts(AliothMetalRenderPipeline *p, unsigned *mask, unsigned *coun
 	*mask = p != nil ? p->_info.vertex_stream_mask : 0;
 	*count = p != nil ? p->_info.vertex_streams : 0;
 	return p != nil ? p->_render : NULL;
+}
+
+/* (2026-12-11, W11) metal_gmem_unused=1: the colour attachments a pipeline's draws write or read; every one for
+ * anything that is not exactly this class */
+static unsigned
+alioth_render_attachments_used(id p)
+{
+	static Class cls;
+
+	if (cls == Nil) {
+		cls = [AliothMetalRenderPipeline class];
+	}
+	return p != nil && object_getClass(p) == cls ? ((AliothMetalRenderPipeline *)p)->_attachmentsUsed : 0xffu;
 }
 - (unsigned)vertexElementCount { return _info.vertex_attribute_count; }
 - (unsigned)vertexElementAttribute:(unsigned)index
@@ -9351,6 +9436,25 @@ static void alioth_ca_metal_hung(void) __attribute__((noreturn));
 	[_work addObject:blit];
 }
 
+/* (2026-12-11, W11) metal_gmem_unused=1: a render encoder's draws are the AliothMetalWork items with a pipeline that it
+ * recorded from item `first` on -- encoders of one buffer encode one after the other (a parallel pass's sub-encoders
+ * record elsewhere and leave nothing out) and nothing runs before -commit */
+- (NSUInteger)aliothWorkCount { return [_work count]; }
+
+- (void)aliothLeaveOut:(unsigned)mask from:(NSUInteger)first
+{
+	Class work_class = [AliothMetalWork class];
+	NSUInteger n = [_work count];
+
+	for (NSUInteger i = first; i < n; i++) {
+		AliothMetalWork *w = [_work objectAtIndex:i];
+
+		if (object_getClass(w) == work_class && w->render != nil && !w->clearOnly) {
+			w->unusedMask = mask;
+		}
+	}
+}
+
 /* the bytes of one texel of the formats the blit path copies between textures; 0: not one of them */
 static NSUInteger
 alioth_texel_bytes(NSUInteger format)
@@ -10139,8 +10243,11 @@ alioth_strict(void)
 	struct rwa_device *device = [[_queue device] mesaDevice];
 	char why[512] = { 0 };
 
+	/* (2026-12-11, W11) what a refused draw's pass left out (metal_gmem_unused=1) is not cleared: nothing reads it */
+	const unsigned unused = work->unusedMask;
+
 	for (unsigned i = 0; i < work->colorCount && i < 8; i++) {
-		color[i] = [work->color[i] mesaTexture];
+		color[i] = (unused & (1u << i)) ? NULL : [work->color[i] mesaTexture];
 	}
 	if (device == NULL || mesa.render_clear == NULL) {
 		rw_print("a pass that only clears, and %s: nothing was cleared\n", device == NULL ?
@@ -10156,6 +10263,7 @@ alioth_strict(void)
 			memcpy(work->clearColors[i], work->clearColor, sizeof(work->clearColor));
 		}
 	}
+	left &= ~unused;
 	do {
 		struct rwa_texture *group[8] = { NULL };
 		const float *colour = NULL;
@@ -10171,7 +10279,7 @@ alioth_strict(void)
 				}
 			}
 		}
-		BOOL zs = first && (work->clearsDepth || work->clearsStencil);
+		BOOL zs = first && (work->clearsDepth || work->clearsStencil) && !(unused & RWA_UNUSED_DEPTH);
 
 		if (colour != NULL || zs) {
 			if (mesa.render_clear(device, group, work->colorCount, colour,
@@ -10659,8 +10767,13 @@ alioth_tile_skip_any(void)
 		}
 		work->indirectBuffer = nil;     /* (read once: a second -commit of this work is not Metal's) */
 	}
+	/* (2026-12-11, W11) an attachment its pass left out (metal_gmem_unused=1): NULL, and a memoryless one is never given
+	 * memory for it */
+	const unsigned unused = work->unusedMask;
+
 	for (unsigned i = 0; i < work->colorCount; i++) {
-		color[i] = lean ? alioth_rwa_texture(work->color[i]) : [work->color[i] mesaTexture];
+		color[i] = (unused & (1u << i)) ? NULL :
+		    lean ? alioth_rwa_texture(work->color[i]) : [work->color[i] mesaTexture];
 	}
 	/*
 	 * Metal's one vertex buffer table, split in two by the pipeline's own mask: an index
@@ -10739,7 +10852,8 @@ alioth_tile_skip_any(void)
 		 * comes from, the generated vertex stage putting every corner at clip z = 0
 		 * (-setViewport: has the whole of it). Without a viewport the contract's
 		 * default [0, 1] applies and the quad sits at 0, the near plane. */
-		.depth = lean ? alioth_rwa_texture(work->depth) : [work->depth mesaTexture],
+		.depth = (unused & RWA_UNUSED_DEPTH) ? NULL :
+		    lean ? alioth_rwa_texture(work->depth) : [work->depth mesaTexture],
 		.clear_depth = work->clearsDepth ? &work->clearDepth : NULL,
 		.clear_stencil = work->clearsStencil ? &work->clearStencil : NULL,
 		.depth_stencil = lean ? alioth_rwa_depth_stencil(work->depthStencilState) :
@@ -10805,6 +10919,8 @@ alioth_tile_skip_any(void)
 		/* (the K40's, 11-16) multisample resolved in the tiles (alioth_tile_resolve_fits) */
 		.tile_resolve_mask = work->tileMask,
 		.tile_samples = work->tileSamples,
+		/* (2026-12-11, W11) the attachments its pass left out (-[AliothMetalRenderEncoder aliothUnusedMask]) */
+		.unused_mask = unused,
 	};
 
 	if (work->indexBuffer != nil && draw.index_buffer == NULL) {
@@ -11470,6 +11586,13 @@ alioth_bind_slot(id *slot, id object)
 	unsigned _vertexTextureCount, _vertexSamplerCount;
 	BOOL _complained;
 	BOOL _drew, _ended;     /* (the K40's: a draw was recorded; -endEncoding has run) */
+	/* (2026-12-11, W11) metal_gmem_unused=1: each colour attachment's load and store action (-setColorStoreAction: may
+	 * give the store later), the depth's and the stencil's load actions; what the pass's draws write or read (bit i
+	 * colour attachment i, RWA_UNUSED_DEPTH the depth/stencil one); the command buffer's item count when it began */
+	NSUInteger _colorLoad[8], _colorStore[8];
+	NSUInteger _depthLoad, _stencilLoad;
+	unsigned _used;
+	NSUInteger _firstWork;
 }
 
 /* (the K40's) The texture a pass draws into for an attachment's texture, level, slice and depthPlane:
@@ -11583,6 +11706,8 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 						    [attachment depthPlane]);
 		_color[i] = texture;
 		_colorCount = i + 1;
+		_colorLoad[i] = [attachment loadAction];        /* (2026-12-11, metal_gmem_unused: -aliothUnusedMask) */
+		_colorStore[i] = [attachment storeAction];
 		/*
 		 * A resolve. The compiler library makes multisample attachments and renders
 		 * into them (docs/metal.md 10.34), and the one-sample texture an application
@@ -11699,7 +11824,11 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 		_stencilStore = stex != nil ? [sa storeAction] : MTLStoreActionDontCare;
 		_depthNamed = ztex != nil;
 		_stencilNamed = stex != nil;
+		/* (2026-12-11, metal_gmem_unused: -aliothUnusedMask) */
+		_depthLoad = ztex != nil ? [za loadAction] : MTLLoadActionDontCare;
+		_stencilLoad = stex != nil ? [sa loadAction] : MTLLoadActionDontCare;
 	}
+	_firstWork = [commandBuffer aliothWorkCount];
 	alioth_pass_census(descriptor, _tileMask);
 	return self;
 }
@@ -11947,6 +12076,13 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 		_complained = YES;
 	}
 	work->render = _pipeline;
+	/* (2026-12-11, W11) metal_gmem_unused=1: the attachments this draw writes or reads, for -aliothUnusedMask */
+	if (alioth_gmem_unused) {
+		_used |= alioth_render_attachments_used(_pipeline);
+		if (_depth != nil && alioth_depth_stencil_used(_depthStencilState)) {
+			_used |= RWA_UNUSED_DEPTH;
+		}
+	}
 	work->colorCount = _colorCount;
 	for (unsigned i = 0; i < _colorCount; i++) {
 		work->color[i] = _color[i];
@@ -12398,7 +12534,10 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
  */
 - (void)setColorStoreAction:(NSUInteger)action atIndex:(NSUInteger)index
 {
-	(void)action; (void)index;
+	/* (2026-12-11, W11) kept for metal_gmem_unused=1's -aliothUnusedMask: one stored is not left out */
+	if (index < 8) {
+		_colorStore[index] = action;
+	}
 }
 /* (the K40's, 11-16) a store action given late (MTLStoreActionUnknown at the start) counts for -endEncoding's discard */
 - (void)setDepthStoreAction:(NSUInteger)action                 { _depthStore = action; }
@@ -13102,6 +13241,51 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
  * and the command buffer has the compiler library clear the attachments, rwa_render_clear.
  * CoreAnimation's warmed passes, if this driver ever serves the window server, clear nothing.)
  */
+/*
+ * (2026-12-11, W11) metal_gmem_unused=1: WHICH ATTACHMENTS THE PASS CAN DO WITHOUT. Every draw of a pass is recorded
+ * before any of it runs (-commit), so at -endEncoding the pass's draws are all known, and with them what they write or
+ * read: _used, from each draw's pipeline (a colour write mask that is not None, a framebuffer fetch:
+ * rwa_render_attachments_used) and its depth/stencil state (a test that reads the attachment, a write). An attachment
+ * is left out of every draw's framebuffer only when
+ *   - no draw of the pass writes or reads it;
+ *   - its load action keeps nothing (DontCare or Clear: a clear nothing reads is nothing) and its store action is
+ *     DontCare with no resolve -- a memoryless attachment is always so -- for depth and stencil each aspect the pass
+ *     names (an aspect it does not name stays in memory as it is: a left-out texture is not touched at all);
+ *   - it is a colour attachment past 0, or the depth/stencil one of a pass that keeps colour attachment 0 -- the pass
+ *     keeps its size, and attachment 0 is what CoreAnimation draws (upstream left only attachments past 0 out too);
+ *   - the pass drew, is not a parallel pass's sub-encoder (the next one loads what this one drew), and the library
+ *     says it takes rwa_draw.unused_mask and what each pipeline uses.
+ * CoreAnimation's passes carry a second, memoryless colour attachment of 8 bytes a pixel with a write mask of 0 in
+ * most of its pipelines (its archive on this phone); a pass none of whose draws writes it or reads it with a
+ * framebuffer fetch has its bins
+ * shared between 8 bytes a pixel instead of 16. The idea is upstream's Arcturus planner (oosexgang/hakios-xnu-kernel
+ * 50b8854d, shimoku74, MIT), which drops a dead attachment's writes too and learns from a pass's earlier frames which
+ * attachments its draws read; this one keeps every attachment a draw writes, and knows rather than learns.
+ */
+- (unsigned)aliothUnusedMask
+{
+	unsigned mask = 0;
+
+	if (!alioth_gmem_unused || !_drew || _recorder != (id)_commandBuffer || mesa.render_attachments_used == NULL ||
+	    mesa.draw_features == NULL || !(mesa.draw_features() & RWA_DRAW_UNUSED)) {
+		return 0;
+	}
+	for (unsigned i = 1; i < _colorCount && i < 8; i++) {
+		if (_color[i] == nil || (_used & (1u << i)) || _resolve[i] != nil || (_tileMask & (1u << i)) ||
+		    _colorLoad[i] == MTLLoadActionLoad || _colorStore[i] != MTLStoreActionDontCare) {
+			continue;
+		}
+		mask |= 1u << i;
+	}
+	if (_depth != nil && _colorCount != 0 && _color[0] != nil && !(_used & RWA_UNUSED_DEPTH) && _depthResolve == nil &&
+	    (_depthNamed || _stencilNamed) &&
+	    (!_depthNamed || (_depthLoad != MTLLoadActionLoad && _depthStore == MTLStoreActionDontCare)) &&
+	    (!_stencilNamed || (_stencilLoad != MTLLoadActionLoad && _stencilStore == MTLStoreActionDontCare))) {
+		mask |= RWA_UNUSED_DEPTH;
+	}
+	return mask;
+}
+
 - (void)endEncoding
 {
 	/*
@@ -13163,13 +13347,28 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		[_recorder recordBlit:b];
 		[b release];
 	}
+	/* (2026-12-11, W11) metal_gmem_unused=1: the attachments no draw of the pass uses and whose load and store keep
+	 * nothing, left out of every draw's framebuffer (-aliothUnusedMask says which; counted for metal_stats) */
+	unsigned unused = !_ended ? [self aliothUnusedMask] : 0;
+
+	if (unused != 0) {
+		[_commandBuffer aliothLeaveOut:unused from:_firstWork];
+		__atomic_fetch_add(&alioth_gmem_unused_counts[0], 1, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&alioth_gmem_unused_counts[1], (uint64_t)__builtin_popcount(unused & 0xffu),
+		    __ATOMIC_RELAXED);
+		if (unused & RWA_UNUSED_DEPTH) {
+			__atomic_fetch_add(&alioth_gmem_unused_counts[2], 1, __ATOMIC_RELAXED);
+		}
+	}
 	/*
 	 * (the K40's, 11-16) The depth/stencil attachment let go when the pass's store actions say its contents are not
 	 * wanted (the comment above -setColorStoreAction: says why and when not). Both aspects the texture has must be
 	 * DontCare: a pass naming only the depth of a depth+stencil texture leaves the stencil to be kept.
+	 * (2026-12-11) Not when the pass left it out (metal_gmem_unused=1): nothing of it was in the tiles, and a memoryless
+	 * one would be given memory only to be let go.
 	 */
 	if (!_ended && _drew && _depth != nil && _depthResolve == nil && _recorder == (id)_commandBuffer &&
-	    mesa.texture_discard != NULL) {
+	    mesa.texture_discard != NULL && !(unused & RWA_UNUSED_DEPTH)) {
 		NSUInteger zf = [_depth pixelFormat];
 		BOOL hasDepth = zf != MTLPixelFormatStencil8;
 		BOOL hasStencil = zf != MTLPixelFormatDepth32Float && zf != MTLPixelFormatDepth16Unorm;
