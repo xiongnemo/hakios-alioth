@@ -2945,23 +2945,32 @@ rpc_space_on(void)
  *   cdsp_map_align     each mapping's address to the DSP aligned to its size rounded up to a power of two (2 MB at
  *                      most), as Android's allocator places its blocks (80 KB -> 128 KB, the process's 4 MB -> 2 MB);
  *                      =0: the old placement, 4 KB apart (open -1: the DSP's loader copies the skel, never relocates it)
+ *                      (12-13, to tell which alignment check 4 needs) =2: only the new process's memory (INIT_CREATE)
+ *                      aligned; =3: only the blocks the DSP asks for with ADD_PAGES (apps_mem, not adspmsgd's ring);
+ *                      every other mapping 4 KB apart
  *   cdsp_cached=1      the process's memory and apps_mem's heap pages (ADD_PAGES) mapped RPC_PTE_CACHED; the slots'
  *                      buffers, adspmsgd's ring and check 6's buffers stay RPC_PTE
  */
-static bool rpc_map_align, rpc_cached;
+static uint32_t rpc_map_align;
+static bool rpc_cached;
+
+#define ALIGN_ALL               (rpc_map_align == 1)
+#define ALIGN_INIT              (rpc_map_align == 1 || rpc_map_align == 2)
+#define ALIGN_APPS_MEM          (rpc_map_align == 1 || rpc_map_align == 3)
 
 /*
  * `bytes` of ours at `memory` (whole 4 KB pages) where the DSP can reach them, with `attributes` (RPC_PTE or
- * RPC_PTE_CACHED): their address to it, 0 if there is no room. With hakios_smmu_lock held.
+ * RPC_PTE_CACHED), at an address aligned to their size if `align` (cdsp_map_align): their address to it, 0 if there is
+ * no room. With hakios_smmu_lock held.
  */
 static uint64_t
-rpc_space_map(vm_offset_t memory, uint32_t bytes, uint64_t attributes)
+rpc_space_map(vm_offset_t memory, uint32_t bytes, uint64_t attributes, bool align_it)
 {
 	uint64_t *third = (uint64_t *)(rpc_space.tables + 8192);
 	uint32_t pages = (bytes + 4095) / 4096, start = rpc_space.given, first;
 	uint64_t address;
 
-	if (rpc_map_align) {
+	if (align_it) {
 		uint32_t align = 4096;
 
 		while (align < 4096 * pages && align < 0x200000u) {
@@ -3081,9 +3090,10 @@ static struct {
 	uint64_t address;
 } rpc_memories[RPC_MEMORIES];
 
-/* The same with the DSP's view of it mapped with `attributes` (RPC_PTE, or RPC_PTE_CACHED for cdsp_cached=1). */
+/* The same with the DSP's view of it mapped with `attributes` (RPC_PTE, or RPC_PTE_CACHED for cdsp_cached=1), aligned
+ * to its size if `align_it` (cdsp_map_align's ALIGN_*). */
 static void *
-rpc_memory_mapped(uint32_t bytes, uint64_t *address, uint64_t attributes)
+rpc_memory_mapped(uint32_t bytes, uint64_t *address, uint64_t attributes, bool align_it)
 {
 	vm_offset_t memory = 0;
 	unsigned slot;
@@ -3097,7 +3107,7 @@ rpc_memory_mapped(uint32_t bytes, uint64_t *address, uint64_t attributes)
 	lck_mtx_lock(&hakios_smmu_lock);
 	for (slot = 0; slot < RPC_MEMORIES && rpc_memories[slot].memory != 0; slot++) {
 	}
-	*address = slot < RPC_MEMORIES ? rpc_space_map(memory, bytes, attributes) : 0;
+	*address = slot < RPC_MEMORIES ? rpc_space_map(memory, bytes, attributes, align_it) : 0;
 	if (*address != 0) {
 		rpc_memories[slot].memory = memory;
 		rpc_memories[slot].bytes = bytes;
@@ -3114,7 +3124,7 @@ rpc_memory_mapped(uint32_t bytes, uint64_t *address, uint64_t attributes)
 static void *
 rpc_memory(uint32_t bytes, uint64_t *address)
 {
-	return rpc_memory_mapped(bytes, address, RPC_PTE);
+	return rpc_memory_mapped(bytes, address, RPC_PTE, ALIGN_ALL);
 }
 
 /*
@@ -4096,7 +4106,8 @@ rpc_serve(uint32_t handle, uint32_t scalars, const struct rpc_in *ins, struct rp
 			return AEE_EUNSUPPORTED;
 		}
 		length = (length + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
-		if ((memory = rpc_memory_mapped((uint32_t)length, &address, rpc_cached && !ring ? RPC_PTE_CACHED : RPC_PTE)) == NULL) {
+		if ((memory = rpc_memory_mapped((uint32_t)length, &address, rpc_cached && !ring ? RPC_PTE_CACHED : RPC_PTE,
+		    ring ? ALIGN_ALL : ALIGN_APPS_MEM)) == NULL) {
 			rpc_note("the DSP asks for %llu bytes of memory: NO ROOM", length);
 			return AEE_ENOMEMORY;
 		}
@@ -4744,7 +4755,8 @@ step_pd(void)
 			printf("cdsp: %u: slot %u's buffer: %u KB, at %#llx for the DSP\n", step, s, bytes[s] >> 10, at);
 		}
 	}
-	if ((init_memory = rpc_memory_mapped(rpc_init_memory, &init_at, rpc_cached ? RPC_PTE_CACHED : RPC_PTE)) == NULL) {
+	if ((init_memory = rpc_memory_mapped(rpc_init_memory, &init_at, rpc_cached ? RPC_PTE_CACHED : RPC_PTE, ALIGN_INIT)) ==
+	    NULL) {
 		printf("cdsp: %u: no memory, or no room in the window, for the process's %u MB\n", step, rpc_init_memory >> 20);
 		return false;
 	}
@@ -5584,7 +5596,7 @@ hakios_cdsp_init(void)
 	 * them (notes/cdsp-bringup-design.md section 14); cdsp_map_align=0 = the old placement, 4 KB apart */
 	value = 1;
 	(void)PE_parse_boot_argn("cdsp_map_align", &value, sizeof(value));
-	rpc_map_align = value != 0;
+	rpc_map_align = value <= 3 ? value : 1;  /* (0 none, 1 all, 2 the process's memory only, 3 apps_mem's blocks only) */
 	rpc_cached = option("cdsp_cached");
 	rpc_fd_base = option("cdsp_fd100") ? 100 : 0;
 	if (PE_parse_boot_arg_str("cdsp_uri", uri_text, sizeof(uri_text)) && uri_text[0] != 0) {
