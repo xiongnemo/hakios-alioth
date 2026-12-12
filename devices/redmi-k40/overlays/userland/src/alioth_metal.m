@@ -366,6 +366,10 @@ struct rwa_draw {
 	 * resolved in the GPU's tiles (RWA_DRAW_TILE_RESOLVE) */
 	unsigned tile_resolve_mask;
 	unsigned tile_samples;
+	/* (2026-12-12, S2.1) the pass descriptor's renderTargetWidth / Height, 0: none (RWA_DRAW_RENDER_SIZE; the library
+	 * reads them only with HAKIOS_METAL_MIXED_SIZES=1, metal_mixed_sizes=1) */
+	unsigned render_width;
+	unsigned render_height;
 };
 /* (the K40's) Metal's pipeline reflection, air_metal.h's rwa_argument (rwa_render_arguments) */
 struct rwa_struct_member {
@@ -686,6 +690,7 @@ static struct {
 #define RWA_DRAW_CLEAR_EACH     2u      /* (11-16) rwa_draw.clear_colors / clear_color_mask */
 #define RWA_DRAW_DEPTH_CLAMP    4u      /* (11-16) rwa_draw.depth_clamp */
 #define RWA_DRAW_TILE_RESOLVE   8u      /* (11-16) rwa_draw.tile_resolve_mask / tile_samples */
+#define RWA_DRAW_RENDER_SIZE    16u     /* (12-12, S2.1) rwa_draw.render_width / render_height */
 
 /*
  * (the K40's) ONE LOCK FOR THE COMPILER LIBRARY. Its device is one Gallium pipe_context, which is not thread-safe,
@@ -906,6 +911,11 @@ static struct { BOOL nodefer, submit_now, wait_batch, few_hops; } alioth_w11;
 /* (2026-12-10, W11 A2) metal_draw_lean=1 (mesa_available, with the library's HAKIOS_METAL_DRAW_LEAN): -runDraw: reads
  * the rwa_* pointers out of our own objects' ivars (alioth_rwa_*), a message only for any other class */
 static BOOL alioth_draw_lean;
+
+/* (2026-12-12, S2.1) metal_mixed_sizes=1 (mesa_available, with the library's HAKIOS_METAL_MIXED_SIZES and freedreno's
+ * HAKIOS_FDM_MIXED_SYSMEM): a render pass whose attachments differ in size is drawn over the smallest of them, and the
+ * encoder says so (alioth_pass_mixed) */
+static BOOL alioth_mixed_sizes;
 
 static void
 alioth_w11_setup(void)
@@ -1887,6 +1897,36 @@ mesa_available(void)
 			} else {
 				rw_print("metal_fbfetch_sysmem=%d: not 1-4096; off\n", n);
 			}
+		}
+		/* (2026-12-12, S2.1) metal_mixed_sizes=1: a render pass whose attachments differ in size -- Metal's own
+		 * (MTLRenderPass.h: renderTargetWidth "must be smaller than or equal to the minimum width of all attachments")
+		 * -- is drawn over the smallest of them, or over the descriptor's renderTargetWidth x renderTargetHeight when
+		 * given and smaller, every attachment bound as it is (air_metal.c rwa_device.mixed_sizes,
+		 * HAKIOS_METAL_MIXED_SIZES). Until now such a pass was left out by name: CoreAnimation's variable blur
+		 * downsamples into 192x320 .. 6x10 with a 384x640 second attachment bound ("colour attachment 1 is 384x640
+		 * and attachment 0 is 6x10", ca_metal_probe --effects, 12-12; 8.3 dB against OpenGL ES). And freedreno renders
+		 * a batch whose tiles would reach past the pass's area into a larger attachment in system memory -- its tile
+		 * loads and stores are rounded up to 16 x 4 pixels (tools/mesa/metal/fd-mixed-sysmem.patch,
+		 * HAKIOS_FDM_MIXED_SYSMEM; metal_fd_trace=1 says which). Read at device_open and freedreno's first batch,
+		 * after this. Off by default */
+		if ((at = strstr(args, "metal_mixed_sizes=1")) != NULL && (at == args || at[-1] == ' ')) {
+			alioth_mixed_sizes = YES;
+			if (getenv("HAKIOS_METAL_MIXED_SIZES") == NULL) {
+				setenv("HAKIOS_METAL_MIXED_SIZES", "1", 0);
+			}
+			if (getenv("HAKIOS_FDM_MIXED_SYSMEM") == NULL) {
+				setenv("HAKIOS_FDM_MIXED_SYSMEM", "1", 0);
+			}
+			rw_print("metal_mixed_sizes=1: a pass whose attachments differ in size is drawn over the smallest; "
+			    "freedreno renders one whose tiles would reach past it into a larger attachment in system memory\n");
+		} else if (getenv("HAKIOS_METAL_MIXED_SIZES") != NULL && getenv("HAKIOS_METAL_MIXED_SIZES")[0] == '1') {
+			/* (the same for one program, by its environment -- a probe without a boot of its own; freedreno's half
+			 * only if HAKIOS_FDM_MIXED_SYSMEM=1 is in it too) */
+			alioth_mixed_sizes = YES;
+			rw_print("HAKIOS_METAL_MIXED_SIZES=1 (this program's environment): a pass whose attachments differ in size "
+			    "is drawn over the smallest; freedreno's system-memory rule %s\n",
+			    getenv("HAKIOS_FDM_MIXED_SYSMEM") != NULL && getenv("HAKIOS_FDM_MIXED_SYSMEM")[0] == '1' ? "on" :
+			    "off (HAKIOS_FDM_MIXED_SYSMEM=1 for it)");
 		}
 		if ((at = strstr(args, "metal_draw_lean=1")) != NULL && (at == args || at[-1] == ' ')) {
 			alioth_draw_lean = YES;
@@ -2962,6 +3002,8 @@ alioth_keep_release(struct alioth_keep *k)
 	BOOL discard;
 	/* (the K40's, 11-16) colour attachments resolved in the tiles (rwa_draw.tile_resolve_mask), at tileSamples */
 	unsigned tileMask, tileSamples;
+	/* (2026-12-12, S2.1) the pass descriptor's renderTargetWidth / Height (rwa_draw.render_width / render_height) */
+	unsigned renderWidth, renderHeight;
 	/* the depth/stencil attachment of the pass, its two load actions and the state
 	 * bound when the draw was encoded. Separate flags per aspect because Metal keeps
 	 * two attachment descriptors over one texture and a pass that clears the depth and
@@ -10931,6 +10973,10 @@ alioth_tile_skip_any(void)
 		/* (the K40's, 11-16) multisample resolved in the tiles (alioth_tile_resolve_fits) */
 		.tile_resolve_mask = work->tileMask,
 		.tile_samples = work->tileSamples,
+		/* (2026-12-12, S2.1) the descriptor's renderTargetWidth / Height: the library reads them only with
+		 * metal_mixed_sizes=1 (HAKIOS_METAL_MIXED_SIZES), and only a library that has the field (draw_features) */
+		.render_width = work->renderWidth,
+		.render_height = work->renderHeight,
 	};
 
 	if (work->indexBuffer != nil && draw.index_buffer == NULL) {
@@ -11584,6 +11630,8 @@ alioth_bind_slot(id *slot, id object)
 	id _msaa[8];
 	unsigned _tileMask, _tileSamples;
 	unsigned _proxyMask;    /* (11-16) of those, resolved into a proxy that the resolve blit copies into _resolve[i] */
+	unsigned _renderWidth, _renderHeight;   /* (12-12, S2.1) the descriptor's renderTargetWidth / Height, 0: none */
+	NSUInteger _areaWidth, _areaHeight;     /* (12-12, S2.1) metal_mixed_sizes=1: the area drawn over (alioth_pass_mixed) */
 	/* (the K40's, 11-16) the pass's visibilityResultBuffer, the mode and offset set last, the pass's number */
 	id _visibility;
 	NSUInteger _visMode, _visOffset;
@@ -11650,6 +11698,65 @@ alioth_attachment_texture(id texture, NSUInteger level, NSUInteger slice, NSUInt
 	}
 	view = [(AliothMetalTexture *)texture aliothAttachmentLevel:level slice:slice];
 	return view != nil ? view : texture;
+}
+
+/* (2026-12-12, S2.1) metal_mixed_sizes=1: a pass whose attachments differ in size, or whose renderTargetWidth / Height
+ * is smaller than they are, said -- the area the library draws it over (air_metal.c rwa_device.mixed_sizes: the
+ * smallest attachment, then the render target's size when given and smaller) and every attachment's size. The first,
+ * then every power of two (RW_AGAIN). That area into *area_w x *area_h, said or not (0 x 0: no attachment). */
+static void
+alioth_pass_mixed(const id *color, unsigned count, id depth, unsigned rw, unsigned rh, NSUInteger *area_w,
+    NSUInteger *area_h)
+{
+	char sizes[320] = "";
+	size_t used = 0;
+	NSUInteger w = 0, h = 0, bw = 0, bh = 0;
+	BOOL differ = NO, any = NO;
+
+	for (unsigned i = 0; i <= count; i++) {
+		id<MTLTexture> t = i < count ? color[i] : depth;
+
+		if (t == nil || ![t respondsToSelector:@selector(width)]) {
+			continue;
+		}
+		NSUInteger tw = [t width], th = MAX([t height], (NSUInteger)1);
+
+		if (any && (tw != bw || th != bh)) {
+			differ = YES;
+		}
+		if (!any) {
+			bw = tw;
+			bh = th;
+			w = tw;
+			h = th;
+		}
+		any = YES;
+		w = MIN(w, tw);
+		h = MIN(h, th);
+		if (used < sizeof(sizes)) {
+			int n = i < count ? snprintf(sizes + used, sizeof(sizes) - used, "%scolour %u %lux%lu", used ? ", " : "",
+			    i, (unsigned long)tw, (unsigned long)th) : snprintf(sizes + used, sizeof(sizes) - used,
+			    "%sdepth %lux%lu", used ? ", " : "", (unsigned long)tw, (unsigned long)th);
+
+			used += n > 0 ? (size_t)n : 0;
+		}
+	}
+	BOOL smaller = any && ((rw != 0 && rw < w) || (rh != 0 && rh < h));
+
+	if (rw != 0 && rw < w) {
+		w = rw;
+	}
+	if (rh != 0 && rh < h) {
+		h = rh;
+	}
+	*area_w = w;
+	*area_h = h;
+	if (!differ && !smaller) {
+		return;
+	}
+	RW_AGAIN("metal_mixed_sizes=1: a pass %s is drawn over %lux%lu (%s; renderTarget %ux%u)\n",
+	    differ ? "whose attachments differ in size" : "whose renderTargetWidth/Height is smaller than its attachments",
+	    (unsigned long)w, (unsigned long)h, sizes, rw, rh);
 }
 
 /*
@@ -11861,6 +11968,17 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 		_depthNamed = ztex != nil;
 		_stencilNamed = stex != nil;
 	}
+	/* (2026-12-12, S2.1) the render target's size when the pass names one (0, Metal's default: the attachments'),
+	 * for the library's metal_mixed_sizes=1 (rwa_draw.render_width / render_height); that pass said when its
+	 * attachments differ in size */
+	if ([descriptor respondsToSelector:@selector(renderTargetWidth)] &&
+	    [descriptor respondsToSelector:@selector(renderTargetHeight)]) {
+		_renderWidth = (unsigned)MIN([descriptor renderTargetWidth], (NSUInteger)UINT32_MAX);
+		_renderHeight = (unsigned)MIN([descriptor renderTargetHeight], (NSUInteger)UINT32_MAX);
+	}
+	if (alioth_mixed_sizes) {
+		alioth_pass_mixed(_color, _colorCount, _depth, _renderWidth, _renderHeight, &_areaWidth, &_areaHeight);
+	}
 	alioth_pass_census(descriptor, _tileMask);
 	return self;
 }
@@ -12008,6 +12126,12 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 	id<MTLTexture> first = _colorCount > 0 ? _color[0] : _depth;
 	NSUInteger w = [first width], h = [first height];
 
+	/* (2026-12-12, S2.1) metal_mixed_sizes=1: "none" is the library's whole AREA (the smallest attachment), which is
+	 * attachment 0 only when that is the smallest -- so a viewport is none only when it is that area */
+	if (alioth_mixed_sizes && _areaWidth != 0) {
+		w = _areaWidth;
+		h = _areaHeight;
+	}
 	/* (the K40's) the rectangle is carried now (rwa_draw.viewport); the whole attachment is sent as none, which
 	 * is the draw every caller before the rectangle existed made */
 	_hasViewport = viewport.originX != 0.0 || viewport.originY != 0.0 || (NSUInteger)viewport.width != w ||
@@ -12114,6 +12238,8 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 	}
 	work->tileMask = _tileMask;
 	work->tileSamples = _tileSamples;
+	work->renderWidth = _renderWidth;
+	work->renderHeight = _renderHeight;
 	work->clears = _clears;
 	for (unsigned i = 0; i < 4; i++) {
 		work->clearColor[i] = _clearColor[i];

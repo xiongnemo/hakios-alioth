@@ -1506,6 +1506,13 @@ struct rwa_draw {
 	 * and read back whole by the blit. RWA_DRAW_TILE_RESOLVE. Appended. */
 	unsigned tile_resolve_mask;
 	unsigned tile_samples;
+	/* (2026-12-12, S2.1) MTLRenderPassDescriptor's renderTargetWidth / renderTargetHeight: 0 (Metal's default) is the
+	 * attachments' own size. Read only with HAKIOS_METAL_MIXED_SIZES=1 (rwa_device.mixed_sizes), where a pass's
+	 * attachments may differ in size and the pass is drawn over the smallest of them -- or over these, when given and
+	 * smaller (MTLRenderPass.h: "If non-zero the value must be smaller than or equal to the minimum width of all
+	 * attachments"). RWA_DRAW_RENDER_SIZE. Appended. */
+	unsigned render_width;
+	unsigned render_height;
 };
 
 /* (the K40's) what this library's rwa_render_draw takes beyond the struct's first shape */
@@ -1513,6 +1520,7 @@ struct rwa_draw {
 #define RWA_DRAW_CLEAR_EACH 2u
 #define RWA_DRAW_DEPTH_CLAMP 4u
 #define RWA_DRAW_TILE_RESOLVE 8u
+#define RWA_DRAW_RENDER_SIZE 16u
 unsigned rwa_draw_features(void);
 
 /* (the K40's, 11-16) The contents of an attachment let go: Metal's MTLStoreActionDontCare at a pass's end. The pass
