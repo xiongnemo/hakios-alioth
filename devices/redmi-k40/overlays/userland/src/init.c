@@ -944,6 +944,23 @@ mount_data_volume(void)
 	}
 	memset(&args, 0, sizeof(args));
 	args.fspec = dev;
+	/*
+	 * (2026-12-12, TODO A7) var_hfs_mask=1 (off by default): the mask for a catalog record that has no owner and mode
+	 * of its own (no BSD information) is 0755 instead of 0000. The arguments above are all zeros, and HFS takes a mask
+	 * of 0 as given -- only (mode_t)-1 means "none" (hfs_vfsops.c, hfs_mountfs) -- so such a record reads as mode 0000,
+	 * owned by 0:0 (hfs_catalog.c, getbsdattr: S_IFDIR | hfs_dir_mask). Every record this kernel's HFS makes carries
+	 * its own owner and mode and reads as before. It does not mend the directory measured on 12-12 either: that one's
+	 * owner was 4294967294, which a record without BSD information cannot show here (it would read 0:0) -- var_fix=
+	 * below is for that one.
+	 */
+	{
+		const char *mask = boot_arg("var_hfs_mask");
+
+		if (mask != NULL && strcmp(mask, "1") == 0) {
+			args.mask = 0755;
+			printf("  var_hfs_mask=1: a record with no owner and mode of its own reads 0755, not 0000\n");
+		}
+	}
 	if (mount("hfs", "/private/var", MNT_NOATIME_, &args) != 0) {
 		printf("  HFS Plus from %s: %s; a memory filesystem instead, empty at every boot\n", dev, strerror(errno));
 		var_new = 0;
@@ -1694,6 +1711,199 @@ fresh_gestalt_cache(void)
 }
 
 /*
+ * (2026-12-12, TODO A7) var_fix=N (off by default): a container of a system daemon with a directory in it that nobody
+ * but root may enter, on the kept data volume. Measured on the DSU's kept volume (12-12, madtrace inside
+ * mobileactivationd): /private/var/containers/Data/System/<UUID>/Library had mode 0000 and owner 4294967294:4294967294
+ * (-2), every directory above it root's and 0755. mobileactivationd runs as mobile (501), so making Library/internal
+ * failed (EACCES), it crashed every 10 s, and what waits on it hung: lsd, eapolclient (no 802.1X join), apsd. None of
+ * our writers makes owner -2 -- var_store copies owners and modes as they are -- so most likely an older store from
+ * the memory filesystem brought the directory with it, and on a kept volume it stays. A fresh volume in memory starts
+ * without it, and is not looked at.
+ *
+ * The containers of Data/System and Shared/SystemGroup are looked at, each down to VAR_FIX_DEPTH levels below it, for
+ * a directory with mode 0000 owned by -2:
+ *   var_fix=1  the whole container is moved aside, beside itself (.broken-UUID-SECONDS, kept to be looked at), and
+ *              containermanagerd makes it again, with its own owner and mode, when its daemon next asks for it;
+ *   var_fix=2  each such directory is given to mobile (501:501) with mode 0755, where it is; the rest is kept.
+ * Once, before launchd, so no daemon has the container open yet.
+ */
+#define VAR_FIX_DEPTH   4
+#define VAR_FIX_PATH    1100
+#define VAR_FIX_MOVES   32              /* containers moved aside in one boot; more wait for the next */
+
+static int var_fix_mode, var_fix_mended;
+
+/* a mode as four octal digits: this printf has no %o */
+static const char *
+mode_text(unsigned mode, char *text)
+{
+	for (int i = 0; i < 4; i++) {
+		text[i] = (char)('0' + ((mode >> (9 - 3 * i)) & 7));
+	}
+	text[4] = 0;
+	return text;
+}
+
+/*
+ * PATH, a directory DEPTH levels below its container, and the directories under it. With var_fix=1 the first such
+ * directory is said and the search of this container ends (it goes as a whole); with var_fix=2 each one is mended
+ * where it is. Returns how many were found.
+ */
+static int
+var_fix_tree(char *path, size_t len, int depth)
+{
+	char buf[4096], mode[8];
+	struct stat st;
+	off_t position = 0;
+	ssize_t n;
+	int fd, found = 0;
+
+	if (lstat(path, &st) != 0 || (st.st_mode & S_IFMT) != S_IFDIR) {
+		return 0;
+	}
+	if ((st.st_mode & 07777) == 0 && st.st_uid == (uint32_t)-2) {
+		found = 1;
+		mode_text(st.st_mode & 07777, mode);
+		if (var_fix_mode == 1) {
+			printf("  var_fix: %s: mode %s, owner %u:%u\n", path, mode, st.st_uid, st.st_gid);
+			return 1;
+		}
+		if (chown(path, 501, 501) == 0 && chmod(path, 0755) == 0) {
+			printf("  var_fix: %s: mode %s, owner %u:%u -> mobile's (501:501), mode 0755\n", path, mode, st.st_uid,
+			       st.st_gid);
+			var_fix_mended++;
+		} else {
+			printf("  var_fix: %s: mode %s, owner %u:%u -> NOT mended (%s)\n", path, mode, st.st_uid, st.st_gid,
+			       strerror(errno));
+		}
+	}
+	if (depth >= VAR_FIX_DEPTH || (fd = open(path, O_RDONLY | O_DIRECTORY, 0)) < 0) {
+		return found;
+	}
+	while (!(found && var_fix_mode == 1) && (n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
+		for (ssize_t at = 0; at < n && !(found && var_fix_mode == 1); at += ((struct dirent *)(buf + at))->d_reclen) {
+			const struct dirent *d = (const struct dirent *)(buf + at);
+			size_t ln = strlen(d->d_name);
+
+			/* directories only: a file or a link is passed over by its type, without a look at it (0: no type given) */
+			if (strcmp(d->d_name, ".") == 0 || strcmp(d->d_name, "..") == 0 || (d->d_type != DT_DIR && d->d_type != 0) ||
+			    len + ln + 2 > VAR_FIX_PATH) {
+				continue;
+			}
+			path[len] = '/';
+			memcpy(path + len + 1, d->d_name, ln + 1);
+			found += var_fix_tree(path, len + 1 + ln, depth + 1);
+			path[len] = 0;
+		}
+	}
+	close(fd);
+	return found;
+}
+
+static void
+var_fix(void)
+{
+	static const char *const parents[] = { "/private/var/containers/Data/System",
+		                               "/private/var/containers/Shared/SystemGroup" };
+	static char path[VAR_FIX_PATH], aside[VAR_FIX_PATH], moves[VAR_FIX_MOVES][256];
+	const char *wanted = boot_arg("var_fix");
+	struct timeval now = { 0, 0 };
+	struct stat st;
+	int checked = 0, fixed = 0;
+
+	if (wanted == NULL || strcmp(wanted, "0") == 0) {
+		return;
+	}
+	if (strcmp(wanted, "1") != 0 && strcmp(wanted, "2") != 0) {
+		printf("  var_fix=%s: not 1 (move aside) or 2 (mend in place): ignored\n", wanted);
+		return;
+	}
+	if (!var_kept) {
+		printf("  var_fix=%s: /private/var is a memory filesystem this boot: nothing carried over to look at\n", wanted);
+		return;
+	}
+	var_fix_mode = wanted[0] - '0';
+	gettimeofday(&now, NULL);
+	for (unsigned i = 0; i < sizeof(parents) / sizeof(parents[0]); i++) {
+		static char buf[4096];
+		size_t lp = strlen(parents[i]);
+		off_t position = 0;
+		ssize_t n;
+		int fd = open(parents[i], O_RDONLY | O_DIRECTORY, 0), nmoves = 0, mended;
+
+		if (fd < 0) {
+			continue;
+		}
+		while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
+			for (ssize_t at = 0; at < n; at += ((struct dirent *)(buf + at))->d_reclen) {
+				const char *name = ((struct dirent *)(buf + at))->d_name;
+				size_t ln = strlen(name);
+
+				/* (one moved aside by an earlier boot is not a container any more) */
+				if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 || strncmp(name, ".broken-", 8) == 0 ||
+				    ln >= sizeof(moves[0]) || lp + ln + 2 > sizeof(path)) {
+					continue;
+				}
+				memcpy(path, parents[i], lp);
+				path[lp] = '/';
+				memcpy(path + lp + 1, name, ln + 1);
+				if (lstat(path, &st) != 0 || (st.st_mode & S_IFMT) != S_IFDIR) {
+					continue;
+				}
+				checked++;
+				mended = var_fix_mended;
+				if (var_fix_tree(path, lp + 1 + ln, 0) == 0) {
+					continue;
+				}
+				if (var_fix_mode == 2) {
+					fixed += var_fix_mended > mended;
+				} else if (nmoves < VAR_FIX_MOVES) {
+					/* moved once the directory has been read to its end: a rename while it is read shifts the rest */
+					strcpy(moves[nmoves++], name);
+				} else {
+					printf("  var_fix: %s: left for the next boot (%d containers moved aside already)\n", path,
+					       VAR_FIX_MOVES);
+				}
+			}
+		}
+		close(fd);
+		for (int m = 0; m < nmoves; m++) {
+			char digits[24];
+			unsigned long long seconds = (unsigned long long)now.tv_sec;
+			int k = 0;
+
+			do {
+				digits[k++] = (char)('0' + seconds % 10);
+				seconds /= 10;
+			} while (seconds > 0);
+			strcpy(path, join(parents[i], "/", moves[m]));
+			strcpy(aside, join(parents[i], "/.broken-", moves[m]));
+			if (strlen(aside) + 1 + (size_t)k + 1 > sizeof(aside)) {
+				printf("  var_fix: %s: the name to move it to is too long, left as it is\n", path);
+				continue;
+			}
+			{
+				size_t la = strlen(aside);
+
+				aside[la++] = '-';
+				while (k-- > 0) {
+					aside[la++] = digits[k];
+				}
+				aside[la] = 0;
+			}
+			if (rename(path, aside) == 0) {
+				printf("  var_fix: %s moved aside to %s: containermanagerd makes it again\n", path, aside);
+				fixed++;
+			} else {
+				printf("  var_fix: %s: NOT moved aside (%s)\n", path, strerror(errno));
+			}
+		}
+	}
+	printf("  var_fix: %d containers checked, %d fixed%s\n", checked, fixed,
+	       var_fix_mode == 1 ? " (moved aside)" : " (their directories given to mobile)");
+}
+
+/*
  * (2026-12-07) lang=LANG[-REGION] (off by default): the language iOS starts in, for a boot whose /private/var has no
  * .GlobalPreferences.plist yet -- every boot from memory starts without one, so a language chosen in Settings is gone
  * after a restart. The file is made here, before launchd, with AppleLanguages (LANG-REGION, then English) and
@@ -1894,6 +2104,7 @@ main(int argc, char **argv, char **envp)
 	show_system();
 	mount_writable();
 	restore_var();
+	var_fix();
 	fresh_gestalt_cache();
 	system_language();
 	system_airplane();
