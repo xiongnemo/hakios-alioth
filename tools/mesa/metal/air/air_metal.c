@@ -300,6 +300,17 @@ struct rwa_device {
    } lean_check[2];
    struct pipe_scissor_state lean_scissor;
    bool lean_scissor_set;
+
+   /* (2026-12-12, S2.1) HAKIOS_METAL_MIXED_SIZES=1 (alioth_metal.m metal_mixed_sizes=1): a render pass whose
+    * attachments differ in size is drawn, as Metal draws it, over the smallest of them -- MTLRenderPass.h's
+    * renderTargetWidth "must be smaller than or equal to the minimum width of all attachments", so attachments of
+    * different sizes are Metal's own -- or over rwa_draw.render_width x render_height when those are given and smaller.
+    * Every attachment is bound as it is: Gallium's framebuffer is the pass's area and a surface larger than it is
+    * Gallium's own case too (st/mesa makes it for an OpenGL framebuffer of mixed sizes). CoreAnimation's variable blur
+    * downsamples into 192x320 .. 6x10 with a 384x640 second attachment bound (ca_metal_probe --effects, 2026-12-12).
+    * freedreno's tiles reach past an area that is not a multiple of 16 x 4 pixels into a larger attachment; that is
+    * tools/mesa/metal/fd-mixed-sysmem.patch's (HAKIOS_FDM_MIXED_SYSMEM). Off: such a pass refused by name, as before. */
+   bool mixed_sizes;
 };
 
 /* (2026-12-09, W10 P0.3) every entry of rwa_device.held unknown: the next bind of each slot is made, and not the same */
@@ -1716,6 +1727,8 @@ device_switches(struct rwa_device *device)
    e = getenv("HAKIOS_METAL_DRAW_LEAN");     /* (W11 A2: rwa_device.draw_lean) */
    device->draw_lean = e && e[0] == '1';
    device->lean_gen = 1;                     /* (0 is a cache's "nothing stored") */
+   e = getenv("HAKIOS_METAL_MIXED_SIZES");   /* (S2.1: rwa_device.mixed_sizes) */
+   device->mixed_sizes = e && e[0] == '1';
 }
 
 struct rwa_device *
@@ -9793,7 +9806,8 @@ attachment_shape_fits(const struct rwa_texture *t, unsigned samples, const char 
 unsigned
 rwa_draw_features(void)
 {
-   return RWA_DRAW_INDIRECT | RWA_DRAW_CLEAR_EACH | RWA_DRAW_DEPTH_CLAMP | RWA_DRAW_TILE_RESOLVE;
+   return RWA_DRAW_INDIRECT | RWA_DRAW_CLEAR_EACH | RWA_DRAW_DEPTH_CLAMP | RWA_DRAW_TILE_RESOLVE |
+          RWA_DRAW_RENDER_SIZE;
 }
 
 int
@@ -10117,6 +10131,15 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
       unsigned tw = t->shape.width;
       unsigned th = t->shape.height ? t->shape.height : 1;
+      /* (2026-12-12, S2.1) HAKIOS_METAL_MIXED_SIZES=1: the pass's area is the smallest attachment's, each taken at
+       * the size its render surface has (its level of its resource: texture_surface's) -- rwa_device.mixed_sizes */
+      if (device->mixed_sizes) {
+         tw = texture_width(t);
+         th = MAX2(texture_height(t), 1u);
+         w = i == 0 ? tw : MIN2(w, tw);
+         h = i == 0 ? th : MIN2(h, th);
+         continue;
+      }
       if (i == 0) {
          w = tw;
          h = th;
@@ -10154,9 +10177,16 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
       unsigned tw = t->shape.width;
       unsigned th = t->shape.height ? t->shape.height : 1;
+      if (device->mixed_sizes) {     /* (S2.1: as the colour attachments above) */
+         tw = texture_width(t);
+         th = MAX2(texture_height(t), 1u);
+      }
       if (draw->color_count == 0) {
          w = tw;        /* a depth-only pass: the depth attachment is the pass's size */
          h = th;
+      } else if (device->mixed_sizes) {
+         w = MIN2(w, tw);
+         h = MIN2(h, th);
       } else if (tw != w || th != h) {
          say(why, why_size, "the depth attachment is %ux%u and colour attachment 0 is %ux%u",
              tw, th, w, h);
@@ -10174,6 +10204,15 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       device->lean_att.w = w;
       device->lean_att.h = h;
       device->lean_att.gen = device->lean_gen;
+   }
+   /* (2026-12-12, S2.1) HAKIOS_METAL_MIXED_SIZES=1: the pass's renderTargetWidth / Height, when given and smaller than
+    * its attachments (Metal's rule says it is never larger). Applied after lean_att, which keeps the attachments' own
+    * size, so that its key needs no more than it has. */
+   if (device->mixed_sizes) {
+      if (draw->render_width && draw->render_width < w)
+         w = draw->render_width;
+      if (draw->render_height && draw->render_height < h)
+         h = draw->render_height;
    }
 
 
@@ -10823,6 +10862,12 @@ rwa_render_clear(struct rwa_device *device, struct rwa_texture *const *color,
          goto out;
       }
       fb.zsbuf = zsurf;
+      /* (2026-12-12, S2.1) HAKIOS_METAL_MIXED_SIZES=1: the depth attachment counts towards the smallest as the colour
+       * ones do above (rwa_render_draw's area); off: the colour attachments' smallest, as before */
+      if (device->mixed_sizes) {
+         fb.width = MIN2(fb.width, texture_width(depth));
+         fb.height = MIN2(fb.height, texture_height(depth));
+      }
       if (clear_depth && format_has_depth(depth->res->format))
          mask |= PIPE_CLEAR_DEPTH;
       if (clear_stencil && format_has_stencil(depth->res->format))

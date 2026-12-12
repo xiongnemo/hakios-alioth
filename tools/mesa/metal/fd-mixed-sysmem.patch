@@ -1,0 +1,118 @@
+freedreno (the Metal tree only): HAKIOS_FDM_MIXED_SYSMEM=1 -- a batch whose framebuffer is smaller than one of its surfaces, where a6xx's tiles would reach past the framebuffer into that surface, rendered in sysmem (S2.1; alioth_metal.m sets it for the boot-arg metal_mixed_sizes=1). Off: as before.
+
+Metal lets a render pass's attachments differ in size and draws the pass over the smallest (MTLRenderPass.h:
+renderTargetWidth "must be smaller than or equal to the minimum width of all attachments"); CoreAnimation's variable
+blur downsamples into 192x320 .. 6x10 with a 384x640 second attachment bound. With metal_mixed_sizes=1 the Metal
+library (air_metal.c rwa_device.mixed_sizes) gives Gallium a framebuffer of the pass's area over surfaces larger than
+it -- Gallium's own case (st/mesa makes it for an OpenGL framebuffer of mixed sizes).
+
+freedreno a6xx draws such a framebuffer correctly but its tiles do not stop at it: set_blit_scissor (fd6_gmem.cc)
+rounds the framebuffer up to 16 x 4 pixels for every tile load, clear and store, because the blit event takes aligned
+rectangles (turnip draws the unaligned edge with a 3D blit instead). A 6x10 pass then writes a 16x12 corner of the
+384x640 attachment back from GMEM -- what the load put there, or the pass's clear colour, or whatever GMEM held where
+nothing was loaded -- where Metal leaves those pixels as they were. In sysmem nothing reaches past the framebuffer:
+draws inside its scissor (fd6_emit_sysmem_prep), clears a box of its size (emit_sysmem_clears), no store.
+
+This rule (fd_gmem_render_tiles, after the W11 rules of tools/mesa/fd-reopen-sysmem.patch): a batch that draws or
+clears, with HAKIOS_FDM_MIXED_SYSMEM=1, whose framebuffer is not a multiple of 16 x 4 and has a surface larger than it
+in the direction that is not, renders in sysmem -- unless hrs_gmem_needed says it must stay in GMEM (framebuffer fetch
+without HAKIOS_FDM_FBFETCH_SYSMEM, a surface of more samples than its texture, multisampling), when it stays. The first
+four of each outcome and then every power of two are said through hakios_fd_trace (the boot-arg metal_fd_trace=1).
+Limit: freedreno clears a depth surface's whole LRZ buffer at a depth clear (fd6_clear_lrz), larger than the area or
+not; the pixels' depth outside it stays as it was.
+
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -991,6 +991,58 @@
+    pthread_mutex_unlock(&hrs.lock);
+ }
+ 
++/* (hakios, S2.1 -- the Metal tree only, tools/mesa/metal/fd-mixed-sysmem.patch) HAKIOS_FDM_MIXED_SYSMEM=1 (alioth_metal.m
++ * sets it for the boot-arg metal_mixed_sizes=1): a batch whose framebuffer is smaller than one of its surfaces -- a Metal
++ * pass whose attachments differ in size, drawn over the smallest (air_metal.c rwa_device.mixed_sizes) -- in sysmem when
++ * a6xx's tiles would reach past the framebuffer into that surface. set_blit_scissor (fd6_gmem.cc) rounds the framebuffer
++ * up to 16 x 4 pixels for every tile load, clear and store (the blit event takes aligned rectangles; turnip draws the
++ * unaligned edge instead), so a 6x10 pass writes a 16x12 corner of a 384x640 attachment back from GMEM: what the load
++ * put there (no change), or the pass's clear colour, or whatever GMEM held when nothing was loaded. Metal leaves an
++ * attachment's pixels outside the pass's area as they were. Sysmem draws inside the framebuffer's scissor, clears a box
++ * of its size (emit_sysmem_clears) and stores nothing. A batch that must stay in GMEM (hrs_gmem_needed: framebuffer
++ * fetch without its own rule, a surface of more samples than its texture, multisampling) stays, and says so. An area
++ * that is a multiple of 16 x 4 (CoreAnimation's 192x320, 96x160, 48x80) needs nothing. Off: as before. */
++static int fd_hakios_mixed = -1;
++
++static bool
++fd_hakios_mixed_on(void)
++{
++   if (fd_hakios_mixed < 0) {
++      const char *e = getenv("HAKIOS_FDM_MIXED_SYSMEM");
++
++      fd_hakios_mixed = e != NULL && e[0] == '1';
++   }
++   return fd_hakios_mixed > 0;
++}
++
++/* the Metal library's line for the driver's log (air_metal.c rwa_set_trace; NULL: none), as fd6-msrtt-trace.patch's */
++extern void (*hakios_fd_trace)(const char *line);
++
++/* a surface of the framebuffer larger than it where the 16 x 4 rounding reaches into that surface: its size, true */
++static bool
++hakios_mixed_reach(const struct pipe_framebuffer_state *pfb, unsigned *sw, unsigned *sh)
++{
++   unsigned aw = ALIGN(pfb->width, 16), ah = ALIGN(pfb->height, 4);
++
++   if (aw == pfb->width && ah == pfb->height)
++      return false;
++   for (unsigned i = 0; i <= pfb->nr_cbufs; i++) {
++      const struct pipe_surface *s = i < pfb->nr_cbufs ? pfb->cbufs[i] : pfb->zsbuf;
++
++      if (!s || !s->texture)
++         continue;
++      unsigned w = u_minify(s->texture->width0, s->u.tex.level);
++      unsigned h = u_minify(s->texture->height0, s->u.tex.level);
++
++      if ((aw > pfb->width && w > pfb->width) || (ah > pfb->height && h > pfb->height)) {
++         *sw = w;
++         *sh = h;
++         return true;
++      }
++   }
++   return false;
++}
++
+ void
+ fd_gmem_render_tiles(struct fd_batch *batch)
+ {
+@@ -1067,6 +1119,33 @@
+          sysmem = true;
+    }
+ 
++   /* (hakios, S2.1 -- the Metal tree only) HAKIOS_FDM_MIXED_SYSMEM=1: a batch whose tiles would reach past its
++    * framebuffer into a larger surface, in sysmem (fd_hakios_mixed_on above); the first four of each outcome and
++    * then every power of two said through hakios_fd_trace (metal_fd_trace=1) */
++   if (!sysmem && !batch->nondraw && (batch->cleared || batch->num_draws) && fd_hakios_mixed_on()) {
++      unsigned sw = 0, sh = 0;
++
++      if (hakios_mixed_reach(pfb, &sw, &sh)) {
++         static unsigned moved, kept;
++         enum fd_hakios_rs_why must = hrs_gmem_needed(batch);
++         unsigned n = must == FD_HRS_NONE ? ++moved : ++kept;
++
++         if (must == FD_HRS_NONE)
++            sysmem = true;
++         if (hakios_fd_trace && (n <= 4 || (n & (n - 1)) == 0)) {
++            char line[256];
++
++            snprintf(line, sizeof(line), "mixed sizes: a %ux%u batch with a %ux%u surface, whose tiles would reach %ux%u: "
++                     "%s (%u such)", pfb->width, pfb->height, sw, sh, ALIGN(pfb->width, 16), ALIGN(pfb->height, 4),
++                     must == FD_HRS_NONE ? "rendered in sysmem" :
++                     must == FD_HRS_KEPT_MSRTT ? "KEPT in GMEM, a surface of more samples than its texture" :
++                     must == FD_HRS_KEPT_MSAA ? "KEPT in GMEM, multisampled" :
++                     "KEPT in GMEM, it reads the framebuffer (or sysmem is off)", n);
++            hakios_fd_trace(line);
++         }
++      }
++   }
++
+    fd_reset_wfi(batch);
+ 
+    ctx->stats.batch_total++;
