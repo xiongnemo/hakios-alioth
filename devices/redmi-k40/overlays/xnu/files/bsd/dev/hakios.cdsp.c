@@ -2706,6 +2706,11 @@ static struct block apps_smmu_context = { "apps smmu, the cDSP's compute context
 #define SMMU_MAIR0              0xf404ff44
 #define SMMU_FSR_ALL            0xc00001fe
 #define RPC_PTE                 (3ull | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11)       /* as hakios.sound.c's */
+/*
+ * cdsp_cached=1 (12-12): the process's memory and apps_mem's heap pages cacheable instead -- AttrIndx 1 (MAIR0's byte 1,
+ * 0xff: Normal, write-back) and inner shareable -- as Android's device tree has the compute context (dma-coherent)
+ */
+#define RPC_PTE_CACHED          (3ull | 1ull << 2 | 1ull << 6 | 3ull << 8 | 1ull << 10 | 1ull << 11)
 
 extern lck_mtx_t hakios_smmu_lock;             /* (hakios.wifi.c) the SMMU's match registers and contexts, for all of us */
 
@@ -2935,28 +2940,49 @@ rpc_space_on(void)
 	return true;
 }
 
-/* `bytes` of ours at `memory` (whole 4 KB pages) where the DSP can reach them: their address to it, 0 if there is no room. */
+/*
+ * (12-12) Check 4's suspects, each off by default:
+ *   cdsp_map_align=1   each mapping's address to the DSP aligned to its size rounded up to a power of two (2 MB at
+ *                      most), as Android's allocator places its blocks (80 KB -> 128 KB); ours were 4 KB apart
+ *   cdsp_cached=1      the process's memory and apps_mem's heap pages (ADD_PAGES) mapped RPC_PTE_CACHED; the slots'
+ *                      buffers, adspmsgd's ring and check 6's buffers stay RPC_PTE
+ */
+static bool rpc_map_align, rpc_cached;
+
+/*
+ * `bytes` of ours at `memory` (whole 4 KB pages) where the DSP can reach them, with `attributes` (RPC_PTE or
+ * RPC_PTE_CACHED): their address to it, 0 if there is no room. With hakios_smmu_lock held.
+ */
 static uint64_t
-rpc_space_map(vm_offset_t memory, uint32_t bytes)
+rpc_space_map(vm_offset_t memory, uint32_t bytes, uint64_t attributes)
 {
 	uint64_t *third = (uint64_t *)(rpc_space.tables + 8192);
-	uint32_t pages = (bytes + 4095) / 4096, first = rpc_space.given / 4096;
+	uint32_t pages = (bytes + 4095) / 4096, start = rpc_space.given, first;
 	uint64_t address;
 
-	if (!rpc_space.on || rpc_space.given + 4096ull * pages > RPC_WINDOW) {
+	if (rpc_map_align) {
+		uint32_t align = 4096;
+
+		while (align < 4096 * pages && align < 0x200000u) {
+			align <<= 1;
+		}
+		start = (start + align - 1) & ~(align - 1);
+	}
+	if (!rpc_space.on || start + 4096ull * pages > RPC_WINDOW) {
 		printf("cdsp: rpc: no room for %u more bytes in the DSP's addresses (%u given out)\n", bytes, rpc_space.given);
 		return 0;
 	}
+	first = start / 4096;
 	for (uint32_t page = 0; page < pages; page++) {
-		third[first + page] = kvtophys(memory + 4096 * page) | RPC_PTE;
+		third[first + page] = kvtophys(memory + 4096 * page) | attributes;
 	}
 	for (vm_offset_t line = (vm_offset_t)&third[first] & ~63ul; line < (vm_offset_t)&third[first + pages]; line += 64) {
 		__asm__ volatile ("dc civac, %0" : : "r" (line));
 	}
 	__asm__ volatile ("dsb sy");
 	(void)rpc_tlb_sync();
-	address = RPC_ADDRESSES + rpc_space.given;
-	rpc_space.given += 4096 * pages;
+	address = RPC_ADDRESSES + start;
+	rpc_space.given = start + 4096 * pages;
 	return address | RPC_STREAM_BITS;
 }
 
@@ -3054,8 +3080,9 @@ static struct {
 	uint64_t address;
 } rpc_memories[RPC_MEMORIES];
 
+/* The same with the DSP's view of it mapped with `attributes` (RPC_PTE, or RPC_PTE_CACHED for cdsp_cached=1). */
 static void *
-rpc_memory(uint32_t bytes, uint64_t *address)
+rpc_memory_mapped(uint32_t bytes, uint64_t *address, uint64_t attributes)
 {
 	vm_offset_t memory = 0;
 	unsigned slot;
@@ -3069,7 +3096,7 @@ rpc_memory(uint32_t bytes, uint64_t *address)
 	lck_mtx_lock(&hakios_smmu_lock);
 	for (slot = 0; slot < RPC_MEMORIES && rpc_memories[slot].memory != 0; slot++) {
 	}
-	*address = slot < RPC_MEMORIES ? rpc_space_map(memory, bytes) : 0;
+	*address = slot < RPC_MEMORIES ? rpc_space_map(memory, bytes, attributes) : 0;
 	if (*address != 0) {
 		rpc_memories[slot].memory = memory;
 		rpc_memories[slot].bytes = bytes;
@@ -3082,6 +3109,27 @@ rpc_memory(uint32_t bytes, uint64_t *address)
 	}
 	return (void *)memory;
 }
+
+static void *
+rpc_memory(uint32_t bytes, uint64_t *address)
+{
+	return rpc_memory_mapped(bytes, address, RPC_PTE);
+}
+
+/*
+ * (12-12) What apps_mem handed out for the process's heap (ADD_PAGES), kept for a look at it when remotectl open fails
+ * (rpc_open_failed_look()): the loader's copy of our skel should be in it. Under hakios_smmu_lock; the memory itself
+ * stays until rpc_heap_free().
+ */
+#define RPC_ADDED               8
+static struct {
+	vm_offset_t memory;
+	uint32_t bytes, rflags;
+	uint64_t address, theirs;
+} rpc_added[RPC_ADDED];
+static uint32_t rpc_added_n;
+static vm_offset_t rpc_init_block;      /* the process's own memory (INIT_CREATE), looked at too */
+static uint64_t rpc_init_at;
 
 /* -- calls to the DSP (fastrpc.c: fastrpc_get_args(), fastrpc_invoke_send(), fastrpc_put_args()) -- */
 
@@ -3365,6 +3413,25 @@ static struct rpc_file {
 	uint64_t size, offset;
 	char name[64];
 } rpc_files[RPC_FILES];
+
+/*
+ * cdsp_fd100=1 (12-12): the DSP sees our file numbers + 100, as quic/fastrpc's apps_std hands them out (APPS_FD_BASE);
+ * ours start at 0 otherwise. Every apps_std call that gives or takes one goes through these two.
+ */
+static uint32_t rpc_fd_base;
+
+static uint32_t
+rpc_fd_theirs(int fd)
+{
+	return (uint32_t)fd + rpc_fd_base;
+}
+
+/* Ours for the DSP's number: RPC_FILES (no such file) for one below the base. */
+static uint32_t
+rpc_fd_ours(uint32_t theirs)
+{
+	return theirs >= rpc_fd_base ? theirs - rpc_fd_base : RPC_FILES;
+}
 
 /* The last part of the DSP's name for a file, if it is a plain file name. */
 static bool
@@ -3786,6 +3853,10 @@ rpc_heap_free(void)
 		rpc_slots[s].bytes = 0;
 		lck_mtx_unlock(rpc_slots[s].lock);
 	}
+	lck_mtx_lock(&hakios_smmu_lock);
+	rpc_added_n = 0;
+	rpc_init_block = 0;
+	lck_mtx_unlock(&hakios_smmu_lock);
 	for (unsigned i = 0; i < RPC_MEMORIES; i++) {
 		if (rpc_memories[i].memory != 0) {
 			kmem_free(kernel_map, rpc_memories[i].memory, rpc_memories[i].bytes);
@@ -3847,6 +3918,7 @@ rpc_serve(uint32_t handle, uint32_t scalars, const struct rpc_in *ins, struct rp
 	case 1 << 8 | 0:                /* apps_std fopen(name, mode, rout file) */
 	case 1 << 8 | 19: {             /* fopen_with_env(variable, delimiter, name, mode, rout file) */
 		const char *name, *mode, *variable;
+		uint32_t theirs;
 		int fd;
 
 		WANT(method == 0 ? 3 : 5, 1);
@@ -3864,8 +3936,9 @@ rpc_serve(uint32_t handle, uint32_t scalars, const struct rpc_in *ins, struct rp
 			}
 			rpc_files[fd].sink = true;
 			strlcpy(rpc_files[fd].name, name, sizeof(rpc_files[fd].name));
-			rpc_note("open %s (%s) to write: taken, and what is written dropped (file %d)", name, mode, fd);
-			memcpy(o, &fd, 4);
+			theirs = rpc_fd_theirs(fd);
+			rpc_note("open %s (%s) to write: taken, and what is written dropped (file %u)", name, mode, theirs);
+			memcpy(o, &theirs, 4);
 			return 0;
 		}
 		if ((fd = rpc_open_file(name)) < 0) {
@@ -3875,40 +3948,41 @@ rpc_serve(uint32_t handle, uint32_t scalars, const struct rpc_in *ins, struct rp
 			}
 			return AEE_EFAILED;
 		}
-		rpc_note("open %s: %u bytes, file %d", name, (uint32_t)rpc_files[fd].size, fd);
-		tell("cdsp: listener: %s %s -> %u B\n", method == 19 ? "fopen_with_env" : "fopen", rpc_files[fd].name,
-		    (uint32_t)rpc_files[fd].size);
-		memcpy(o, &fd, 4);
+		theirs = rpc_fd_theirs(fd);
+		rpc_note("open %s: %u bytes, file %u", name, (uint32_t)rpc_files[fd].size, theirs);
+		tell("cdsp: listener: %s %s -> %u B, file %u\n", method == 19 ? "fopen_with_env" : "fopen", rpc_files[fd].name,
+		    (uint32_t)rpc_files[fd].size, theirs);
+		memcpy(o, &theirs, 4);
 		return 0;
 	}
-	case 1 << 8 | 2:                /* fflush(file) */
+	case 1 << 8 | 2:                /* fflush(file): nothing kept to flush (any number) */
 		return 0;
 	case 1 << 8 | 3:                /* fclose(file) */
 		WANT(1, 0);
-		rpc_file_close(rpc_word(&first, 0));
+		rpc_file_close(rpc_fd_ours(rpc_word(&first, 0)));
 		return 0;
 	case 1 << 8 | 4: {              /* fread(file, rout buffer, rout read, rout eof) */
-		uint32_t fd = rpc_word(&first, 0), want = rpc_word(&first, 1), got = 0;
+		uint32_t theirs = rpc_word(&first, 0), fd = rpc_fd_ours(theirs), want = rpc_word(&first, 1), got = 0;
 		uint8_t *data;
 
 		WANT(1, 2);
 		o = rpc_out_take(&outs[0], 8);
 		data = rpc_out_take(&outs[1], want);
 		if (o == NULL || data == NULL || fd >= RPC_FILES || !rpc_files[fd].used || rpc_files[fd].sink) {
-			rpc_note("read %u bytes of file %u: %s", want, fd, data == NULL ? "MORE THAN THERE IS ROOM FOR" : "no such file");
+			rpc_note("read %u bytes of file %u: %s", want, theirs, data == NULL ? "MORE THAN THERE IS ROOM FOR" : "no such file");
 			return AEE_EFAILED;
 		}
 		uint64_t from = rpc_files[fd].offset;
 
 		(void)rpc_read(&rpc_files[fd], data, want, &got);
 		uint32_t eof = got < want;
-		rpc_note("read file %u at %llu: %u of %u bytes%s", fd, from, got, want, eof ? " (the end)" : "");
+		rpc_note("read file %u at %llu: %u of %u bytes%s", theirs, from, got, want, eof ? " (the end)" : "");
 		memcpy(o, &got, 4);
 		memcpy(o + 4, &eof, 4);
 		return 0;
 	}
 	case 1 << 8 | 5: {              /* fwrite(file, buffer, rout written, rout eof): into a sink, all of it */
-		uint32_t fd = rpc_word(&first, 0), length = n_in > 1 ? ins[1].length : 0;
+		uint32_t fd = rpc_fd_ours(rpc_word(&first, 0)), length = n_in > 1 ? ins[1].length : 0;
 
 		WANT(1, 1);
 		o = rpc_out_take(&outs[0], 8);
@@ -3922,7 +3996,7 @@ rpc_serve(uint32_t handle, uint32_t scalars, const struct rpc_in *ins, struct rp
 	case 1 << 8 | 8:                /* ftell(file, rout position) */
 	case 1 << 8 | 10:               /* flen(file, rout length) */
 	case 1 << 8 | 12: {             /* feof(file, rout eof) */
-		uint32_t fd = rpc_word(&first, 0);
+		uint32_t fd = rpc_fd_ours(rpc_word(&first, 0));
 		uint64_t value;
 
 		WANT(1, 1);
@@ -3936,28 +4010,33 @@ rpc_serve(uint32_t handle, uint32_t scalars, const struct rpc_in *ins, struct rp
 		return 0;
 	}
 	case 1 << 8 | 9: {              /* fseek(file, offset, whence) */
-		uint32_t fd = rpc_word(&first, 0), whence = rpc_word(&first, 2);
+		uint32_t theirs = rpc_word(&first, 0), fd = rpc_fd_ours(theirs), whence = rpc_word(&first, 2);
 		int32_t by = (int32_t)rpc_word(&first, 1);
 		int64_t to;
 
 		WANT(1, 0);
 		if (fd >= RPC_FILES || !rpc_files[fd].used || whence > 2) {
+			rpc_note("seek file %u (whence %u, by %d): no such file", theirs, whence, by);
 			return AEE_EFAILED;
 		}
 		to = (whence == 0 ? 0 : whence == 1 ? (int64_t)rpc_files[fd].offset : (int64_t)rpc_files[fd].size) + by;
 		if (to < 0 || (uint64_t)to > rpc_files[fd].size) {
-			rpc_note("seek file %u to %lld (whence %u, by %d): OUTSIDE its %llu bytes", fd, to, whence, by, rpc_files[fd].size);
+			rpc_note("seek file %u to %lld (whence %u, by %d): OUTSIDE its %llu bytes", theirs, to, whence, by,
+			    rpc_files[fd].size);
 			return AEE_EFAILED;
 		}
 		rpc_files[fd].offset = (uint64_t)to;
-		rpc_note("seek file %u to %lld (whence %u, by %d)", fd, to, whence, by);
+		rpc_note("seek file %u to %lld (whence %u, by %d)", theirs, to, whence, by);
 		return 0;
 	}
-	case 1 << 8 | 11:               /* rewind(file) */
-		if (rpc_word(&first, 0) < RPC_FILES) {
-			rpc_files[rpc_word(&first, 0)].offset = 0;
+	case 1 << 8 | 11: {             /* rewind(file) */
+		uint32_t fd = rpc_fd_ours(rpc_word(&first, 0));
+
+		if (fd < RPC_FILES && rpc_files[fd].used) {
+			rpc_files[fd].offset = 0;
 		}
 		return 0;
+	}
 	case 1 << 8 | 15: {             /* print_string(text): the DSP's word to us, said */
 		const char *text = n_in > 1 ? rpc_string(&ins[1]) : NULL;
 
@@ -4016,7 +4095,7 @@ rpc_serve(uint32_t handle, uint32_t scalars, const struct rpc_in *ins, struct rp
 			return AEE_EUNSUPPORTED;
 		}
 		length = (length + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
-		if ((memory = rpc_memory((uint32_t)length, &address)) == NULL) {
+		if ((memory = rpc_memory_mapped((uint32_t)length, &address, rpc_cached && !ring ? RPC_PTE_CACHED : RPC_PTE)) == NULL) {
 			rpc_note("the DSP asks for %llu bytes of memory: NO ROOM", length);
 			return AEE_ENOMEMORY;
 		}
@@ -4046,11 +4125,24 @@ rpc_serve(uint32_t handle, uint32_t scalars, const struct rpc_in *ins, struct rp
 			uint64_t vadsp = rpc_vadsp32 ? theirs & 0xffffffffu : theirs;
 
 			rpc_note("the DSP asks for %llu bytes of memory (heap %u, flags %#x): ours at %#llx, %s (%d, %d), at %#llx for "
-			    "it -> %#llx, vapps %#llx%s%s", length, rpc_word(&first, 0), rflags, address,
+			    "it -> %#llx, vapps %#llx%s%s%s", length, rpc_word(&first, 0), rflags, address,
 			    error == 0 && result == 0 ? "MAPPED" : "NOT MAPPED", error, result, theirs, vadsp, vapps,
-			    rpc_vadsp32 ? " (cdsp_vadsp32=1: low 32 bits)" : "", ring ? " -- adspmsgd's ring" : "");
+			    rpc_vadsp32 ? " (cdsp_vadsp32=1: low 32 bits)" : "", ring ? " -- adspmsgd's ring" : "",
+			    rpc_cached && !ring ? " (cdsp_cached=1: cacheable, inner shareable)" : "");
 			if (error != 0 || result != 0) {
 				return AEE_EFAILED;
+			}
+			if (!ring) {
+				lck_mtx_lock(&hakios_smmu_lock);
+				if (rpc_added_n < RPC_ADDED) {
+					rpc_added[rpc_added_n].memory = (vm_offset_t)memory;
+					rpc_added[rpc_added_n].bytes = (uint32_t)length;
+					rpc_added[rpc_added_n].rflags = rflags;
+					rpc_added[rpc_added_n].address = address;
+					rpc_added[rpc_added_n].theirs = vadsp;
+					rpc_added_n++;
+				}
+				lck_mtx_unlock(&hakios_smmu_lock);
 			}
 			if (ring) {
 				lck_mtx_lock(&msgd_lock);
@@ -4570,6 +4662,14 @@ enum { ROAD_HVX, ROAD_GATHER, ROAD_PLAIN, ROADS };
 
 static bool pd_created, skel_open;
 static uint32_t skel_handle;
+/*
+ * cdsp_uri=calc (12-12): instead of our skel, the Hexagon SDK's calculator example skel, as a check of the transport
+ * alone -- step 12 opens and closes it, nothing else, and the run ends there. The owner's machine puts
+ * libcalculator_skel.so into fw/cdsp beside ours (served the same way); it is never in the repository.
+ */
+#define CALC_SKEL_FILE          "libcalculator_skel.so"
+#define CALC_SKEL_URI           "file:///libcalculator_skel.so?calculator_skel_handle_invoke&_modver=1.0&_dom=cdsp"
+static bool uri_calc;
 static uint32_t rpc_calls_n = 100;      /* cdsp_calls=: check 4's round trips */
 static uint32_t create_inputs = 6;      /* cdsp_create_in=4: INIT_CREATE_ATTR with mainline Linux's four inputs */
 static struct hkdsp_info info_first;
@@ -4643,11 +4743,18 @@ step_pd(void)
 			printf("cdsp: %u: slot %u's buffer: %u KB, at %#llx for the DSP\n", step, s, bytes[s] >> 10, at);
 		}
 	}
-	if ((init_memory = rpc_memory(rpc_init_memory, &init_at)) == NULL) {
+	if ((init_memory = rpc_memory_mapped(rpc_init_memory, &init_at, rpc_cached ? RPC_PTE_CACHED : RPC_PTE)) == NULL) {
 		printf("cdsp: %u: no memory, or no room in the window, for the process's %u MB\n", step, rpc_init_memory >> 20);
 		return false;
 	}
 	rpc_clean((vm_offset_t)init_memory, rpc_init_memory);
+	lck_mtx_lock(&hakios_smmu_lock);
+	rpc_init_block = (vm_offset_t)init_memory;
+	rpc_init_at = init_at;
+	rpc_added_n = 0;
+	lck_mtx_unlock(&hakios_smmu_lock);
+	printf("cdsp: %u: the process's %u MB at %#llx for the DSP%s\n", step, rpc_init_memory >> 20, init_at, rpc_cached ?
+	    ", cacheable and inner shareable (cdsp_cached=1)" : "");
 	shell = cdsp_file("fastrpc_shell_unsigned_3", &shell_size, &shell_ours);
 	if (shell == NULL || shell_size < 64 || shell_size > RPC_MAIN_BYTES - 64 * 1024 || memcmp(shell, "\177ELF", 4) != 0) {
 		printf("cdsp: %u: fw/cdsp/fastrpc_shell_unsigned_3 is %s (%llu bytes): the phone's /vendor/dsp/cdsp/ has it "
@@ -4745,7 +4852,8 @@ rpc_remote_open(const char *name, uint32_t *handle, char *dlerror, uint32_t dler
 	return error == 0 && result == 0 && out0.error == 0;
 }
 
-static void
+/* remotectl close(handle, rout dlerror, rout error): 0, an errno (negative), or the DSP's answer / nErr. */
+static int32_t
 rpc_remote_close(uint32_t handle)
 {
 	struct {
@@ -4759,6 +4867,230 @@ rpc_remote_close(uint32_t handle)
 
 	dlerror[sizeof(dlerror) - 1] = 0;
 	printf("cdsp: rpc: remotectl close of %#x: %d, %d, %#x %s\n", handle, error, result, out0, dlerror);
+	return error != 0 ? -error : result != 0 ? result : (int32_t)out0;
+}
+
+/* ---- (12-12) when remotectl open fails: what our side can still see ------------------------------------- */
+
+struct rpc_load {                       /* a LOAD segment of a 32-bit ELF (Hexagon's) */
+	uint32_t offset, vaddr, filesz, memsz, flags;
+};
+
+/* The LOAD segments of the 32-bit little-endian ELF `file`, at most `max`: how many (0: not such an ELF). */
+static unsigned
+rpc_elf_loads(const uint8_t *file, uint64_t size, struct rpc_load *loads, unsigned max)
+{
+	uint32_t phoff = 0;
+	uint16_t phentsize = 0, phnum = 0;
+	unsigned n = 0;
+
+	if (size < 52 || memcmp(file, "\177ELF", 4) != 0 || file[4] != 1 || file[5] != 1) {
+		return 0;
+	}
+	memcpy(&phoff, file + 28, 4);
+	memcpy(&phentsize, file + 42, 2);
+	memcpy(&phnum, file + 44, 2);
+	for (uint32_t i = 0; i < phnum && n < max && phentsize >= 32; i++) {
+		uint64_t at = phoff + (uint64_t)i * phentsize;
+		uint32_t type = 0;
+
+		if (at + 32 > size) {
+			break;
+		}
+		memcpy(&type, file + at, 4);
+		if (type != 1) {
+			continue;
+		}
+		memcpy(&loads[n].offset, file + at + 4, 4);
+		memcpy(&loads[n].vaddr, file + at + 8, 4);
+		memcpy(&loads[n].filesz, file + at + 16, 4);
+		memcpy(&loads[n].memsz, file + at + 20, 4);
+		memcpy(&loads[n].flags, file + at + 24, 4);
+		if (loads[n].offset >= size) {
+			loads[n].filesz = 0;
+		} else if (loads[n].filesz > size - loads[n].offset) {
+			loads[n].filesz = (uint32_t)(size - loads[n].offset);
+		}
+		n++;
+	}
+	return n;
+}
+
+/*
+ * The best place in `block` for the `length` bytes at `part`, among `phase` + N x 4 KB (a segment's place in its
+ * page): there, how many of the part's non-zero bytes are equal, and whether all its bytes are. *at ~0u: no place
+ * it fits.
+ */
+static void
+rpc_block_find(const uint8_t *block, uint32_t bytes, const uint8_t *part, uint32_t length, uint32_t phase, uint32_t *at,
+    uint32_t *equal, bool *same)
+{
+	*at = ~0u;
+	*equal = 0;
+	*same = false;
+	for (uint32_t place = phase; length != 0 && place < bytes && length <= bytes - place; place += 4096) {
+		uint32_t here = 0;
+
+		if (memcmp(block + place, part, length) == 0) {
+			*same = true;
+			*at = place;
+			for (uint32_t i = 0; i < length; i++) {
+				here += part[i] != 0;
+			}
+			*equal = here;
+			return;
+		}
+		for (uint32_t i = 0; i < length; i++) {
+			here += part[i] != 0 && block[place + i] == part[i];
+		}
+		if (*at == ~0u || here > *equal) {
+			*at = place;
+			*equal = here;
+		}
+	}
+}
+
+/*
+ * remotectl open failed (check 4: -1, no outputs, the skel's own open never ran): at once the SMMU's fault registers
+ * (said even when they hold nothing), then the process's memory and each block apps_mem handed out for its heap
+ * (ADD_PAGES) -- how much of it is not 0, its first 32 bytes, and for each LOAD segment of `file_name` (fw/cdsp) the
+ * best place for its file bytes at 4 KB steps, how much of it is there, where each of its 4 KB pages is as it is in
+ * the file, and whether what follows its file bytes up to its memsz (.bss) is 0. Our caches are discarded first; what
+ * the DSP's own caches still hold is not seen.
+ */
+static void
+rpc_open_failed_look(const char *file_name)
+{
+	struct {
+		vm_offset_t memory;
+		uint32_t bytes, rflags;
+		uint64_t address, theirs;
+	} blocks[1 + RPC_ADDED];
+	struct rpc_load loads[4];
+	unsigned n_blocks = 0, n_loads = 0, init_blocks = 0;
+	uint64_t size = 0;
+	bool ours = false;
+	const uint8_t *file;
+	char text[160] = "";
+
+	lck_mtx_lock(&hakios_smmu_lock);
+	if (rpc_space.on) {
+		uint32_t fsr = rd(apps_smmu_context.base + SMMU_CB_FSR), fsynr0 = rd(apps_smmu_context.base + SMMU_CB_FSYNR0);
+		uint64_t far = (uint64_t)rd(apps_smmu_context.base + SMMU_CB_FAR + 4) << 32 | rd(apps_smmu_context.base + SMMU_CB_FAR);
+		uint32_t sgfsr = rd(apps_smmu.base + SMMU_SGFSR), sgfsynr1 = rd(apps_smmu.base + SMMU_SGFSYNR1);
+
+		tell("cdsp: open failed: smmu CB %u FSR %#x FAR %#llx FSYNR0 %#x; global SGFSR %#x SGFSYNR1 %#x%s\n", rpc_space.context,
+		    fsr, far, fsynr0, sgfsr, sgfsynr1, (fsr & SMMU_FSR_ALL) != 0 || sgfsr != 0 ? " -- A FAULT" : " (no fault)");
+	} else {
+		tell("cdsp: open failed: the SMMU context is not on\n");
+	}
+	if (rpc_init_block != 0) {
+		blocks[n_blocks].memory = rpc_init_block;
+		blocks[n_blocks].bytes = rpc_init_memory;
+		blocks[n_blocks].rflags = 0;
+		blocks[n_blocks].address = rpc_init_at;
+		blocks[n_blocks].theirs = 0;
+		n_blocks++;
+		init_blocks = 1;
+	}
+	for (uint32_t i = 0; i < rpc_added_n && n_blocks < 1 + RPC_ADDED; i++) {
+		blocks[n_blocks].memory = rpc_added[i].memory;
+		blocks[n_blocks].bytes = rpc_added[i].bytes;
+		blocks[n_blocks].rflags = rpc_added[i].rflags;
+		blocks[n_blocks].address = rpc_added[i].address;
+		blocks[n_blocks].theirs = rpc_added[i].theirs;
+		n_blocks++;
+	}
+	lck_mtx_unlock(&hakios_smmu_lock);
+	tell("cdsp: open failed: the listener %s (%u calls of the DSP's served, %u with an error), %u blocks from apps_mem\n",
+	    rpc_listening ? "still runs" : "HAS STOPPED", rpc_count.served, rpc_count.failed, n_blocks - init_blocks);
+
+	file = cdsp_file(file_name, &size, &ours);
+	if (file != NULL) {
+		n_loads = rpc_elf_loads(file, size, loads, 4);
+	}
+	for (unsigned l = 0; l < n_loads; l++) {
+		size_t used = strlen(text);
+
+		snprintf(text + used, sizeof(text) - used, " [file %#x+%#x at %#x, memsz %#x, %c%c%c]", loads[l].offset, loads[l].filesz,
+		    loads[l].vaddr, loads[l].memsz, loads[l].flags & 4 ? 'r' : '-', loads[l].flags & 2 ? 'w' : '-', loads[l].flags & 1 ?
+		    'x' : '-');
+	}
+	tell("cdsp: open failed: fw/cdsp/%s: %s%llu bytes, %u LOAD segments%s\n", file_name, file == NULL ? "NOT THERE, " : "", size,
+	    n_loads, text);
+
+	for (unsigned b = 0; b < n_blocks; b++) {
+		const uint8_t *block = (const uint8_t *)blocks[b].memory;
+		uint32_t bytes = blocks[b].bytes, nonzero = 0;
+		char head[100] = "";
+
+		rpc_discard(blocks[b].memory, bytes);
+		for (uint32_t i = 0; i < bytes; i++) {
+			nonzero += block[i] != 0;
+		}
+		for (unsigned i = 0; i < 32 && i < bytes; i++) {
+			snprintf(head + 3 * i, sizeof(head) - 3 * i, "%02x ", block[i]);
+		}
+		if (b < init_blocks) {
+			tell("cdsp: open failed: the process's memory (INIT_CREATE): ours %p, %#llx for the DSP, %u KB: %u bytes not 0; first "
+			    "32: %s\n", (const void *)block, blocks[b].address, bytes >> 10, nonzero, head);
+		} else {
+			tell("cdsp: open failed: apps_mem block %u (rflags %#x): ours %p, %#llx for the DSP (its %#llx), %u KB: %u bytes not 0; "
+			    "first 32: %s\n", b - init_blocks + 1, blocks[b].rflags, (const void *)block, blocks[b].address, blocks[b].theirs,
+			    bytes >> 10, nonzero, head);
+		}
+		for (unsigned l = 0; l < n_loads; l++) {
+			const uint8_t *part = file + loads[l].offset;
+			uint32_t at, equal, wanted = 0, phase = loads[l].vaddr & 0xfff;
+			bool same;
+			char bss[96] = "", pages[96] = "";
+
+			for (uint32_t i = 0; i < loads[l].filesz; i++) {
+				wanted += part[i] != 0;
+			}
+			/* (each 4 KB of its file bytes on its own as well: a copy in pieces, or of the first page only, shows) */
+			for (uint32_t p = 0; p < 8 && 4096 * p < loads[l].filesz; p++) {
+				uint32_t length = loads[l].filesz - 4096 * p < 4096 ? loads[l].filesz - 4096 * p : 4096, found = ~0u;
+				size_t used = strlen(pages);
+
+				for (uint32_t place = phase; place < bytes && length <= bytes - place; place += 4096) {
+					if (memcmp(block + place, part + 4096 * p, length) == 0) {
+						found = place;
+						break;
+					}
+				}
+				if (found == ~0u) {
+					snprintf(pages + used, sizeof(pages) - used, " -");
+				} else {
+					snprintf(pages + used, sizeof(pages) - used, " +%#x", found);
+				}
+			}
+			rpc_block_find(block, bytes, part, loads[l].filesz, phase, &at, &equal, &same);
+			if (at == ~0u) {
+				tell("cdsp: open failed:   LOAD %u (%#x bytes): does not fit in it as a whole; its pages at:%s\n", l + 1,
+				    loads[l].filesz, pages);
+				continue;
+			}
+			if (equal != 0 && loads[l].memsz > loads[l].filesz) {
+				uint32_t from = at + loads[l].filesz, to = loads[l].memsz - loads[l].filesz > bytes - from ? bytes : at +
+				    loads[l].memsz, left = 0;
+
+				for (uint32_t i = from; i < to; i++) {
+					left += block[i] != 0;
+				}
+				snprintf(bss, sizeof(bss), "; after it to memsz: %u of %u bytes not 0%s", left, to - from, to - from <
+				    loads[l].memsz - loads[l].filesz ? " (the rest is past the block)" : "");
+			}
+			tell("cdsp: open failed:   LOAD %u (file %#x+%#x): best at +%#x, %u of its %u non-zero bytes there%s%s; its pages "
+			    "at:%s\n", l + 1, loads[l].offset, loads[l].filesz, at, equal, wanted, same ? " -- THE FILE'S BYTES EXACTLY" :
+			    equal == 0 ? " -- NOT IN IT" : "", bss, pages);
+		}
+	}
+	if (file != NULL && ours) {
+		void *mine = (void *)(uintptr_t)file;
+
+		kfree_data(mine, size);
+	}
 }
 
 /* Our skel's INFO (hkdsp_abi.h): 0 or an errno / the DSP's answer. */
@@ -4785,10 +5117,28 @@ step_hello(void)
 	if (!pd_created) {
 		return false;
 	}
+	if (uri_calc) {
+		uint32_t handle = 0;
+		int32_t closed;
+
+		announce("FastRPC transport check (cdsp_uri=calc): open the Hexagon SDK's calculator example skel by its URI (the "
+		    "shell's loader fetches libcalculator_skel.so from fw/cdsp through our listener), then close it -- nothing else");
+		if (!rpc_remote_open(CALC_SKEL_URI, &handle, dlerror, sizeof(dlerror), &code)) {
+			tell("cdsp: transport check: remotectl open of the calculator skel -> NOT OPENED, %d (%#x) (dlerror \"%s\")\n", code,
+			    (uint32_t)code, dlerror);
+			rpc_open_failed_look(CALC_SKEL_FILE);
+			return false;
+		}
+		tell("cdsp: transport check: remotectl open of the calculator skel -> handle %#x (dlerror \"%s\")\n", handle, dlerror);
+		closed = rpc_remote_close(handle);
+		tell("cdsp: transport check: remotectl close -> %d (%#x)\n", closed, (uint32_t)closed);
+		return closed == 0;
+	}
 	announce("FastRPC: open our skel by its URI (remotectl; the shell's loader fetches libhakios_hvx_skel.so through our "
 	    "listener), its INFO (the hello), then INFO again and again, timed");
 	if (!rpc_remote_open(HKDSP_SKEL_URI, &skel_handle, dlerror, sizeof(dlerror), &code)) {
 		tell("cdsp: remotectl open -> NOT OPENED, %d (%#x) (dlerror \"%s\")\n", code, (uint32_t)code, dlerror);
+		rpc_open_failed_look(HKDSP_SKEL_FILE);
 		return false;
 	}
 	skel_open = true;
@@ -5116,7 +5466,8 @@ cdsp_thread(__unused void *parameter, __unused wait_result_t result)
 	for (unsigned c = 0; c < CHECKS && check_end[c] <= last_step; c++) {
 		bool passed = done >= check_end[c];
 
-		tell("cdsp: check %u (%s): %s\n", c + 1, check_names[c], passed ? "PASSED" : "FAILED");
+		tell("cdsp: check %u (%s): %s\n", c + 1, c == 3 && uri_calc ? "transport check: the SDK's calculator skel opened and "
+		    "closed, cdsp_uri=calc" : check_names[c], passed ? "PASSED" : "FAILED");
 		if (!passed) {
 			break;
 		}
@@ -5180,12 +5531,15 @@ hakios_cdsp_quiesce(void)
  *   cdsp_quiet=1     the steps' lines to the kernel's log only             cdsp_delay=S    S seconds after the root
  *   cdsp_msgd=1      the DSP's own words (FARF / HAP_debug, via the shell's adspmsgd) said as "cdsp: dsp says: ...";
  *                    cdsp_msgd=0x...: that level filter instead of 0x1f001f (bit N: HAP level N)
+ * Check 4's suspects (12-12; off): cdsp_initmem_mb=N cdsp_vapps=1 (rpc_call()'s comment), cdsp_map_align=1 cdsp_cached=1
+ * (rpc_space_map()'s), cdsp_fd100=1 (rpc_fd_base), cdsp_uri=calc (the SDK's calculator skel: a transport check, CALC_SKEL_URI).
+ * When remotectl open fails, rpc_open_failed_look() says what our side can see, always.
  */
 void
 hakios_cdsp_init(void)
 {
 	uint32_t on = 0, stage = 0, value;
-	char stage_text[24] = "", msgd_text[56] = "";
+	char stage_text[24] = "", msgd_text[56] = "", uri_text[16] = "";
 	thread_t thread;
 
 	if (!PE_parse_boot_argn("cdsp", &on, sizeof(on)) || on != 1 || hakios_cdsp_active) {
@@ -5225,6 +5579,15 @@ hakios_cdsp_init(void)
 	if (PE_parse_boot_argn("cdsp_msgd", &value, sizeof(value)) && value != 0) {
 		msgd_filter = value == 1 ? MSGD_FILTER : value;
 	}
+	rpc_map_align = option("cdsp_map_align");
+	rpc_cached = option("cdsp_cached");
+	rpc_fd_base = option("cdsp_fd100") ? 100 : 0;
+	if (PE_parse_boot_arg_str("cdsp_uri", uri_text, sizeof(uri_text)) && uri_text[0] != 0) {
+		uri_calc = strcmp(uri_text, "calc") == 0;
+		if (uri_calc && last_step > check_end[3]) {
+			last_step = check_end[3];       /* (a transport check: nothing after step 12) */
+		}
+	}
 	quiet = option("cdsp_quiet");
 	cdsp_history = kalloc_data(CDSP_HISTORY, Z_WAITOK | Z_ZERO);
 	hakios_cdsp_active = 1;
@@ -5242,4 +5605,10 @@ hakios_cdsp_init(void)
 	tell("cdsp: the compute DSP's checks start once the root is mounted (cdsp=1%s%s): region %#x+%#x, cx %u, stream %#x mask "
 	    "%#x, INIT_CREATE with %u inputs -- not run on the phone before: the owner watches\n", stage_text, msgd_text, cdsp_memory,
 	    cdsp_memory_size, cx_corner, rpc_stream, rpc_mask, create_inputs);
+	if (rpc_map_align || rpc_cached || rpc_fd_base != 0 || uri_text[0] != 0) {
+		tell("cdsp: check 4's switches: cdsp_map_align %u, cdsp_cached %u, cdsp_fd100 %u, cdsp_uri %s%s\n",
+		    (unsigned)rpc_map_align, (unsigned)rpc_cached, (unsigned)(rpc_fd_base != 0), uri_text[0] != 0 ? uri_text : "(ours)",
+		    uri_text[0] == 0 ? "" : uri_calc ? ": the SDK's calculator skel, a transport check -- the run ends after step 12" :
+		    ": NOT KNOWN (calc is), our skel");
+	}
 }
