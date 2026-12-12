@@ -8954,6 +8954,24 @@ enum {
 static BOOL alioth_ca_metal_armed;
 static uint64_t alioth_ca_metal_buffers;
 static void alioth_ca_metal_hung(void) __attribute__((noreturn));
+/*
+ * (2026-12-12, S2.0 b) THE FALLBACK DRILL, boot-arg ca_metal_drill=crash|hang|waithang with ca_metal=1 (off by default):
+ * the compositor on Metal is made to fail on purpose, so that strikes -> OpenGL ES is seen to work end to end before it
+ * is trusted (research s23 sec. 5, S2.2 step 1). Read when the device is registered (alioth_ca_metal_backboardd); acts
+ * only while armed, so the start that finds the strikes at the limit composites with OpenGL ES undisturbed.
+ *   crash     backboardd ends (abort) at its CA_METAL_DRILL_BUFFER-th command buffer on Metal (-commit)
+ *   hang      the first -commitAndWaitUntilSubmitted never commits and never returns: what the render watchdog
+ *             (inject.c ca_metal_watchdog=S) is for; if nothing has ended the process after CA_METAL_DRILL_HANG_S the
+ *             drill aborts it itself and says that the watchdog did not
+ *   waithang  the first -commitAndWaitUntilSubmitted waits for its buffer without committing it: the driver's own bound
+ *             (CA_METAL_HANG_S, alioth_ca_metal_hung) is what ends it
+ * Each says what it does in a "ca_metal_drill=..." line when it fires.
+ */
+enum { CA_DRILL_NONE, CA_DRILL_CRASH, CA_DRILL_HANG, CA_DRILL_WAITHANG };
+#define CA_METAL_DRILL_BUFFER   10
+#define CA_METAL_DRILL_HANG_S   30
+static int alioth_ca_metal_drill;
+static int alioth_ca_metal_drill_fired;
 
 @implementation AliothMetalCommandBuffer {
 	AliothMetalCommandQueue *_queue;
@@ -9667,7 +9685,14 @@ alioth_half_texels(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t *
 	_committed = YES;
 	_status = RW_CB_COMMITTED;
 	if (alioth_ca_metal_armed) {
-		__atomic_add_fetch(&alioth_ca_metal_buffers, 1, __ATOMIC_RELAXED);     /* (12-06: ca_metal=1's count) */
+		uint64_t n = __atomic_add_fetch(&alioth_ca_metal_buffers, 1, __ATOMIC_RELAXED);    /* (12-06: ca_metal=1's count) */
+
+		if (alioth_ca_metal_drill == CA_DRILL_CRASH && n == CA_METAL_DRILL_BUFFER) {
+			/* (2026-12-12, S2.0 b) the drill: a crash of the compositor on Metal, a strike */
+			rw_print("ca_metal_drill=crash: command buffer %d of the compositor on Metal: backboardd is ended (abort) "
+			         "on purpose; the strike stays (" CA_METAL_STRIKES ")\n", CA_METAL_DRILL_BUFFER);
+			abort();
+		}
 	}
 	if (__atomic_load_n(&alioth_ycbcr_live, __ATOMIC_RELAXED) != 0) {
 		[self aliothYCbCrRefresh];      /* (12-07, R-9 G3: on the committing thread, before the buffer is run) */
@@ -11083,6 +11108,28 @@ alioth_tile_skip_any(void)
  */
 - (BOOL)commitAndWaitUntilSubmitted
 {
+	/* (2026-12-12, S2.0 b) ca_metal_drill=hang / waithang: the first one, a compositor that hangs on purpose */
+	if (alioth_ca_metal_armed && (alioth_ca_metal_drill == CA_DRILL_HANG || alioth_ca_metal_drill == CA_DRILL_WAITHANG) &&
+	    __atomic_exchange_n(&alioth_ca_metal_drill_fired, 1, __ATOMIC_RELAXED) == 0) {
+		if (alioth_ca_metal_drill == CA_DRILL_WAITHANG) {
+			rw_print("ca_metal_drill=waithang: the first -commitAndWaitUntilSubmitted of the compositor waits for a "
+			         "buffer it does not commit: the driver's %d s bound is to end backboardd\n", CA_METAL_HANG_S);
+			if (dispatch_group_wait(_ranGroup, dispatch_time(DISPATCH_TIME_NOW,
+			    (int64_t)CA_METAL_HANG_S * (int64_t)NSEC_PER_SEC)) != 0) {
+				alioth_ca_metal_hung();
+			}
+		} else {
+			rw_print("ca_metal_drill=hang: the first -commitAndWaitUntilSubmitted of the compositor never returns: the "
+			         "render watchdog (ca_metal_watchdog=S) is to end backboardd; the drill does after %d s\n",
+			         CA_METAL_DRILL_HANG_S);
+			for (unsigned i = 0; i < CA_METAL_DRILL_HANG_S; i++) {
+				sleep(1);
+			}
+			rw_print("ca_metal_drill=hang: %d s and backboardd still runs -- the render watchdog did not end it (not "
+			         "on, or this wait is outside a frame): ended by the drill (abort), a strike\n", CA_METAL_DRILL_HANG_S);
+			abort();
+		}
+	}
 	[self commit];
 	if (alioth_ca_metal_armed && _committed && !_ran &&
 	    dispatch_group_wait(_ranGroup, dispatch_time(DISPATCH_TIME_NOW, (int64_t)CA_METAL_HANG_S * (int64_t)NSEC_PER_SEC)) != 0) {
@@ -15071,7 +15118,30 @@ alioth_ca_metal_backboardd(void)
 	if (at == NULL) {
 		return;                 /* (off, the default: nothing done, nothing said) */
 	}
+	/* (2026-12-12, S2.0 b) ca_metal_drill=crash|hang|waithang: the fallback drill (above -commit) */
+	for (at = args; (at = strstr(at, "ca_metal_drill=")) != NULL; at++) {
+		if (at == args || at[-1] == ' ') {
+			const char *v = at + strlen("ca_metal_drill=");
+			size_t n = strcspn(v, " ");
+
+			alioth_ca_metal_drill = n == 5 && strncmp(v, "crash", 5) == 0 ? CA_DRILL_CRASH :
+			    n == 4 && strncmp(v, "hang", 4) == 0 ? CA_DRILL_HANG :
+			    n == 8 && strncmp(v, "waithang", 8) == 0 ? CA_DRILL_WAITHANG : CA_DRILL_NONE;
+			if (alioth_ca_metal_drill == CA_DRILL_NONE) {
+				rw_print("ca_metal_drill=%.*s: not crash, hang or waithang: no drill\n", (int)(n < 16 ? n : 16), v);
+			}
+			break;
+		}
+	}
 	@autoreleasepool {
 		alioth_ca_metal_register();
+	}
+	if (alioth_ca_metal_armed && alioth_ca_metal_drill != CA_DRILL_NONE) {
+		rw_print("ca_metal_drill=%s: this start of the compositor on Metal is to fail on purpose (%s); at %d strikes the "
+		         "next start composites with OpenGL ES\n", alioth_ca_metal_drill == CA_DRILL_CRASH ? "crash" :
+		         alioth_ca_metal_drill == CA_DRILL_HANG ? "hang" : "waithang",
+		         alioth_ca_metal_drill == CA_DRILL_CRASH ? "abort at its 10th command buffer" :
+		         alioth_ca_metal_drill == CA_DRILL_HANG ? "its first flush that waits never returns" :
+		         "its first flush that waits, waits for a buffer never committed", CA_METAL_STRIKE_LIMIT);
 	}
 }
