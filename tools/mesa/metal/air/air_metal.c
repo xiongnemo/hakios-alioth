@@ -174,6 +174,9 @@ struct rwa_device {
    uint64_t seen_vertex[1024], seen_fragment[1024];
    unsigned seen_vertex_count, seen_fragment_count;
    uint64_t seen_pipelines;
+   /* (2026-12-12, S2.0 d) render pipelines made, by kind (RWA_RK_*: framebuffer fetch, colour attachments), since the
+    * device was opened (rwa_device_render_kinds) */
+   uint64_t render_kinds[RWA_RK_N];
 
    /* (the K40's, 11-17) THE TRANSLATION CACHE (translate_cached): each render pipeline stage module translated once
     * per process -- the bitcode kept for an exact match, the NIR and its air_shader_info under xlat_ctx, a copy handed
@@ -9582,6 +9585,17 @@ rwa_render_create(struct rwa_device *device,
    module_seen(device->seen_vertex, &device->seen_vertex_count, vertex_bitcode, vertex_size, vertex_entry);
    module_seen(device->seen_fragment, &device->seen_fragment_count, fragment_bitcode, fragment_size, fragment_entry);
    device->seen_pipelines++;
+   /* (2026-12-12, S2.0 d) its kind (rwa_device_render_kinds) */
+   device->render_kinds[RWA_RK_PIPELINES]++;
+   if (fragment_bitcode && render->finfo.fbfetch_targets) {
+      device->render_kinds[RWA_RK_FBFETCH]++;
+      if (render->finfo.fbfetch_targets & ~1u)
+         device->render_kinds[RWA_RK_FBFETCH_ABOVE0]++;
+   }
+   if (shape->color_count == 2)
+      device->render_kinds[RWA_RK_MRT2]++;
+   else if (shape->color_count >= 3)
+      device->render_kinds[RWA_RK_MRT3]++;
    {
       uint64_t t_end = os_time_get_nano();
 
@@ -9613,6 +9627,15 @@ rwa_device_pipeline_modules(struct rwa_device *device, uint64_t out[3])
    out[0] = device ? device->seen_pipelines : 0;
    out[1] = device ? device->seen_vertex_count : 0;
    out[2] = device ? device->seen_fragment_count : 0;
+}
+
+/* (2026-12-12, S2.0 d) air_metal.h */
+unsigned
+rwa_device_render_kinds(struct rwa_device *device, uint64_t *out, unsigned n)
+{
+   for (unsigned i = 0; i < n && i < RWA_RK_N; i++)
+      out[i] = device ? device->render_kinds[i] : 0;
+   return RWA_RK_N;
 }
 
 /* (the K40's, 11-17) air_metal.h */
