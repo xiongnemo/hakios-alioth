@@ -1581,6 +1581,11 @@ static void gl_clear_magenta(void)
 	GL_AT(0x0058, void (*)(void *, unsigned))(g_gl[0], GL_COLOR_BUFFER_BIT_P);
 }
 static void gl_finish(void) { GL_AT(0x02d0, void (*)(void *))(g_gl[0]); }
+
+/* what was drawn, in the surface's memory: eagl.c's glFinish waits for the GPU and THEN copies a drawn target into its
+ * surface (frame_end: the frame-end blit, glblit=1, flushed and not waited for) -- so a second glFinish, which waits for
+ * that copy (and finds nothing drawn since) */
+static void gl_settle(void) { gl_finish(); gl_finish(); }
 static unsigned gl_error(void) { return GL_AT(0x0338, unsigned (*)(void *))(g_gl[0]); }
 
 /* the surface's pixels into a fresh BPR-a-row copy (after gl_finish); NULL if it cannot be locked */
@@ -1741,7 +1746,7 @@ run_gl(Arm *a, BOOL png)
 	gl_framebuffer_texture(texture);
 	gl_viewport(W, H);
 	gl_clear_magenta();
-	gl_finish();
+	gl_settle();
 	error = gl_error();
 	printf("%s destination: IOSurface id %u (%zu bytes a row) attached to texture %u, framebuffer %u%s; context in "
 	       "%.1f ms\n", a->tag, IOSurfaceGetID(surface), IOSurfaceGetBytesPerRow(surface), texture, framebuffer,
@@ -1776,8 +1781,8 @@ run_gl(Arm *a, BOOL png)
 		return;
 	}
 	t0 = now_ms();
-	step("glFinish and the IOSurface's CPU view of frame 1", 0);
-	gl_finish();
+	step("glFinish (twice: the frame-end copy) and the IOSurface's CPU view of frame 1", 0);
+	gl_settle();
 	if ((a->first = surface_copy(surface)) == NULL) {
 		printf("%s FAILED: the IOSurface could not be locked\n", a->tag);
 		CFRelease(surface);
@@ -1790,8 +1795,8 @@ run_gl(Arm *a, BOOL png)
 	}
 	if (a->timed) {
 		t0 = now_ms();
-		step("glFinish and the IOSurface's CPU view of the last frame", 0);
-		gl_finish();
+		step("glFinish (twice: the frame-end copy) and the IOSurface's CPU view of the last frame", 0);
+		gl_settle();
 		a->last = surface_copy(surface);
 		printf("%s last frame's glFinish + read-back %.1f ms\n", a->tag, now_ms() - t0);
 		a->unstable = a->last == NULL ? -1 : count_different(a->last, BPR, a->first, 2);
