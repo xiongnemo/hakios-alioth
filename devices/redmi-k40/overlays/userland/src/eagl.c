@@ -7156,6 +7156,17 @@ install(void)
 	const char *argument;
 
 	app_role = getprogname() == NULL || strcmp(getprogname(), "backboardd") != 0;
+	/*
+	 * (2026-12-12, S2.0 c) HAKIOS_GL_SERVER=1 in a program's environment before it loads this library: the window
+	 * server's road in that program -- CoreAnimation's table (eagl_fill_table: the stand-ins, framebuffer fetch, the
+	 * frame-end blit), not an application's. For ca_metal_probe --gl, which draws the layer tree it gives Metal through
+	 * +[CARenderer rendererWithEAGLContext:options:] as the compositor would, to compare the two. Set by nothing else.
+	 */
+	if (app_role && getenv("HAKIOS_GL_SERVER") != NULL && strcmp(getenv("HAKIOS_GL_SERVER"), "1") == 0) {
+		app_role = false;
+		say("hakios-gl: %s: HAKIOS_GL_SERVER=1: the window server's OpenGL ES road in this program\n",
+		    getprogname() != NULL ? getprogname() : "?");
+	}
 	if (app_role) {
 		check_errors = 0;               /* (glGetError after every call would take the application's errors from it) */
 		pthread_key_create(&app_held, app_held_end);
