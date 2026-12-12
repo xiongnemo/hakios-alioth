@@ -1482,9 +1482,11 @@ alioth_census_upload(id texture, MTLRegion region, NSUInteger level, const void 
 	rw_print("texture census: upload: %s\n", line);
 }
 
-/* a draw: the pipeline's label, the fragment textures bound, the colour attachments */
+/* a draw: the pipeline's label, its MTLPrimitiveType (0 point, 1 line, 2 line strip, 3 triangle, 4 triangle strip), the
+ * fragment textures bound, the colour attachments */
 static void
-alioth_census_draw(id pipeline, const id *textures, unsigned count, const id *color, unsigned colors)
+alioth_census_draw(id pipeline, NSUInteger primitive, const id *textures, unsigned count, const id *color,
+    unsigned colors)
 {
 	char key[600], line[900];
 	size_t k = 0, used = 0;
@@ -1495,8 +1497,8 @@ alioth_census_draw(id pipeline, const id *textures, unsigned count, const id *co
 	NSString *label = [pipeline respondsToSelector:@selector(label)] ? [pipeline label] : nil;
 	const char *name = label != nil ? [label UTF8String] : "(no label)";
 
-	alioth_census_add(key, sizeof(key), &k, "%s;", name);
-	alioth_census_add(line, sizeof(line), &used, "%s samples", name);
+	alioth_census_add(key, sizeof(key), &k, "%s %lu;", name, (unsigned long)primitive);
+	alioth_census_add(line, sizeof(line), &used, "%s, primitive %lu, samples", name, (unsigned long)primitive);
 	for (unsigned i = 0; i < count; i++) {
 		if (textures[i] == nil) {
 			continue;
@@ -12437,7 +12439,7 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 		_complained = YES;
 	}
 	/* (2026-12-12, S2.1, metal_stats=1) which textures this pipeline is drawn with, once per shape */
-	alioth_census_draw(_pipeline, _fragmentTextures, _fragmentTextureCount, _color, _colorCount);
+	alioth_census_draw(_pipeline, primitive, _fragmentTextures, _fragmentTextureCount, _color, _colorCount);
 	work->render = _pipeline;
 	work->colorCount = _colorCount;
 	for (unsigned i = 0; i < _colorCount; i++) {
