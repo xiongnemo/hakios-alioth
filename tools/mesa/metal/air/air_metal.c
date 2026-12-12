@@ -9497,12 +9497,21 @@ rwa_render_create(struct rwa_device *device,
     * fixed size), rasterized as squares with [[point_coord]] from their top left. The template's point_size was 0
     * and point_size_per_vertex off, so every MTLPrimitiveTypePoint drew nothing (System Check metal.setbytes.many:
     * 2048 points, not one pixel) */
+   /* (2026-12-12, S2.1) and LINES one pixel wide, as Metal draws every line (it has no width to set; alioth_metal.m's
+    * -setLineWidth: says so for any other): line_width was the template's 0, and freedreno a6xx programs exactly that
+    * -- GRAS_SU_CNTL.linehalfwidth = line_width / 2 (fd6_rasterizer.cc) -- so every MTLPrimitiveTypeLine and LineStrip,
+    * and every triangle drawn with MTLTriangleFillModeLines, rasterized NO fragment on the Adreno, silently. llvmpipe
+    * takes MAX2(1, line_width) and softpipe draws thin lines whatever the width, so the PC's sweeps never saw it.
+    * CoreAnimation fills a CAShapeLayer with exactly such lines on Metal -- one per scanline span, edges blended,
+    * the interior not (render_path's Lines branch, pipelines ..._TcmaA2LlnXhf) -- and its circle was never drawn
+    * (ca_metal_probe, 12-12) while the OpenGL ES arm, through st/mesa's line_width of GL's 1, drew it. Line mode,
+    * last pixel and the rest stay GL's: the two arms' lines are the same picture then. */
    render->rast_templ = (struct pipe_rasterizer_state){
          .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
          .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = zs_format != 0,
          .multisample = samples > 1, .clip_plane_enable = BITFIELD_MASK(clip_planes),
          .point_size_per_vertex = 1, .point_size = 1.0f, .point_quad_rasterization = 1,
-         .sprite_coord_mode = PIPE_SPRITE_COORD_UPPER_LEFT };
+         .sprite_coord_mode = PIPE_SPRITE_COORD_UPPER_LEFT, .line_width = 1.0f };
    render->rast = device->pipe->create_rasterizer_state(device->pipe, &render->rast_templ);
    if (!render->blend || !render->dsa || !render->rast) {
       say(why, why_size, "%s would not make the fixed render state", rwa_device_name(device));
