@@ -255,27 +255,22 @@ if [ -f "$ROOT/out/redmi-k40/userland-build/userland/system.apfs" ] && [ "$(cat 
 fi
 # (2026-12-13, issue #8 by @jiesenx) the Metal driver: build.sh puts libhakios.metal / libhakios.air into the image only
 # with METAL=1, and this script did not pass it -- so kit 1.12, the first with the driver in prebuilt/userland, made an
-# image without it unless METAL=1 was set by hand. Now METAL=1 whenever the kit has the driver (METAL=0 leaves it out),
-# and the choice is kept beside the image like MODEM's: an image made with the other choice is made again.
+# image without it unless METAL=1 was set by hand. Now METAL=1 whenever the kit has the driver (METAL=0 leaves it out).
+# The driver goes into root.apfs (/redwood/lib, inside run-payload.bin), which build.sh makes at every assembly, so a
+# second assembly needs no SYSTEM=1 for it: system.apfs is the same either way.
 PRE=${PREBUILT_DIR:-$KIT/prebuilt/userland}
 if [ -z "${METAL:-}" ]; then
 	METAL=$([ -f "$PRE/libhakios.metal.dylib" ] && [ -f "$PRE/libhakios.air.dylib" ] && echo 1 || echo 0)
 fi
-METAL_STAMP=$ROOT/out/redmi-k40/userland-build/metal-in-image
 METAL_WANT=$([ "$METAL" = 1 ] && echo 1 || echo 0)
-echo "METAL=$METAL_WANT ($([ "$METAL_WANT" = 1 ] && echo "the Metal driver goes into the image" || echo "no Metal driver"))"
-if [ -f "$ROOT/out/redmi-k40/userland-build/userland/system.apfs" ] && [ "$(cat "$METAL_STAMP" 2> /dev/null || echo 0)" != "$METAL_WANT" ]; then
-	echo "METAL=$METAL_WANT, the images were made with the other choice: made again"
-	export SYSTEM=1
-fi
+echo "METAL=$METAL_WANT ($([ "$METAL_WANT" = 1 ] && echo "the Metal driver goes into the root disk" || echo "no Metal driver"))"
 INCLUDE_WIFI_NETWORK=$INCLUDE_WIFI_NETWORK PREBUILT=${PREBUILT:-1} PREBUILT_DIR="$PRE" PREBUILT_GL=${PREBUILT_GL:-0} PREBUILT_GL_DIR="${PREBUILT_GL_DIR:-$KIT/prebuilt/userland}" MODEM=${MODEM:-0} METAL=$METAL_WANT bash "$ROOT/devices/redmi-k40/build-userland.sh" > "$KIT/userland.log" 2>&1 ||
 	{ tail -30 "$KIT/userland.log"; die "the images were not made (log: $KIT/userland.log)"; }
 U=$ROOT/out/redmi-k40/userland-build/userland
 [ -f "$U/root.apfs" ] && [ -f "$U/system.apfs" ] || die "no root.apfs / system.apfs (log: $KIT/userland.log)"
 echo "$MODEM_WANT" > "$MODEM_STAMP"        # (what this system image was made with: MODEM=1 or not)
-echo "$METAL_WANT" > "$METAL_STAMP"        # (and with the Metal driver or not)
 if [ "$METAL_WANT" = 1 ] && [ ! -f "$U/root/lib/libhakios.metal.dylib" ]; then
-	die "METAL=1 but the image has no libhakios.metal.dylib (log: $KIT/userland.log)"
+	die "METAL=1 but the root disk has no libhakios.metal.dylib (log: $KIT/userland.log)"
 fi
 
 log "5/5 the loader (with the identity from the IPSW), the boot image and the payload"
