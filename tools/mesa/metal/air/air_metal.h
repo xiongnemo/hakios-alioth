@@ -646,6 +646,18 @@ void rwa_device_pipeline_times(struct rwa_device *device, uint64_t out[4]);
  * among them, out[2] distinct fragment ones (by their bitcode and entry point) -- how much a translation cache would
  * have saved */
 void rwa_device_pipeline_modules(struct rwa_device *device, uint64_t out[3]);
+/* (2026-12-12, S2.0 d) since the device was opened, render pipelines made by kind, as RWA_RK_* counts in out[0 .. n-1]:
+ * what CoreAnimation's Metal compositor asks of the a6xx -- framebuffer fetch keeps a batch in GMEM and flushes per
+ * overlapping primitive; more colour attachments mean smaller GMEM bins. Answers how many kinds there are. */
+enum {
+   RWA_RK_PIPELINES,          /* render pipelines made */
+   RWA_RK_FBFETCH,            /* ... whose fragment stage reads a colour attachment ([[color(n)]]) */
+   RWA_RK_FBFETCH_ABOVE0,     /* ... of those, one other than attachment 0 */
+   RWA_RK_MRT2,               /* ... with 2 colour attachments */
+   RWA_RK_MRT3,               /* ... with 3 or more */
+   RWA_RK_N
+};
+unsigned rwa_device_render_kinds(struct rwa_device *device, uint64_t *out, unsigned n);
 /* (the K40's, 11-17) every translation's split since the last call, zeroed (all devices, compute too): out[0]
  * translations, out[1] ns reading modules, out[2] ns translating bodies, out[3] ns structurizing / inlining /
  * copying the info out */

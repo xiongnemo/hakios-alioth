@@ -787,6 +787,29 @@ enum { BC_DRAWS, BC_CB, BC_CB_SAME, BC_CB_SKIPPED, BC_COPY_OFFSET, BC_COPY_OFFSE
 	BC_FD_STREAM_SKIPS, BC_FD_STREAM_BOS, BC_FD_STREAM_BO_BYTES, BC_FD_TABLE_RESERVED, BC_FD_DESC_SETS, BC_FD_DESC_KEPT,
 	BC_N };
 
+/*
+ * (2026-12-12, S2.0 d) metal_stats=1's "stats: ca:" line: what CoreAnimation's compositor on Metal (ca_metal=1) asks of
+ * this driver, and any process that asks the same -- render pipelines by kind since the device was opened (the
+ * library's rwa_device_render_kinds: framebuffer fetch, 2 / 3+ colour attachments; looked up, not required), render
+ * passes in the window by their colour attachments and a memoryless one among them, the memoryless textures' memory
+ * made at a first use (counted always, like their number), the YCbCr copies' conversions (-aliothYCbCrUpdate: count,
+ * pixels, the processor's time), and the flushes that waited (-commitAndWaitUntilSubmitted: count, time, longest).
+ */
+enum { CA_PASS_MRT2, CA_PASS_MRT3, CA_PASS_MEMORYLESS, CA_YCBCR, CA_YCBCR_PIXELS, CA_YCBCR_T, CA_WAITSUB, CA_WAITSUB_T,
+	CA_WAITSUB_MAX, CA_N };
+static uint64_t alioth_ca_counts[CA_N];
+static uint64_t alioth_memoryless_bytes;        /* (counted whatever metal_stats says; never zeroed) */
+static unsigned (*alioth_render_kinds)(struct rwa_device *, uint64_t *, unsigned);
+enum { RK_PIPELINES, RK_FBFETCH, RK_FBFETCH_ABOVE0, RK_MRT2, RK_MRT3, RK_N };   /* (air_metal.h's RWA_RK_*) */
+
+static void
+alioth_ca_count(unsigned which, uint64_t n)
+{
+	if (alioth_stats_on) {
+		__atomic_fetch_add(&alioth_ca_counts[which], n, __ATOMIC_RELAXED);
+	}
+}
+
 /* (2026-12-09, W10 P0.3) a mirror's copy counted: `which` 2 a fill from the caller's memory, 4 a copy back */
 static int alioth_work_lazy(void);      /* (W10 P2a, with the work pool) */
 
@@ -974,6 +997,37 @@ alioth_sw_line(double seconds)
 	    c[SW_RUN_HOP] / seconds);
 }
 
+/* (2026-12-12, S2.0 d) the window's "stats: ca:" line (alioth_ca_counts above), when there is anything to say */
+static void
+alioth_ca_line(double seconds)
+{
+	uint64_t c[CA_N], rk[RK_N] = { 0 };
+
+	for (unsigned i = 0; i < CA_N; i++) {
+		c[i] = __atomic_exchange_n(&alioth_ca_counts[i], 0, __ATOMIC_RELAXED);
+	}
+	if (alioth_render_kinds != NULL && alioth_stats_device != NULL) {
+		(void)alioth_render_kinds(alioth_stats_device, rk, RK_N);
+	}
+	if (seconds <= 0) {
+		seconds = 1;
+	}
+	if (rk[RK_PIPELINES] + c[CA_PASS_MRT2] + c[CA_PASS_MRT3] + c[CA_YCBCR] + c[CA_WAITSUB] == 0) {
+		return;
+	}
+	rw_print("stats: ca: render pipelines so far %llu: %llu read the framebuffer (%llu an attachment above 0), %llu with 2 "
+	    "colour attachments, %llu with 3 or more; render passes %.1f/s with 2 colour attachments, %.1f/s with 3 or more, "
+	    "%.1f/s with a memoryless one; memoryless textures given memory so far %.1f MB; YCbCr copies %.1f/s (%.2f Mpx/s), "
+	    "%.2f ms of the processor each; flushes that waited (-commitAndWaitUntilSubmitted) %.1f/s, %.3f ms each, the "
+	    "longest %.2f ms\n", (unsigned long long)rk[RK_PIPELINES], (unsigned long long)rk[RK_FBFETCH],
+	    (unsigned long long)rk[RK_FBFETCH_ABOVE0], (unsigned long long)rk[RK_MRT2], (unsigned long long)rk[RK_MRT3],
+	    c[CA_PASS_MRT2] / seconds, c[CA_PASS_MRT3] / seconds, c[CA_PASS_MEMORYLESS] / seconds,
+	    __atomic_load_n(&alioth_memoryless_bytes, __ATOMIC_RELAXED) / 1048576.0, c[CA_YCBCR] / seconds,
+	    c[CA_YCBCR_PIXELS] / seconds / 1e6, c[CA_YCBCR] ? alioth_ms(c[CA_YCBCR_T]) / (double)c[CA_YCBCR] : 0.0,
+	    c[CA_WAITSUB] / seconds, c[CA_WAITSUB] ? alioth_ms(c[CA_WAITSUB_T]) / (double)c[CA_WAITSUB] : 0.0,
+	    alioth_ms(c[CA_WAITSUB_MAX]));
+}
+
 /* at each -commit: the window's line once 2 s have passed (whichever thread sees it first prints it) */
 static void
 alioth_stats_commit(void)
@@ -1071,6 +1125,7 @@ alioth_stats_commit(void)
 		         (unsigned long long)passes[3], (unsigned long long)alioth_memoryless_counts[0],
 		         (unsigned long long)alioth_memoryless_counts[1]);
 	}
+	alioth_ca_line(alioth_ms(now - since) / 1000.0);        /* (2026-12-12, S2.0 d) */
 	uint64_t reused = __atomic_exchange_n(&alioth_work_counts[0], 0, __ATOMIC_RELAXED);
 	uint64_t fresh = __atomic_exchange_n(&alioth_work_counts[1], 0, __ATOMIC_RELAXED);
 
@@ -1173,7 +1228,8 @@ alioth_pass_census(MTLRenderPassDescriptor *descriptor, unsigned tileMask)
 	static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
 	char line[600];
 	size_t used = 0;
-	BOOL multisample = NO, blit = NO;
+	BOOL multisample = NO, blit = NO, memoryless = NO;
+	unsigned colours = 0;
 
 	if (!alioth_stats_on) {
 		return;
@@ -1182,6 +1238,11 @@ alioth_pass_census(MTLRenderPassDescriptor *descriptor, unsigned tileMask)
 		MTLRenderPassColorAttachmentDescriptor *a = [[descriptor colorAttachments] objectAtIndexedSubscript:i];
 		id t = [a texture];
 
+		if (t != nil) {
+			/* (2026-12-12, S2.0 d) for the "stats: ca:" line: colour attachments, a memoryless one among them */
+			colours++;
+			memoryless |= [t storageMode] == MTLStorageModeMemoryless;
+		}
 		if (t == nil || used >= sizeof(line) - 120) {
 			continue;
 		}
@@ -1209,6 +1270,12 @@ alioth_pass_census(MTLRenderPassDescriptor *descriptor, unsigned tileMask)
 		used += (size_t)snprintf(line + used, sizeof(line) - used, "visibility buffer; ");
 	}
 	__atomic_fetch_add(&alioth_pass_counts[0], 1, __ATOMIC_RELAXED);
+	if (colours >= 2) {
+		alioth_ca_count(colours == 2 ? CA_PASS_MRT2 : CA_PASS_MRT3, 1);
+	}
+	if (memoryless) {
+		alioth_ca_count(CA_PASS_MEMORYLESS, 1);
+	}
 	if (multisample) {
 		__atomic_fetch_add(&alioth_pass_counts[1], 1, __ATOMIC_RELAXED);
 	}
@@ -1852,6 +1919,7 @@ mesa_available(void)
 	*(void **)&alioth_translation_disk = dlsym(mesa.handle, "rwa_translation_disk");
 	*(void **)&alioth_bind_counts = dlsym(mesa.handle, "rwa_device_bind_counts");   /* (2026-12-09, W10 P0.3) */
 	*(void **)&alioth_refusal_counts = dlsym(mesa.handle, "rwa_refusal_counts");    /* (2026-12-10, W10 P7.1) */
+	*(void **)&alioth_render_kinds = dlsym(mesa.handle, "rwa_device_render_kinds");    /* (2026-12-12, S2.0 d) */
 	*(void **)&mesa.texture_write = dlsym(mesa.handle, "rwa_texture_write");
 	*(void **)&mesa.texture_write_begin = dlsym(mesa.handle, "rwa_texture_write_begin");
 	*(void **)&mesa.texture_write_copy = dlsym(mesa.handle, "rwa_texture_write_copy");
@@ -6466,6 +6534,8 @@ alioth_present_after_gpu(void)
 		const size_t cw = alioth_ycbcr_io.plane_width(s, 1), ch = alioth_ycbcr_io.plane_height(s, 1);
 
 		if (luma != NULL && chroma != NULL && cw != 0 && ch != 0 && lrow >= w && crow >= MIN(cw, (size_t)(w + 1) / 2) * 2) {
+			uint64_t began = alioth_stats_on ? mach_absolute_time() : 0;
+
 			for (unsigned y = 0; y < h; y += strip) {
 				const unsigned n = MIN(strip, h - y);
 
@@ -6474,6 +6544,12 @@ alioth_present_after_gpu(void)
 			}
 			__atomic_store_n(&_ycbcrSeed, seed, __ATOMIC_RELAXED);
 			done = YES;
+			if (began != 0) {
+				/* (2026-12-12, S2.0 d) the conversion and its time, for the "stats: ca:" line */
+				alioth_ca_count(CA_YCBCR, 1);
+				alioth_ca_count(CA_YCBCR_PIXELS, (uint64_t)w * h);
+				alioth_ca_count(CA_YCBCR_T, mach_absolute_time() - began);
+			}
 		} else {
 			RW_AGAIN("a YCbCr surface's RGBA8 copy: its planes have no address or rows too short; the copy keeps what it "
 				 "had\n");
@@ -6619,6 +6695,8 @@ alioth_tile_depth_on(void)
 				} else {
 					__atomic_store_n(&_texture, t, __ATOMIC_RELEASE);
 					__atomic_fetch_add(&alioth_memoryless_counts[1], 1, __ATOMIC_RELAXED);
+					/* (2026-12-12, S2.0 d) and its memory, for the "stats: ca:" line */
+					__atomic_fetch_add(&alioth_memoryless_bytes, alioth_shape_bytes(&_shape), __ATOMIC_RELAXED);
 					[self aliothAccount];   /* (2026-12-10, W10 P7.1: its memory exists from now) */
 				}
 			}
@@ -11131,11 +11209,24 @@ alioth_tile_skip_any(void)
 		}
 	}
 	[self commit];
+	uint64_t began = alioth_stats_on ? mach_absolute_time() : 0;
+
 	if (alioth_ca_metal_armed && _committed && !_ran &&
 	    dispatch_group_wait(_ranGroup, dispatch_time(DISPATCH_TIME_NOW, (int64_t)CA_METAL_HANG_S * (int64_t)NSEC_PER_SEC)) != 0) {
 		alioth_ca_metal_hung();
 	}
 	[self waitUntilScheduled];
+	if (began != 0) {
+		/* (2026-12-12, S2.0 d) the flushes that waited, for the "stats: ca:" line */
+		uint64_t took = mach_absolute_time() - began, was = __atomic_load_n(&alioth_ca_counts[CA_WAITSUB_MAX],
+		    __ATOMIC_RELAXED);
+
+		alioth_ca_count(CA_WAITSUB, 1);
+		alioth_ca_count(CA_WAITSUB_T, took);
+		while (took > was && !__atomic_compare_exchange_n(&alioth_ca_counts[CA_WAITSUB_MAX], &was, took, false,
+		    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+		}
+	}
 	return YES;
 }
 
