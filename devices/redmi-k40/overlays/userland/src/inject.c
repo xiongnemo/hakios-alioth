@@ -198,15 +198,117 @@ my_renderer(void *server)
 	return renderer;
 }
 
+/*
+ * (2026-12-12, S2.0 a) THE RENDER WATCHDOG: boot-arg ca_metal_watchdog=S (1-120 seconds; off by default), with
+ * ca_metal=1. CoreAnimation on Metal has no way back once its Metal context exists, and a compositor that hangs is not a
+ * crash: the strike counter (alioth_metal.m, /private/var/tmp/ca_metal.strikes) would never learn of it, and the screen
+ * would stay frozen. The Metal driver bounds one wait of its own (-commitAndWaitUntilSubmitted, 10 s); a hang anywhere
+ * else in a frame -- a pipeline wait, -waitUntilCompleted, a lock -- is caught here: a frame of the window server
+ * (render_update, below) that has not returned after S seconds ends backboardd (abort), and the strike it took at its
+ * start stays. Only where the Metal driver registered its device in this process (alioth_ca_metal_is_armed()):
+ * OpenGL ES's compositor is never watched. Before the abort the render thread's pc, lr and frames are said (unslid, for
+ * "ipsw dyld a2s"); while armed, a line every 60 s says how many frames ran and the longest, for choosing S.
+ */
+static uint64_t render_began;                   /* mach time the frame in progress began; 0: none */
+static pthread_t render_thread;                 /* the thread of the last frame begun */
+static uint64_t render_frames, render_longest;  /* since the last 60 s line (mach time) */
+static int render_watched;                      /* the watchdog runs (render_watchdog_start) */
+
 static uintptr_t
 my_render_update(void *server, void *update, unsigned *flags)
 {
+	uint64_t began = 0;
+
+	if (render_watched) {
+		began = mach_absolute_time();
+		render_thread = pthread_self();
+		__atomic_store_n(&render_began, began, __ATOMIC_RELEASE);
+	}
 	uintptr_t r = orig_render_update(server, update, flags);
 
+	if (began != 0) {
+		uint64_t took = mach_absolute_time() - began, was = __atomic_load_n(&render_longest, __ATOMIC_RELAXED);
+
+		__atomic_store_n(&render_began, 0, __ATOMIC_RELEASE);
+		__atomic_fetch_add(&render_frames, 1, __ATOMIC_RELAXED);
+		while (took > was && !__atomic_compare_exchange_n(&render_longest, &was, took, false, __ATOMIC_RELAXED,
+		    __ATOMIC_RELAXED)) {
+		}
+	}
 	if (calls_render++ < 6) {
 		say("hakios: render_update -> %#lx (flags %#x)\n", r, flags ? *flags : 0);
 	}
 	return r;
+}
+
+/* the hung render thread: its registers and up to 12 frames, walked inside its own stack only (no dladdr: the hung
+ * thread may hold the loader's lock) */
+static void
+say_render_thread(void)
+{
+	pthread_t thread = render_thread;
+	mach_port_t port = thread != NULL ? pthread_mach_thread_np(thread) : MACH_PORT_NULL;
+	arm_thread_state64_t state;
+	mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+	char frames[12 * 20 + 1] = "";
+	size_t used = 0;
+
+	if (port == MACH_PORT_NULL ||
+	    thread_get_state(port, ARM_THREAD_STATE64, (thread_state_t)&state, &count) != KERN_SUCCESS) {
+		say("hakios: ca_metal_watchdog: the render thread's registers could not be read\n");
+		return;
+	}
+	uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(thread), bottom = top - pthread_get_stacksize_np(thread);
+	uintptr_t fp = (uintptr_t)state.__fp;
+
+	for (unsigned i = 0; i < 12 && (fp & 7) == 0 && fp >= bottom && fp + 16 <= top; i++) {
+		uintptr_t next = ((uintptr_t *)fp)[0], ret = ((uintptr_t *)fp)[1];
+
+		if (ret == 0) {
+			break;
+		}
+		used += (size_t)snprintf(frames + used, sizeof(frames) - used, " %#lx", ret - slide);
+		fp = next > fp ? next : 0;      /* (the chain only ever goes up the stack) */
+	}
+	say("hakios: ca_metal_watchdog: the render thread is at pc %#lx, lr %#lx, called from%s (unslid)\n",
+	    (uintptr_t)state.__pc - slide, (uintptr_t)state.__lr - slide, used != 0 ? frames : " (no frames)");
+}
+
+static void *
+render_watchdog(void *argument)
+{
+	unsigned seconds = (unsigned)(uintptr_t)argument;
+	mach_timebase_info_data_t tb;
+	uint64_t limit, minute, next_line;
+
+	mach_timebase_info(&tb);
+	limit = (uint64_t)seconds * 1000000000ull * tb.denom / tb.numer;
+	minute = 60ull * 1000000000ull * tb.denom / tb.numer;
+	next_line = mach_absolute_time() + minute;
+	pthread_setname_np("hakios.ca_metal_watchdog");
+	for (;;) {
+		uint64_t began, now;
+
+		usleep(250000);
+		began = __atomic_load_n(&render_began, __ATOMIC_ACQUIRE);
+		now = mach_absolute_time();
+		if (began != 0 && now > began && now - began > limit) {
+			say("hakios: ca_metal_watchdog=%u: a frame of the compositor (render_update) has not returned after %.1f s: "
+			    "backboardd is ended (abort) so that the hang counts as a strike (/private/var/tmp/ca_metal.strikes)\n",
+			    seconds, (double)(now - began) * tb.numer / tb.denom / 1e9);
+			say_render_thread();
+			abort();
+		}
+		if (now >= next_line) {
+			uint64_t frames = __atomic_exchange_n(&render_frames, 0, __ATOMIC_RELAXED);
+			uint64_t longest = __atomic_exchange_n(&render_longest, 0, __ATOMIC_RELAXED);
+
+			say("hakios: ca_metal_watchdog=%u: %llu frames in the last 60 s, the longest %.1f ms\n", seconds,
+			    (unsigned long long)frames, (double)longest * tb.numer / tb.denom / 1e6);
+			next_line = now + minute;
+		}
+	}
+	return NULL;
 }
 
 /*
@@ -2560,6 +2662,47 @@ opengl_es(void)
 	gl_function_refused = (void (*)(unsigned))dlsym(library, "hakios_gl_function_refused");
 }
 
+/* (2026-12-12, S2.0 a) ca_metal_watchdog=S: the render watchdog (my_render_update) started, when the Metal driver just
+ * loaded (`metal`, its constructor already run) has registered its device in this process */
+static void
+render_watchdog_start(const char *arguments, void *metal)
+{
+	const char *at = strstr(arguments, "ca_metal_watchdog=");
+	int (*armed)(void) = metal != NULL ? (int (*)(void))dlsym(metal, "alioth_ca_metal_is_armed") : NULL;
+	unsigned long seconds;
+	pthread_t thread;
+	pthread_attr_t attr;
+
+	while (at != NULL && at != arguments && at[-1] != ' ') {
+		at = strstr(at + 1, "ca_metal_watchdog=");
+	}
+	if (at == NULL) {
+		return;                 /* (off, the default) */
+	}
+	seconds = strtoul(at + strlen("ca_metal_watchdog="), NULL, 10);
+	if (seconds < 1 || seconds > 120) {
+		say("hakios: ca_metal_watchdog=%lu: not 1-120 s; no watchdog\n", seconds);
+		return;
+	}
+	if (armed == NULL || !armed()) {
+		say("hakios: ca_metal_watchdog=%lu: the Metal driver did not register its device here (%s): no watchdog, "
+		    "OpenGL ES is not watched\n", seconds, metal == NULL ? "not loaded" : armed == NULL ?
+		    "a driver without alioth_ca_metal_is_armed" : "strikes, or a failed start; its line says");
+		return;
+	}
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	render_watched = 1;
+	if (pthread_create(&thread, &attr, render_watchdog, (void *)(uintptr_t)seconds) != 0) {
+		render_watched = 0;
+		say("hakios: ca_metal_watchdog=%lu: no thread for it: no watchdog\n", seconds);
+	} else {
+		say("hakios: ca_metal_watchdog=%lu: a frame of the compositor on Metal that runs longer than %lu s ends "
+		    "backboardd (a strike)\n", seconds, seconds);
+	}
+	pthread_attr_destroy(&attr);
+}
+
 __attribute__((constructor))
 static void
 hakios_init(void)
@@ -2618,6 +2761,7 @@ hakios_init(void)
 
 			say("hakios: ca_metal=1: the Metal driver %s\n", metal != NULL ? "loaded into the window server" :
 			    "NOT loaded (an image without METAL=1?): OpenGL ES");
+			render_watchdog_start(arguments, metal);
 		}
 		opengl_es();
 		window_server_fixes();

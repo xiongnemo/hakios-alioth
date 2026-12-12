@@ -15041,6 +15041,17 @@ alioth_ca_metal_register(void)
 	         CA_METAL_STRIKE_LIMIT, CA_METAL_ALIVE_S, CA_METAL_ALIVE_BUFFERS);
 }
 
+/* (2026-12-12, S2.0 a) whether this device is registered in this process for its compositor -- for libhakios.dylib's
+ * render watchdog (inject.c ca_metal_watchdog=S), which looks it up after loading this library (the constructor below
+ * has run by then) and watches CoreAnimation's frames only when it is */
+__attribute__((visibility("default"))) int alioth_ca_metal_is_armed(void);
+
+int
+alioth_ca_metal_is_armed(void)
+{
+	return alioth_ca_metal_armed ? 1 : 0;
+}
+
 __attribute__((constructor))
 static void
 alioth_ca_metal_backboardd(void)
