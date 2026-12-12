@@ -1258,10 +1258,12 @@ alioth_pass_census(MTLRenderPassDescriptor *descriptor, unsigned tileMask)
 		}
 		multisample |= [t sampleCount] > 1;
 		blit |= [a resolveTexture] != nil && !(tileMask & (1u << i)) && [t sampleCount] > 1;
-		used += (size_t)snprintf(line + used, sizeof(line) - used, "colour %u: %lu x%lu load %lu store %lu%s%s; ", i,
+		used += (size_t)snprintf(line + used, sizeof(line) - used, "colour %u: %lu x%lu load %lu store %lu%s%s%s; ", i,
 		    (unsigned long)[t pixelFormat], (unsigned long)[t sampleCount], (unsigned long)[a loadAction],
 		    (unsigned long)[a storeAction], [a resolveTexture] != nil ? " -> resolve" : "",
-		    [a resolveTexture] == nil ? "" : tileMask & (1u << i) ? " in the tiles" : " by a blit");
+		    [a resolveTexture] == nil ? "" : tileMask & (1u << i) ? " in the tiles" : " by a blit",
+		    /* (2026-12-12, S2.1) which attachment is CoreAnimation's memoryless one */
+		    [t storageMode] == MTLStorageModeMemoryless ? " memoryless" : "");
 	}
 	id z = [[descriptor depthAttachment] texture], s = [[descriptor stencilAttachment] texture];
 
@@ -1314,6 +1316,206 @@ alioth_pass_census(MTLRenderPassDescriptor *descriptor, unsigned tileMask)
 	os_unfair_lock_unlock(&lock);
 	if (fresh) {
 		rw_print("pass shape: %s(MTLPixelFormat / sample count / MTLLoadAction / MTLStoreAction numbers)\n", line);
+	}
+}
+
+/*
+ * (2026-12-12, S2.1 bug 2) metal_stats=1: THE TEXTURE CENSUS. CoreAnimation's CAShapeLayer drew nothing on Metal and
+ * nothing was refused or failed (ca_metal_probe, 12-12; the OpenGL ES arm draws it) -- so its fill is a texture this
+ * driver makes, fills or samples wrong, or one it is never given. Each of these said once per shape, the first 96 of
+ * each kind:
+ *   - "texture census: made": a texture of -newTextureWithDescriptor: (its format, type, size, usage, storage, swizzle);
+ *   - "texture census: upload": the processor's bytes into one (-replaceRegion:, which a buffer-to-texture blit goes
+ *     through too): the region, the row length, how many of its texels are not all zero and the largest byte -- an
+ *     empty coverage mask says the content never came, a full one that sampling it loses it;
+ *   - "texture census: draw": a pipeline's label, the fragment textures it is drawn with and the colour attachments.
+ * MTLPixelFormat's numbers (1 A8Unorm, 10 R8Unorm, 80 BGRA8Unorm, 115 RGBA16Float), the swizzle as MTLTextureSwizzle's
+ * (0 zero, 1 one, 2 red .. 5 alpha) when it is not the identity, storage as MTLStorageMode's (0 shared, 2 private,
+ * 3 memoryless). Read off the log at the next run; nothing else changes.
+ */
+enum { CENSUS_MADE, CENSUS_UPLOAD, CENSUS_DRAW, CENSUS_KINDS };
+
+static NSUInteger alioth_texel_bytes(NSUInteger format);
+
+static BOOL
+alioth_census_fresh(unsigned kind, const char *key, size_t n)
+{
+	static uint32_t seen[CENSUS_KINDS][96];
+	static unsigned count[CENSUS_KINDS];
+	static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+	uint32_t h = 2166136261u;       /* (FNV-1a, as alioth_pass_census) */
+	BOOL fresh = YES;
+
+	for (size_t i = 0; i < n; i++) {
+		h = (h ^ (uint8_t)key[i]) * 16777619u;
+	}
+	os_unfair_lock_lock(&lock);
+	for (unsigned i = 0; i < count[kind] && fresh; i++) {
+		fresh = seen[kind][i] != h;
+	}
+	if (fresh && count[kind] < 96) {
+		seen[kind][count[kind]++] = h;
+	} else {
+		fresh = NO;
+	}
+	os_unfair_lock_unlock(&lock);
+	return fresh;
+}
+
+/* printf onto the end of `line`, never past `room` */
+static void __attribute__((format(printf, 4, 5)))
+alioth_census_add(char *line, size_t room, size_t *used, const char *format, ...)
+{
+	va_list ap;
+	int n;
+
+	if (*used + 1 >= room) {
+		return;
+	}
+	va_start(ap, format);
+	n = vsnprintf(line + *used, room - *used, format, ap);
+	va_end(ap);
+	*used = n < 0 ? *used : MIN(*used + (size_t)n, room - 1);
+}
+
+/* a texture in these lines: MTLPixelFormat, its size when `sizes`, storage, and the swizzle when not the identity */
+static void
+alioth_census_texture(id texture, BOOL sizes, char *line, size_t room, size_t *used)
+{
+	id<MTLTexture> t = texture;
+
+	if (t == nil) {
+		alioth_census_add(line, room, used, "nil");
+		return;
+	}
+	if (![t respondsToSelector:@selector(pixelFormat)] || ![t respondsToSelector:@selector(storageMode)]) {
+		alioth_census_add(line, room, used, "a %s", object_getClassName(t));
+		return;
+	}
+	MTLTextureSwizzleChannels s = [t respondsToSelector:@selector(swizzle)] ? [t swizzle] :
+	    MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue,
+	    MTLTextureSwizzleAlpha);
+
+	alioth_census_add(line, room, used, "fmt %lu", (unsigned long)[t pixelFormat]);
+	if (sizes) {
+		alioth_census_add(line, room, used, " %lux%lu", (unsigned long)[t width], (unsigned long)[t height]);
+	}
+	alioth_census_add(line, room, used, " storage %lu", (unsigned long)[t storageMode]);
+	if (!alioth_swizzle_is_identity(s)) {
+		alioth_census_add(line, room, used, " swizzle %u%u%u%u", (unsigned)s.red, (unsigned)s.green, (unsigned)s.blue,
+		    (unsigned)s.alpha);
+	}
+}
+
+/* a texture made by -newTextureWithDescriptor: (lazy: a memoryless one whose memory comes at its first use) */
+static void
+alioth_census_made(id texture, MTLTextureDescriptor *d, BOOL lazy)
+{
+	char key[160], line[320];
+	size_t k = 0, used = 0;
+
+	if (!alioth_stats_on || texture == nil) {
+		return;
+	}
+	alioth_census_add(key, sizeof(key), &k, "%lu %lu %d ", (unsigned long)[d textureType], (unsigned long)[d usage],
+	    [d mipmapLevelCount] > 1);
+	alioth_census_texture(texture, NO, key, sizeof(key), &k);
+	if (!alioth_census_fresh(CENSUS_MADE, key, k)) {
+		return;
+	}
+	alioth_census_texture(texture, YES, line, sizeof(line), &used);
+	alioth_census_add(line, sizeof(line), &used, ", type %lu, usage %#lx, %lu levels, %lu samples%s",
+	    (unsigned long)[d textureType], (unsigned long)[d usage], (unsigned long)[d mipmapLevelCount],
+	    (unsigned long)[d sampleCount], lazy ? ", memory at its first use" : "");
+	rw_print("texture census: made: %s\n", line);
+}
+
+/* the processor's bytes into a texture (-replaceRegion:...), before they are written */
+static void
+alioth_census_upload(id texture, MTLRegion region, NSUInteger level, const void *bytes, NSUInteger stride)
+{
+	id<MTLTexture> t = texture;
+	char key[96], line[400];
+	size_t k = 0, used = 0;
+
+	if (!alioth_stats_on || t == nil || bytes == NULL) {
+		return;
+	}
+	NSUInteger format = [t pixelFormat], texel = alioth_texel_bytes(format);
+
+	alioth_census_add(key, sizeof(key), &k, "%lu %lux%lux%lu %lu", (unsigned long)format,
+	    (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)region.size.depth,
+	    (unsigned long)level);
+	if (!alioth_census_fresh(CENSUS_UPLOAD, key, k)) {
+		return;
+	}
+	alioth_census_texture(t, YES, line, sizeof(line), &used);
+	alioth_census_add(line, sizeof(line), &used, ": region %lux%lux%lu at %lu,%lu level %lu, rows of %lu bytes",
+	    (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)region.size.depth,
+	    (unsigned long)region.origin.x, (unsigned long)region.origin.y, (unsigned long)level, (unsigned long)stride);
+	/* (one plane, whole-byte texels, at most 64 MB looked at) */
+	NSUInteger row = region.size.width * texel, step = stride != 0 ? stride : row, rows = region.size.height;
+
+	if (texel != 0 && region.size.depth <= 1 && row * rows <= ((NSUInteger)64 << 20)) {
+		unsigned long texels = 0, lit = 0, top = 0;
+
+		for (NSUInteger y = 0; y < rows; y++) {
+			const uint8_t *p = (const uint8_t *)bytes + y * step;
+
+			for (NSUInteger x = 0; x < region.size.width; x++, p += texel) {
+				BOOL any = NO;
+
+				for (NSUInteger c = 0; c < texel; c++) {
+					any |= p[c] != 0;
+					top = MAX(top, (unsigned long)p[c]);
+				}
+				texels++;
+				lit += any ? 1 : 0;
+			}
+		}
+		alioth_census_add(line, sizeof(line), &used, ": %lu of %lu texels not all zero, the largest byte %lu", lit,
+		    texels, top);
+	} else {
+		alioth_census_add(line, sizeof(line), &used, ": texels not looked at (%lu bytes a texel)",
+		    (unsigned long)texel);
+	}
+	rw_print("texture census: upload: %s\n", line);
+}
+
+/* a draw: the pipeline's label, the fragment textures bound, the colour attachments */
+static void
+alioth_census_draw(id pipeline, const id *textures, unsigned count, const id *color, unsigned colors)
+{
+	char key[600], line[900];
+	size_t k = 0, used = 0;
+
+	if (!alioth_stats_on) {
+		return;
+	}
+	NSString *label = [pipeline respondsToSelector:@selector(label)] ? [pipeline label] : nil;
+	const char *name = label != nil ? [label UTF8String] : "(no label)";
+
+	alioth_census_add(key, sizeof(key), &k, "%s;", name);
+	alioth_census_add(line, sizeof(line), &used, "%s samples", name);
+	for (unsigned i = 0; i < count; i++) {
+		if (textures[i] == nil) {
+			continue;
+		}
+		alioth_census_add(key, sizeof(key), &k, " %u ", i);
+		alioth_census_texture(textures[i], NO, key, sizeof(key), &k);
+		alioth_census_add(line, sizeof(line), &used, " [%u] ", i);
+		alioth_census_texture(textures[i], YES, line, sizeof(line), &used);
+	}
+	alioth_census_add(line, sizeof(line), &used, "%s into", count == 0 ? " nothing" : "");
+	alioth_census_add(key, sizeof(key), &k, ";");
+	for (unsigned i = 0; i < colors; i++) {
+		alioth_census_add(key, sizeof(key), &k, " %u ", i);
+		alioth_census_texture(color[i], NO, key, sizeof(key), &k);
+		alioth_census_add(line, sizeof(line), &used, " [%u] ", i);
+		alioth_census_texture(color[i], YES, line, sizeof(line), &used);
+	}
+	if (alioth_census_fresh(CENSUS_DRAW, key, k)) {
+		rw_print("texture census: draw: %s\n", line);
 	}
 }
 
@@ -4282,6 +4484,7 @@ alioth_mirror_texture(id device, MTLTextureDescriptor *d, char *base, NSUInteger
 	if (made != nil && lazy) {
 		[made aliothSetLazy];
 		__atomic_fetch_add(&alioth_memoryless_counts[0], 1, __ATOMIC_RELAXED);
+		alioth_census_made(made, descriptor, YES);      /* (S2.1, metal_stats=1) */
 		return made;
 	}
 	[made aliothAccount];   /* (2026-12-10, W10 P7.1: the device's currentAllocatedSize) */
@@ -4295,6 +4498,7 @@ alioth_mirror_texture(id device, MTLTextureDescriptor *d, char *base, NSUInteger
 	if (made != nil && ycbcr) {
 		[made aliothSetAskedFormat:ALIOTH_YCBCR8_420_2P];
 	}
+	alioth_census_made(made, descriptor, NO);       /* (S2.1, metal_stats=1: the swizzle set, so it is said) */
 	return made;
 }
 
@@ -6928,6 +7132,7 @@ alioth_rwa_texture(id t)
 	unsigned size[3] = { (unsigned)region.size.width, (unsigned)region.size.height,
 			     (unsigned)region.size.depth };
 
+	alioth_census_upload(self, region, level, bytes, stride);      /* (S2.1, metal_stats=1) */
 	if (_shape.pixel_format >= MTLPixelFormatPVRTC_RGB_2BPP && _shape.pixel_format <= MTLPixelFormatPVRTC_RGBA_4BPP_sRGB) {
 		[self aliothWritePVRTC:bytes level:level slice:slice region:region];
 		return;
@@ -12231,6 +12436,8 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 		         "this pass has no depth attachment, so those writes go nowhere\n");
 		_complained = YES;
 	}
+	/* (2026-12-12, S2.1, metal_stats=1) which textures this pipeline is drawn with, once per shape */
+	alioth_census_draw(_pipeline, _fragmentTextures, _fragmentTextureCount, _color, _colorCount);
 	work->render = _pipeline;
 	work->colorCount = _colorCount;
 	for (unsigned i = 0; i < _colorCount; i++) {
