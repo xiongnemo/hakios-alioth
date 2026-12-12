@@ -15137,6 +15137,73 @@ alioth_ca_metal_caps(AliothMetalDevice *device)
 #undef CAP_B
 }
 
+/*
+ * (2026-12-12, S2.0 f) THE COMPOSITOR'S SHADER CACHES. backboardd runs as mobile, so this device's Mesa keeps ir3's
+ * disk cache and the AIR translations (hakios-air-STAMP) in /var/mobile/Library/Caches/hakios-mesa
+ * (alioth_shader_cache_env: HOME's Library/Caches; mesa_cache=0: none) -- warm only on a kept /private/var, cold on
+ * every RAM boot, where CoreAnimation's ~127 pipelines of a home-screen boot (the 21k-instruction fc_generic among
+ * them) are compiled at the compositor's first frames. With ca_metal=1, one line after the registration, on a utility
+ * queue (the start is not held up): the directory, its ir3 store (files, MB) and its translation directories (how many
+ * stamps, files, MB) -- cold or warm, for S2.1/S2.2's first-frame times.
+ *
+ * A SEED (a plan, not written): the store of one boot with ca_metal=1 (home, Control Center, the switcher, a video)
+ * fetched, shipped read-only in the image and copied into place by init before backboardd starts (the size is the
+ * owner's to allow). What stands in the way: both stamps -- ir3's "hakios-%08x" (ir3-disk-cache-darwin.patch) and
+ * hakios-air-%08x (air_metal.c xlat_disk_open) -- are the library file's modification time
+ * (disk_cache_get_function_timestamp), and build.sh copies the libraries into the image without keeping it (cp, not
+ * cp -p): every image assembly makes new stamps, and a seed from any other assembly would never be read. So the seed
+ * first needs a stamp from the library's contents (a hash of its __TEXT at build time, or the commit), or an assembly
+ * that keeps the times; then a harvest boot per image, or the PC's debug ir3 run over CA's 451 specialised modules
+ * (metal-check's corpus) to make the store without the phone.
+ */
+#include <fts.h>
+#include <sys/stat.h>
+
+static void
+alioth_ca_metal_cache_line(void)
+{
+	const char *base = getenv("MESA_SHADER_CACHE_DIR"), *off = getenv("MESA_SHADER_CACHE_DISABLE");
+	char *dir;
+
+	if (off != NULL && (off[0] == 't' || off[0] == '1')) {
+		rw_print("ca_metal=1: shader caches: none (mesa_cache=0): every pipeline is compiled at each start\n");
+		return;
+	}
+	if (base == NULL || base[0] == '\0') {
+		rw_print("ca_metal=1: shader caches: none (no HOME, no MESA_SHADER_CACHE_DIR)\n");
+		return;
+	}
+	if ((dir = strdup(base)) == NULL) {
+		return;
+	}
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		char *paths[2] = { dir, NULL };
+		FTS *fts = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
+		FTSENT *e;
+		uint64_t files[2] = { 0 }, bytes[2] = { 0 }, stamps = 0, seen = 0;
+
+		while (fts != NULL && (e = fts_read(fts)) != NULL && seen++ < 20000) {
+			BOOL air = strstr(e->fts_path, "/hakios-air-") != NULL;
+
+			if (e->fts_info == FTS_D && e->fts_level == 1 && strncmp(e->fts_name, "hakios-air-", 11) == 0) {
+				stamps++;
+			} else if (e->fts_info == FTS_F) {
+				files[air]++;
+				bytes[air] += (uint64_t)e->fts_statp->st_size;
+			}
+		}
+		if (fts != NULL) {
+			fts_close(fts);
+		}
+		rw_print("ca_metal=1: shader caches in %s%s: ir3 %llu files %.1f MB; AIR translations %llu files %.1f MB in %llu "
+		         "stamp%s -- %s\n", dir, fts == NULL ? " (not there yet)" : "", (unsigned long long)files[0],
+		         bytes[0] / 1048576.0, (unsigned long long)files[1], bytes[1] / 1048576.0, (unsigned long long)stamps,
+		         stamps == 1 ? "" : "s", files[0] + files[1] == 0 ? "cold: CoreAnimation's pipelines are compiled at its "
+		         "first frames" : "warm for this build if its stamps match (a kept /private/var)");
+		free(dir);
+	});
+}
+
 static void
 alioth_ca_metal_register(void)
 {
@@ -15196,6 +15263,7 @@ alioth_ca_metal_register(void)
 	add(device);                    /* (kept for the process's life, as in an application) */
 	alioth_ca_metal_armed = YES;
 	alioth_ca_metal_caps(device);   /* (12-07: after armed, so the answers given for backboardd are the ones read) */
+	alioth_ca_metal_cache_line();   /* (2026-12-12, S2.0 f: cold or warm) */
 	alioth_ca_metal_watch();
 	rw_print("ca_metal=1: the port's Metal device is registered in backboardd before its compositor starts -- strike "
 	         "%d of %d (" CA_METAL_STRIKES "), cleared after %d s and %d command buffers\n", strikes + 1,
