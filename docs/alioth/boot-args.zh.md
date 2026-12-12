@@ -156,6 +156,10 @@ umi_bt=1 cam=5 torch=3 usb=3`；日常行里其余的都成了代码自己的默
 | `cdsp_vadsp32=1` | 1（默认关） | DSP 申请的内存（apps_mem）：只把 DSP 地址的低 32 位交回去，即 2026-12-10 之前的做法。默认交回完整地址，和 Linux 的 fastrpc 一样 | 还没在手机上运行过 |
 | `cdsp_initmem_mb=N` | 1..16（默认 4） | 给 cDSP 上我们新建进程（INIT_CREATE）的内存，单位 MB。默认值和 Linux 一样（2 MB 或 shell 的四倍，取大者，按 1 MB 取整）。Android 的内核会给 unsigned 进程多 2 MB 作它自己的静态堆，这里就是 5 MB。我们的 skel 在 Android 下能打开、在这个内核下打不开（检查 4），这是差别之一 | 还没在手机上运行过 |
 | `cdsp_vapps=1` | 1（默认关） | DSP 为堆申请的内存（apps_mem，ADD_PAGES）：同时交回我们这边的页面地址（vapps），和 Android 的 apps_mem 一样。默认 vapps 为 0 | 还没在手机上运行过 |
+| `cdsp_map_align=1` | 1（默认关） | 给 cDSP 映射的每块内存，其 DSP 地址按块大小向上取到 2 的幂来对齐（最多 2 MB），和 Android 的分配器放置内存块的方式一样（80 KB 的块放在 128 KB 边界上）。默认各块之间只按 4 KB 依次排列。这是为检查 4 查看的与 Android 的差别之一 | 还没在手机上运行过 |
+| `cdsp_cached=1` | 1（默认关） | 把新进程的内存和 DSP 为堆申请的页面（apps_mem，ADD_PAGES）映射成可缓存、inner shareable 的内存，和 Android 设备树对计算上下文的标记（`dma-coherent`）一样。默认不可缓存；调用缓冲区、DSP 日志的环形缓冲区和检查 6 的缓冲区保持不变 | 还没在手机上运行过 |
+| `cdsp_fd100=1` | 1（默认关） | 我们的 apps_std 服务给 DSP 打开的文件从 100 开始编号（和 Qualcomm 的 FastRPC 库一样），而不是从 0 开始；DSP 传回的编号在每个文件调用里换算回来 | 还没在手机上运行过 |
+| `cdsp_uri=calc` | `calc`（默认：我们的 skel） | 传输检查：检查 4 改为打开再关闭 Hexagon SDK 的 calculator 示例 skel（`libcalculator_skel.so`，由机主在本地放进 `fw-cdsp`，从不放进本仓库），运行到此结束 | 还没在手机上运行过 |
 | `cdsp_msgd=1` | 1，或一个级别过滤值 `0x...`（默认关） | 把 DSP 自己的日志（手机的 shell 及其运行的代码通过 FARF / HAP_debug 输出的消息）以 `cdsp: dsp says: ...` 写进 loader 日志，让 DSP 一侧的失败自己说明原因。进程建立后，请 shell 内置的 adspmsgd 把消息写进我们内存里一个 64 KB 的环形缓冲区（和 Android 的 FastRPC 库的请求方式一样），并打开 RUNTIME 级别；一个线程每 20 ms 读一次。每秒最多打印 25 条、每次运行最多 600 条（其余只计数），每条截到 240 个字符。`1` = 过滤值 0x1f001f（LOW 到 FATAL 各级，含 FastRPC 框架自己的，和 Android 用的一样）；过滤值第 N 位对应 HAP 级别 N | 还没在手机上运行过 |
 | `cdsp_pause=MS` `cdsp_quiet=1` `cdsp_delay=S` | （500）（关）（0） | 每宣布一步后停一下，让日志传到电脑；loader 日志里只写汇总行；根文件系统挂上后再等 S 秒开始 | 还没在手机上运行过 |
 
