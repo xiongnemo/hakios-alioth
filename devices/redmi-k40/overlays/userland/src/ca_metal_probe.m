@@ -5,14 +5,17 @@
  * run in an ordinary process, into a 512x512 BGRA8 IOSurface, then read back and checked.
  *
  *   ca_metal_probe [FRAMES] [--png] [--queue] [--plain] [--no-filters] [--no-text] [--no-caps] [--precompiled]
- *                  [--dump-air] [--ycbcr] [--timeout=S]
+ *                  [--dump-air] [--ycbcr] [--timeout=S] [--effects] [--size=WxH] [--gl] [--no-metal]
+ *                  [--no-memoryless] [--psnr=DB]
  *
  *   FRAMES         frames rendered (default 120): frame 1 is timed apart (pipelines made on first use), 2..FRAMES timed
- *   --png          the first frame written to /private/var/tmp/ca_metal_probe.png (ImageIO), for the PC to fetch
+ *   --png          the first frame written to /private/var/tmp/ca_metal_probe.png (ImageIO), for the PC to fetch -- the
+ *                  layer tree's way up (row 0 its top) whichever way CA drew it (12-12; the texture's rows before);
+ *                  with --gl also ca_metal_probe-gl.png and ca_metal_probe-diff.png (|Metal - GL| x 4)
  *   --queue        CA given this program's own MTLCommandQueue (kCARendererMetalCommandQueue): CA then makes no queue
  *                  of its own and -endFrame only commits. Default: no queue, CA makes one -- backboardd's road
  *                  (newCommandQueue, setGPUPriority:, setSubmissionQueue:, -commitAndWaitUntilSubmitted per frame)
- *   --plain        the destination a plain texture instead of one over an IOSurface
+ *   --plain        the destination a plain texture instead of one over an IOSurface (Metal)
  *   --no-filters   no CAFilter layers (the gaussian blur and the colour inversion)
  *   --no-text      no CATextLayer
  *   --no-caps      the device's capability answers not printed (CA's new_metal_context asks them anyway)
@@ -21,6 +24,23 @@
  *   --ycbcr        (12-07) cell (3, 2) is a '420f' IOSurface of pure red instead of the colour inversion: format 500's
  *                  road, the wallpaper's (boot with metal_ycbcr=1; ca_metal=1 turns it on in backboardd only)
  *   --timeout=S    a step that has not returned in S s (default 60; the first frame's render 2xS) ends the program (exit 3)
+ *   (2026-12-12, S2.0 c, research s23 sec. 5 / PLAN A1e:)
+ *   --effects      the effects tree instead of the plain one: a 4x4 grid over the whole destination, on a patterned
+ *                  full-size image (a wallpaper's upload) -- a backdrop blur, a variable blur, colour saturation, hue
+ *                  rotation, a colour matrix; blend modes (multiply, overlay, soft light, colour dodge, plus-darker,
+ *                  plus-lighter, difference in a group, vibrant colour matrix: the ones CA does in the shader, by
+ *                  framebuffer fetch); a soft shadow, a gradient mask, a gaussian blur. Checked: two orientation
+ *                  markers, nothing left unwritten, the last frame = the first; its pixels are for --gl's comparison
+ *   --size=WxH     the destination's size (64..4096 each; default 512x512): 1125x2436 is the panel's, the compositor's
+ *                  bins and memory. The plain tree keeps its 512x512 corner (W and H at least 512 then)
+ *   --gl           the same tree a second time through OpenGL ES, as the compositor draws without ca_metal=1:
+ *                  +[CARenderer rendererWithEAGLContext:options:] on libhakios.gl's EAGLContext of API 3 in the window
+ *                  server's road (HAKIOS_GL_SERVER=1, eagl.c), into an IOSurface attached as the display's are
+ *                  (-attachImage:toCoreSurface:invertedRender:); after the Metal arm, whose freedreno has by then read its
+ *                  switches. Then a PSNR per region of Metal against OpenGL ES, and both arms' CPU and frame-1 times
+ *   --no-metal     with --gl: the OpenGL ES arm only (no Metal device registered)
+ *   --no-memoryless CA_ENABLE_MEMORYLESS=0 (CA's own switch): CA's second attachment is not memoryless
+ *   --psnr=DB      the level a region's PSNR is called low below (default 40)
  *
  * The device: Metal's own discovery first (MTLAddDevice asserts the array it makes), then libhakios.metal.dylib's
  * AliothMetalDevice -initWithAcceleratorPort: on IOAcceleratorES and MTLAddDevice -- as inject_ui.c metal_for_allowed()
@@ -28,15 +48,16 @@
  * X_LOG_FILE=stdout (CA's own x_log lines -- "Failed to create MTLCommandQueue", "Metal failed to load pipeline library"
  * -- on this output instead of os_log), CA_DISABLE_PRECOMPILED_PIPELINES=1, CA_DISABLE_TILE_SHADERS=1.
  *
- * The layer tree: a white root; a 4x3 grid of 112-pt cells -- solid, gradient, rounded corners + border, an image made
- * in code (nearest filter), opacity, a rotation, a shape layer, a mask, a gaussian blur, a hard shadow, group opacity, a
- * colour inversion -- and a CATextLayer strip. Before CA draws, the texture is cleared to magenta by a render pass of
- * this program, so a pixel CA never wrote is seen. Pixels are compared at known places (both row orders: the one with
- * more passes is taken and named), per region PASS / FAIL; the IOSurface's CPU view is compared with the GPU's; the
- * last frame with the first. The driver's own lines (aliothmetal[ca_metal_probe PID]: ..., refused pipelines among
- * them) come on this output too.
+ * The plain layer tree: a white root; a 4x3 grid of 112-pt cells -- solid, gradient, rounded corners + border, an image
+ * made in code (nearest filter), opacity, a rotation, a shape layer, a mask, a gaussian blur, a hard shadow, group
+ * opacity, a colour inversion -- and a CATextLayer strip. Before CA draws, the texture is cleared to magenta by a render
+ * pass of this program (OpenGL ES: the surface filled and cleared), so a pixel CA never wrote is seen. Pixels are
+ * compared at known places (both row orders: the one with more passes is taken and named), per region PASS / FAIL; the
+ * IOSurface's CPU view is compared with the GPU's; the last frame with the first. The driver's own lines
+ * (aliothmetal[ca_metal_probe PID]: ..., refused pipelines among them) come on this output too.
  *
- * Exit: 0 every region PASS, 1 a region FAILED, 2 a step failed, 3 a step timed out. A signal is said with the step.
+ * Exit: 0 every region PASS, 1 a region FAILED, 2 a step failed, 3 a step timed out (the Metal arm's, or with --no-metal
+ * the OpenGL ES arm's; the comparison never changes it). A signal is said with the step.
  */
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
@@ -50,6 +71,7 @@
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -64,19 +86,35 @@ extern CFMutableDictionaryRef IOServiceMatching(const char *name);
 extern mach_port_t IOServiceGetMatchingService(mach_port_t mainPort, CFDictionaryRef matching);
 extern kern_return_t IOObjectRelease(mach_port_t object);
 
+/* CoreAnimation's CAColorMatrix (20 floats, rows of r g b a and an offset), as +[NSValue valueWithCAColorMatrix:] takes it */
+typedef struct {
+	float m[20];
+} ProbeColorMatrix;
+
 /* what is sent by name to objects this program has no header for */
 @interface NSObject (CAMetalProbe)
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port;      /* AliothMetalDevice (libhakios.metal.dylib) */
 - (void *)mesaDevice;                                           /* its compiler library's device, NULL without one */
 + (id)filterWithType:(NSString *)type;                          /* CAFilter (QuartzCore, private) */
 - (BOOL)hasMissingContent;                                      /* CARenderer (private) */
++ (NSValue *)valueWithCAColorMatrix:(ProbeColorMatrix)matrix;   /* NSValue (QuartzCore's category) */
+/* EAGLContext, as libhakios.gl.dylib answers it in the window server's road (eagl.c) */
+- (instancetype)initWithAPI:(NSUInteger)api properties:(id)properties;
+- (void *)getMacroContextPrivate;
+- (BOOL)attachImage:(NSUInteger)target toCoreSurface:(IOSurfaceRef)surface invertedRender:(BOOL)inverted;
 @end
 
 #define METAL_DRIVER "/redwood/lib/libhakios.metal.dylib"
+#define GL_DRIVER "/redwood/lib/libhakios.gl.dylib"
+#define OPENGLES "/System/Library/Frameworks/OpenGLES.framework/OpenGLES"
 #define PNG_PATH "/private/var/tmp/ca_metal_probe.png"
+#define PNG_GL_PATH "/private/var/tmp/ca_metal_probe-gl.png"
+#define PNG_DIFF_PATH "/private/var/tmp/ca_metal_probe-diff.png"
 #define AIR_DIR "/private/var/tmp/ca_metal_probe-air"
 
-enum { W = 512, H = 512, BPR = W * 4 };
+/* the destination's size (--size=WxH), the bytes of one of its rows as read back (tight), and as the IOSurface has them */
+static int W = 512, H = 512;
+static size_t BPR = 512 * 4, SURFACE_BPR = 512 * 4;
 
 static const char *volatile g_step = "start";
 static volatile long g_frame;           /* the frame being drawn, 0 outside the frames */
@@ -321,7 +359,24 @@ print_caps(id<MTLDevice> dev)
 	printf("%s\n", line);
 }
 
-/* ---- the layer tree ---- */
+/* ---- the layer trees ---- */
+
+/* (12-12) the regions whose pixels the two arms' comparison takes apart (--gl): the cells of whichever tree was built */
+typedef struct {
+	const char *name;
+	CGRect r;               /* in the layer tree: from the root's top-left, y down */
+} Area;
+
+static Area areas[24];
+static int nareas;
+
+static void
+add_area(const char *name, CGRect r)
+{
+	if (nareas < (int)(sizeof(areas) / sizeof(areas[0]))) {
+		areas[nareas++] = (Area){ name, r };
+	}
+}
 
 static CGColorRef
 rgb(int r, int g, int b)
@@ -337,35 +392,70 @@ cell(int i, int j)
 	return CGRectMake(14 + 124 * i, 14 + 124 * j, 112, 112);
 }
 
-/* 64x64, its quadrants red / green (top) and blue / black (bottom), row 0 the top */
+/* a w x h RGBA picture of `fill(x, y, pixel)`'s pixels, premultiplied, row 0 the top */
 static CGImageRef
-quad_image(void)
+image_of(int w, int h, void (^fill)(int x, int y, uint8_t *q))
 {
-	enum { N = 64 };
-	uint8_t *p = malloc(N * N * 4);
+	uint8_t *p = malloc((size_t)w * h * 4);
 	CFDataRef data;
 	CGDataProviderRef provider;
 	CGImageRef image;
 
-	for (int y = 0; y < N; y++) {
-		for (int x = 0; x < N; x++) {
-			uint8_t *q = p + (y * N + x) * 4;
-			int top = y < N / 2, left = x < N / 2;
-
-			q[0] = top && left ? 255 : 0;
-			q[1] = top && !left ? 255 : 0;
-			q[2] = !top && left ? 255 : 0;
-			q[3] = 255;
+	for (int y = 0; y < h; y++) {
+		for (int x = 0; x < w; x++) {
+			fill(x, y, p + ((size_t)y * w + x) * 4);
 		}
 	}
-	data = CFDataCreate(NULL, p, N * N * 4);
+	data = CFDataCreate(NULL, p, (CFIndex)w * h * 4);
 	free(p);
 	provider = CGDataProviderCreateWithCFData(data);
-	image = CGImageCreate(N, N, 8, 32, N * 4, g_srgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast, provider, NULL,
-	    false, kCGRenderingIntentDefault);
+	image = CGImageCreate((size_t)w, (size_t)h, 8, 32, (size_t)w * 4, g_srgb,
+	    (CGBitmapInfo)kCGImageAlphaPremultipliedLast, provider, NULL, false, kCGRenderingIntentDefault);
 	CGDataProviderRelease(provider);
 	CFRelease(data);
 	return image;
+}
+
+/* 64x64, its quadrants red / green (top) and blue / black (bottom), row 0 the top */
+static CGImageRef
+quad_image(void)
+{
+	return image_of(64, 64, ^(int x, int y, uint8_t *q) {
+		int top = y < 32, left = x < 32;
+
+		q[0] = top && left ? 255 : 0;
+		q[1] = top && !left ? 255 : 0;
+		q[2] = !top && left ? 255 : 0;
+		q[3] = 255;
+	});
+}
+
+/* (12-12, --effects) bands of eight hues `band` pixels wide, every other `band`-high row of them at half brightness */
+static CGImageRef
+pattern_image(int w, int h, int band)
+{
+	static const uint8_t hues[8][3] = { { 230, 40, 40 }, { 240, 150, 30 }, { 230, 220, 40 }, { 60, 200, 70 },
+					    { 40, 190, 200 }, { 50, 90, 230 }, { 150, 60, 220 }, { 220, 60, 160 } };
+
+	return image_of(w, h, ^(int x, int y, uint8_t *q) {
+		const uint8_t *c = hues[(x / band) % 8];
+		int dark = (y / band) & 1;
+
+		q[0] = dark ? c[0] / 2 : c[0];
+		q[1] = dark ? c[1] / 2 : c[1];
+		q[2] = dark ? c[2] / 2 : c[2];
+		q[3] = 255;
+	});
+}
+
+/* (12-12, --effects) 64x64 white whose opacity rises from 0 at the left to 255 at the right: a variable blur's mask */
+static CGImageRef
+ramp_image(void)
+{
+	return image_of(64, 64, ^(int x, int y, uint8_t *q) {
+		(void)y;
+		q[0] = q[1] = q[2] = q[3] = (uint8_t)(x * 255 / 63);
+	});
 }
 
 static id
@@ -387,6 +477,17 @@ plain(CGRect frame, CGColorRef colour)
 
 	l.frame = frame;
 	l.backgroundColor = colour;
+	return l;
+}
+
+static CALayer *
+picture(CGRect frame, CGImageRef image)
+{
+	CALayer *l = [CALayer layer];
+
+	l.frame = frame;
+	l.contents = (__bridge id)image;
+	l.contentsGravity = kCAGravityResize;
 	return l;
 }
 
@@ -432,13 +533,26 @@ ycbcr_red_surface(int w, int h)
 }
 
 static BOOL g_ycbcr;    /* --ycbcr */
+static BOOL g_quiet;    /* (12-12) the second arm's tree: what was made is not said again */
 
 static CALayer *
 build_tree(BOOL filters, BOOL text)
 {
 	CALayer *root = plain(CGRectMake(0, 0, W, H), rgb(255, 255, 255));
 	CGColorRef white = rgb(255, 255, 255), black = rgb(0, 0, 0), red = rgb(255, 0, 0);
+	static const char *const names[3][4] = { { "solid", "gradient", "rounded+border", "image" },
+						 { "opacity", "transform", "shape", "mask" },
+						 { "blur", "shadow", "group opacity", "colorInvert" } };
 
+	nareas = 0;
+	for (int j = 0; j < 3; j++) {
+		for (int i = 0; i < 4; i++) {
+			add_area(j == 2 && i == 3 && g_ycbcr ? "ycbcr 420f" : names[j][i], cell(i, j));
+		}
+	}
+	if (text) {
+		add_area("text", CGRectMake(14, 392, 484, 100));
+	}
 	root.opaque = YES;
 	/* row 0: solid, gradient, rounded corners + border, image */
 	[root addSublayer:plain(cell(0, 0), red)];
@@ -458,13 +572,10 @@ build_tree(BOOL filters, BOOL text)
 	[root addSublayer:rounded];
 
 	CGImageRef image = quad_image();
-	CALayer *picture = [CALayer layer];
-	picture.frame = cell(3, 0);
-	picture.contents = (__bridge id)image;
-	picture.contentsGravity = kCAGravityResize;
-	picture.magnificationFilter = kCAFilterNearest;
+	CALayer *pic = picture(cell(3, 0), image);
+	pic.magnificationFilter = kCAFilterNearest;
 	CGImageRelease(image);
-	[root addSublayer:picture];
+	[root addSublayer:pic];
 
 	/* row 1: opacity, rotation, shape, mask */
 	CALayer *half = plain(cell(0, 1), rgb(0, 0, 255));
@@ -500,7 +611,9 @@ build_tree(BOOL filters, BOOL text)
 		[blur setValue:@8 forKey:@"inputRadius"];
 		blurred.filters = blur != nil ? @[ blur ] : nil;
 		[root addSublayer:blurred];
-		printf("probe: tree: gaussianBlur filter %s\n", blur != nil ? "made (inputRadius 8)" : "NOT MADE (no CAFilter)");
+		if (!g_quiet) {
+			printf("probe: tree: gaussianBlur filter %s\n", blur != nil ? "made (inputRadius 8)" : "NOT MADE (no CAFilter)");
+		}
 	}
 
 	CALayer *shadowed = plain(CGRectMake(cell(1, 2).origin.x + 24, cell(1, 2).origin.y + 24, 64, 64), rgb(0, 160, 0));
@@ -530,7 +643,9 @@ build_tree(BOOL filters, BOOL text)
 			video.contentsGravity = kCAGravityResize;
 			[root addSublayer:video];
 			CFRelease(s);
-			printf("probe: tree: a '420f' IOSurface layer (Y 76, Cb 85, Cr 255: full-range BT.601 red) in cell (3, 2)\n");
+			if (!g_quiet) {
+				printf("probe: tree: a '420f' IOSurface layer (Y 76, Cb 85, Cr 255: full-range BT.601 red) in cell (3, 2)\n");
+			}
 		}
 	} else if (filters) {
 		id invert = make_filter("kCAFilterColorInvert", @"colorInvert");
@@ -538,7 +653,9 @@ build_tree(BOOL filters, BOOL text)
 
 		inverted.filters = invert != nil ? @[ invert ] : nil;
 		[root addSublayer:inverted];
-		printf("probe: tree: colorInvert filter %s\n", invert != nil ? "made" : "NOT MADE (no CAFilter)");
+		if (!g_quiet) {
+			printf("probe: tree: colorInvert filter %s\n", invert != nil ? "made" : "NOT MADE (no CAFilter)");
+		}
 	}
 
 	/* the text strip */
@@ -554,6 +671,231 @@ build_tree(BOOL filters, BOOL text)
 		words.alignmentMode = kCAAlignmentLeft;
 		[root addSublayer:words];
 	}
+	return root;
+}
+
+/* (12-12, --effects) cell (i, j) of a 4x4 grid over the whole destination, 12 pt apart */
+static CGRect
+fx_cell(int i, int j)
+{
+	CGFloat m = 12, cw = floor((W - 5 * m) / 4), ch = floor((H - 5 * m) / 4);
+
+	return CGRectMake(m + i * (cw + m), m + j * (ch + m), cw, ch);
+}
+
+static void
+fx_said(const char *name, const char *how)
+{
+	if (!g_quiet) {
+		printf("probe: tree: effects: %-20s %s\n", name, how);
+	}
+}
+
+/* a CAFilter with a colour matrix (inputColorMatrix), or nil */
+static id
+matrix_filter(const char *symbol, NSString *fallback, const float m[20])
+{
+	id filter = make_filter(symbol, fallback);
+	ProbeColorMatrix cm;
+
+	if (filter == nil || ![NSValue respondsToSelector:@selector(valueWithCAColorMatrix:)]) {
+		return nil;
+	}
+	memcpy(cm.m, m, sizeof(cm.m));
+	[filter setValue:[NSValue valueWithCAColorMatrix:cm] forKey:@"inputColorMatrix"];
+	return filter;
+}
+
+/* a layer of `colour` over what is under it through blend mode `symbol` (its compositingFilter) */
+static CALayer *
+blend_layer(CGRect frame, CGColorRef colour, const char *symbol, NSString *fallback, const char *name)
+{
+	CALayer *l = plain(frame, colour);
+	id f = make_filter(symbol, fallback);
+
+	l.compositingFilter = f;
+	fx_said(name, f != nil ? "made (compositingFilter)" : "NOT MADE (no such CAFilter): a plain layer");
+	return l;
+}
+
+/*
+ * (12-12, --effects) THE EFFECTS TREE: what makes CoreAnimation's Metal compositor do more than draw pictures -- passes
+ * of its own (blurs, a backdrop), colour matrices, and blend modes it does in the shader by framebuffer fetch -- over a
+ * patterned picture as large as the destination (a wallpaper). Each cell is a region of the comparison (--gl); two
+ * markers (red at the top-left, blue at the bottom-right) say which way up each arm drew.
+ */
+static CALayer *
+build_effects_tree(void)
+{
+	CGImageRef wall = pattern_image(W, H, 16), small = pattern_image(64, 64, 8), ramp = ramp_image();
+	CALayer *root = picture(CGRectMake(0, 0, W, H), wall);
+	CGRect c;
+	id f;
+
+	CGImageRelease(wall);
+	root.magnificationFilter = kCAFilterNearest;
+	root.opaque = YES;
+	nareas = 0;
+	[root addSublayer:plain(CGRectMake(0, 0, 6, 6), rgb(255, 0, 0))];
+	[root addSublayer:plain(CGRectMake(W - 6, H - 6, 6, 6), rgb(0, 0, 255))];
+
+	/* row 0: passes and colour matrices */
+	c = fx_cell(0, 0);
+	add_area("backdrop blur", c);
+	{
+		Class backdrop = NSClassFromString(@"CABackdropLayer");
+		CALayer *b = backdrop != Nil ? [backdrop layer] : plain(c, rgb(128, 128, 128));
+
+		f = make_filter("kCAFilterGaussianBlur", @"gaussianBlur");
+		[f setValue:@12 forKey:@"inputRadius"];
+		b.frame = c;
+		b.filters = f != nil ? @[ f ] : nil;
+		[root addSublayer:b];
+		fx_said("backdrop blur", backdrop == Nil ? "NOT MADE (no CABackdropLayer): a grey layer" : f != nil ?
+		    "made (CABackdropLayer, gaussianBlur 12)" : "a CABackdropLayer without its blur (no CAFilter)");
+	}
+	c = fx_cell(1, 0);
+	add_area("variable blur", c);
+	{
+		CALayer *l = picture(c, small);
+
+		f = make_filter("kCAFilterVariableBlur", @"variableBlur");
+		[f setValue:@16 forKey:@"inputRadius"];
+		[f setValue:(__bridge id)ramp forKey:@"inputMaskImage"];
+		l.filters = f != nil ? @[ f ] : nil;
+		[root addSublayer:l];
+		fx_said("variable blur", f != nil ? "made (variableBlur 16, a left-to-right mask)" : "NOT MADE (no CAFilter)");
+	}
+	c = fx_cell(2, 0);
+	add_area("saturate", c);
+	{
+		CALayer *l = picture(c, small);
+
+		f = make_filter("kCAFilterColorSaturate", @"colorSaturate");
+		[f setValue:@0.2 forKey:@"inputAmount"];
+		l.filters = f != nil ? @[ f ] : nil;
+		[root addSublayer:l];
+		fx_said("saturate", f != nil ? "made (colorSaturate 0.2)" : "NOT MADE (no CAFilter)");
+	}
+	c = fx_cell(3, 0);
+	add_area("hue rotate", c);
+	{
+		CALayer *l = picture(c, small);
+
+		f = make_filter("kCAFilterColorHueRotate", @"colorHueRotate");
+		[f setValue:@(M_PI_2) forKey:@"inputAngle"];
+		l.filters = f != nil ? @[ f ] : nil;
+		[root addSublayer:l];
+		fx_said("hue rotate", f != nil ? "made (colorHueRotate pi/2)" : "NOT MADE (no CAFilter)");
+	}
+
+	/* row 1: blend modes over the picture */
+	c = fx_cell(0, 1);
+	add_area("multiply", c);
+	[root addSublayer:blend_layer(CGRectInset(c, 8, 8), rgb(60, 160, 255), "kCAFilterMultiplyBlendMode",
+	    @"multiplyBlendMode", "multiply")];
+	c = fx_cell(1, 1);
+	add_area("overlay", c);
+	[root addSublayer:blend_layer(CGRectInset(c, 8, 8), rgb(200, 120, 40), "kCAFilterOverlayBlendMode",
+	    @"overlayBlendMode", "overlay")];
+	c = fx_cell(2, 1);
+	add_area("soft light", c);
+	[root addSublayer:blend_layer(CGRectInset(c, 8, 8), rgb(240, 240, 120), "kCAFilterSoftLightBlendMode",
+	    @"softLightBlendMode", "soft light")];
+	c = fx_cell(3, 1);
+	add_area("colour dodge", c);
+	[root addSublayer:blend_layer(CGRectInset(c, 8, 8), rgb(90, 90, 160), "kCAFilterColorDodgeBlendMode",
+	    @"colorDodgeBlendMode", "colour dodge")];
+
+	/* row 2: the vibrancy blends, a colour matrix */
+	c = fx_cell(0, 2);
+	add_area("plus darker", c);
+	[root addSublayer:blend_layer(CGRectInset(c, 8, 8), rgb(150, 150, 150), "kCAFilterPlusD", @"plusD",
+	    "plus darker")];
+	c = fx_cell(1, 2);
+	add_area("plus lighter", c);
+	[root addSublayer:blend_layer(CGRectInset(c, 8, 8), rgb(70, 70, 70), "kCAFilterPlusL", @"plusL",
+	    "plus lighter")];
+	c = fx_cell(2, 2);
+	add_area("colour matrix", c);
+	{
+		static const float swap[20] = { 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0 };
+		CALayer *l = picture(c, small);
+
+		f = matrix_filter("kCAFilterColorMatrix", @"colorMatrix", swap);
+		l.filters = f != nil ? @[ f ] : nil;
+		[root addSublayer:l];
+		fx_said("colour matrix", f != nil ? "made (colorMatrix: red and blue swapped)" :
+		    "NOT MADE (no CAFilter or no valueWithCAColorMatrix:)");
+	}
+	c = fx_cell(3, 2);
+	add_area("vibrant matrix", c);
+	{
+		static const float grey[20] = { 0.30f, 0.59f, 0.11f, 0, 0, 0.30f, 0.59f, 0.11f, 0, 0,
+						0.30f, 0.59f, 0.11f, 0, 0.10f, 0, 0, 0, 1, 0 };
+		CALayer *l = plain(CGRectInset(c, 8, 8), rgb(230, 230, 230));
+
+		f = matrix_filter("kCAFilterVibrantColorMatrix", @"vibrantColorMatrix", grey);
+		l.compositingFilter = f;
+		[root addSublayer:l];
+		fx_said("vibrant matrix", f != nil ? "made (vibrantColorMatrix compositingFilter, a bluish grey)" :
+		    "NOT MADE: a plain layer");
+	}
+
+	/* row 3: a soft shadow, a gradient mask, a gaussian blur, a blend inside a group */
+	c = fx_cell(0, 3);
+	add_area("soft shadow", c);
+	{
+		CALayer *l = plain(CGRectInset(c, c.size.width / 4, c.size.height / 4), rgb(250, 250, 250));
+
+		l.shadowColor = rgb(0, 0, 0);
+		l.shadowOpacity = 0.8f;
+		l.shadowRadius = 10;
+		l.shadowOffset = CGSizeMake(6, 6);
+		[root addSublayer:l];
+	}
+	c = fx_cell(1, 3);
+	add_area("gradient mask", c);
+	{
+		CALayer *l = picture(c, small);
+		CAGradientLayer *mask = [CAGradientLayer layer];
+
+		mask.frame = CGRectMake(0, 0, c.size.width, c.size.height);
+		mask.colors = @[ (__bridge id)rgb(0, 0, 0), (__bridge id)CFAutorelease(CGColorCreate(g_srgb,
+		    (const CGFloat[]){ 0, 0, 0, 0 })) ];
+		mask.startPoint = CGPointMake(0, 0.5);
+		mask.endPoint = CGPointMake(1, 0.5);
+		l.mask = mask;
+		[root addSublayer:l];
+	}
+	c = fx_cell(2, 3);
+	add_area("gaussian blur", c);
+	{
+		CALayer *l = plain(c, rgb(255, 255, 255));
+
+		[l addSublayer:plain(CGRectInset(CGRectMake(0, 0, c.size.width, c.size.height), c.size.width / 4,
+		    c.size.height / 4), rgb(0, 0, 0))];
+		f = make_filter("kCAFilterGaussianBlur", @"gaussianBlur");
+		[f setValue:@6 forKey:@"inputRadius"];
+		l.filters = f != nil ? @[ f ] : nil;
+		[root addSublayer:l];
+	}
+	c = fx_cell(3, 3);
+	add_area("difference group", c);
+	{
+		CALayer *group = [CALayer layer];
+		CGFloat w = c.size.width, h = c.size.height;
+
+		group.frame = c;
+		group.allowsGroupOpacity = YES;
+		group.opacity = 0.7f;
+		[group addSublayer:plain(CGRectMake(0, 0, w * 0.6, h * 0.6), rgb(255, 40, 40))];
+		[group addSublayer:blend_layer(CGRectMake(w * 0.4, h * 0.4, w * 0.6, h * 0.6), rgb(0, 200, 255),
+		    "kCAFilterDifferenceBlendMode", @"differenceBlendMode", "difference group")];
+		[root addSublayer:group];
+	}
+	CGImageRelease(small);
+	CGImageRelease(ramp);
 	return root;
 }
 
@@ -608,6 +950,7 @@ want_luma(const char *region, int x, int y, int lo, int hi, const char *what)
 static void
 make_checks(BOOL filters, BOOL text)
 {
+	nchecks = nregions = 0;
 	want("background", 6, 6, 255, 255, 255, 8, "root, top-left margin");
 	want("background", 132, 132, 255, 255, 255, 8, "root, between cells");
 	want("background", 505, 256, 255, 255, 255, 8, "root, right margin");
@@ -654,6 +997,15 @@ make_checks(BOOL filters, BOOL text)
 	if (text) {
 		add_region("text");
 	}
+}
+
+/* (12-12, --effects) only the markers are known pixels; the cells are for the comparison of the two arms */
+static void
+make_effects_checks(void)
+{
+	nchecks = nregions = 0;
+	want("markers", 2, 2, 255, 0, 0, 24, "the red marker, top-left");
+	want("markers", W - 3, H - 3, 0, 0, 255, 24, "the blue marker, bottom-right");
 }
 
 static void
@@ -705,9 +1057,9 @@ text_dark(const uint8_t *bgra, BOOL flipped)
 	return dark;
 }
 
-/* the checks against one frame: the number passed; with `say`, every check and every region printed */
+/* the checks against one frame: the number passed; with `say`, every check and every region printed (`tag` first) */
 static int
-evaluate(const uint8_t *bgra, BOOL flipped, BOOL say, int *regions_passed)
+evaluate(const char *tag, const uint8_t *bgra, BOOL flipped, BOOL say, int *regions_passed)
 {
 	int passed = 0, got[4];
 	BOOL region_ok[24];
@@ -730,12 +1082,12 @@ evaluate(const uint8_t *bgra, BOOL flipped, BOOL say, int *regions_passed)
 			continue;
 		}
 		if (c->luma) {
-			printf("probe:   %-15s (%3d,%3d) luma %3d..%-3d          got %02x%02x%02x a=%02x luma %3d  %s  %s\n",
+			printf("%s   %-15s (%3d,%3d) luma %3d..%-3d          got %02x%02x%02x a=%02x luma %3d  %s  %s\n", tag,
 			    c->region, c->x, c->y, c->lo[0], c->hi[0], got[0], got[1], got[2], got[3], luma_of(got),
 			    ok ? "PASS" : "FAIL", c->what);
 		} else {
-			printf("probe:   %-15s (%3d,%3d) want %02x%02x%02x..%02x%02x%02x got %02x%02x%02x a=%02x            %s  %s\n",
-			    c->region, c->x, c->y, c->lo[0], c->lo[1], c->lo[2], c->hi[0], c->hi[1], c->hi[2], got[0], got[1],
+			printf("%s   %-15s (%3d,%3d) want %02x%02x%02x..%02x%02x%02x got %02x%02x%02x a=%02x            %s  %s\n",
+			    tag, c->region, c->x, c->y, c->lo[0], c->lo[1], c->lo[2], c->hi[0], c->hi[1], c->hi[2], got[0], got[1],
 			    got[2], got[3], ok ? "PASS" : "FAIL", c->what);
 		}
 	}
@@ -746,7 +1098,7 @@ evaluate(const uint8_t *bgra, BOOL flipped, BOOL say, int *regions_passed)
 			region_ok[r] = dark >= 300 && dark <= 484 * 100 / 2;
 			passed += region_ok[r];
 			if (say) {
-				printf("probe:   %-15s dark pixels in the strip: %ld (want 300..%d)  %s  glyphs drawn\n", "text", dark,
+				printf("%s   %-15s dark pixels in the strip: %ld (want 300..%d)  %s  glyphs drawn\n", tag, "text", dark,
 				    484 * 100 / 2, region_ok[r] ? "PASS" : "FAIL");
 			}
 		}
@@ -755,7 +1107,7 @@ evaluate(const uint8_t *bgra, BOOL flipped, BOOL say, int *regions_passed)
 	for (int r = 0; r < nregions; r++) {
 		*regions_passed += region_ok[r];
 		if (say) {
-			printf("probe: region %-15s %s\n", regions[r], region_ok[r] ? "PASS" : "FAIL");
+			printf("%s region %-15s %s\n", tag, regions[r], region_ok[r] ? "PASS" : "FAIL");
 		}
 	}
 	return passed;
@@ -852,19 +1204,32 @@ count_different(const uint8_t *a, size_t a_bpr, const uint8_t *b, int tolerance)
 	return n;
 }
 
+/* the frame as a PNG, the layer tree's way up (row 0 its top): rows turned over when the arm drew bottom-up */
 static BOOL
-write_png(const uint8_t *bgra, const char *path)
+write_png(const uint8_t *bgra, BOOL flipped, const char *path)
 {
-	CFDataRef data = CFDataCreate(NULL, bgra, (CFIndex)BPR * H);
-	CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
-	CGImageRef image = CGImageCreate(W, H, 8, 32, BPR, g_srgb,
-	    (CGBitmapInfo)kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little, provider, NULL, false,
-	    kCGRenderingIntentDefault);
-	CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
-	CGImageDestinationRef out = image != NULL && url != NULL ?
-	    CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL) : NULL;
+	uint8_t *rows = malloc(BPR * H);
+	CFDataRef data;
+	CGDataProviderRef provider;
+	CGImageRef image;
+	CFURLRef url;
+	CGImageDestinationRef out;
 	BOOL ok = NO;
 
+	if (rows == NULL) {
+		return NO;
+	}
+	for (int y = 0; y < H; y++) {
+		memcpy(rows + (size_t)y * BPR, bgra + (size_t)(flipped ? H - 1 - y : y) * BPR, BPR);
+	}
+	data = CFDataCreate(NULL, rows, (CFIndex)(BPR * H));
+	free(rows);
+	provider = CGDataProviderCreateWithCFData(data);
+	image = CGImageCreate((size_t)W, (size_t)H, 8, 32, BPR, g_srgb,
+	    (CGBitmapInfo)kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little, provider, NULL, false,
+	    kCGRenderingIntentDefault);
+	url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+	out = image != NULL && url != NULL ? CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL) : NULL;
 	if (out != NULL) {
 		CGImageDestinationAddImage(out, image, NULL);
 		ok = CGImageDestinationFinalize(out);
@@ -885,7 +1250,8 @@ static void
 usage(void)
 {
 	printf("usage: ca_metal_probe [FRAMES] [--png] [--queue] [--plain] [--no-filters] [--no-text] [--no-caps]\n"
-	       "                      [--precompiled] [--dump-air] [--ycbcr] [--timeout=S]\n");
+	       "                      [--precompiled] [--dump-air] [--ycbcr] [--timeout=S] [--effects] [--size=WxH]\n"
+	       "                      [--gl] [--no-metal] [--no-memoryless] [--psnr=DB]\n");
 }
 
 static void
@@ -911,7 +1277,7 @@ draw_frame(CARenderer *renderer, long n, double *render_ms, double *end_ms)
 		*render_ms = now_ms() - t;
 	}
 	t = now_ms();
-	step("-endFrame (the context's flush: -commitAndWaitUntilSubmitted unless --queue)", 0);
+	step("-endFrame (the context's flush: -commitAndWaitUntilSubmitted unless --queue; glFlush on OpenGL ES)", 0);
 	[renderer endFrame];
 	if (end_ms != NULL) {
 		*end_ms = now_ms() - t;
@@ -919,13 +1285,626 @@ draw_frame(CARenderer *renderer, long n, double *render_ms, double *end_ms)
 	g_frame = 0;
 }
 
+/* (12-12) what one arm -- CA on Metal, or CA on OpenGL ES (--gl) -- gave */
+typedef struct {
+	const char *tag;        /* the start of its lines: "probe:" (Metal), "probe: gl:" */
+	const char *name;
+	BOOL ran;               /* it got as far as its checks */
+	int status;             /* 0 PASS, 1 a check FAILED, 2 a step failed */
+	uint8_t *first, *last;  /* frame 1 and the last frame, BGRA, W x H, BPR a row, as the destination holds them */
+	BOOL flipped;           /* drawn bottom-up (CA's y up) */
+	int regions_passed;
+	long unwritten, unstable, surface_diff;
+	double setup_ms, first_ms, render_ms, end_ms;
+	BOOL timed;             /* frames 2..N ran */
+	double wall_median, wall_p90, wall_mean, cpu_thread, cpu_process;
+} Arm;
+
+/* the options both arms are run with */
+static long g_frames = 120;
+static BOOL g_filters = YES, g_text = YES, g_effects;
+
+/* frame 1, cold (pipelines made), timed; with an exception said and NO */
+static BOOL
+first_frame(Arm *a, CARenderer *renderer)
+{
+	double t0;
+
+	@try {
+		step("the layer tree (a CATransaction into the renderer's local CAContext)", 0);
+		[CATransaction begin];
+		[CATransaction setDisableActions:YES];
+		renderer.layer = g_effects ? build_effects_tree() : build_tree(g_filters, g_text);
+		renderer.bounds = CGRectMake(0, 0, W, H);
+		[CATransaction commit];
+		[CATransaction flush];
+		g_quiet = YES;
+		t0 = now_ms();
+		draw_frame(renderer, 1, &a->render_ms, &a->end_ms);
+		a->first_ms = now_ms() - t0;
+		printf("%s frame 1 (cold): %.1f ms -- render %.1f ms, endFrame %.1f ms%s\n", a->tag, a->first_ms, a->render_ms,
+		    a->end_ms, [renderer respondsToSelector:@selector(hasMissingContent)] && [renderer hasMissingContent] ?
+		    "; CA says it has MISSING CONTENT" : "");
+	} @catch (NSException *e) {
+		printf("%s FAILED: exception in step \"%s\": %s: %s\n", a->tag, g_step, e.name.UTF8String,
+		    e.reason.UTF8String ?: "");
+		return NO;
+	}
+	return YES;
+}
+
+/* frames 2..N back to back, timed (wall, this thread's CPU, the process's CPU) */
+static BOOL
+later_frames(Arm *a, CARenderer *renderer, BOOL own_queue)
+{
+	long n = g_frames - 1;
+	double *wall, cpu_thread, cpu_process, loop;
+
+	if (n < 1) {
+		return YES;
+	}
+	wall = calloc((size_t)n, sizeof(double));
+	cpu_thread = thread_cpu_ms();
+	cpu_process = process_cpu_ms();
+	loop = now_ms();
+	@try {
+		for (long i = 2; i <= g_frames; i++) {
+			@autoreleasepool {
+				double t = now_ms();
+
+				draw_frame(renderer, i, NULL, NULL);
+				wall[i - 2] = now_ms() - t;
+			}
+		}
+	} @catch (NSException *e) {
+		printf("%s FAILED: exception in frame %ld, step \"%s\": %s: %s\n", a->tag, (long)g_frame, g_step,
+		    e.name.UTF8String, e.reason.UTF8String ?: "");
+		free(wall);
+		return NO;
+	}
+	a->cpu_thread = (thread_cpu_ms() - cpu_thread) / (double)n;
+	a->cpu_process = (process_cpu_ms() - cpu_process) / (double)n;
+	loop = now_ms() - loop;
+	qsort(wall, (size_t)n, sizeof(double), by_value);
+	a->wall_median = wall[n / 2];
+	a->wall_p90 = wall[(n * 9) / 10];
+	a->wall_mean = loop / (double)n;
+	a->timed = YES;
+	printf("%s frames 2..%ld: ms a frame (wall, begin..endFrame): median %.2f p90 %.2f min %.2f max %.2f mean %.2f "
+	       "(%.0f frames/s back to back)%s\n", a->tag, g_frames, a->wall_median, a->wall_p90, wall[0], wall[n - 1],
+	    a->wall_mean, (double)n * 1000.0 / loop,
+	    own_queue ? "; --queue: endFrame only commits, the GPU's time is not in it" : "");
+	printf("%s frames 2..%ld: CPU ms a frame: this thread %.2f, the whole process %.2f (CA's queues and the driver's "
+	       "threads included)\n", a->tag, g_frames, a->cpu_thread, a->cpu_process);
+	free(wall);
+	return YES;
+}
+
+/* the checks of one arm: the row order with more passes is the one CA drew in */
+static void
+check_arm(Arm *a)
+{
+	int passed_direct, passed_flipped;
+
+	g_step = "the checks";
+	passed_direct = evaluate(a->tag, a->first, NO, NO, &a->regions_passed);
+	passed_flipped = evaluate(a->tag, a->first, YES, NO, &a->regions_passed);
+	a->flipped = passed_flipped > passed_direct;
+	a->unwritten = count_unwritten(a->first);
+	printf("%s rows %s (%d vs %d checks pass the other way); pixels CA never wrote (still magenta): %ld\n", a->tag,
+	    a->flipped ? "bottom-up: CA's y up, the texture's row 0 is the tree's bottom" :
+	    "top-down: the texture's row 0 is the tree's top", a->flipped ? passed_flipped : passed_direct,
+	    a->flipped ? passed_direct : passed_flipped, a->unwritten);
+	evaluate(a->tag, a->first, a->flipped, YES, &a->regions_passed);
+	a->ran = YES;
+	a->status = a->regions_passed == nregions && a->unwritten == 0 && a->unstable == 0 && a->surface_diff <= 0 ? 0 : 1;
+}
+
+/* the Metal arm: CA's Metal renderer on this port's device (the probe as it was before 12-12) */
+static void
+run_metal(Arm *a, BOOL png, BOOL own_queue, BOOL plain_texture, BOOL caps)
+{
+	id<MTLDevice> device;
+	id<MTLCommandQueue> queue;
+	id<MTLTexture> texture;
+	id<MTLBuffer> first, last;
+	IOSurfaceRef surface = NULL;
+	CARenderer *renderer = nil;
+	double t0;
+
+	a->status = 2;
+	a->surface_diff = -1;
+	if ((device = get_device()) == nil) {
+		return;
+	}
+	printf("probe: driver: -[AliothMetalCommandBuffer commitAndWaitUntilSubmitted] %s; "
+	       "-[AliothMetalCommandQueue setSubmissionQueue:] %s\n",
+	    own_method("AliothMetalCommandBuffer", "commitAndWaitUntilSubmitted"),
+	    own_method("AliothMetalCommandQueue", "setSubmissionQueue:"));
+	if (caps) {
+		print_caps(device);
+	}
+
+	/* the destination, this program's queue, the read-back buffers */
+	step("the destination texture", 0);
+	MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+	    width:W height:H mipmapped:NO];
+	desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+	desc.storageMode = MTLStorageModeShared;
+	if (plain_texture) {
+		texture = [device newTextureWithDescriptor:desc];
+	} else {
+		NSDictionary *props = @{
+			(__bridge NSString *)kIOSurfaceWidth: @(W),
+			(__bridge NSString *)kIOSurfaceHeight: @(H),
+			(__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+			(__bridge NSString *)kIOSurfaceBytesPerRow: @(SURFACE_BPR),
+			(__bridge NSString *)kIOSurfaceAllocSize: @(SURFACE_BPR * H),
+			(__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241u),        /* 'BGRA' */
+		};
+
+		if ((surface = IOSurfaceCreate((__bridge CFDictionaryRef)props)) == NULL) {
+			printf("probe: FAILED: IOSurfaceCreate (%dx%d 'BGRA') gave NULL\n", W, H);
+			return;
+		}
+		texture = [device newTextureWithDescriptor:desc iosurface:surface plane:0];
+	}
+	queue = [device newCommandQueue];
+	first = [device newBufferWithLength:BPR * H options:MTLResourceStorageModeShared];
+	last = [device newBufferWithLength:BPR * H options:MTLResourceStorageModeShared];
+	if (texture == nil || queue == nil || first == nil || last == nil) {
+		printf("probe: FAILED: texture %p, queue %p, buffers %p %p\n", (__bridge void *)texture,
+		    (__bridge void *)queue, (__bridge void *)first, (__bridge void *)last);
+		return;
+	}
+	printf("probe: destination: %s (%s), IOSurface %s\n", object_getClassName(texture),
+	    texture.pixelFormat == MTLPixelFormatBGRA8Unorm ? "BGRA8Unorm" : "OTHER FORMAT",
+	    surface != NULL ? [NSString stringWithFormat:@"id %u, %zu bytes a row", IOSurfaceGetID(surface),
+	    IOSurfaceGetBytesPerRow(surface)].UTF8String : "none");
+	step("the magenta clear (this program's render pass)", 0);
+	if (!clear_to(queue, texture, 1, 0, 1)) {
+		return;
+	}
+
+	@try {
+		NSMutableDictionary *options = [NSMutableDictionary dictionary];
+
+		options[kCARendererColorSpace] = (__bridge id)g_srgb;
+		if (own_queue) {
+			options[kCARendererMetalCommandQueue] = queue;
+		}
+		t0 = now_ms();
+		step("+[CARenderer rendererWithMTLTexture:options:] (CA::OGL::new_metal_context: QuartzCore's "
+		     "default.metallib, its queues, the capability reads)", 0);
+		renderer = [CARenderer rendererWithMTLTexture:texture options:options];
+		a->setup_ms = now_ms() - t0;
+		if (renderer == nil) {
+			printf("probe: FAILED: +[CARenderer rendererWithMTLTexture:options:] gave nil after %.1f ms (CA's "
+			       "\"Metal failed to ...\" line, if any, is above)\n", a->setup_ms);
+			return;
+		}
+		printf("probe: +[CARenderer rendererWithMTLTexture:options:]: a renderer in %.1f ms\n", a->setup_ms);
+	} @catch (NSException *e) {
+		printf("probe: FAILED: exception in step \"%s\": %s: %s\n", g_step, e.name.UTF8String,
+		    e.reason.UTF8String ?: "");
+		return;
+	}
+	if (!first_frame(a, renderer)) {
+		return;
+	}
+
+	t0 = now_ms();
+	step("the read-back of frame 1 (this program's blit, -waitUntilCompleted)", 0);
+	if (!read_back(queue, texture, first)) {
+		return;
+	}
+	printf("probe: frame 1 read back in %.1f ms (the GPU's drain included)\n", now_ms() - t0);
+	a->first = malloc(BPR * H);
+	memcpy(a->first, first.contents, BPR * H);
+	if (surface != NULL) {
+		step("the IOSurface's CPU view", 0);
+		if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == KERN_SUCCESS) {
+			a->surface_diff = count_different(IOSurfaceGetBaseAddress(surface), IOSurfaceGetBytesPerRow(surface),
+			    a->first, 2);
+			IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+		}
+		printf("probe: IOSurface memory (what a display would scan out) vs the GPU's read-back: %s\n",
+		    a->surface_diff < 0 ? "NOT READ (IOSurfaceLock failed)" : a->surface_diff == 0 ? "the same" :
+		    [NSString stringWithFormat:@"%ld pixels DIFFER", a->surface_diff].UTF8String);
+	}
+
+	/* frames 2..N, timed */
+	if (!later_frames(a, renderer, own_queue)) {
+		return;
+	}
+	if (a->timed) {
+		t0 = now_ms();
+		step("the read-back of the last frame", 0);
+		if (!read_back(queue, texture, last)) {
+			return;
+		}
+		printf("probe: last frame's drain + read-back %.1f ms\n", now_ms() - t0);
+		a->last = malloc(BPR * H);
+		memcpy(a->last, last.contents, BPR * H);
+		a->unstable = count_different(a->last, BPR, a->first, 2);
+		printf("probe: last frame vs frame 1: %s\n", a->unstable == 0 ? "the same" :
+		    [NSString stringWithFormat:@"%ld pixels DIFFER", a->unstable].UTF8String);
+	}
+	alarm(0);
+	check_arm(a);
+	if (png) {
+		step("the PNG", 0);
+		printf("probe: png: %s %s\n", PNG_PATH, write_png(a->first, a->flipped, PNG_PATH) ? "written" : "NOT WRITTEN");
+		alarm(0);
+	}
+	printf("ca_metal_probe: %s -- regions %d/%d, unwritten %ld, last frame %s, IOSurface %s, renderer %.0f ms, "
+	       "frame 1 %.0f ms\n", a->status == 0 ? "PASS" : "FAIL", a->regions_passed, nregions, a->unwritten,
+	    a->unstable == 0 ? "= frame 1" : "DIFFERS", surface == NULL ? "not used" : a->surface_diff == 0 ? "= GPU" :
+	    "DIFFERS", a->setup_ms, a->first_ms);
+	if (surface != NULL) {
+		CFRelease(surface);
+	}
+}
+
+/*
+ * ---- (2026-12-12, S2.0 c) the OpenGL ES arm (--gl): the same tree as the compositor draws it without ca_metal=1 ----
+ *
+ * libhakios.gl.dylib loaded with HAKIOS_GL_SERVER=1 takes the window server's road (eagl.c): an EAGLContext of API 3
+ * whose -getMacroContextPrivate table CoreAnimation calls, with its stand-ins and its frame-end blit. The destination is
+ * an IOSurface attached to a texture as backboardd's display surfaces are (-attachImage:toCoreSurface:invertedRender:),
+ * framebuffer and viewport set through that table (so that eagl.c knows the surface is drawn into); a glFinish through
+ * it puts what was drawn into the surface, which is read from the CPU.
+ */
+#define GL_TEXTURE_2D_P         0x0de1
+#define GL_FRAMEBUFFER_P        0x8d40
+#define GL_COLOR_ATTACHMENT0_P  0x8ce0
+#define GL_COLOR_BUFFER_BIT_P   0x4000
+
+static void **g_gl;     /* the table: an entry is called as entry(g_gl[0], ...) at its byte offset (userland/src/eagl_slots.txt) */
+
+#define GL_AT(offset, type) ((type)g_gl[(offset) / sizeof(void *)])
+static void gl_gen_textures(int n, unsigned *t) { GL_AT(0x0318, void (*)(void *, int, unsigned *))(g_gl[0], n, t); }
+static void gl_bind_texture(unsigned target, unsigned t)
+{ GL_AT(0x0030, void (*)(void *, unsigned, unsigned))(g_gl[0], target, t); }
+static void gl_gen_framebuffers(int n, unsigned *f) { GL_AT(0x1518, void (*)(void *, int, unsigned *))(g_gl[0], n, f); }
+static void gl_bind_framebuffer(unsigned target, unsigned f)
+{ GL_AT(0x1508, void (*)(void *, unsigned, unsigned))(g_gl[0], target, f); }
+static void gl_framebuffer_texture(unsigned t)
+{
+	GL_AT(0x1530, void (*)(void *, unsigned, unsigned, unsigned, unsigned, int))(g_gl[0], GL_FRAMEBUFFER_P,
+	    GL_COLOR_ATTACHMENT0_P, GL_TEXTURE_2D_P, t, 0);
+}
+static void gl_viewport(int w, int h) { GL_AT(0x0a80, void (*)(void *, int, int, int, int))(g_gl[0], 0, 0, w, h); }
+static void gl_clear_magenta(void)
+{
+	GL_AT(0x0068, void (*)(void *, float, float, float, float))(g_gl[0], 1.0f, 0.0f, 1.0f, 1.0f);
+	GL_AT(0x0058, void (*)(void *, unsigned))(g_gl[0], GL_COLOR_BUFFER_BIT_P);
+}
+static void gl_finish(void) { GL_AT(0x02d0, void (*)(void *))(g_gl[0]); }
+static unsigned gl_error(void) { return GL_AT(0x0338, unsigned (*)(void *))(g_gl[0]); }
+
+/* the surface's pixels into a fresh BPR-a-row copy (after gl_finish); NULL if it cannot be locked */
+static uint8_t *
+surface_copy(IOSurfaceRef surface)
+{
+	uint8_t *out;
+
+	if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != KERN_SUCCESS) {
+		return NULL;
+	}
+	out = malloc(BPR * H);
+	for (int y = 0; y < H; y++) {
+		memcpy(out + (size_t)y * BPR, (const uint8_t *)IOSurfaceGetBaseAddress(surface) +
+		    (size_t)y * IOSurfaceGetBytesPerRow(surface), BPR);
+	}
+	IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+	return out;
+}
+
+/*
+ * freedreno's and ir3's switches in the environment before the Metal arm (env_before), so that the OpenGL ES arm's Mesa
+ * reads what backboardd's would -- the gl_* boot-args as libhakios.gl sets them -- and not what the Metal driver set
+ * for its own Mesa (metal_ir3_threads' HAKIOS_IR3_THREADS, metal_nodefer's HAKIOS_FD_NODEFER, FD_MESA_DEBUG ...)
+ */
+extern char **environ;
+static char **env_before;
+
+static BOOL
+env_mesa_key(const char *entry)
+{
+	return strncmp(entry, "HAKIOS_FD", 9) == 0 || strncmp(entry, "HAKIOS_IR3", 10) == 0 || strncmp(entry, "FD_", 3) == 0 ||
+	    strncmp(entry, "MESA_GPU_", 9) == 0 || strncmp(entry, "MESA_LOG", 8) == 0;
+}
+
+static void
+env_snapshot(void)
+{
+	size_t n = 0, k = 0;
+
+	while (environ[n] != NULL) {
+		n++;
+	}
+	env_before = calloc(n + 1, sizeof(char *));
+	for (size_t i = 0; i < n; i++) {
+		if (env_mesa_key(environ[i])) {
+			env_before[k++] = strdup(environ[i]);
+		}
+	}
+}
+
+static void
+env_restore(void)
+{
+	char name[128];
+	BOOL again = YES;
+
+	while (again) {         /* (unsetenv moves environ's entries: start over after each) */
+		again = NO;
+		for (size_t i = 0; environ[i] != NULL; i++) {
+			BOOL kept = NO;
+
+			if (!env_mesa_key(environ[i])) {
+				continue;
+			}
+			for (size_t j = 0; env_before != NULL && env_before[j] != NULL && !kept; j++) {
+				kept = strcmp(env_before[j], environ[i]) == 0;
+			}
+			if (!kept) {
+				size_t len = strcspn(environ[i], "=");
+
+				snprintf(name, sizeof(name), "%.*s", (int)(len < sizeof(name) - 1 ? len : sizeof(name) - 1),
+				    environ[i]);
+				printf("probe: gl: %s left out of the environment (the Metal driver's, for its own Mesa)\n",
+				    environ[i]);
+				unsetenv(name);
+				again = YES;
+				break;
+			}
+		}
+	}
+	for (size_t j = 0; env_before != NULL && env_before[j] != NULL; j++) {
+		putenv(strdup(env_before[j]));
+	}
+}
+
+static void
+run_gl(Arm *a, BOOL png)
+{
+	Class cls;
+	id ctx;
+	IOSurfaceRef surface;
+	unsigned texture = 0, framebuffer = 0, error;
+	CARenderer *renderer = nil;
+	SEL make = sel_registerName("rendererWithEAGLContext:options:");
+	double t0;
+
+	a->status = 2;
+	a->surface_diff = 0;
+	/* EAGLContext's class first: libhakios.gl's constructor replaces its methods only if it is there (QuartzCore links
+	 * OpenGLES, so it is; loaded again to be sure) */
+	step("dlopen OpenGLES, then " GL_DRIVER " (HAKIOS_GL_SERVER=1: the window server's road)", 0);
+	env_restore();
+	dlopen(OPENGLES, RTLD_NOW);
+	setenv("HAKIOS_GL_SERVER", "1", 1);
+	if (dlopen(GL_DRIVER, RTLD_NOW) == NULL) {
+		printf("%s FAILED: %s will not load: %s\n", a->tag, GL_DRIVER, dlerror());
+		return;
+	}
+	if ((cls = objc_getClass("EAGLContext")) == Nil) {
+		printf("%s FAILED: no EAGLContext class\n", a->tag);
+		return;
+	}
+	step("-[EAGLContext initWithAPI:properties:] (API 3; libhakios.gl's)", 0);
+	t0 = now_ms();
+	ctx = [[cls alloc] initWithAPI:3 properties:nil];
+	if (ctx == nil || (g_gl = [ctx getMacroContextPrivate]) == NULL) {
+		printf("%s FAILED: %s\n", a->tag, ctx == nil ? "no OpenGL ES 3 context (its \"hakios-gl:\" line says why)" :
+		    "the context has no function table (-getMacroContextPrivate: not libhakios.gl's?)");
+		return;
+	}
+
+	step("the destination IOSurface, filled magenta", 0);
+	NSDictionary *props = @{
+		(__bridge NSString *)kIOSurfaceWidth: @(W),
+		(__bridge NSString *)kIOSurfaceHeight: @(H),
+		(__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+		(__bridge NSString *)kIOSurfaceBytesPerRow: @(SURFACE_BPR),
+		(__bridge NSString *)kIOSurfaceAllocSize: @(SURFACE_BPR * H),
+		(__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241u),        /* 'BGRA' */
+	};
+	if ((surface = IOSurfaceCreate((__bridge CFDictionaryRef)props)) == NULL) {
+		printf("%s FAILED: IOSurfaceCreate (%dx%d 'BGRA') gave NULL\n", a->tag, W, H);
+		return;
+	}
+	if (IOSurfaceLock(surface, 0, NULL) == KERN_SUCCESS) {
+		for (int y = 0; y < H; y++) {
+			uint32_t *row = (uint32_t *)((uint8_t *)IOSurfaceGetBaseAddress(surface) +
+			    (size_t)y * IOSurfaceGetBytesPerRow(surface));
+
+			for (int x = 0; x < W; x++) {
+				row[x] = 0xffff00ffu;   /* B 255, G 0, R 255, A 255 */
+			}
+		}
+		IOSurfaceUnlock(surface, 0, NULL);
+	}
+	step("the destination: a texture attached to the IOSurface, a framebuffer, the magenta clear", 0);
+	gl_gen_textures(1, &texture);
+	gl_bind_texture(GL_TEXTURE_2D_P, texture);
+	if (![ctx attachImage:GL_TEXTURE_2D_P toCoreSurface:surface invertedRender:NO]) {
+		printf("%s FAILED: -attachImage:toCoreSurface:invertedRender: said no (its \"hakios-gl:\" line says why)\n",
+		    a->tag);
+		CFRelease(surface);
+		return;
+	}
+	gl_gen_framebuffers(1, &framebuffer);
+	gl_bind_framebuffer(GL_FRAMEBUFFER_P, framebuffer);
+	gl_framebuffer_texture(texture);
+	gl_viewport(W, H);
+	gl_clear_magenta();
+	gl_finish();
+	error = gl_error();
+	printf("%s destination: IOSurface id %u (%zu bytes a row) attached to texture %u, framebuffer %u%s; context in "
+	       "%.1f ms\n", a->tag, IOSurfaceGetID(surface), IOSurfaceGetBytesPerRow(surface), texture, framebuffer,
+	    error != 0 ? [NSString stringWithFormat:@", GL error %#x", error].UTF8String : "", now_ms() - t0);
+
+	@try {
+		if (![CARenderer respondsToSelector:make]) {
+			printf("%s FAILED: CARenderer has no +rendererWithEAGLContext:options:\n", a->tag);
+			CFRelease(surface);
+			return;
+		}
+		t0 = now_ms();
+		step("+[CARenderer rendererWithEAGLContext:options:] (CA::OGL::GLESContext over libhakios.gl)", 0);
+		renderer = ((id (*)(Class, SEL, id, id))objc_msgSend)([CARenderer class], make, ctx,
+		    @{ kCARendererColorSpace: (__bridge id)g_srgb });
+		a->setup_ms = now_ms() - t0;
+		if (renderer == nil) {
+			printf("%s FAILED: +[CARenderer rendererWithEAGLContext:options:] gave nil after %.1f ms\n", a->tag,
+			    a->setup_ms);
+			CFRelease(surface);
+			return;
+		}
+		printf("%s +[CARenderer rendererWithEAGLContext:options:]: a renderer in %.1f ms\n", a->tag, a->setup_ms);
+	} @catch (NSException *e) {
+		printf("%s FAILED: exception in step \"%s\": %s: %s\n", a->tag, g_step, e.name.UTF8String,
+		    e.reason.UTF8String ?: "");
+		CFRelease(surface);
+		return;
+	}
+	if (!first_frame(a, renderer)) {
+		CFRelease(surface);
+		return;
+	}
+	t0 = now_ms();
+	step("glFinish and the IOSurface's CPU view of frame 1", 0);
+	gl_finish();
+	if ((a->first = surface_copy(surface)) == NULL) {
+		printf("%s FAILED: the IOSurface could not be locked\n", a->tag);
+		CFRelease(surface);
+		return;
+	}
+	printf("%s frame 1 read back in %.1f ms (glFinish, the surface's memory)\n", a->tag, now_ms() - t0);
+	if (!later_frames(a, renderer, NO)) {
+		CFRelease(surface);
+		return;
+	}
+	if (a->timed) {
+		t0 = now_ms();
+		step("glFinish and the IOSurface's CPU view of the last frame", 0);
+		gl_finish();
+		a->last = surface_copy(surface);
+		printf("%s last frame's glFinish + read-back %.1f ms\n", a->tag, now_ms() - t0);
+		a->unstable = a->last == NULL ? -1 : count_different(a->last, BPR, a->first, 2);
+		printf("%s last frame vs frame 1: %s\n", a->tag, a->unstable == 0 ? "the same" : a->unstable < 0 ?
+		    "NOT READ" : [NSString stringWithFormat:@"%ld pixels DIFFER", a->unstable].UTF8String);
+	}
+	alarm(0);
+	check_arm(a);
+	if (png) {
+		step("the PNG", 0);
+		printf("%s png: %s %s\n", a->tag, PNG_GL_PATH, write_png(a->first, a->flipped, PNG_GL_PATH) ? "written" :
+		    "NOT WRITTEN");
+		alarm(0);
+	}
+	printf("ca_metal_probe: OpenGL ES arm: %s -- regions %d/%d, unwritten %ld, last frame %s, renderer %.0f ms, frame 1 "
+	       "%.0f ms\n", a->status == 0 ? "PASS" : "FAIL", a->regions_passed, nregions, a->unwritten,
+	    a->unstable == 0 ? "= frame 1" : "DIFFERS", a->setup_ms, a->first_ms);
+	CFRelease(surface);
+}
+
+/*
+ * (2026-12-12, S2.0 c) Metal against OpenGL ES, region by region (the cells of the tree, then the whole frame): the PSNR
+ * of r, g, b (255 peak; identical: "same"), the largest difference of a channel, the pixels any channel of which differs
+ * by more than 8. Each arm read the way up it drew. With --png, ca_metal_probe-diff.png: |Metal - GL| x 4.
+ */
+static void
+compare_arms(const Arm *m, const Arm *g, double low, BOOL png)
+{
+	int lows = 0, same = 0, total = 0;
+	double lowest = INFINITY;
+	const char *lowest_name = "";
+
+	printf("probe: compare: Metal against OpenGL ES, frame 1 (each the way up it drew): PSNR of r g b, largest "
+	       "difference, pixels off by more than 8\n");
+	for (int i = 0; i <= nareas; i++) {
+		CGRect r = i < nareas ? areas[i].r : CGRectMake(0, 0, W, H);
+		const char *name = i < nareas ? areas[i].name : "whole frame";
+		int x0 = (int)fmax(0, r.origin.x), y0 = (int)fmax(0, r.origin.y);
+		int x1 = (int)fmin(W, r.origin.x + r.size.width), y1 = (int)fmin(H, r.origin.y + r.size.height);
+		double se = 0;
+		long n = 0, off = 0;
+		int largest = 0, pm[4], pg[4];
+
+		for (int y = y0; y < y1; y++) {
+			for (int x = x0; x < x1; x++) {
+				BOOL far = NO;
+
+				pixel(m->first, x, y, m->flipped, pm);
+				pixel(g->first, x, y, g->flipped, pg);
+				for (int k = 0; k < 3; k++) {
+					int d = abs(pm[k] - pg[k]);
+
+					se += (double)d * d;
+					largest = d > largest ? d : largest;
+					far = far || d > 8;
+				}
+				off += far;
+				n += 3;
+			}
+		}
+		double mse = n != 0 ? se / (double)n : 0, psnr = mse > 0 ? 10.0 * log10(255.0 * 255.0 / mse) : INFINITY;
+
+		if (i < nareas) {
+			total++;
+			same += mse == 0;
+			if (psnr < low) {
+				lows++;
+			}
+			if (psnr < lowest) {
+				lowest = psnr;
+				lowest_name = name;
+			}
+		}
+		if (mse == 0) {
+			printf("probe: compare:   %-17s same      largest   0, off 0 of %ld\n", name, n / 3);
+		} else {
+			printf("probe: compare:   %-17s %6.2f dB  largest %3d, off %ld of %ld%s\n", name, psnr, largest, off,
+			    n / 3, psnr < low ? "  LOW: look at the PNGs" : "");
+		}
+	}
+	if (png) {
+		uint8_t *diff = malloc(BPR * H);
+		int pm[4], pg[4];
+
+		for (int y = 0; y < H; y++) {
+			for (int x = 0; x < W; x++) {
+				uint8_t *q = diff + (size_t)y * BPR + (size_t)x * 4;
+
+				pixel(m->first, x, y, m->flipped, pm);
+				pixel(g->first, x, y, g->flipped, pg);
+				q[0] = (uint8_t)clamp8(abs(pm[2] - pg[2]) * 4);
+				q[1] = (uint8_t)clamp8(abs(pm[1] - pg[1]) * 4);
+				q[2] = (uint8_t)clamp8(abs(pm[0] - pg[0]) * 4);
+				q[3] = 255;
+			}
+		}
+		printf("probe: png: %s %s\n", PNG_DIFF_PATH, write_png(diff, NO, PNG_DIFF_PATH) ? "written" : "NOT WRITTEN");
+		free(diff);
+	}
+	printf("ca_metal_probe: GL vs Metal: %d of %d regions at %.0f dB or more (%d identical)%s%s%s; CPU ms a frame "
+	       "(thread / process) Metal %.2f / %.2f, OpenGL ES %.2f / %.2f; frame 1 Metal %.0f ms, OpenGL ES %.0f ms\n",
+	    total - lows, total, low, same, lows != 0 ? "; lowest " : "", lows != 0 ? lowest_name : "",
+	    lows != 0 ? [NSString stringWithFormat:@" %.1f dB", lowest].UTF8String : "", m->cpu_thread, m->cpu_process,
+	    g->cpu_thread, g->cpu_process, m->first_ms, g->first_ms);
+}
+
 int
 main(int argc, char **argv)
 {
-	BOOL png = NO, own_queue = NO, plain_texture = NO, filters = YES, text = YES, caps = YES, precompiled = NO;
-	BOOL dump_air = NO;
-	long frames = 120;
-	int status = 0;
+	BOOL png = NO, own_queue = NO, plain_texture = NO, caps = YES, precompiled = NO;
+	BOOL dump_air = NO, gl = NO, metal = YES, no_memoryless = NO;
+	double low = 40;
+	Arm m = { .tag = "probe:", .name = "Metal" }, g = { .tag = "probe: gl:", .name = "OpenGL ES" };
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	mach_timebase_info(&g_tb);
@@ -939,9 +1918,9 @@ main(int argc, char **argv)
 		} else if (strcmp(a, "--plain") == 0) {
 			plain_texture = YES;
 		} else if (strcmp(a, "--no-filters") == 0) {
-			filters = NO;
+			g_filters = NO;
 		} else if (strcmp(a, "--no-text") == 0) {
-			text = NO;
+			g_text = NO;
 		} else if (strcmp(a, "--no-caps") == 0) {
 			caps = NO;
 		} else if (strcmp(a, "--precompiled") == 0) {
@@ -952,13 +1931,41 @@ main(int argc, char **argv)
 			g_ycbcr = YES;
 		} else if (strncmp(a, "--timeout=", 10) == 0 && atoi(a + 10) > 0) {
 			g_timeout = (unsigned)atoi(a + 10);
+		} else if (strcmp(a, "--effects") == 0) {
+			g_effects = YES;
+		} else if (strncmp(a, "--size=", 7) == 0 && strchr(a + 7, 'x') != NULL) {
+			W = atoi(a + 7);
+			H = atoi(strchr(a + 7, 'x') + 1);
+		} else if (strcmp(a, "--gl") == 0) {
+			gl = YES;
+		} else if (strcmp(a, "--no-metal") == 0) {
+			metal = NO;
+		} else if (strcmp(a, "--no-memoryless") == 0) {
+			no_memoryless = YES;
+		} else if (strncmp(a, "--psnr=", 7) == 0 && atof(a + 7) > 0) {
+			low = atof(a + 7);
 		} else if (a[0] >= '0' && a[0] <= '9') {
-			frames = strtol(a, NULL, 10);
-			frames = frames < 1 ? 1 : frames > 100000 ? 100000 : frames;
+			g_frames = strtol(a, NULL, 10);
+			g_frames = g_frames < 1 ? 1 : g_frames > 100000 ? 100000 : g_frames;
 		} else {
 			usage();
 			return strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0 ? 0 : 2;
 		}
+	}
+	if (W < 64 || H < 64 || W > 4096 || H > 4096 || (!g_effects && (W < 512 || H < 512))) {
+		printf("ca_metal_probe: --size=%dx%d: 64..4096 each, and 512x512 at least for the plain tree (its cells are "
+		       "where they were)\n", W, H);
+		return 2;
+	}
+	if (!metal && !gl) {
+		printf("ca_metal_probe: --no-metal without --gl: nothing to draw with\n");
+		return 2;
+	}
+	BPR = (size_t)W * 4;
+	SURFACE_BPR = (BPR + 63) & ~(size_t)63;         /* (rows at 64 bytes, as the GPU wants) */
+	if (g_effects && g_ycbcr) {
+		printf("probe: --ycbcr is a cell of the plain tree: not drawn with --effects\n");
+		g_ycbcr = NO;
 	}
 	{
 		static const int fatal[] = { SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGABRT, SIGFPE };
@@ -978,210 +1985,47 @@ main(int argc, char **argv)
 		setenv("CA_DISABLE_PRECOMPILED_PIPELINES", "1", 0);
 	}
 	setenv("CA_DISABLE_TILE_SHADERS", "1", 0);
+	if (no_memoryless) {
+		setenv("CA_ENABLE_MEMORYLESS", "0", 1);
+	}
 	if (dump_air) {
 		mkdir(AIR_DIR, 0755);
 		setenv("HAKIOS_AIR_DUMP", AIR_DIR "/", 1);
 	}
-	printf("probe: ca_metal_probe: %ld frames, %dx%d BGRA8 %s, queue %s, filters %s, text %s\n", frames, W, H,
-	    plain_texture ? "plain texture" : "over an IOSurface", own_queue ? "this program's (kCARendererMetalCommandQueue)" :
-	    "CA's own", filters ? "yes" : "no", text ? "yes" : "no");
+	printf("probe: ca_metal_probe: %ld frames, %dx%d BGRA8 %s, queue %s, %s tree, filters %s, text %s, arms %s%s%s\n",
+	    g_frames, W, H, plain_texture ? "plain texture" : "over an IOSurface", own_queue ?
+	    "this program's (kCARendererMetalCommandQueue)" : "CA's own", g_effects ? "the effects" : "the plain",
+	    g_filters ? "yes" : "no", g_text ? "yes" : "no", metal ? "Metal" : "", metal && gl ? " + " : "",
+	    gl ? "OpenGL ES (libhakios.gl, the window server's road)" : "");
 	printf("probe: env: X_LOG_FILE=%s CA_DISABLE_PRECOMPILED_PIPELINES=%s CA_DISABLE_TILE_SHADERS=%s "
-	       "CA_ENABLE_MPS_BLURS=%s HAKIOS_AIR_DUMP=%s\n", getenv("X_LOG_FILE") ?: "", getenv("CA_DISABLE_PRECOMPILED_PIPELINES") ?: "(unset)",
-	    getenv("CA_DISABLE_TILE_SHADERS") ?: "(unset)", getenv("CA_ENABLE_MPS_BLURS") ?: "(unset)",
+	       "CA_ENABLE_MPS_BLURS=%s CA_ENABLE_MEMORYLESS=%s HAKIOS_AIR_DUMP=%s\n", getenv("X_LOG_FILE") ?: "",
+	    getenv("CA_DISABLE_PRECOMPILED_PIPELINES") ?: "(unset)", getenv("CA_DISABLE_TILE_SHADERS") ?: "(unset)",
+	    getenv("CA_ENABLE_MPS_BLURS") ?: "(unset)", getenv("CA_ENABLE_MEMORYLESS") ?: "(unset)",
 	    getenv("HAKIOS_AIR_DUMP") ?: "(unset)");
 
 	@autoreleasepool {
-		id<MTLDevice> device;
-		id<MTLCommandQueue> queue;
-		id<MTLTexture> texture;
-		id<MTLBuffer> first, last;
-		IOSurfaceRef surface = NULL;
-		CARenderer *renderer = nil;
-		double t0, render_ms = 0, end_ms = 0, first_ms = 0, setup_ms = 0;
-		int passed_direct, passed_flipped, regions_passed = 0;
-		BOOL flipped;
-		long unwritten, unstable = 0, surface_diff = -1;
-
 		g_srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-		if ((device = get_device()) == nil) {
-			return 2;
-		}
-		printf("probe: driver: -[AliothMetalCommandBuffer commitAndWaitUntilSubmitted] %s; "
-		       "-[AliothMetalCommandQueue setSubmissionQueue:] %s\n",
-		    own_method("AliothMetalCommandBuffer", "commitAndWaitUntilSubmitted"),
-		    own_method("AliothMetalCommandQueue", "setSubmissionQueue:"));
-		if (caps) {
-			print_caps(device);
-		}
-
-		/* the destination, this program's queue, the read-back buffers */
-		step("the destination texture", 0);
-		MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-		    width:W height:H mipmapped:NO];
-		desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
-		desc.storageMode = MTLStorageModeShared;
-		if (plain_texture) {
-			texture = [device newTextureWithDescriptor:desc];
+		if (g_effects) {
+			make_effects_checks();
 		} else {
-			NSDictionary *props = @{
-				(__bridge NSString *)kIOSurfaceWidth: @(W),
-				(__bridge NSString *)kIOSurfaceHeight: @(H),
-				(__bridge NSString *)kIOSurfaceBytesPerElement: @4,
-				(__bridge NSString *)kIOSurfaceBytesPerRow: @(BPR),
-				(__bridge NSString *)kIOSurfaceAllocSize: @(BPR * H),
-				(__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241u),        /* 'BGRA' */
-			};
-
-			if ((surface = IOSurfaceCreate((__bridge CFDictionaryRef)props)) == NULL) {
-				printf("probe: FAILED: IOSurfaceCreate (%dx%d 'BGRA') gave NULL\n", W, H);
-				return 2;
-			}
-			texture = [device newTextureWithDescriptor:desc iosurface:surface plane:0];
+			make_checks(g_filters, g_text);
 		}
-		queue = [device newCommandQueue];
-		first = [device newBufferWithLength:BPR * H options:MTLResourceStorageModeShared];
-		last = [device newBufferWithLength:BPR * H options:MTLResourceStorageModeShared];
-		if (texture == nil || queue == nil || first == nil || last == nil) {
-			printf("probe: FAILED: texture %p, queue %p, buffers %p %p\n", (__bridge void *)texture,
-			    (__bridge void *)queue, (__bridge void *)first, (__bridge void *)last);
-			return 2;
+		env_snapshot();
+		if (metal) {
+			run_metal(&m, png, own_queue, plain_texture, caps);
 		}
-		printf("probe: destination: %s (%s), IOSurface %s\n", object_getClassName(texture),
-		    texture.pixelFormat == MTLPixelFormatBGRA8Unorm ? "BGRA8Unorm" : "OTHER FORMAT",
-		    surface != NULL ? [NSString stringWithFormat:@"id %u, %zu bytes a row", IOSurfaceGetID(surface),
-		    IOSurfaceGetBytesPerRow(surface)].UTF8String : "none");
-		step("the magenta clear (this program's render pass)", 0);
-		if (!clear_to(queue, texture, 1, 0, 1)) {
-			return 2;
+		if (gl) {
+			/* (after the Metal arm: libhakios.gl sets freedreno's GL switches in the environment, which the Metal
+			 * arm's freedreno has read by then) */
+			g_quiet = metal;
+			run_gl(&g, png);
 		}
-
-		@try {
-			NSMutableDictionary *options = [NSMutableDictionary dictionary];
-
-			options[kCARendererColorSpace] = (__bridge id)g_srgb;
-			if (own_queue) {
-				options[kCARendererMetalCommandQueue] = queue;
-			}
-			t0 = now_ms();
-			step("+[CARenderer rendererWithMTLTexture:options:] (CA::OGL::new_metal_context: QuartzCore's "
-			     "default.metallib, its queues, the capability reads)", 0);
-			renderer = [CARenderer rendererWithMTLTexture:texture options:options];
-			setup_ms = now_ms() - t0;
-			if (renderer == nil) {
-				printf("probe: FAILED: +[CARenderer rendererWithMTLTexture:options:] gave nil after %.1f ms (CA's "
-				       "\"Metal failed to ...\" line, if any, is above)\n", setup_ms);
-				return 2;
-			}
-			printf("probe: +[CARenderer rendererWithMTLTexture:options:]: a renderer in %.1f ms\n", setup_ms);
-
-			step("the layer tree (a CATransaction into the renderer's local CAContext)", 0);
-			[CATransaction begin];
-			[CATransaction setDisableActions:YES];
-			renderer.layer = build_tree(filters, text);
-			renderer.bounds = CGRectMake(0, 0, W, H);
-			[CATransaction commit];
-			[CATransaction flush];
-			make_checks(filters, text);
-
-			t0 = now_ms();
-			draw_frame(renderer, 1, &render_ms, &end_ms);
-			first_ms = now_ms() - t0;
-			printf("probe: frame 1 (cold): %.1f ms -- render %.1f ms, endFrame %.1f ms%s\n", first_ms, render_ms,
-			    end_ms, [renderer respondsToSelector:@selector(hasMissingContent)] && [renderer hasMissingContent] ?
-			    "; CA says it has MISSING CONTENT" : "");
-		} @catch (NSException *e) {
-			printf("probe: FAILED: exception in step \"%s\": %s: %s\n", g_step, e.name.UTF8String,
-			    e.reason.UTF8String ?: "");
-			return 2;
-		}
-
-		t0 = now_ms();
-		step("the read-back of frame 1 (this program's blit, -waitUntilCompleted)", 0);
-		if (!read_back(queue, texture, first)) {
-			return 2;
-		}
-		printf("probe: frame 1 read back in %.1f ms (the GPU's drain included)\n", now_ms() - t0);
-		if (surface != NULL) {
-			step("the IOSurface's CPU view", 0);
-			if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == KERN_SUCCESS) {
-				surface_diff = count_different(IOSurfaceGetBaseAddress(surface), IOSurfaceGetBytesPerRow(surface),
-				    first.contents, 2);
-				IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
-			}
-			printf("probe: IOSurface memory (what a display would scan out) vs the GPU's read-back: %s\n",
-			    surface_diff < 0 ? "NOT READ (IOSurfaceLock failed)" : surface_diff == 0 ? "the same" :
-			    [NSString stringWithFormat:@"%ld pixels DIFFER", surface_diff].UTF8String);
-		}
-		if (png) {
-			step("the PNG", 0);
-			printf("probe: png: %s %s\n", PNG_PATH, write_png(first.contents, PNG_PATH) ? "written" : "NOT WRITTEN");
-		}
-
-		/* frames 2..N, timed */
-		if (frames > 1) {
-			double *wall = calloc((size_t)frames, sizeof(double));
-			double cpu_thread = thread_cpu_ms(), cpu_process = process_cpu_ms(), loop_start = now_ms();
-			long n = frames - 1;
-
-			@try {
-				for (long i = 2; i <= frames; i++) {
-					@autoreleasepool {
-						double t = now_ms();
-
-						draw_frame(renderer, i, NULL, NULL);
-						wall[i - 2] = now_ms() - t;
-					}
-				}
-			} @catch (NSException *e) {
-				printf("probe: FAILED: exception in frame %ld, step \"%s\": %s: %s\n", (long)g_frame, g_step,
-				    e.name.UTF8String, e.reason.UTF8String ?: "");
-				return 2;
-			}
-			cpu_thread = thread_cpu_ms() - cpu_thread;
-			cpu_process = process_cpu_ms() - cpu_process;
-			loop_start = now_ms() - loop_start;
-			t0 = now_ms();
-			step("the read-back of the last frame", 0);
-			if (!read_back(queue, texture, last)) {
-				return 2;
-			}
-			double drain = now_ms() - t0;
-			qsort(wall, (size_t)n, sizeof(double), by_value);
-			printf("probe: frames 2..%ld: ms a frame (wall, begin..endFrame): median %.2f p90 %.2f min %.2f max %.2f "
-			       "mean %.2f (%.0f frames/s back to back)%s\n", frames, wall[n / 2], wall[(n * 9) / 10], wall[0],
-			    wall[n - 1], loop_start / (double)n, (double)n * 1000.0 / loop_start,
-			    own_queue ? "; --queue: endFrame only commits, the GPU's time is not in it" : "");
-			printf("probe: frames 2..%ld: CPU ms a frame: this thread %.2f, the whole process %.2f (CA's queues "
-			       "and the driver's threads included); last frame's drain + read-back %.1f ms\n", frames,
-			    cpu_thread / (double)n, cpu_process / (double)n, drain);
-			unstable = count_different(last.contents, BPR, first.contents, 2);
-			printf("probe: last frame vs frame 1: %s\n", unstable == 0 ? "the same" :
-			    [NSString stringWithFormat:@"%ld pixels DIFFER", unstable].UTF8String);
-			free(wall);
-		}
-		alarm(0);
-		g_step = "the checks";
-
-		/* the checks: the row order with more passes is the one CA drew in */
-		passed_direct = evaluate(first.contents, NO, NO, &regions_passed);
-		passed_flipped = evaluate(first.contents, YES, NO, &regions_passed);
-		flipped = passed_flipped > passed_direct;
-		unwritten = count_unwritten(first.contents);
-		printf("probe: rows %s (%d vs %d checks pass the other way); pixels CA never wrote (still magenta): %ld\n",
-		    flipped ? "bottom-up: CA's y up, the texture's row 0 is the tree's bottom" :
-		    "top-down: the texture's row 0 is the tree's top", flipped ? passed_flipped : passed_direct,
-		    flipped ? passed_direct : passed_flipped, unwritten);
-		evaluate(first.contents, flipped, YES, &regions_passed);
-
-		BOOL ok = regions_passed == nregions && unwritten == 0 && unstable == 0 && surface_diff <= 0;
-		printf("ca_metal_probe: %s -- regions %d/%d, unwritten %ld, last frame %s, IOSurface %s, renderer %.0f ms, "
-		       "frame 1 %.0f ms\n", ok ? "PASS" : "FAIL", regions_passed, nregions, unwritten,
-		    unstable == 0 ? "= frame 1" : "DIFFERS", surface == NULL ? "not used" : surface_diff == 0 ? "= GPU" :
-		    "DIFFERS", setup_ms, first_ms);
-		status = ok ? 0 : 1;
-		if (surface != NULL) {
-			CFRelease(surface);
+		if (metal && gl && m.first != NULL && g.first != NULL) {
+			compare_arms(&m, &g, low, png);
+		} else if (metal && gl) {
+			printf("ca_metal_probe: GL vs Metal: not compared (%s gave no frame)\n", m.first == NULL ? "Metal" :
+			    "OpenGL ES");
 		}
 	}
-	return status;
+	return metal ? m.status : g.status;
 }
