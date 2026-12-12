@@ -1112,6 +1112,13 @@ int umi_rpmh_bcm_vote(const char *res, unsigned vote_x, unsigned vote_y);
 /* the display is off (as iOS last asked): for whoever polls for a person -- the touch screen looks less often then */
 volatile bool hakios_screen_off;
 
+/*
+ * (12-12) Told of every display power request, before anything here: bsd/dev/hakios.sleep_census.c (sleep_census=1)
+ * sets it to schedule a look at the SoC's sleep counters; NULL otherwise. It must not block.
+ */
+extern void (*hakios_screen_power_hook)(bool on);
+void (*hakios_screen_power_hook)(bool on);
+
 void
 hakios_screen_power(bool on)
 {
@@ -1123,6 +1130,9 @@ hakios_screen_power(bool on)
 	hakios_screen_off = !on;
 	if (on) {
 		wakeup((event_t)&hakios_screen_off);    /* (12-06: touch_dark_stop -- a touch poll asleep for the dark) */
+	}
+	if (hakios_screen_power_hook != NULL) {
+		hakios_screen_power_hook(on);
 	}
 	PE_parse_boot_argn("screen_power", &enabled, sizeof(enabled));
 	if (!enabled || on == !was_off) {

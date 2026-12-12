@@ -251,6 +251,7 @@ BTLEServer；`BTLE=0` 不放进去，见 `devices/redmi-k40/overlays/userland/bu
 | `sleep_wake_after=S` | 秒（配合 `syssleep=1`） | 每次睡眠 S 秒后自己醒：测试用的保险 | 2026-12-07 和 12-08：每次都在 20.0 秒后醒 |
 | `loader_return_wall=1` | 1（测试用；`tools/k40.py` 会加上） | `loader_return_after`（测试运行的时长）按睡眠时也在走的计数器计时：睡着的系统会为运行结束醒来。不加的话，每次睡眠时运行的时钟都停着，睡过的运行会晚那么久才结束 | 还没在手机上跑过（2026-12-08：不加它时，一次睡了 10 × 20 秒的运行没有在 480 秒结束） |
 | `sleep_clock=0` | 0（开了 `syssleep=1` 时默认 1） | 系统睡眠时，启动核心所在的组（最大的那个核心）在最低的频率档上等，醒来时恢复原来的投票——A77 在高频高压下 WFI 漏电，会吃掉睡眠省下的很大一部分（上游没做）。0：保持睡前的频率档 | 还没跑（12-06：能编译） |
+| `sleep_census=1` | 1（关） | 只读，给 SoC 自己的睡眠做的普查：常开处理器里 XO 关断（`aosd`）、CX 塌缩（`cxsd`）和 DDR（`ddr`）的记录，共享内存里各子系统（ADSP、SLPI、GPU、显示……）的睡眠记录，APSS master 统计，应用处理器的投票者（DRV 2）和显示 RSC（先查它的时钟）的 RPMh 命令组，GCC 里 PCIe 0 和 2、UFS、USB 的电源开关，时钟和 PLL 的投票、各个 GPLL，以及 UFS 自动休眠。启动 30 秒后一次，之后每 60 秒一次，屏幕每次灭/亮后 1 秒再一次，在内核和 loader 的日志里写几行 `sleep_census:`；`sysctl kern.hakios.sleep_counters`（一行：名字=次数/毫秒）、`kern.hakios.sleep_soc`、`kern.hakios.sleep_rpmh`、`kern.hakios.sleep_clocks`（全部内容，读的时候现读）。不往任何硬件写东西 | 2026-12-12 写好，还没在手机上跑过 |
 
 ## 定位
 
