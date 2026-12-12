@@ -428,6 +428,23 @@ if ($UpdateDsu) {
         [long]$Matches[2] -ne $SystemLength) {
         throw "写完以后从 DSU 读回来核对不上（$($verify.Trim())）：再运行一次「更新DSU.bat」。"
     }
+    # （2026-12-13，issue #8，@jiesenx）boot\dsu.json 原来只在「安装DSU.bat」时写，更新以后还写着装的时候的镜像。现在和
+    # start.sh --update-dsu 一样：这个包的 CRC-32 和长度、SHA-256 未知（null）、更新的时间。启动时仍以 loader 的 oem verify 为准。
+    $dsuJson = Join-Path $BootDir "dsu.json"
+    try {
+        $rec = [ordered]@{}
+        if (Test-Path -LiteralPath $dsuJson) {
+            $old = [IO.File]::ReadAllText($dsuJson) | ConvertFrom-Json
+            foreach ($p in $old.PSObject.Properties) { $rec[$p.Name] = $p.Value }
+        }
+        $rec["system_apfs_crc32"] = '{0:x8}' -f $ExpectedCrc
+        $rec["system_apfs_bytes"] = $SystemLength
+        $rec["system_apfs_sha256"] = $null
+        $rec["updated"] = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        [IO.File]::WriteAllText($dsuJson, ($rec | ConvertTo-Json) + "`n", (New-Object Text.UTF8Encoding($false)))
+    } catch {
+        Write-Host "boot\dsu.json 没有更新：$($_.Exception.Message)（不影响启动：启动时以 loader 的 oem verify 为准）" -ForegroundColor Yellow
+    }
     Write-Host ("DSU 里的系统镜像已更新并核对过（CRC-32 {0:x8}，{1:N1} s）。手机回到 Android；以后用「启动-保留数据.bat」。" -f $ExpectedCrc, $sw.Elapsed.TotalSeconds) -ForegroundColor Green
     try { $null = Invoke-Tool -Exe $Fastboot -Arguments @("reboot") -TimeoutSec 30 } catch { }
     exit 0
