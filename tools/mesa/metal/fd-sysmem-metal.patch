@@ -1,0 +1,69 @@
+freedreno (the Metal tree only): the sysmem rules of tools/mesa/fd-reopen-sysmem.patch under names of their own, HAKIOS_FDM_REOPEN_SYSMEM / HAKIOS_FDM_RESTORE_SYSMEM_DRAWS / HAKIOS_FDM_FBFETCH_SYSMEM, and the last one a number: the most draws a framebuffer-reading batch they move may have (S2.0 e; alioth_metal.m sets the first and the last for the boot-arg metal_fbfetch_sysmem=N). Off: as before.
+
+mk-mesa-metal.sh applies tools/mesa/*.patch to the Metal tree as well, so libhakios.air.dylib has had the GL compositor's
+rules since W11 -- read from the same environment variables, which gl_osmesa.c sets in any process whose OpenGL ES makes
+a context (gl_reopen_sysmem=1 and gl_fbfetch_sysmem=1 are on by default since 2026-12-12). In a process with both
+libraries, then, the Metal library's rules followed whichever of the two read the environment first. With this patch
+the Metal library reads only its own names; the GL library is not touched (this file is not in its series).
+
+HAKIOS_FDM_FBFETCH_SYSMEM=N (N > 0): as HAKIOS_FD_FBFETCH_SYSMEM, a batch whose only reason outside the screen's
+gmem_reason_mask is framebuffer fetch may be moved to sysmem by the two rules -- and here only when it has N draws or
+fewer (hrs_decide); a longer one stays in GMEM and is counted under "kept in GMEM: fbfetch". In sysmem each overlapping
+primitive of such a batch waits for the ones before it (FLUSH_PER_OVERLAP_AND_OVERWRITE); in GMEM it reads the tile.
+CoreAnimation on Metal reads the framebuffer in 166 of its 444 fragment specialisations (its blend modes, research s23
+sec. 2.3); which road is cheaper for how many draws is what N is for. The Metal driver has no frame ends to give the
+reopen rule (fd_hakios_reopen_sysmem_frame is called by eagl.c's only): a split lasts until the next batch on that
+colour buffer, at most 128 kept, the oldest evicted.
+
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -796,7 +796,10 @@
+ int
+ fd_hakios_rs_init(void)
+ {
+-   const char *e = getenv("HAKIOS_FD_REOPEN_SYSMEM");
++   /* (hakios, S2.0 e -- the Metal tree only, tools/mesa/metal/fd-sysmem-metal.patch) HAKIOS_FDM_*: the Metal
++    * driver's names (alioth_metal.m metal_fbfetch_sysmem=N), so that OpenGL ES's in the same process (gl_osmesa.c,
++    * gl_reopen_sysmem / gl_fbfetch_sysmem, on by default) never switch this library's rules */
++   const char *e = getenv("HAKIOS_FDM_REOPEN_SYSMEM");
+ 
+    fd_hakios_rs = e != NULL && e[0] != 0 && strcmp(e, "0") != 0;
+    return fd_hakios_rs;
+@@ -807,7 +810,7 @@
+ int
+ fd_hakios_rsd_init(void)
+ {
+-   const char *e = getenv("HAKIOS_FD_RESTORE_SYSMEM_DRAWS");
++   const char *e = getenv("HAKIOS_FDM_RESTORE_SYSMEM_DRAWS");
+    long n = e != NULL ? strtol(e, NULL, 10) : 0;
+ 
+    fd_hakios_rsd = n > 0 ? (int)MIN2(n, 1 << 20) : 0;
+@@ -819,9 +822,12 @@
+ int
+ fd_hakios_fbs_init(void)
+ {
+-   const char *e = getenv("HAKIOS_FD_FBFETCH_SYSMEM");
++   /* (hakios, S2.0 e -- the Metal tree only) HAKIOS_FDM_FBFETCH_SYSMEM=N: a number, the most draws a
++    * framebuffer-reading batch the rules move may have (hrs_decide); 0 or absent: off */
++   const char *e = getenv("HAKIOS_FDM_FBFETCH_SYSMEM");
++   long n = e != NULL ? strtol(e, NULL, 10) : 0;
+ 
+-   fd_hakios_fbs = e != NULL && e[0] != 0 && strcmp(e, "0") != 0;
++   fd_hakios_fbs = n > 0 ? (int)MIN2(n, 1 << 20) : 0;
+    return fd_hakios_fbs;
+ }
+ 
+@@ -963,8 +969,12 @@
+       else
+          why = batch->num_draws <= n ? FD_HRS_MOVED_DRAWS : FD_HRS_KEPT_DRAWS;
+    }
++   /* (hakios, S2.0 e -- the Metal tree only) and a framebuffer-reading batch only with HAKIOS_FDM_FBFETCH_SYSMEM's N
++    * draws or fewer: in sysmem each of its overlapping primitives waits for the ones before it, in GMEM it reads the
++    * tile -- which is cheaper for a long batch is what N measures */
+    if (fbfetch)
+-      return why == FD_HRS_MOVED_REOPEN || why == FD_HRS_MOVED_DRAWS ? why | FD_HRS_FBFETCH : FD_HRS_KEPT_FBFETCH;
++      return (why == FD_HRS_MOVED_REOPEN || why == FD_HRS_MOVED_DRAWS) && batch->num_draws <= (unsigned)fd_hakios_fbs ?
++             why | FD_HRS_FBFETCH : FD_HRS_KEPT_FBFETCH;
+    return why;
+ }
+ 

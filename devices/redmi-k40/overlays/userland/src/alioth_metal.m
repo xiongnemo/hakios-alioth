@@ -1865,6 +1865,29 @@ mesa_available(void)
 			setenv("HAKIOS_FD_KEEP_DESC", "1", 0);
 			rw_print("metal_keep_desc=1: a shader buffer or image bound again as it is keeps its descriptor\n");
 		}
+		/* (2026-12-12, S2.0 e) metal_fbfetch_sysmem=N (1-4096): this library's freedreno renders in system memory a batch
+		 * that goes on drawing on a colour buffer split earlier (another batch read or wrote what it drew) instead of
+		 * restoring that buffer into GMEM -- the GL compositor's gl_reopen_sysmem -- and a batch that reads the
+		 * framebuffer (CoreAnimation's blend modes) too, as gl_fbfetch_sysmem, when it has N draws or fewer. Under the
+		 * Metal tree's own names (tools/mesa/metal/fd-sysmem-metal.patch: HAKIOS_FDM_REOPEN_SYSMEM,
+		 * HAKIOS_FDM_FBFETCH_SYSMEM), which OpenGL ES's switches do not reach. Read at freedreno's first batch, after
+		 * this. Off by default */
+		if ((at = strstr(args, "metal_fbfetch_sysmem=")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_FDM_FBFETCH_SYSMEM") == NULL) {
+			int n = atoi(at + strlen("metal_fbfetch_sysmem="));
+
+			if (n >= 1 && n <= 4096) {
+				char value[8];
+
+				snprintf(value, sizeof(value), "%d", n);
+				setenv("HAKIOS_FDM_REOPEN_SYSMEM", "1", 0);
+				setenv("HAKIOS_FDM_FBFETCH_SYSMEM", value, 0);
+				rw_print("metal_fbfetch_sysmem=%d: freedreno renders a split colour buffer's next batch in system "
+				    "memory, one that reads the framebuffer too when it has %d draws or fewer\n", n, n);
+			} else {
+				rw_print("metal_fbfetch_sysmem=%d: not 1-4096; off\n", n);
+			}
+		}
 		if ((at = strstr(args, "metal_draw_lean=1")) != NULL && (at == args || at[-1] == ' ')) {
 			alioth_draw_lean = YES;
 			if (getenv("HAKIOS_METAL_DRAW_LEAN") == NULL) {
