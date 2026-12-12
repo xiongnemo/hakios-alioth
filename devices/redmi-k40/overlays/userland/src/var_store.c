@@ -46,8 +46,23 @@
  *
  * (2026-12-12) devices/redmi-k40's copy of userland/src/var_store.c: the same, and var_store_guard=1 (below, at
  * kept_volume_in_the_way) -- no save over the kept HFS Plus data volume, which on the DSU's darwin holds the slots.
+ *
+ * (2026-12-12, TODO A7) And var_store_acl=1 (off): each file's and directory's extended ACL is saved as well. The ACL
+ * is no extended attribute listxattr shows (com.apple.system.Security is hidden and refused to every program), so a
+ * store never had it, and system containers restored from one lost what opens their 0000 directories (init.c, var_fix).
+ * It goes with the entry as one more attribute, its value the ACL as text (kacl.h, acl_to_text's form), under a name
+ * no extended attribute can have -- ACL_ATTR, which begins with a NUL -- so it never meets a real one, and an older
+ * var_store reading such a store fails its setxattr (EINVAL) instead of making an attribute of it. A file's goes with
+ * the file; a directory's with its ENT_DIRTIME, after its contents, so that the restore does not hand its inheritable
+ * entries down to what is made in it (each of those has its own, saved with it). `load` puts back every one it finds,
+ * whatever the switch says; a store without them loads as before.
  */
 #include "mini.h"
+#include "kacl.h"
+
+static const char ACL_ATTR[4] = { 0, 'a', 'c', 'l' };   /* the ACL's pseudo-attribute (4 bytes, no NUL after) */
+static int save_acl;                    /* var_store_acl=1, read at each save */
+static uint64_t acls_saved, acls_restored, acls_failed;
 
 #define BLOCK           4096
 #define BUFFER          (4u << 20)              /* the loader's own buffer: one request a write */
@@ -654,6 +669,36 @@ pack_xattrs(uint32_t *count)
 	return used;
 }
 
+/*
+ * (var_store_acl=1) path's ACL as text, after the USED bytes of xpack, as one more attribute (ACL_ATTR). Returns
+ * the bytes of xpack used now. Nothing for a path without an ACL.
+ */
+static uint64_t
+pack_acl(uint64_t used, uint32_t *count, int isdir)
+{
+	static struct kacl acl;
+	static char text[KACL_MAX * 320];
+	uint32_t namelen = sizeof(ACL_ATTR), vlen;
+	size_t len;
+
+	if (!save_acl || kacl_get(path, &acl) <= 0) {
+		return used;
+	}
+	len = kacl_to_text(&acl, isdir, text, sizeof(text));
+	vlen = (uint32_t)len;
+	if (len == 0 || used + 8 + namelen + vlen > XPACK) {
+		skipped_big++;
+		return used;
+	}
+	memcpy(xpack + used, &namelen, sizeof(namelen));
+	memcpy(xpack + used + 4, &vlen, sizeof(vlen));
+	memcpy(xpack + used + 8, ACL_ATTR, namelen);
+	memcpy(xpack + used + 8 + namelen, text, vlen);
+	(*count)++;
+	acls_saved++;
+	return used + 8 + namelen + vlen;
+}
+
 /* One entry: its head, its name, its extended attributes, its contents. */
 static int
 pack_one(const char *relative, const struct stat *st)
@@ -720,6 +765,10 @@ pack_one(const char *relative, const struct stat *st)
 	{
 		uint64_t xlen = pack_xattrs(&e.nxattr);
 
+		/* (a directory's ACL goes with its ENT_DIRTIME, a hard link's is its first name's) */
+		if (kind == ENT_FILE) {
+			xlen = pack_acl(xlen, &e.nxattr, 0);
+		}
 		if (!out(&e, sizeof(e)) || !out(relative, e.pathlen) || !out(xpack, xlen)) {
 			if (in_fd >= 0) {
 				close(in_fd);
@@ -766,6 +815,7 @@ static int
 pack_dirtime(const char *relative, const struct stat *st)
 {
 	struct entry e;
+	uint64_t xlen;
 
 	memset(&e, 0, sizeof(e));
 	e.kind = ENT_DIRTIME;
@@ -773,7 +823,8 @@ pack_dirtime(const char *relative, const struct stat *st)
 	e.pathlen = (uint32_t)strlen(relative);
 	e.mtime_sec = st->st_mtimespec.tv_sec;
 	e.mtime_nsec = (uint32_t)st->st_mtimespec.tv_nsec;
-	if (!out(&e, sizeof(e)) || !out(relative, e.pathlen) || !out_pad()) {
+	xlen = pack_acl(0, &e.nxattr, 1);     /* (var_store_acl=1) the directory's ACL, after its contents */
+	if (!out(&e, sizeof(e)) || !out(relative, e.pathlen) || !out(xpack, xlen) || !out_pad()) {
 		return 0;
 	}
 	entries++;
@@ -937,6 +988,8 @@ save(void)
 	/* a watcher saves more than once: nothing of the save before is carried into this one */
 	memset(links, 0, LINKS * sizeof(*links));
 	skipped_kinds = skipped_big = 0;
+	save_acl = boot_arg_is("var_store_acl", "1");
+	acls_saved = 0;
 	strcpy(path, ROOT);
 	if (!pack_tree("") || !out_flush(1)) {
 		return 0;
@@ -970,6 +1023,10 @@ save(void)
 	    (unsigned long long)h.generation, (unsigned long long)h.entries, (unsigned long long)h.bytes,
 	    h.crc, skipped_kinds ? " (sockets and the like left out)" : "",
 	    skipped_big ? " (something too big left out)" : "");
+	if (save_acl) {
+		printf("var_store: var_store_acl=1: %llu ACLs saved with their files and directories\n",
+		    (unsigned long long)acls_saved);
+	}
 	if (last_saved_at != 0) {
 		printf("var_store: %llu entries and %llu bytes of it were written since the last save "
 		    "(%llu seconds ago)\n", (unsigned long long)changed_entries,
@@ -1025,6 +1082,25 @@ set_times(const struct entry *e)
 	utimes(path, times);
 }
 
+/* (var_store_acl) an ACL saved as text put back on path: it replaces whatever the new file was given */
+static void
+put_acl(const char *text, size_t len)
+{
+	static struct kacl acl;
+
+	if (!kacl_from_text(text, len, &acl)) {
+		if (acls_failed++ < 8) {
+			printf("var_store: %s: its saved ACL cannot be read\n", path);
+		}
+	} else if (kacl_set(path, &acl) != 0) {
+		if (acls_failed++ < 8) {
+			printf("var_store: %s: its ACL not put back: %s\n", path, strerror(errno));
+		}
+	} else {
+		acls_restored++;
+	}
+}
+
 /*
  * One entry out of the archive and into /private/var. make: with 0, the entry is only read past
  * (the first pass, which proves the archive's checksum before anything is made).
@@ -1036,7 +1112,9 @@ unpack_one(int make)
 	static char relative[MAX_PATH];
 	static uint8_t value[MAX_XATTR];
 	static char name[1024];
-	int out_fd = -1, ok = 1;
+	static char acl_text[KACL_MAX * 320];
+	size_t acl_len = 0;
+	int out_fd = -1, ok = 1, have_acl = 0;
 
 	if (!in(&e, sizeof(e))) {
 		return 0;
@@ -1090,6 +1168,17 @@ unpack_one(int make)
 			break;
 		}
 		name[namelen] = 0;
+		if (namelen == sizeof(ACL_ATTR) && memcmp(name, ACL_ATTR, sizeof(ACL_ATTR)) == 0) {
+			/* (var_store_acl=1) the ACL as text: put back below, once the entry is made */
+			if (vlen < sizeof(acl_text)) {
+				memcpy(acl_text, value, vlen);
+				acl_len = vlen;
+				have_acl = 1;
+			} else if (make) {
+				acls_failed++;
+			}
+			continue;
+		}
 		if (make && e.kind != ENT_HARDLINK) {
 			setxattr(path, name, value, vlen, 0, XATTR_NOFOLLOW);
 		}
@@ -1198,6 +1287,10 @@ unpack_one(int make)
 		chmod(path, (int)e.mode);
 		break;
 	case ENT_DIRTIME:
+		/* (a directory's ACL after its contents: nothing made in it during the restore inherits from it) */
+		if (have_acl) {
+			put_acl(acl_text, acl_len);
+		}
 		set_times(&e);
 		if (e.flags != 0) {
 			chflags(path, (int)e.flags);
@@ -1211,6 +1304,9 @@ unpack_one(int make)
 	default:
 		chown(path, (int)e.uid, (int)e.gid);
 		chmod(path, (int)e.mode);
+		if (have_acl && e.kind == ENT_FILE) {
+			put_acl(acl_text, acl_len);
+		}
 		set_times(&e);
 		if (e.flags != 0) {
 			chflags(path, (int)e.flags);
@@ -1287,6 +1383,10 @@ load(void)
 	if (short_files != 0) {
 		printf("var_store: %llu files did not fit: %llu bytes of them are not there\n",
 		    (unsigned long long)short_files, (unsigned long long)lost_bytes);
+	}
+	if (acls_restored != 0 || acls_failed != 0) {
+		printf("var_store: %llu ACLs put back, %llu not\n", (unsigned long long)acls_restored,
+		    (unsigned long long)acls_failed);
 	}
 	return 1;
 }

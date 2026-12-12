@@ -14,6 +14,7 @@
  * commands.
  */
 #include "mini.h"
+#include "kacl.h"               /* (devices/redmi-k40) extended ACLs through the kernel's calls: var_fix */
 
 #define PATTERN_SIZE    300000
 #define RB_HALT         0x08
@@ -1711,48 +1712,98 @@ fresh_gestalt_cache(void)
 }
 
 /*
- * (2026-12-12, TODO A7) var_fix=N (off by default): a container of a system daemon with a directory in it that nobody
- * but root may enter, on the kept data volume. Measured on the DSU's kept volume (12-12, madtrace inside
- * mobileactivationd): /private/var/containers/Data/System/<UUID>/Library had mode 0000 and owner 4294967294:4294967294
- * (-2), every directory above it root's and 0755. mobileactivationd runs as mobile (501), so making Library/internal
- * failed (EACCES), it crashed every 10 s, and what waits on it hung: lsd, eapolclient (no 802.1X join), apsd. None of
- * our writers makes owner -2 -- var_store copies owners and modes as they are -- so most likely an older store from
- * the memory filesystem brought the directory with it, and on a kept volume it stays. A fresh volume in memory starts
- * without it, and is not looked at.
+ * (2026-12-12, TODO A7) var_fix=N, var_fix_clean=1 (off by default): the system containers that var_store brought onto
+ * the kept data volume without their ACL.
  *
- * The containers of Data/System and Shared/SystemGroup are looked at, each down to VAR_FIX_DEPTH levels below it, for
- * a directory with mode 0000 owned by -2:
- *   var_fix=1  the whole container is moved aside, beside itself (.broken-UUID-SECONDS, kept to be looked at), and
- *              containermanagerd makes it again, with its own owner and mode, when its daemon next asks for it;
- *   var_fix=2  each such directory is given to mobile (501:501) with mode 0755, where it is; the rest is kept.
- * Once, before launchd, so no daemon has the container open yet.
+ * containermanagerd (ContainerManagerCommon, "global" system containers, iOS's own default) gives each directory it
+ * makes inside a container of Data/System or Shared/SystemGroup to nobody (-2:-2) with mode 0000, so by its mode nobody
+ * but root may enter it. What opens it is an ACL on the container's root, set when the container is made
+ * (-[MCMContainerFactory _createContainerForContainerIdentity:error:] -> -[MCMFileManager
+ * setTopLevelSystemContainerACLAtURL:error:], built in _CopyTopLevelSystemContainerACLWithError:) after the metadata
+ * plist and before the directories, so the kernel hands its inheritable entry down to each of them:
+ *   group systemusers allow, file_inherit,directory_inherit,only_inherit: 0x3ffe (every right from list to chown) --
+ *     not for the root, for everything made in it;
+ *   group systemusers allow: 0x624 (add_file, add_subdirectory, readextattr, writeextattr) -- the root itself.
+ * (systemusers is gid 299, mobile and the system daemons' users are its members.) The ACL lives in
+ * com.apple.system.Security, a name listxattr and getxattr never show, so var_store never saved it: a container
+ * restored from a store has its 0000 / -2 directories and nothing that opens them. Measured 12-12 on the DSU's kept
+ * volume: mobileactivationd (501) got EACCES making Library/internal, crashed every 10 s, and lsd, eapolclient and
+ * apsd hung behind it. (The first var_fix moved every container with such a directory aside -- healthy ones too:
+ * every container containermanagerd makes has them.)
+ *
+ * Only a container whose ROOT has no extended ACL while a directory with mode 0000 owned by -2 sits in it (down to
+ * VAR_FIX_DEPTH levels) is touched; every other one is left as it is.
+ *   var_fix=1  the ACL is put back in place, the data kept. Every directory and file below the root with no ACL of
+ *              its own is given what the kernel would have handed down (kauth_acl_inherit: the entry marked
+ *              inherited, no longer inherit-only; on a file without the inheritance bits), then the root its own two
+ *              entries -- last, so that a boot cut short in the middle does it all again. The metadata plist gets
+ *              none, as in a container containermanagerd made. No owner or mode is changed.
+ *   var_fix=2  the container is moved aside (.broken-NAME-SECONDS, beside it) and containermanagerd makes it again.
+ *   var_fix_clean=1  each directory named .broken-* directly in those two folders is removed with all it holds --
+ *              before var_fix, so that this boot's own moves stay to be looked at.
+ * The root's ACL is built here as containermanagerd builds it, with the compatibility GUID of gid 299 -- what
+ * mbr_identifier_to_uuid gives for "systemusers" without a directory service, and the only kind this kernel resolves.
+ * The first container root that has an ACL is compared with it; should they differ, that root's ACL (containermanagerd's
+ * own on this volume) is the one put back, and a line says so. Once, before launchd: no daemon has a container open.
  */
-#define VAR_FIX_DEPTH   4
+#define VAR_FIX_DEPTH   4               /* how deep below a root a 0000 / -2 directory is looked for */
+#define VAR_FIX_WALK    32              /* how deep the inherited entry is given (and var_fix_clean removes) */
 #define VAR_FIX_PATH    1100
-#define VAR_FIX_MOVES   32              /* containers moved aside in one boot; more wait for the next */
+#define VAR_FIX_LIST    128             /* containers acted on in one boot; more wait for the next */
+#define VAR_FIX_SAID    8               /* failures said by name, per container */
+#define VAR_FIX_GID     299             /* systemusers (/etc/group) */
+#define MCM_METADATA    ".com.apple.mobile_container_manager.metadata.plist"
 
-static int var_fix_mode, var_fix_mended;
+static const char *const var_fix_parents[] = { "/private/var/containers/Data/System",
+	                                       "/private/var/containers/Shared/SystemGroup" };
 
-/* a mode as four octal digits: this printf has no %o */
-static const char *
-mode_text(unsigned mode, char *text)
+static struct kacl var_fix_acl, var_fix_dir_acl, var_fix_file_acl, var_fix_probe;
+static unsigned long var_fix_dirs, var_fix_files, var_fix_had, var_fix_failed;
+
+/* containermanagerd's ACL for a container's root */
+static void
+var_fix_mcm_acl(struct kacl *acl)
 {
-	for (int i = 0; i < 4; i++) {
-		text[i] = (char)('0' + ((mode >> (9 - 3 * i)) & 7));
-	}
-	text[4] = 0;
-	return text;
+	memset(acl, 0, sizeof(*acl));
+	acl->magic = KACL_MAGIC;
+	acl->count = 2;
+	kacl_compat_guid(acl->ace[0].guid, 1, VAR_FIX_GID);
+	acl->ace[0].flags = KACE_ALLOW | KACE_FILE_INHERIT | KACE_DIRECTORY_INHERIT | KACE_ONLY_INHERIT;
+	acl->ace[0].rights = 0x3ffe;
+	kacl_compat_guid(acl->ace[1].guid, 1, VAR_FIX_GID);
+	acl->ace[1].flags = KACE_ALLOW;
+	acl->ace[1].rights = 0x624;
 }
 
-/*
- * PATH, a directory DEPTH levels below its container, and the directories under it. With var_fix=1 the first such
- * directory is said and the search of this container ends (it goes as a whole); with var_fix=2 each one is mended
- * where it is. Returns how many were found.
- */
-static int
-var_fix_tree(char *path, size_t len, int depth)
+/* an ACL on the console, one bracket an entry: [GUID flags 0x.. rights 0x..] */
+static void
+var_fix_say_acl(const struct kacl *acl)
 {
-	char buf[4096], mode[8];
+	for (uint32_t i = 0; i < acl->count; i++) {
+		const uint8_t *g = acl->ace[i].guid;
+
+		printf(" [");
+		for (int k = 0; k < 16; k++) {
+			printf("%s%02X", k == 4 || k == 6 || k == 8 || k == 10 ? "-" : "", g[k]);
+		}
+		printf(" flags 0x%x rights 0x%x]", acl->ace[i].flags, acl->ace[i].rights);
+	}
+	printf("\n");
+}
+
+static void
+var_fix_fail(const char *path, const char *why)
+{
+	if (var_fix_failed++ < VAR_FIX_SAID) {
+		printf("  var_fix: %s: %s (%s)\n", path, why, strerror(errno));
+	}
+}
+
+/* A directory with mode 0000 owned by -2: PATH (DEPTH levels below its container) or one below it. Said when found. */
+static int
+var_fix_locked(char *path, size_t len, int depth)
+{
+	char buf[2048];
 	struct stat st;
 	off_t position = 0;
 	ssize_t n;
@@ -1762,37 +1813,25 @@ var_fix_tree(char *path, size_t len, int depth)
 		return 0;
 	}
 	if ((st.st_mode & 07777) == 0 && st.st_uid == (uint32_t)-2) {
-		found = 1;
-		mode_text(st.st_mode & 07777, mode);
-		if (var_fix_mode == 1) {
-			printf("  var_fix: %s: mode %s, owner %u:%u\n", path, mode, st.st_uid, st.st_gid);
-			return 1;
-		}
-		if (chown(path, 501, 501) == 0 && chmod(path, 0755) == 0) {
-			printf("  var_fix: %s: mode %s, owner %u:%u -> mobile's (501:501), mode 0755\n", path, mode, st.st_uid,
-			       st.st_gid);
-			var_fix_mended++;
-		} else {
-			printf("  var_fix: %s: mode %s, owner %u:%u -> NOT mended (%s)\n", path, mode, st.st_uid, st.st_gid,
-			       strerror(errno));
-		}
+		printf("  var_fix: %s: mode 0000, owner %u:%u\n", path, st.st_uid, st.st_gid);
+		return 1;
 	}
 	if (depth >= VAR_FIX_DEPTH || (fd = open(path, O_RDONLY | O_DIRECTORY, 0)) < 0) {
-		return found;
+		return 0;
 	}
-	while (!(found && var_fix_mode == 1) && (n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
-		for (ssize_t at = 0; at < n && !(found && var_fix_mode == 1); at += ((struct dirent *)(buf + at))->d_reclen) {
+	while (!found && (n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
+		for (ssize_t at = 0; at < n && !found; at += ((struct dirent *)(buf + at))->d_reclen) {
 			const struct dirent *d = (const struct dirent *)(buf + at);
 			size_t ln = strlen(d->d_name);
 
-			/* directories only: a file or a link is passed over by its type, without a look at it (0: no type given) */
+			/* directories only: a file or a link is passed over by its type (0: no type given, looked at) */
 			if (strcmp(d->d_name, ".") == 0 || strcmp(d->d_name, "..") == 0 || (d->d_type != DT_DIR && d->d_type != 0) ||
 			    len + ln + 2 > VAR_FIX_PATH) {
 				continue;
 			}
 			path[len] = '/';
 			memcpy(path + len + 1, d->d_name, ln + 1);
-			found += var_fix_tree(path, len + 1 + ln, depth + 1);
+			found = var_fix_locked(path, len + 1 + ln, depth + 1);
 			path[len] = 0;
 		}
 	}
@@ -1800,36 +1839,223 @@ var_fix_tree(char *path, size_t len, int depth)
 	return found;
 }
 
+/* Below a container's root (PATH, DEPTH levels down): the inherited entry on each directory and file without an ACL. */
+static void
+var_fix_walk(char *path, size_t len, int depth)
+{
+	char buf[2048];
+	off_t position = 0;
+	ssize_t n;
+	int fd = open(path, O_RDONLY | O_DIRECTORY, 0);
+
+	if (fd < 0) {
+		var_fix_fail(path, "cannot be read");
+		return;
+	}
+	while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
+		for (ssize_t at = 0; at < n; at += ((struct dirent *)(buf + at))->d_reclen) {
+			const struct dirent *d = (const struct dirent *)(buf + at);
+			size_t ln = strlen(d->d_name);
+			struct stat st;
+			int has, isdir;
+
+			if (strcmp(d->d_name, ".") == 0 || strcmp(d->d_name, "..") == 0 ||
+			    (depth == 0 && strcmp(d->d_name, MCM_METADATA) == 0)) {
+				continue;
+			}
+			if (len + ln + 2 > VAR_FIX_PATH) {
+				errno = 63;     /* ENAMETOOLONG */
+				var_fix_fail(d->d_name, "name too long here, passed over");
+				continue;
+			}
+			path[len] = '/';
+			memcpy(path + len + 1, d->d_name, ln + 1);
+			/* directories and files: a link would be followed, a socket or a fifo has no use for it */
+			if (lstat(path, &st) == 0 && ((st.st_mode & S_IFMT) == S_IFDIR || (st.st_mode & S_IFMT) == S_IFREG)) {
+				isdir = (st.st_mode & S_IFMT) == S_IFDIR;
+				has = kacl_get(path, &var_fix_probe);
+				if (has > 0) {
+					var_fix_had++;
+				} else if (has < 0) {
+					var_fix_fail(path, "its ACL cannot be read");
+				} else if (kacl_set(path, isdir ? &var_fix_dir_acl : &var_fix_file_acl) != 0) {
+					var_fix_fail(path, "the inherited entry NOT given");
+				} else if (isdir) {
+					var_fix_dirs++;
+				} else {
+					var_fix_files++;
+				}
+				if (isdir && depth + 1 < VAR_FIX_WALK) {
+					var_fix_walk(path, len + 1 + ln, depth + 1);
+				} else if (isdir) {
+					var_fix_fail(path, "deeper than var_fix goes, not looked into");
+				}
+			}
+			path[len] = 0;
+		}
+	}
+	close(fd);
+}
+
+/*
+ * PATH, a directory, removed with all it holds (DEPTH levels below the one var_fix_clean named); REMOVED counts what
+ * went. A directory is read from its start again after each batch: removing names while reading on shifts the rest.
+ * 1 when PATH itself went.
+ */
+static int
+var_fix_remove(char *path, size_t len, int depth, unsigned long *removed)
+{
+	char buf[2048];
+
+	for (;;) {
+		off_t position = 0;
+		ssize_t n;
+		int fd = open(path, O_RDONLY | O_DIRECTORY, 0), seen = 0, gone = 0;
+
+		if (fd < 0) {
+			break;
+		}
+		n = getdirentries(fd, buf, sizeof(buf), &position);
+		close(fd);
+		for (ssize_t at = 0; at < n; at += ((struct dirent *)(buf + at))->d_reclen) {
+			const struct dirent *d = (const struct dirent *)(buf + at);
+			size_t ln = strlen(d->d_name);
+			struct stat st;
+
+			if (strcmp(d->d_name, ".") == 0 || strcmp(d->d_name, "..") == 0) {
+				continue;
+			}
+			seen++;
+			if (len + ln + 2 > VAR_FIX_PATH) {
+				continue;
+			}
+			path[len] = '/';
+			memcpy(path + len + 1, d->d_name, ln + 1);
+			if (lstat(path, &st) == 0) {
+				if ((st.st_mode & S_IFMT) == S_IFDIR) {
+					gone += depth + 1 < VAR_FIX_WALK && var_fix_remove(path, len + 1 + ln, depth + 1, removed);
+				} else if (unlink(path) == 0 ||
+				           /* a flag (immutable, append only) keeps it: cleared, unless it is a link (chflags follows) */
+				           (errno == 1 && (st.st_mode & S_IFMT) != S_IFLNK && chflags(path, 0) == 0 && unlink(path) == 0)) {
+					gone++;
+					(*removed)++;
+				}
+			}
+			path[len] = 0;
+		}
+		if (n <= 0 || seen == 0 || gone == 0) {
+			break;
+		}
+	}
+	if (rmdir(path) == 0 || (errno == 1 && chflags(path, 0) == 0 && rmdir(path) == 0)) {
+		(*removed)++;
+		return 1;
+	}
+	return 0;
+}
+
+static void
+var_fix_clean(void)
+{
+	static char path[VAR_FIX_PATH], names[VAR_FIX_LIST][256];
+	const char *wanted = boot_arg("var_fix_clean");
+	unsigned long removed = 0;
+	int count = 0, left = 0, later = 0;
+
+	if (wanted == NULL || strcmp(wanted, "0") == 0) {
+		return;
+	}
+	if (strcmp(wanted, "1") != 0) {
+		printf("  var_fix_clean=%s: not 1: ignored\n", wanted);
+		return;
+	}
+	if (!var_kept) {
+		printf("  var_fix_clean=1: /private/var is a memory filesystem this boot: nothing moved aside to remove\n");
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(var_fix_parents) / sizeof(var_fix_parents[0]); i++) {
+		static char buf[4096];
+		size_t lp = strlen(var_fix_parents[i]);
+		off_t position = 0;
+		ssize_t n;
+		int fd = open(var_fix_parents[i], O_RDONLY | O_DIRECTORY, 0), nnames = 0;
+
+		if (fd < 0) {
+			continue;
+		}
+		/* the names first, all of them: removing while the folder is read shifts the rest */
+		while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
+			for (ssize_t at = 0; at < n; at += ((struct dirent *)(buf + at))->d_reclen) {
+				const char *name = ((struct dirent *)(buf + at))->d_name;
+				size_t ln = strlen(name);
+
+				if (strncmp(name, ".broken-", 8) != 0 || ln >= sizeof(names[0]) || lp + ln + 2 > sizeof(path)) {
+					continue;
+				}
+				if (nnames < VAR_FIX_LIST) {
+					strcpy(names[nnames++], name);
+				} else {
+					later++;
+				}
+			}
+		}
+		close(fd);
+		for (int k = 0; k < nnames; k++) {
+			struct stat st;
+			size_t ln = strlen(names[k]);
+
+			memcpy(path, var_fix_parents[i], lp);
+			path[lp] = '/';
+			memcpy(path + lp + 1, names[k], ln + 1);
+			if (lstat(path, &st) != 0 || (st.st_mode & S_IFMT) != S_IFDIR) {
+				continue;       /* a directory only, never through a link */
+			}
+			if (var_fix_remove(path, lp + 1 + ln, 0, &removed)) {
+				count++;
+			} else {
+				printf("  var_fix_clean: %s: NOT removed whole (%s)\n", path, strerror(errno));
+				left++;
+			}
+		}
+	}
+	printf("  var_fix_clean: %d moved-aside containers removed (%lu files and directories)", count, removed);
+	if (left || later) {
+		printf(", %d not whole, %d for the next boot", left, later);
+	}
+	printf("\n");
+}
+
 static void
 var_fix(void)
 {
-	static const char *const parents[] = { "/private/var/containers/Data/System",
-		                               "/private/var/containers/Shared/SystemGroup" };
-	static char path[VAR_FIX_PATH], aside[VAR_FIX_PATH], moves[VAR_FIX_MOVES][256];
+	static char path[VAR_FIX_PATH], aside[VAR_FIX_PATH], list[VAR_FIX_LIST][256];
+	static uint8_t list_parent[VAR_FIX_LIST];
+	static char compared[VAR_FIX_PATH];
 	const char *wanted = boot_arg("var_fix");
 	struct timeval now = { 0, 0 };
-	struct stat st;
-	int checked = 0, fixed = 0;
+	int checked = 0, without = 0, done = 0, nlist = 0, later = 0, mode, seen_ok = 0, differs = 0;
 
 	if (wanted == NULL || strcmp(wanted, "0") == 0) {
 		return;
 	}
 	if (strcmp(wanted, "1") != 0 && strcmp(wanted, "2") != 0) {
-		printf("  var_fix=%s: not 1 (move aside) or 2 (mend in place): ignored\n", wanted);
+		printf("  var_fix=%s: not 1 (ACL put back) or 2 (moved aside): ignored\n", wanted);
 		return;
 	}
 	if (!var_kept) {
 		printf("  var_fix=%s: /private/var is a memory filesystem this boot: nothing carried over to look at\n", wanted);
 		return;
 	}
-	var_fix_mode = wanted[0] - '0';
+	mode = wanted[0] - '0';
+	var_fix_mcm_acl(&var_fix_acl);
 	gettimeofday(&now, NULL);
-	for (unsigned i = 0; i < sizeof(parents) / sizeof(parents[0]); i++) {
+	/* first every container is looked at, and those to act on are listed; nothing is changed while a folder is read */
+	for (unsigned i = 0; i < sizeof(var_fix_parents) / sizeof(var_fix_parents[0]); i++) {
 		static char buf[4096];
-		size_t lp = strlen(parents[i]);
+		size_t lp = strlen(var_fix_parents[i]);
 		off_t position = 0;
 		ssize_t n;
-		int fd = open(parents[i], O_RDONLY | O_DIRECTORY, 0), nmoves = 0, mended;
+		int fd = open(var_fix_parents[i], O_RDONLY | O_DIRECTORY, 0);
 
 		if (fd < 0) {
 			continue;
@@ -1838,69 +2064,129 @@ var_fix(void)
 			for (ssize_t at = 0; at < n; at += ((struct dirent *)(buf + at))->d_reclen) {
 				const char *name = ((struct dirent *)(buf + at))->d_name;
 				size_t ln = strlen(name);
+				struct stat st;
+				int has;
 
 				/* (one moved aside by an earlier boot is not a container any more) */
 				if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 || strncmp(name, ".broken-", 8) == 0 ||
-				    ln >= sizeof(moves[0]) || lp + ln + 2 > sizeof(path)) {
+				    ln >= sizeof(list[0]) || lp + ln + 2 > sizeof(path)) {
 					continue;
 				}
-				memcpy(path, parents[i], lp);
+				memcpy(path, var_fix_parents[i], lp);
 				path[lp] = '/';
 				memcpy(path + lp + 1, name, ln + 1);
 				if (lstat(path, &st) != 0 || (st.st_mode & S_IFMT) != S_IFDIR) {
 					continue;
 				}
 				checked++;
-				mended = var_fix_mended;
-				if (var_fix_tree(path, lp + 1 + ln, 0) == 0) {
+				has = kacl_get(path, &var_fix_probe);
+				if (has < 0) {
+					printf("  var_fix: %s: its ACL cannot be read (%s): left as it is\n", path, strerror(errno));
 					continue;
 				}
-				if (var_fix_mode == 2) {
-					fixed += var_fix_mended > mended;
-				} else if (nmoves < VAR_FIX_MOVES) {
-					/* moved once the directory has been read to its end: a rename while it is read shifts the rest */
-					strcpy(moves[nmoves++], name);
+				if (has > 0) {
+					if (!seen_ok) {
+						/* the first healthy root: containermanagerd's own ACL, to hold ours against */
+						seen_ok = 1;
+						strcpy(compared, path);
+						if (!kacl_equal(&var_fix_probe, &var_fix_acl)) {
+							printf("  var_fix: %s's ACL differs from the one built here -- it is the one put back:\n"
+							       "  var_fix:   its: ", path);
+							var_fix_say_acl(&var_fix_probe);
+							printf("  var_fix:   built here:");
+							var_fix_say_acl(&var_fix_acl);
+							var_fix_acl = var_fix_probe;
+							differs = 1;
+						}
+					}
+					continue;
+				}
+				without++;
+				if (!var_fix_locked(path, lp + 1 + ln, 0)) {
+					printf("  var_fix: %s: no ACL on its root, nothing locked in it: left as it is\n", path);
+					continue;
+				}
+				if (nlist < VAR_FIX_LIST) {
+					list_parent[nlist] = (uint8_t)i;
+					strcpy(list[nlist++], name);
 				} else {
-					printf("  var_fix: %s: left for the next boot (%d containers moved aside already)\n", path,
-					       VAR_FIX_MOVES);
+					later++;
 				}
 			}
 		}
 		close(fd);
-		for (int m = 0; m < nmoves; m++) {
+	}
+	if (!seen_ok) {
+		printf("  var_fix: no container root here has an ACL to compare with; the one put back is built here:");
+		var_fix_say_acl(&var_fix_acl);
+	} else if (!differs) {
+		printf("  var_fix: the root ACL built here matches %s's:", compared);
+		var_fix_say_acl(&var_fix_acl);
+	}
+	kacl_inherit(&var_fix_acl, 1, &var_fix_dir_acl);
+	kacl_inherit(&var_fix_acl, 0, &var_fix_file_acl);
+	if (mode == 1) {
+		printf("  var_fix: handed down to a directory:");
+		var_fix_say_acl(&var_fix_dir_acl);
+		printf("  var_fix: handed down to a file:");
+		var_fix_say_acl(&var_fix_file_acl);
+	}
+	for (int k = 0; k < nlist; k++) {
+		const char *parent = var_fix_parents[list_parent[k]];
+		size_t lp = strlen(parent), ln = strlen(list[k]);
+
+		memcpy(path, parent, lp);
+		path[lp] = '/';
+		memcpy(path + lp + 1, list[k], ln + 1);
+		if (mode == 1) {
+			var_fix_dirs = var_fix_files = var_fix_had = var_fix_failed = 0;
+			var_fix_walk(path, lp + 1 + ln, 0);
+			path[lp + 1 + ln] = 0;
+			if (kacl_set(path, &var_fix_acl) != 0) {
+				printf("  var_fix: %s: its root's ACL NOT put back (%s)\n", path, strerror(errno));
+				continue;
+			}
+			printf("  var_fix: %s: ACL put back; the inherited entry given to %lu directories and %lu files"
+			       " (%lu had an ACL already, %lu failed)\n", path, var_fix_dirs, var_fix_files, var_fix_had,
+			       var_fix_failed);
+			done++;
+		} else {
 			char digits[24];
 			unsigned long long seconds = (unsigned long long)now.tv_sec;
-			int k = 0;
+			size_t la;
+			int d = 0;
 
 			do {
-				digits[k++] = (char)('0' + seconds % 10);
+				digits[d++] = (char)('0' + seconds % 10);
 				seconds /= 10;
 			} while (seconds > 0);
-			strcpy(path, join(parents[i], "/", moves[m]));
-			strcpy(aside, join(parents[i], "/.broken-", moves[m]));
-			if (strlen(aside) + 1 + (size_t)k + 1 > sizeof(aside)) {
+			if (lp + 10 + ln + 1 + (size_t)d + 1 > sizeof(aside)) {
 				printf("  var_fix: %s: the name to move it to is too long, left as it is\n", path);
 				continue;
 			}
-			{
-				size_t la = strlen(aside);
-
-				aside[la++] = '-';
-				while (k-- > 0) {
-					aside[la++] = digits[k];
-				}
-				aside[la] = 0;
+			memcpy(aside, parent, lp);
+			memcpy(aside + lp, "/.broken-", 9);
+			memcpy(aside + lp + 9, list[k], ln);
+			la = lp + 9 + ln;
+			aside[la++] = '-';
+			while (d-- > 0) {
+				aside[la++] = digits[d];
 			}
+			aside[la] = 0;
 			if (rename(path, aside) == 0) {
 				printf("  var_fix: %s moved aside to %s: containermanagerd makes it again\n", path, aside);
-				fixed++;
+				done++;
 			} else {
 				printf("  var_fix: %s: NOT moved aside (%s)\n", path, strerror(errno));
 			}
 		}
 	}
-	printf("  var_fix: %d containers checked, %d fixed%s\n", checked, fixed,
-	       var_fix_mode == 1 ? " (moved aside)" : " (their directories given to mobile)");
+	if (later) {
+		printf("  var_fix: %d more containers without their ACL wait for the next boot (%d a boot)\n", later,
+		       VAR_FIX_LIST);
+	}
+	printf("  var_fix: %d containers checked, %d without their ACL, %d %s\n", checked, without, done,
+	       mode == 1 ? "repaired" : "moved aside");
 }
 
 /*
@@ -2104,6 +2390,7 @@ main(int argc, char **argv, char **envp)
 	show_system();
 	mount_writable();
 	restore_var();
+	var_fix_clean();
 	var_fix();
 	fresh_gestalt_cache();
 	system_language();

@@ -271,6 +271,8 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		$DYN -o obj/shm_test src/shm_test.c
 		$DYN -o obj/apfs_mmap_test src/apfs_mmap_test.c
 		$DYN -o obj/vol_ls src/vol_ls.c
+		# (12-12, TODO A7) mode, owner, flags and extended ACL of paths: the system containers' (src/aclinfo.c)
+		$DYN -o obj/aclinfo src/aclinfo.c
 		# commands from the computer over the USB serial port of usb=2 (bsd/dev/hakios.usb.c)
 		$DYN -o obj/usbsh src/usbsh.c
 		# the phone's side of Apple's usbmux over usb=3's iPhone-shaped port (bsd/dev/hakios.usb.c)
@@ -514,6 +516,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	[ -f obj/shm_test ] && cp obj/shm_test root/bin/
 	[ -f obj/apfs_mmap_test ] && cp obj/apfs_mmap_test root/bin/
 	[ -f obj/vol_ls ] && cp obj/vol_ls root/bin/
+	[ -f obj/aclinfo ] && cp obj/aclinfo root/bin/
 	[ -f obj/usbsh ] && cp obj/usbsh root/bin/
 	[ -f obj/usbmux ] && cp obj/usbmux root/bin/
 	[ -f obj/usbmount ] && cp obj/usbmount root/bin/
