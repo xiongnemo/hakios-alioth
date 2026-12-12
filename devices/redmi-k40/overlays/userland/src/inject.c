@@ -178,6 +178,42 @@ my_finish_update(void *display, void *update, unsigned flags)
  * Metal and then an OpenGL ES context, which costs a lot and cannot succeed here. One try is enough:
  * without a renderer the server draws with CA::WindowServer::Server::sw_renderer().
  */
+/*
+ * (2026-12-12, S2.0 e2) Boot-arg ca_metal_ycbcr=plane, with ca_metal=1 (off by default): CoreAnimation on Metal takes
+ * a '420v'/'420f' surface (the wallpaper, video, the camera) as two textures, R8 + RG8, and converts in its own shader
+ * (fc_plane_count, fc_has_ycbcr_matrix) -- not as one MTLPixelFormatYCBCR8_420_2P (500) texture, which the Adreno
+ * cannot sample and the Metal driver serves as an RGB copy converted on the processor at every new frame of the
+ * surface. CA chooses 500 because its MetalLimits word (MetalContext +0xa3c) has bit 0x4, set for Apple1 by
+ * new_metal_context (0x18847f944); MetalContext::update_surface and ::image_parameters test that bit, and
+ * four_cc_to_mtl_format is handed the word. So, once EAGLServer::renderer() has made its context (+0x318, the store at
+ * 0x1882e25d4) and that context is CA::OGL::MetalContext (its vtable), the bit is cleared, before the first frame
+ * imports a surface. 20F66 only, every address checked; anything else: left alone, said.
+ */
+#define VT_METAL_CONTEXT        0x1d5b3be38UL   /* vtable for CA::OGL::MetalContext */
+#define SERVER_CONTEXT(server)  (*(void **)((char *)(server) + 0x318))
+#define METAL_LIMITS(context)   ((uint32_t *)((char *)(context) + 0xa3c))
+
+static int ycbcr_planes;                        /* ca_metal_ycbcr=plane, and the Metal device registered here */
+
+static void
+metal_ycbcr_planes(void *server)
+{
+	void *context = SERVER_CONTEXT(server);
+	uint32_t *limits, was;
+
+	if (context == NULL || *(uintptr_t *)context != VT_METAL_CONTEXT + 0x10 + slide) {
+		say("hakios: ca_metal_ycbcr=plane: the compositor's context is not CoreAnimation's Metal one (%s %#lx, unslid): "
+		    "left alone\n", context == NULL ? "none, vtable" : "vtable",
+		    context == NULL ? 0UL : *(uintptr_t *)context - slide);
+		return;
+	}
+	limits = METAL_LIMITS(context);
+	was = *limits;
+	*limits = was & ~0x4u;
+	say("hakios: ca_metal_ycbcr=plane: CoreAnimation's MetalLimits %#x -> %#x: '420v'/'420f' surfaces come as two planes "
+	    "(R8 + RG8, converted in CA's shader), not as format 500 (the driver's processor copy)\n", was, *limits);
+}
+
 static void *
 my_renderer(void *server)
 {
@@ -194,6 +230,9 @@ my_renderer(void *server)
 	} else if (!said) {
 		said = 1;
 		say("hakios: the server has an accelerated renderer (%p)\n", renderer);
+		if (ycbcr_planes) {
+			metal_ycbcr_planes(server);     /* (2026-12-12, S2.0 e2) */
+		}
 	}
 	return renderer;
 }
@@ -2762,6 +2801,15 @@ hakios_init(void)
 			say("hakios: ca_metal=1: the Metal driver %s\n", metal != NULL ? "loaded into the window server" :
 			    "NOT loaded (an image without METAL=1?): OpenGL ES");
 			render_watchdog_start(arguments, metal);
+			/* (2026-12-12, S2.0 e2) ca_metal_ycbcr=plane: CA's YCbCr surfaces as two planes (metal_ycbcr_planes) */
+			if (boot_word(arguments, "ca_metal_ycbcr=plane")) {
+				int (*armed)(void) = metal != NULL ? (int (*)(void))dlsym(metal, "alioth_ca_metal_is_armed") : NULL;
+
+				ycbcr_planes = armed != NULL && armed();
+				say("hakios: ca_metal_ycbcr=plane: %s\n", ycbcr_planes ? "CoreAnimation's MetalLimits bit 0x4 is to be "
+				    "cleared once its Metal context is made" : "the Metal driver did not register its device here: "
+				    "nothing done");
+			}
 		}
 		opengl_es();
 		window_server_fixes();
