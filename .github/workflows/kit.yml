@@ -43,6 +43,16 @@ jobs:
           7z | head -2
       - name: Wi-Fi Settings control-path regressions
         run: CC=clang python3 devices/redmi-k40/tools/test-wifi-settings.py
+      # ldid (ProcursusTeam's, pinned; as dev.yml): userland/build.sh signs the programs that need an entitlement with it.
+      # Without it they come out unsigned and are refused -- loc_enable could not turn Location Services on (11-09/10).
+      - name: ldid
+        run: |
+          git init -q /tmp/ldid
+          git -C /tmp/ldid fetch -q --depth 1 https://github.com/ProcursusTeam/ldid.git af86971ae72ec3ed3d0a699107c4e882324c941b
+          git -C /tmp/ldid checkout -q FETCH_HEAD
+          make -C /tmp/ldid -j4 > /dev/null
+          sudo install -m 755 /tmp/ldid/ldid /usr/local/bin/ldid
+          command -v ldid
       - name: theos (its Linux toolchain and the iOS 16.5 SDK)
         run: |
           T=$HOME/theos
@@ -65,12 +75,18 @@ jobs:
         run: |
           bash devices/redmi-k40/kit/fetch-ath11k-sources.sh "$RUNNER_TEMP/ath11k"
           echo "ATH11K_CACHE=$RUNNER_TEMP/ath11k" >> "$GITHUB_ENV"
-      - name: The kit
+      # (2026-12-12, kit 1.12 on) METAL=1 as dev.yml: the Metal driver (libhakios.metal / .air) is in the release kit too --
+      # the dev kits, which every phone check uses, have had it since W9; the kits up to 1.11 did not
+      - name: The kit (METAL=1)
+        env:
+          METAL: '1'
         run: |
           v=${GITHUB_REF_NAME#kit-v}
           [ "$GITHUB_REF_TYPE" = tag ] || v=$(git describe --tags --always)
           bash devices/redmi-k40/kit/build-kit.sh "$RUNNER_TEMP/kit" "$v"
-          echo "KIT_ZIP=$(ls $RUNNER_TEMP/kit/alioth-kit-*.zip)" >> "$GITHUB_ENV"
+          z=$(ls $RUNNER_TEMP/kit/alioth-kit-*.zip)
+          unzip -l "$z" | grep -E 'kernel-k40.bin|libhakios.metal.dylib|libhakios.air.dylib' || { echo "no Metal driver in it"; exit 1; }
+          echo "KIT_ZIP=$z" >> "$GITHUB_ENV"
       - name: Logs
         if: always()
         uses: actions/upload-artifact@v4
