@@ -2941,9 +2941,10 @@ rpc_space_on(void)
 }
 
 /*
- * (12-12) Check 4's suspects, each off by default:
- *   cdsp_map_align=1   each mapping's address to the DSP aligned to its size rounded up to a power of two (2 MB at
- *                      most), as Android's allocator places its blocks (80 KB -> 128 KB); ours were 4 KB apart
+ * (12-12) Check 4's suspects, each off by default -- except cdsp_map_align, ON since 12-13 (check 4 passed only with it):
+ *   cdsp_map_align     each mapping's address to the DSP aligned to its size rounded up to a power of two (2 MB at
+ *                      most), as Android's allocator places its blocks (80 KB -> 128 KB, the process's 4 MB -> 2 MB);
+ *                      =0: the old placement, 4 KB apart (open -1: the DSP's loader copies the skel, never relocates it)
  *   cdsp_cached=1      the process's memory and apps_mem's heap pages (ADD_PAGES) mapped RPC_PTE_CACHED; the slots'
  *                      buffers, adspmsgd's ring and check 6's buffers stay RPC_PTE
  */
@@ -5531,7 +5532,7 @@ hakios_cdsp_quiesce(void)
  *   cdsp_quiet=1     the steps' lines to the kernel's log only             cdsp_delay=S    S seconds after the root
  *   cdsp_msgd=1      the DSP's own words (FARF / HAP_debug, via the shell's adspmsgd) said as "cdsp: dsp says: ...";
  *                    cdsp_msgd=0x...: that level filter instead of 0x1f001f (bit N: HAP level N)
- * Check 4's suspects (12-12; off): cdsp_initmem_mb=N cdsp_vapps=1 (rpc_call()'s comment), cdsp_map_align=1 cdsp_cached=1
+ * Check 4's suspects (12-12; off, but cdsp_map_align is on since 12-13): cdsp_initmem_mb=N cdsp_vapps=1 (rpc_call()'s comment), cdsp_map_align cdsp_cached=1
  * (rpc_space_map()'s), cdsp_fd100=1 (rpc_fd_base), cdsp_uri=calc (the SDK's calculator skel: a transport check, CALC_SKEL_URI).
  * When remotectl open fails, rpc_open_failed_look() says what our side can see, always.
  */
@@ -5579,7 +5580,11 @@ hakios_cdsp_init(void)
 	if (PE_parse_boot_argn("cdsp_msgd", &value, sizeof(value)) && value != 0) {
 		msgd_filter = value == 1 ? MSGD_FILTER : value;
 	}
-	rpc_map_align = option("cdsp_map_align");
+	/* (12-13) ON with cdsp=1: check 4 passed only with it -- every mapping aligned to its size, as Linux's allocator places
+	 * them (notes/cdsp-bringup-design.md section 14); cdsp_map_align=0 = the old placement, 4 KB apart */
+	value = 1;
+	(void)PE_parse_boot_argn("cdsp_map_align", &value, sizeof(value));
+	rpc_map_align = value != 0;
 	rpc_cached = option("cdsp_cached");
 	rpc_fd_base = option("cdsp_fd100") ? 100 : 0;
 	if (PE_parse_boot_arg_str("cdsp_uri", uri_text, sizeof(uri_text)) && uri_text[0] != 0) {

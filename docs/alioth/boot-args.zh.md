@@ -156,7 +156,7 @@ umi_bt=1 cam=5 torch=3 usb=3`；日常行里其余的都成了代码自己的默
 | `cdsp_vadsp32=1` | 1（默认关） | DSP 申请的内存（apps_mem）：只把 DSP 地址的低 32 位交回去，即 2026-12-10 之前的做法。默认交回完整地址，和 Linux 的 fastrpc 一样 | 还没在手机上运行过 |
 | `cdsp_initmem_mb=N` | 1..16（默认 4） | 给 cDSP 上我们新建进程（INIT_CREATE）的内存，单位 MB。默认值和 Linux 一样（2 MB 或 shell 的四倍，取大者，按 1 MB 取整）。Android 的内核会给 unsigned 进程多 2 MB 作它自己的静态堆，这里就是 5 MB。我们的 skel 在 Android 下能打开、在这个内核下打不开（检查 4），这是差别之一 | 还没在手机上运行过 |
 | `cdsp_vapps=1` | 1（默认关） | DSP 为堆申请的内存（apps_mem，ADD_PAGES）：同时交回我们这边的页面地址（vapps），和 Android 的 apps_mem 一样。默认 vapps 为 0 | 还没在手机上运行过 |
-| `cdsp_map_align=1` | 1（默认关） | 给 cDSP 映射的每块内存，其 DSP 地址按块大小向上取到 2 的幂来对齐（最多 2 MB），和 Android 的分配器放置内存块的方式一样（80 KB 的块放在 128 KB 边界上）。默认各块之间只按 4 KB 依次排列。这是为检查 4 查看的与 Android 的差别之一 | 还没在手机上运行过 |
+| `cdsp_map_align=1` | 2026-12-13 起在 `cdsp=1` 时默认开（`=0` 关） | 开着时：给 cDSP 映射的每块内存，其 DSP 地址按块大小向上取到 2 的幂来对齐（最多 2 MB），和 Android 的分配器放置内存块的方式一样（新进程的 4 MB 放在 2 MB 边界上，80 KB 的块放在 128 KB 边界上）。关掉时：各块之间只按 4 KB 依次排列，打开 skel 会以 -1 失败（DSP 的加载器把 skel 拷了进去，但从没做重定位） | 2026-12-13 在我们的手机上：没有它，我们的 skel 和 Hexagon SDK 的 calculator skel 都打不开；有它，我们的 skel 打开了，14 步全部通过（HVX、VTCM、1 MiB 加法和 CPU 结果一致）。到底是哪一块的对齐起作用还没分开，最可能是进程的内存 |
 | `cdsp_cached=1` | 1（默认关） | 把新进程的内存和 DSP 为堆申请的页面（apps_mem，ADD_PAGES）映射成可缓存、inner shareable 的内存，和 Android 设备树对计算上下文的标记（`dma-coherent`）一样。默认不可缓存；调用缓冲区、DSP 日志的环形缓冲区和检查 6 的缓冲区保持不变 | 还没在手机上运行过 |
 | `cdsp_fd100=1` | 1（默认关） | 我们的 apps_std 服务给 DSP 打开的文件从 100 开始编号（和 Qualcomm 的 FastRPC 库一样），而不是从 0 开始；DSP 传回的编号在每个文件调用里换算回来 | 还没在手机上运行过 |
 | `cdsp_uri=calc` | `calc`（默认：我们的 skel） | 传输检查：检查 4 改为打开再关闭 Hexagon SDK 的 calculator 示例 skel（`libcalculator_skel.so`，由机主在本地放进 `fw-cdsp`，从不放进本仓库），运行到此结束 | 还没在手机上运行过 |
