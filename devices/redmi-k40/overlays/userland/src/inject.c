@@ -46,6 +46,7 @@
 #include <sys/sysctl.h>
 #include <signal.h>
 #include <sys/ucontext.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "hakios.gl.h"
@@ -2828,10 +2829,18 @@ frames_thread(void *argument)
 			continue;
 		}
 		double ms = (double)tb.numer / tb.denom / 1e6;
+		/* (2026-12-14) the clock time at the window's end: these lines have no time of their own on the console, and a
+		 * window has to be matched to what was on the screen then (rounds/frames-tour.ps1 says its phases by the clock) */
+		time_t now = time(NULL);
+		struct tm at;
+		char when[16] = "?";
 
-		say("hakios: ca_frames=1 (%s): %llu frames in the last 10 s; over 8.3 ms %llu, over 16.7 ms %llu, over 33.3 ms "
+		if (localtime_r(&now, &at) != NULL) {
+			strftime(when, sizeof(when), "%H:%M:%S", &at);
+		}
+		say("hakios: ca_frames=1 (%s) %s: %llu frames in the last 10 s; over 8.3 ms %llu, over 16.7 ms %llu, over 33.3 ms "
 		    "%llu, over 100 ms %llu; %.0f ms in all, %.2f ms each, the longest %.1f ms; from a frame's start to the next "
-		    "1 refresh %llu, 2 %llu, 3 %llu, 4 %llu, more %llu\n", frames_renderer,
+		    "1 refresh %llu, 2 %llu, 3 %llu, 4 %llu, more %llu\n", frames_renderer, when,
 		    (unsigned long long)n, (unsigned long long)over[0], (unsigned long long)over[1],
 		    (unsigned long long)over[2], (unsigned long long)over[3], (double)busy * ms, (double)busy * ms / n,
 		    (double)longest * ms, (unsigned long long)gaps[0], (unsigned long long)gaps[1], (unsigned long long)gaps[2],
