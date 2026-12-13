@@ -1729,6 +1729,17 @@ alioth_fold_size(NSUInteger type, BOOL *vector)
 	return 0;
 }
 
+/* a collection's count; 1 for an object that is not one (something there, not understood), 0 for nil */
+static NSUInteger
+alioth_fold_count(id collection)
+{
+	if (collection == nil) {
+		return 0;
+	}
+	return [collection respondsToSelector:@selector(count)] ? ((NSUInteger (*)(id, SEL))objc_msgSend)(collection,
+	    @selector(count)) : 1;
+}
+
 /* what a descriptor asks for beyond a name and constant values, or NULL (the private ones asked only if answered) */
 static const char *
 alioth_fold_descriptor_more(id descriptor)
@@ -1744,11 +1755,12 @@ alioth_fold_descriptor_more(id descriptor)
 		return "options";
 	}
 	if ([descriptor respondsToSelector:(sel = @selector(binaryArchives))] &&
-	    [((id (*)(id, SEL))objc_msgSend)(descriptor, sel) count] != 0) {
+	    alioth_fold_count(((id (*)(id, SEL))objc_msgSend)(descriptor, sel)) != 0) {
 		return "binary archives";
 	}
+	/* (an empty NSArray by default: -[MTLFunctionDescriptor init], 20F66 0x181a40f30) */
 	if ([descriptor respondsToSelector:(sel = sel_registerName("privateFunctions"))] &&
-	    [((id (*)(id, SEL))objc_msgSend)(descriptor, sel) count] != 0) {
+	    alioth_fold_count(((id (*)(id, SEL))objc_msgSend)(descriptor, sel)) != 0) {
 		return "private functions";
 	}
 	if ([descriptor respondsToSelector:(sel = sel_registerName("pluginData"))] &&
