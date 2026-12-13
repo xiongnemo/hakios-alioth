@@ -163,6 +163,7 @@ own event, or for N ms at most, and wakes at once when work arrives.
 | `af_probe=1` | 1 (default: off) | a diagnostic: each frame-metadata key CMCapture looks up is logged once per call chain, and CMCapture's autofocus state (FigImageControl's fields at 16.5 20F66's offsets) whenever it changes | 11-30: showed the wait for AFOperationCompleted (run 093515) |
 | `cam_tone=N` | 0–100 (default 0: sRGB's curve only) | a contrast S-curve on top of sRGB's curve, N % of the way: blacks darker, middle grey kept, highlights brighter -- the picture looked greyish (a black object at ~44 of 255) | 11-30: 50 -> the darkest 1 % at 24 of 255 instead of 29, contrast 0.208 instead of 0.164; 100 -> 9 (a different scene) |
 | `cam_sat=N` | percent (default 100: as before) | colour saturation, applied in linear sRGB after the colour matrix (about Rec. 709's luma), in every picture path | 11-30: 130 -> mean saturation 0.41 instead of 0.33; 120 with cam_tone=100 -> 0.48 |
+| `cam_nofence=1` | `1` (off) | in mediaserverd, a camera preview sink's fence support is left off (`-[BWImageQueueSinkNode setFenceSupportEnabled:]` always gets NO). Magnifier's viewfinder is a spatial preview layer, for which the capture stack sends every frame inside a CoreAnimation transaction tied to a fence from Magnifier; Camera never takes that road, and its viewfinder works while Magnifier's stays black. This tries whether that road is what is lost: with it off, Magnifier's frames go the way Camera's do. |
 
 ### The compute DSP (cDSP): checks 1-3 pass on the phone
 
