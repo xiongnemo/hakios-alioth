@@ -711,7 +711,27 @@ alioth_shader_cache_env(void)
 	size_t len = sizeof(args) - 1;
 	const char *home = getenv("HOME");
 
-	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 && strstr(args, "mesa_cache=0") != NULL) {
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
+		args[0] = '\0';
+	}
+	/*
+	 * (2026-12-14, S2.4) metal_fncache_keep=1: Apple's own cache of specialised functions kept across boots in this
+	 * process. CoreAnimation's compositor on Metal asks for its shader variants by function constants
+	 * (MetalContext::load_shader_function -> -newFunctionWithDescriptor:error:); each one Metal has not cached is a
+	 * synchronous XPC request to MTLCompilerService on the render thread, 21-52 ms on this phone -- >90 % of the
+	 * compositor's long frames at a screen's first opening (12-13/14, ca_frames=1). The cache is libCoreFSCache's
+	 * libraries.data under Library/Caches/<bundle id>/com.apple.metal, and libCoreFSCache throws it away when
+	 * kern.bootsessionuuid has changed for a com.apple.* bundle id (backboardd's) unless FS_CACHE_REUSE_ON_REBOOT=1
+	 * (verify_list_file; work notes metal-fnconst-1214). Set here, in this process only: the variable also skips the
+	 * file's version check for the process's other such caches. Helps from the second boot on a kept /private/var.
+	 * Off by default.
+	 */
+	if (strstr(args, "metal_fncache_keep=1") != NULL) {
+		setenv("FS_CACHE_REUSE_ON_REBOOT", "1", 1);
+		rw_print("metal_fncache_keep=1: Apple's cache of specialised functions kept across boots here "
+		         "(FS_CACHE_REUSE_ON_REBOOT=1)\n");
+	}
+	if (strstr(args, "mesa_cache=0") != NULL) {
 		setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
 		return;
 	}
