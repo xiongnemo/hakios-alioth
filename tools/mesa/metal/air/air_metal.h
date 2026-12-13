@@ -1241,6 +1241,45 @@ struct rwa_render *rwa_render_create(struct rwa_device *device,
 void rwa_render_destroy(struct rwa_render *render);
 
 /*
+ * (the K40's, 2026-12-14, S2.5) THE SAME TWO WITH THE FUNCTION CONSTANTS THE PIPELINE'S FUNCTIONS WERE GIVEN, for a
+ * driver that folds them itself (alioth_metal.m, boot-arg metal_fnconst_fold=1) instead of having Metal specialise each
+ * variant through MTLCompilerService (a synchronous XPC request, 21-52 ms on the K40). rwa_render_create and
+ * rwa_compute_create take every constant of the module as defined and zero; these take a stage's constants from
+ * `rwa_stage_constants`:
+ *
+ *   - `values`/`count`: the constants the caller SET, each its index in `!air.function_constants` and its value as the
+ *     bits of its type (a vector's component i at bit i x its width -- the memcpy of the value, air_to_nir.c's
+ *     packing). A constant not listed is NOT DEFINED (air.is_function_constant_defined false), which is what Metal's
+ *     own specialisation makes of an optional constant left unset. The order does not matter (sorted here).
+ *   - `refused` (out): 1 when that stage's translation with these values failed -- the caller's cue to ask Metal for
+ *     its own specialisation of that stage instead; 0 otherwise.
+ *
+ * NULL for a stage: the module's own constants, all zero, as the two above. The values are part of the translation
+ * caches' keys, in memory and on disk (translate_cached, translate_disk).
+ */
+struct rwa_constant {
+	unsigned index;
+	uint64_t bits;
+};
+struct rwa_stage_constants {
+	const struct rwa_constant *values;
+	unsigned count;
+	unsigned refused;
+};
+struct rwa_render *rwa_render_create_fc(struct rwa_device *device,
+					const void *vertex_bitcode, size_t vertex_size,
+					const char *vertex_entry,
+					const void *fragment_bitcode, size_t fragment_size,
+					const char *fragment_entry,
+					const struct rwa_render_shape *shape,
+					struct rwa_stage_constants *vertex_constants,
+					struct rwa_stage_constants *fragment_constants,
+					struct rwa_render_info *info, char *why, size_t why_size);
+struct rwa_compute *rwa_compute_create_fc(struct rwa_device *device, const void *bitcode, size_t size,
+					  const char *entry, struct rwa_stage_constants *constants,
+					  struct rwa_compute_info *info, char *why, size_t why_size);
+
+/*
  * One draw into one render pass, which is what MTLRenderPassDescriptor plus one
  * -drawPrimitives: amounts to. The colour attachments are textures made by this library.
  *
