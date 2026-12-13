@@ -5,7 +5,7 @@
  * run in an ordinary process, into a 512x512 BGRA8 IOSurface, then read back and checked.
  *
  *   ca_metal_probe [FRAMES] [--png] [--queue] [--plain] [--no-filters] [--no-text] [--no-caps] [--precompiled]
- *                  [--dump-air] [--ycbcr] [--timeout=S] [--effects] [--size=WxH] [--gl] [--no-metal]
+ *                  [--dump-air] [--ycbcr | --gray] [--timeout=S] [--effects] [--size=WxH] [--gl] [--no-metal]
  *                  [--no-memoryless] [--psnr=DB]
  *
  *   FRAMES         frames rendered (default 120): frame 1 is timed apart (pipelines made on first use), 2..FRAMES timed
@@ -23,6 +23,8 @@
  *   --dump-air     HAKIOS_AIR_DUMP=/private/var/tmp/ca_metal_probe-air/: CA's specialised stage modules, for the PC (G8)
  *   --ycbcr        (12-07) cell (3, 2) is a '420f' IOSurface of pure red instead of the colour inversion: format 500's
  *                  road, the wallpaper's (boot with metal_ycbcr=1; ca_metal=1 turns it on in backboardd only)
+ *   --gray         (12-13) cell (3, 2) is a dark square with an 'LA08' IOSurface over it (a white ring, grey + alpha):
+ *                  format 30's road, AssistiveTouch's rings (boot with metal_gray_surfaces=1; refused without it)
  *   --timeout=S    a step that has not returned in S s (default 60; the first frame's render 2xS) ends the program (exit 3)
  *   (2026-12-12, S2.0 c, research s23 sec. 5 / PLAN A1e:)
  *   --effects      the effects tree instead of the plain one: a 4x4 grid over the whole destination, on a patterned
@@ -532,6 +534,43 @@ ycbcr_red_surface(int w, int h)
 	return s;
 }
 
+/*
+ * (12-13, --gray) An 'LA08' IOSurface (grey + alpha, 2 bytes a pixel, rows at 64 bytes, as CoreUI's atlases) holding a
+ * white ring, premultiplied (grey = alpha, so the byte order does not matter): what AssistiveTouch's button draws its
+ * rings from, and what CoreAnimation asks of the device as MTLPixelFormatRG8Unorm (30) -- refused before
+ * metal_gray_surfaces=1 (alioth_drawable.m), so under ca_metal=1 the rings were missing. NULL if it cannot be made.
+ */
+static IOSurfaceRef
+la08_ring_surface(int w, int h)
+{
+	size_t row = ((size_t)w * 2 + 63) & ~(size_t)63;
+	NSDictionary *props = @{ (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfaceBytesPerElement: @2,
+		(id)kIOSurfaceBytesPerRow: @(row), (id)kIOSurfacePixelFormat: @(0x4c413038u /* 'LA08' */),
+		(id)kIOSurfaceAllocSize: @(row * (size_t)h) };
+	IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+
+	if (s == NULL) {
+		printf("probe: tree: --gray: IOSurfaceCreate ('LA08' %dx%d) gave NULL\n", w, h);
+		return NULL;
+	}
+	IOSurfaceLock(s, 0, NULL);
+	uint8_t *p = IOSurfaceGetBaseAddress(s);
+	size_t bpr = IOSurfaceGetBytesPerRow(s);
+
+	for (int y = 0; y < h; y++) {
+		for (int x = 0; x < w; x++) {
+			double r = hypot(x - w / 2.0 + 0.5, y - h / 2.0 + 0.5);
+			uint8_t a = r > w * 0.30 && r < w * 0.42 ? 255 : 0;
+
+			p[(size_t)y * bpr + 2 * (size_t)x] = a;
+			p[(size_t)y * bpr + 2 * (size_t)x + 1] = a;
+		}
+	}
+	IOSurfaceUnlock(s, 0, NULL);
+	return s;
+}
+
+static BOOL g_gray;     /* --gray */
 static BOOL g_ycbcr;    /* --ycbcr */
 static BOOL g_quiet;    /* (12-12) the second arm's tree: what was made is not said again */
 
@@ -547,7 +586,8 @@ build_tree(BOOL filters, BOOL text)
 	nareas = 0;
 	for (int j = 0; j < 3; j++) {
 		for (int i = 0; i < 4; i++) {
-			add_area(j == 2 && i == 3 && g_ycbcr ? "ycbcr 420f" : names[j][i], cell(i, j));
+			add_area(j == 2 && i == 3 && g_ycbcr ? "ycbcr 420f" : j == 2 && i == 3 && g_gray ? "gray la08" : names[j][i],
+			    cell(i, j));
 		}
 	}
 	if (text) {
@@ -645,6 +685,23 @@ build_tree(BOOL filters, BOOL text)
 			CFRelease(s);
 			if (!g_quiet) {
 				printf("probe: tree: a '420f' IOSurface layer (Y 76, Cb 85, Cr 255: full-range BT.601 red) in cell (3, 2)\n");
+			}
+		}
+	} else if (g_gray) {
+		/* (--gray) cell (3, 2): the dark disc of AssistiveTouch's button, and over it the 'LA08' ring */
+		IOSurfaceRef s = la08_ring_surface(112, 112);
+
+		[root addSublayer:plain(cell(3, 2), rgb(30, 60, 120))];
+		if (s != NULL) {
+			CALayer *ring = [CALayer layer];
+
+			ring.frame = cell(3, 2);
+			ring.contents = (__bridge id)s;
+			ring.contentsGravity = kCAGravityResize;
+			[root addSublayer:ring];
+			CFRelease(s);
+			if (!g_quiet) {
+				printf("probe: tree: an 'LA08' IOSurface layer (a white ring, grey + alpha) over a dark square in cell (3, 2)\n");
 			}
 		}
 	} else if (filters) {
@@ -981,9 +1038,14 @@ make_checks(BOOL filters, BOOL text)
 		want_luma("blur", 70, 318, 0, 60, "centre of the black square");
 		want_luma("blur", 44, 318, 12, 200, "2.5 px inside the edge: lighter than black");
 		want_luma("blur", 39, 318, 55, 243, "2.5 px outside the edge: darker than white");
-		if (!g_ycbcr) {
+		if (!g_ycbcr && !g_gray) {
 			want("colorInvert", 442, 318, 0, 0, 255, 20, "yellow inverted to blue");
 		}
+	}
+	if (g_gray) {
+		want("gray la08", 442, 318, 30, 60, 120, 24, "the ring's hole: the dark square");
+		want("gray la08", 482, 318, 255, 255, 255, 56, "on the ring, right of the centre: white (an 'LA08' surface, format 30)");
+		want("gray la08", 442, 278, 255, 255, 255, 56, "on the ring, above the centre: white");
 	}
 	if (g_ycbcr) {
 		want("ycbcr 420f", 442, 318, 255, 0, 0, 24, "full-range BT.601 red through format 500 (metal_ycbcr=1)");
@@ -1250,7 +1312,7 @@ static void
 usage(void)
 {
 	printf("usage: ca_metal_probe [FRAMES] [--png] [--queue] [--plain] [--no-filters] [--no-text] [--no-caps]\n"
-	       "                      [--precompiled] [--dump-air] [--ycbcr] [--timeout=S] [--effects] [--size=WxH]\n"
+	       "                      [--precompiled] [--dump-air] [--ycbcr | --gray] [--timeout=S] [--effects] [--size=WxH]\n"
 	       "                      [--gl] [--no-metal] [--no-memoryless] [--psnr=DB]\n");
 }
 
@@ -1934,6 +1996,8 @@ main(int argc, char **argv)
 			dump_air = YES;
 		} else if (strcmp(a, "--ycbcr") == 0) {
 			g_ycbcr = YES;
+		} else if (strcmp(a, "--gray") == 0) {
+			g_gray = YES;
 		} else if (strncmp(a, "--timeout=", 10) == 0 && atoi(a + 10) > 0) {
 			g_timeout = (unsigned)atoi(a + 10);
 		} else if (strcmp(a, "--effects") == 0) {
@@ -1971,6 +2035,14 @@ main(int argc, char **argv)
 	if (g_effects && g_ycbcr) {
 		printf("probe: --ycbcr is a cell of the plain tree: not drawn with --effects\n");
 		g_ycbcr = NO;
+	}
+	if (g_effects && g_gray) {
+		printf("probe: --gray is a cell of the plain tree: not drawn with --effects\n");
+		g_gray = NO;
+	}
+	if (g_ycbcr && g_gray) {
+		printf("probe: --ycbcr and --gray both take cell (3, 2): --gray dropped\n");
+		g_gray = NO;
 	}
 	{
 		static const int fatal[] = { SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGABRT, SIGFPE };
