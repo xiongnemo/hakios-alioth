@@ -188,6 +188,11 @@ struct rwa_device {
       size_t size;
       const void *bitcode;
       const char *entry;
+      /* (2026-12-14, S2.5) the constants it was translated with: the module's own zeros, or a caller's values
+       * (rwa_render_create_fc), sorted by index */
+      bool module_constants;
+      unsigned num_constants;
+      struct air_constant_value *constants;
       nir_shader *nir;
       struct air_shader_info info;
    } *xlat;
@@ -4705,10 +4710,43 @@ static nir_shader *translate_disk(struct rwa_device *device, void *mem_ctx, cons
                                   const char *entry, const struct air_to_nir_options *opts,
                                   struct air_shader_info *info, const char **error);
 
-struct rwa_compute *
-rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
-                   const char *entry, struct rwa_compute_info *info,
-                   char *why, size_t why_size)
+static int
+constant_order(const void *a, const void *b)
+{
+   const struct air_constant_value *x = a, *y = b;
+   return x->index < y->index ? -1 : x->index > y->index;
+}
+
+/* (2026-12-14, S2.5) a stage's constants as the translator takes them: with `given` (rwa_render_create_fc,
+ * rwa_compute_create_fc) the caller's values, sorted by index so that one set of values is one cache key, and every
+ * constant not given left undefined; without, the module's own, each defined and zero (module_constants) */
+static void
+stage_constants(void *mem_ctx, const struct rwa_stage_constants *given, struct air_to_nir_options *opts)
+{
+   if (!given) {
+      opts->module_constants = true;
+      return;
+   }
+   unsigned n = given->values ? given->count : 0;
+   struct air_constant_value *v = n ? rzalloc_array(mem_ctx, struct air_constant_value, n) : NULL;
+
+   if (!v)
+      n = 0;
+   for (unsigned i = 0; i < n; i++) {
+      v[i].index = given->values[i].index;
+      v[i].bits = given->values[i].bits;
+   }
+   if (n > 1)
+      qsort(v, n, sizeof(*v), constant_order);
+   opts->module_constants = false;
+   opts->constants = v;
+   opts->num_constants = n;
+}
+
+static struct rwa_compute *
+compute_create(struct rwa_device *device, const void *bitcode, size_t size,
+               const char *entry, struct rwa_stage_constants *given, struct rwa_compute_info *info,
+               char *why, size_t why_size)
 {
    if (!bitcode || size < 4) {
       say(why, why_size, "%zu bytes is not a shader module", size);
@@ -4737,13 +4775,15 @@ rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
     *
     * (the K40's, 11-17) the zero constants read from the translation's own parse of the module
     * (air_to_nir_options.module_constants), not by a second read of it
+    *
+    * (2026-12-14, S2.5) ... or the caller's own values (rwa_compute_create_fc)
     */
-   const struct air_to_nir_options options = {
-      .module_constants = true,
+   struct air_to_nir_options options = {
       /* (the K40's, 11-17) the grid's shape from kernel inputs on the GPU (softpipe: from its own grid, and no
        * pieces of grids there: rwa_compute_grid_split_ok) */
       .grid_inputs = !device->software,
    };
+   stage_constants(compute->mem_ctx, given, &options);
    const char *error;
    /* (the K40's, 11-16) translated without the caller's lock (rwa_device_set_lock) */
    if (device->unlock)
@@ -4761,6 +4801,8 @@ rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
        * these, and a driver should repeat it to the application rather than swallow it.
        */
       say(why, why_size, "%s", error ? error : "the module could not be translated");
+      if (given)
+         given->refused = 1;    /* (2026-12-14, S2.5: rwa_compute_create_fc) */
       goto fail;
    }
 
@@ -4895,6 +4937,25 @@ fail:
    ralloc_free(compute->mem_ctx);
    free(compute);
    return NULL;
+}
+
+struct rwa_compute *
+rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
+                   const char *entry, struct rwa_compute_info *info,
+                   char *why, size_t why_size)
+{
+   return compute_create(device, bitcode, size, entry, NULL, info, why, why_size);
+}
+
+/* (2026-12-14, S2.5) air_metal.h */
+struct rwa_compute *
+rwa_compute_create_fc(struct rwa_device *device, const void *bitcode, size_t size,
+                      const char *entry, struct rwa_stage_constants *constants,
+                      struct rwa_compute_info *info, char *why, size_t why_size)
+{
+   if (constants)
+      constants->refused = 0;
+   return compute_create(device, bitcode, size, entry, constants, info, why, why_size);
 }
 
 /* Unbound before it is deleted, always. A Gallium context keeps a pointer to the state
@@ -8715,8 +8776,12 @@ translate_disk(struct rwa_device *device, void *mem_ctx, const void *bitcode, si
          char k[16];
          _mesa_sha1_update(&sha, k, (size_t)snprintf(k, sizeof(k), "simd32-%u", air_simd32_width()));
       }
-      if (!opts->module_constants && opts->num_constants)
-         _mesa_sha1_update(&sha, opts->constants, opts->num_constants * sizeof(*opts->constants));
+      /* (2026-12-14, S2.5) a caller's own values (rwa_render_create_fc), field by field -- not the struct's bytes,
+       * whose padding nobody writes; flags[0] already tells these from the module's own zeros */
+      for (unsigned i = 0; !opts->module_constants && i < opts->num_constants; i++) {
+         const uint64_t kv[2] = { opts->constants[i].index, opts->constants[i].bits };
+         _mesa_sha1_update(&sha, kv, sizeof(kv));
+      }
       _mesa_sha1_final(&sha, digest);
       _mesa_sha1_format(hex, digest);
       snprintf(path, sizeof(path), "%s/%s", dir, hex);
@@ -8829,14 +8894,26 @@ translate_cached(struct rwa_device *device, void *mem_ctx, const void *bitcode, 
       on = !(e && e[0] == '0');
    }
    dump_air(bitcode, size, entry);
-   if (!on || !info || !opts || !opts->module_constants || opts->library_wrapper)
+   if (!on || !info || !opts || opts->library_wrapper)
       return translate_disk(device, mem_ctx, bitcode, size, entry, opts, info, error);
    uint64_t h = module_hash(bitcode, size, entry);
+   /* (2026-12-14, S2.5) a caller's own values (rwa_render_create_fc) are part of the key: each set of them is a
+    * translation of its own, and the module's own zeros (module_constants) another */
+   unsigned nc = opts->module_constants ? 0 : opts->num_constants;
+   if (!opts->module_constants) {
+      h ^= 0x9e3779b97f4a7c15ull;
+      for (unsigned i = 0; i < nc; i++)
+         h = (h ^ ((uint64_t)opts->constants[i].index << 32) ^ opts->constants[i].bits) * 0x100000001b3ull;
+   }
 
    pthread_mutex_lock(&device->xlat_lock);
    for (unsigned i = 0; i < device->xlat_count; i++) {
       struct rwa_translated *t = &device->xlat[i];
-      if (t->hash == h && t->size == size && !memcmp(t->bitcode, bitcode, size) &&
+      bool same_constants = t->module_constants == opts->module_constants && t->num_constants == nc;
+      for (unsigned k = 0; same_constants && k < nc; k++)
+         same_constants = t->constants[k].index == opts->constants[k].index &&
+                          t->constants[k].bits == opts->constants[k].bits;
+      if (t->hash == h && same_constants && t->size == size && !memcmp(t->bitcode, bitcode, size) &&
           !strcmp(t->entry ? t->entry : "", entry ? entry : "")) {
          nir_shader *nir = nir_shader_clone(mem_ctx, t->nir);
          air_shader_info_copy(mem_ctx, info, &t->info);
@@ -8862,12 +8939,19 @@ translate_cached(struct rwa_device *device, void *mem_ctx, const void *bitcode, 
             device->xlat_cap = cap;
          }
       }
-      if (device->xlat_count < device->xlat_cap) {
+      /* (2026-12-14, S2.5) the values kept with it, or nothing kept */
+      struct air_constant_value *kept = nc ? ralloc_array(device->xlat_ctx, struct air_constant_value, nc) : NULL;
+      if (device->xlat_count < device->xlat_cap && (kept || !nc)) {
          struct rwa_translated *t = &device->xlat[device->xlat_count++];
          t->hash = h;
          t->size = size;
          t->bitcode = ralloc_memdup(device->xlat_ctx, bitcode, size);
          t->entry = entry ? ralloc_strdup(device->xlat_ctx, entry) : NULL;
+         t->module_constants = opts->module_constants;
+         t->num_constants = nc;
+         t->constants = kept;
+         if (nc)
+            memcpy(kept, opts->constants, nc * sizeof(*kept));
          t->nir = nir_shader_clone(device->xlat_ctx, nir);
          air_shader_info_copy(device->xlat_ctx, &t->info, info);
       }
@@ -9027,14 +9111,15 @@ module_seen(uint64_t *seen, unsigned *count, const void *bitcode, size_t size, c
       seen[(*count)++] = h;
 }
 
-struct rwa_render *
-rwa_render_create(struct rwa_device *device,
-                  const void *vertex_bitcode, size_t vertex_size,
-                  const char *vertex_entry,
-                  const void *fragment_bitcode, size_t fragment_size,
-                  const char *fragment_entry,
-                  const struct rwa_render_shape *shape,
-                  struct rwa_render_info *info, char *why, size_t why_size)
+static struct rwa_render *
+render_create(struct rwa_device *device,
+              const void *vertex_bitcode, size_t vertex_size,
+              const char *vertex_entry,
+              const void *fragment_bitcode, size_t fragment_size,
+              const char *fragment_entry,
+              const struct rwa_render_shape *shape,
+              struct rwa_stage_constants *vertex_given, struct rwa_stage_constants *fragment_given,
+              struct rwa_render_info *info, char *why, size_t why_size)
 {
    if (!shape) {
       say(why, why_size, "a render pipeline with no attachment description");
@@ -9234,13 +9319,17 @@ rwa_render_create(struct rwa_device *device,
       render->finfo.stage = MESA_SHADER_FRAGMENT;
    } else {
       /* (the K40's, 11-17) the module's own constants from the translation's own parse
-       * (air_to_nir_options.module_constants), not a second read with air_module_function_constants */
-      const struct air_to_nir_options fopts = { .module_constants = true };
+       * (air_to_nir_options.module_constants), not a second read with air_module_function_constants
+       * -- (2026-12-14, S2.5) or the caller's own values (rwa_render_create_fc) */
+      struct air_to_nir_options fopts = { 0 };
+      stage_constants(render->mem_ctx, fragment_given, &fopts);
       /* (the K40's, 11-17: once a process for one module, translate_cached) */
       fs = translate_cached(device, render->mem_ctx, fragment_bitcode, fragment_size, fragment_entry, &fopts,
                             &render->finfo, &error);
       if (!fs) {
          say(why, why_size, "%s", error ? error : "the fragment module could not be translated");
+         if (fragment_given)
+            fragment_given->refused = 1;
          goto fail;
       }
       simd32_stage_log(&render->finfo);
@@ -9288,11 +9377,14 @@ rwa_render_create(struct rwa_device *device,
          say(why, why_size, "%zu bytes is not a vertex shader module", vertex_size);
          goto fail;
       }
-      const struct air_to_nir_options vopts = { .module_constants = true };   /* (as the fragment's) */
+      struct air_to_nir_options vopts = { 0 };   /* (as the fragment's) */
+      stage_constants(render->mem_ctx, vertex_given, &vopts);
       vs = translate_cached(device, render->mem_ctx, vertex_bitcode, vertex_size, vertex_entry, &vopts,
                             &render->vinfo, &error);
       if (!vs) {
          say(why, why_size, "%s", error ? error : "the vertex module could not be translated");
+         if (vertex_given)
+            vertex_given->refused = 1;
          goto fail;
       }
       simd32_stage_log(&render->vinfo);
@@ -9633,6 +9725,39 @@ fail:
       device->lock(device->lock_context);
    rwa_render_destroy(render);
    return NULL;
+}
+
+struct rwa_render *
+rwa_render_create(struct rwa_device *device,
+                  const void *vertex_bitcode, size_t vertex_size,
+                  const char *vertex_entry,
+                  const void *fragment_bitcode, size_t fragment_size,
+                  const char *fragment_entry,
+                  const struct rwa_render_shape *shape,
+                  struct rwa_render_info *info, char *why, size_t why_size)
+{
+   return render_create(device, vertex_bitcode, vertex_size, vertex_entry, fragment_bitcode, fragment_size,
+                        fragment_entry, shape, NULL, NULL, info, why, why_size);
+}
+
+/* (2026-12-14, S2.5) air_metal.h */
+struct rwa_render *
+rwa_render_create_fc(struct rwa_device *device,
+                     const void *vertex_bitcode, size_t vertex_size,
+                     const char *vertex_entry,
+                     const void *fragment_bitcode, size_t fragment_size,
+                     const char *fragment_entry,
+                     const struct rwa_render_shape *shape,
+                     struct rwa_stage_constants *vertex_constants,
+                     struct rwa_stage_constants *fragment_constants,
+                     struct rwa_render_info *info, char *why, size_t why_size)
+{
+   if (vertex_constants)
+      vertex_constants->refused = 0;
+   if (fragment_constants)
+      fragment_constants->refused = 0;
+   return render_create(device, vertex_bitcode, vertex_size, vertex_entry, fragment_bitcode, fragment_size,
+                        fragment_entry, shape, vertex_constants, fragment_constants, info, why, why_size);
 }
 
 /* (the K40's, 11-17) air_metal.h: the frontend's own split of a translation (nir_air.h air_translation_times) */

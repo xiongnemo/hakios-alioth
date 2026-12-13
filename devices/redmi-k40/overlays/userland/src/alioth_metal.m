@@ -394,6 +394,18 @@ struct rwa_argument {
 	unsigned member_count;
 	const struct rwa_struct_member *members;
 };
+/* (2026-12-14, S2.5) a stage's function constants for rwa_render_create_fc / rwa_compute_create_fc (air_metal.h):
+ * the ones the caller set, each its index and its value as the bits of its type; `refused` comes back 1 when the
+ * library could not translate the stage with them */
+struct rwa_constant {
+	unsigned index;
+	uint64_t bits;
+};
+struct rwa_stage_constants {
+	const struct rwa_constant *values;
+	unsigned count;
+	unsigned refused;
+};
 
 /*
  * The library's MTLVertexFormat table, checked against Apple's own header HERE, where the
@@ -683,6 +695,13 @@ static struct {
 	int (*query_end)(struct rwa_query *, char *, size_t);
 	int (*query_result)(struct rwa_query *, unsigned, uint64_t *, char *, size_t);
 	void (*query_destroy)(struct rwa_query *);
+	/* (2026-12-14, S2.5) the two pipelines with the constants a fold carries (metal_fnconst_fold=1; air_metal.h
+	 * rwa_render_create_fc); looked up, not required -- without them nothing is folded */
+	struct rwa_render *(*render_create_fc)(struct rwa_device *, const void *, size_t, const char *, const void *, size_t,
+					       const char *, const struct rwa_render_shape *, struct rwa_stage_constants *,
+					       struct rwa_stage_constants *, struct rwa_render_info *, char *, size_t);
+	struct rwa_compute *(*compute_create_fc)(struct rwa_device *, const void *, size_t, const char *,
+						 struct rwa_stage_constants *, struct rwa_compute_info *, char *, size_t);
 } mesa;
 
 /* (the K40's) rwa_draw_features() bits, as air_metal.h has them */
@@ -804,6 +823,7 @@ static unsigned (*alioth_bind_counts)(struct rwa_device *, uint64_t *, unsigned)
 static unsigned (*alioth_refusal_counts)(uint64_t *, unsigned);
 enum { RC_ROG, RC_ROG_REFUSED, RC_SATALPHA_REFUSED, RC_SATALPHA_PROBE, RC_SATALPHA_ONE, RC_N };
 static void alioth_refused_line(void);
+static void alioth_fold_line(void);     /* (2026-12-14, S2.5) metal_fnconst_fold's "stats: fnconst:" */
 enum { BC_DRAWS, BC_CB, BC_CB_SAME, BC_CB_SKIPPED, BC_COPY_OFFSET, BC_COPY_OFFSET_BYTES, BC_COPY_REST, BC_COPY_REST_BYTES,
 	BC_COPY_OTHER, BC_COPY_OTHER_BYTES, BC_COPY_TRIMMED_BYTES, BC_SB, BC_SB_SAME, BC_SB_SKIPPED, BC_VB, BC_VB_SAME,
 	BC_VB_SKIPPED, BC_VIEWS, BC_VIEWS_SAME, BC_SAMPLERS, BC_SAMPLERS_SAME,
@@ -1240,6 +1260,7 @@ alioth_stats_commit(void)
 		    bc[BC_COPY_TRIMMED_BYTES] / 1024.0);
 	}
 	alioth_refused_line();          /* (2026-12-10, W10 P7.1) */
+	alioth_fold_line();             /* (2026-12-14, S2.5) */
 	alioth_sw_line(alioth_ms(now - since) / 1000.0);        /* (2026-12-10, W11 A1) */
 	if (n[ST_BLIT] != 0) {
 		rw_print("stats: the processor's blits: %llu fill, %llu buffer to buffer, %llu buffer to texture, %llu texture "
@@ -1577,6 +1598,7 @@ alioth_next_drawable(id layer, SEL selector)
  * shaders through function constants. -[_MTLLibrary newFunctionWithName:(constantValues:error:)],
  * -newFunctionWithDescriptor:error: and -[_MTLFunction bitcodeData] timed (counts for ca_frames=1's long-frame line);
  * one that takes over 20 ms is said with its name (at most 40 lines).
+ * (2026-12-14, S2.5) The same swaps carry metal_fnconst_fold (below); without metal_stats=1 nothing is timed.
  */
 static id (*alioth_fn_plain_imp)(id, SEL, NSString *);
 static id (*alioth_fn_values_imp)(id, SEL, NSString *, id, NSError **);
@@ -1589,6 +1611,9 @@ alioth_fn_took(const char *how, NSString *name, uint64_t began, unsigned count, 
 {
 	uint64_t took = mach_absolute_time() - began;
 
+	if (!alioth_stats_on) {         /* (S2.5: the swaps are there for metal_fnconst_fold alone) */
+		return;
+	}
 	alioth_frame_count(count, 1);
 	alioth_frame_count(time, took);
 	if (alioth_ms(took) > 20.0 && alioth_fn_said < 40) {
@@ -1608,12 +1633,524 @@ alioth_fn_plain(id self, SEL _cmd, NSString *name)
 	return made;
 }
 
+/*
+ * (2026-12-14, S2.5) boot-arg metal_fnconst_fold=1: FUNCTION CONSTANTS FOLDED IN THIS DRIVER'S OWN TRANSLATION, Metal's
+ * specialisation request skipped. CoreAnimation's compositor on Metal asks for its shader variants with
+ * -newFunctionWithDescriptor:error: and function constants (MetalContext::load_shader_function: a descriptor with a
+ * name and constant values, nothing else); Metal makes each one with a synchronous XPC request to MTLCompilerService on
+ * the render thread -- 21-52 ms each on this phone, most of the compositor's long frames at a screen's first opening
+ * (12-13/14) -- and throws its cache of them away at every boot for a com.apple.* program (work notes
+ * metal-fnconst-1214). What that request makes only ever reaches this driver's own pipelines, which translate AIR
+ * themselves. So the variant is answered HERE with an AliothFoldedFunction: Metal's BASE function -- -newFunctionWithName:
+ * on the same library, which Metal keeps one of per name and hands out again, so it is wrapped and never tagged -- with
+ * the values the caller set, read with -[MTLFunctionConstantValuesInternal constantValueWithFunctionConstant:] (20F66
+ * 0x181a99568: the value's bytes, or NULL when it is not set or set with another type) for each constant of the base's
+ * functionConstantsDictionary. A pipeline made with one hands its values to the compiler library (rwa_render_create_fc /
+ * rwa_compute_create_fc), which folds them in its own translation; an optional constant left unset stays undefined
+ * (air.is_function_constant_defined false), as Metal's specialisation leaves it. The descriptor form wraps a function
+ * that has no constants too -- Metal sends that one to MTLCompilerService as well (0x181a287a0 has no shortcut); the
+ * -newFunctionWithName:constantValues:error: form answers it with the base function, as Metal's own does (0x181a281f8).
+ *
+ * Metal's own path -- the original method -- whenever this cannot: the library not on this driver's device; a
+ * descriptor asking for more than a name and values (a specialised name, options, binary archives, private functions,
+ * plugin data, pipeline options); no base function; one that is not a vertex, fragment or kernel function; values that
+ * cannot be read; a required constant unset; a type not folded (matrices, 3- and 4-wide 32-bit vectors; any vector
+ * unless metal_fnconst_fold=2). And at the pipeline: a stage the library refuses to translate with the values is made
+ * from Metal's own specialisation instead, asked for then, once a fold. Each reason said once; everything counted in
+ * metal_stats=1's window ("stats: fnconst:"); the first 24 folds said each. Off by default; nothing changes without it.
+ *
+ * metal_fnconst_fold=2 folds vectors of up to 8 bytes too (CoreAnimation's fc_color_opcodes%d is a uchar3), in the
+ * packing air_to_nir.c reads -- component i at bit i x its width, the memcpy of the value -- which nothing has measured
+ * yet (air_to_nir.c says so).
+ */
+static unsigned alioth_fold_mode;       /* 0 off, 1 scalar constants, 2 vectors of up to 8 bytes too */
+static Class alioth_folded_class;
+/* folds: functions, of them with no constants, constants set, left undefined, their time; pipelines made with folded
+ * constants; stages the library refused with them, the time asking Metal for its own then */
+enum { FF_FUNCTIONS, FF_NONE, FF_SET, FF_UNDEFINED, FF_T, FF_PIPELINES, FF_REFUSED, FF_APPLE_T, FF_N };
+/* Metal's own path taken at the function, by reason */
+enum { FB_DEVICE, FB_DESCRIPTOR, FB_BASE, FB_KIND, FB_VALUES, FB_REQUIRED, FB_TYPE, FB_VECTOR, FB_N };
+static uint64_t alioth_fold_counts[FF_N], alioth_fold_backs[FB_N];
+static unsigned alioth_fold_said;
+static const char *const alioth_fold_reasons[FB_N] = {
+	"the library's device is not this driver's",
+	"the descriptor asks for more than a name and constant values",
+	"no base function of that name",
+	"not a vertex, fragment or kernel function",
+	"the constant values cannot be read",
+	"a required constant is not set",
+	"a constant of a type not folded",
+	"a vector constant (metal_fnconst_fold=2 folds those of up to 8 bytes)",
+};
+
+static void
+alioth_fold_back(unsigned reason, NSString *name, const char *detail)
+{
+	static bool said[FB_N];
+
+	__atomic_fetch_add(&alioth_fold_backs[reason], 1, __ATOMIC_RELAXED);
+	if (!__atomic_exchange_n(&said[reason], true, __ATOMIC_RELAXED)) {
+		rw_print("metal_fnconst_fold: %s made by Metal's own path -- %s%s%s (said once for this reason; metal_stats=1 "
+		         "counts them)\n", name != nil ? [[name description] UTF8String] : "a function", alioth_fold_reasons[reason],
+		         detail != NULL ? ": " : "", detail != NULL ? detail : "");
+	}
+}
+
+/* the bytes of a constant of MTLDataType `type`, and whether it is a vector; 0 for a type not folded */
+static unsigned
+alioth_fold_size(NSUInteger type, BOOL *vector)
+{
+	*vector = NO;
+	switch (type) {
+	case MTLDataTypeBool: case MTLDataTypeChar: case MTLDataTypeUChar:
+		return 1;
+	case MTLDataTypeShort: case MTLDataTypeUShort: case MTLDataTypeHalf:
+		return 2;
+	case MTLDataTypeInt: case MTLDataTypeUInt: case MTLDataTypeFloat:
+		return 4;
+	case 81: case 85:               /* MTLDataTypeLong, MTLDataTypeULong (iOS 16) */
+		return 8;
+	}
+	*vector = YES;
+	switch (type) {
+	case MTLDataTypeBool2: case MTLDataTypeChar2: case MTLDataTypeUChar2:
+		return 2;
+	case MTLDataTypeBool3: case MTLDataTypeChar3: case MTLDataTypeUChar3:
+		return 3;
+	case MTLDataTypeBool4: case MTLDataTypeChar4: case MTLDataTypeUChar4:
+	case MTLDataTypeShort2: case MTLDataTypeUShort2: case MTLDataTypeHalf2:
+		return 4;
+	case MTLDataTypeShort3: case MTLDataTypeUShort3: case MTLDataTypeHalf3:
+		return 6;
+	case MTLDataTypeShort4: case MTLDataTypeUShort4: case MTLDataTypeHalf4:
+	case MTLDataTypeInt2: case MTLDataTypeUInt2: case MTLDataTypeFloat2:
+		return 8;
+	}
+	return 0;
+}
+
+/* what a descriptor asks for beyond a name and constant values, or NULL (the private ones asked only if answered) */
+static const char *
+alioth_fold_descriptor_more(id descriptor)
+{
+	SEL sel;
+
+	if ([descriptor respondsToSelector:(sel = @selector(specializedName))] &&
+	    ((id (*)(id, SEL))objc_msgSend)(descriptor, sel) != nil) {
+		return "a specialised name";
+	}
+	if ([descriptor respondsToSelector:(sel = @selector(options))] &&
+	    ((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, sel) != 0) {
+		return "options";
+	}
+	if ([descriptor respondsToSelector:(sel = @selector(binaryArchives))] &&
+	    [((id (*)(id, SEL))objc_msgSend)(descriptor, sel) count] != 0) {
+		return "binary archives";
+	}
+	if ([descriptor respondsToSelector:(sel = sel_registerName("privateFunctions"))] &&
+	    [((id (*)(id, SEL))objc_msgSend)(descriptor, sel) count] != 0) {
+		return "private functions";
+	}
+	if ([descriptor respondsToSelector:(sel = sel_registerName("pluginData"))] &&
+	    ((id (*)(id, SEL))objc_msgSend)(descriptor, sel) != nil) {
+		return "plugin data";
+	}
+	if ([descriptor respondsToSelector:(sel = sel_registerName("pipelineOptions"))] &&
+	    ((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, sel) != 0) {
+		return "pipeline options";
+	}
+	if ([descriptor respondsToSelector:(sel = sel_registerName("applyFunctionConstants"))] &&
+	    !((BOOL (*)(id, SEL))objc_msgSend)(descriptor, sel)) {
+		return "applyFunctionConstants NO";
+	}
+	return NULL;
+}
+
+/*
+ * A fold: Metal's base function and the values set, answering as the base function for everything but these: its
+ * label (CoreAnimation labels each variant: the base is shared), its identity (-hash, -isEqual:: a variant of its own),
+ * and what the pipelines here ask of it (-aliothConstants, -aliothAppleFunction). Everything else goes to the base
+ * function (-forwardingTargetForSelector:), including -bitcodeData (the base's, unspecialised: the library folds the
+ * values in) and -isKindOfClass: / -conformsToProtocol: (Metal's descriptor setters check MTLFunction). No ARC here.
+ */
+@interface AliothFoldedFunction : NSProxy {
+@public
+	id<MTLFunction> _base;          /* Metal's base function, retained (+1 from -newFunctionWithName:) */
+	id _library;                    /* retained: Metal's own specialisation, should a pipeline refuse the fold */
+	id _descriptor;                 /* a copy of the caller's descriptor (-newFunctionWithDescriptor:error:), or */
+	NSString *_name;                /* ... the name and */
+	id _values;                     /* ... a copy of the values (-newFunctionWithName:constantValues:error:) */
+	NSString *_label;
+	struct rwa_constant *_constants;        /* malloc'd; the constants set, as the library takes them */
+	unsigned _count, _undefined;
+	id _apple;                      /* Metal's own specialisation, once asked for (retained) */
+	BOOL _asked;
+	os_unfair_lock _lock;
+}
+- (id)aliothAppleFunction;
+@end
+
+@implementation AliothFoldedFunction
+
+- (void)dealloc
+{
+	[_base release];
+	[_library release];
+	[_descriptor release];
+	[_name release];
+	[_values release];
+	[_label release];
+	[_apple release];
+	free(_constants);
+	[super dealloc];
+}
+
+- (id)forwardingTargetForSelector:(SEL)selector
+{
+	(void)selector;
+	return _base;
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)selector
+{
+	return [(id)_base methodSignatureForSelector:selector];
+}
+
+- (void)forwardInvocation:(NSInvocation *)invocation
+{
+	[invocation invokeWithTarget:_base];
+}
+
+- (BOOL)respondsToSelector:(SEL)selector
+{
+	return class_respondsToSelector(object_getClass(self), selector) || [(id)_base respondsToSelector:selector];
+}
+
+- (BOOL)isKindOfClass:(Class)cls
+{
+	return [(id)_base isKindOfClass:cls];
+}
+
+- (BOOL)isMemberOfClass:(Class)cls
+{
+	return [(id)_base isMemberOfClass:cls];
+}
+
+- (BOOL)conformsToProtocol:(Protocol *)protocol
+{
+	return [(id)_base conformsToProtocol:protocol];
+}
+
+- (NSUInteger)hash
+{
+	return (NSUInteger)(uintptr_t)self >> 4;
+}
+
+- (BOOL)isEqual:(id)other
+{
+	return other == self;
+}
+
+- (NSString *)name
+{
+	return [_base name];
+}
+
+- (MTLFunctionType)functionType
+{
+	return [_base functionType];
+}
+
+- (id)device
+{
+	return [_base device];
+}
+
+- (NSString *)label
+{
+	return _label;
+}
+
+- (void)setLabel:(NSString *)label
+{
+	NSString *was = _label;
+
+	_label = [label copy];
+	[was release];
+}
+
+- (NSString *)description
+{
+	return [NSString stringWithFormat:@"<AliothFoldedFunction %p: %@, %u constants set, %u undefined, over %p>", self,
+	    [_base name], _count, _undefined, _base];
+}
+
+- (NSString *)debugDescription
+{
+	return [self description];
+}
+
+/* Metal's own specialisation of this variant, the first time a pipeline's library refuses the fold; kept */
+- (id)aliothAppleFunction
+{
+	os_unfair_lock_lock(&_lock);
+	if (!_asked) {
+		NSError *error = nil;
+		uint64_t began = mach_absolute_time();
+
+		_asked = YES;
+		if (_descriptor != nil && alioth_fn_desc_imp != NULL) {
+			_apple = alioth_fn_desc_imp(_library, sel_registerName("newFunctionWithDescriptor:error:"), _descriptor,
+			    &error);
+		} else if (_descriptor == nil && alioth_fn_values_imp != NULL) {
+			_apple = alioth_fn_values_imp(_library, sel_registerName("newFunctionWithName:constantValues:error:"), _name,
+			    _values, &error);
+		}
+		__atomic_fetch_add(&alioth_fold_counts[FF_APPLE_T], mach_absolute_time() - began, __ATOMIC_RELAXED);
+		alioth_fn_took("specialisation (a fold refused)", [_base name], began, FC_FUNCTIONS, FC_FUNCTION_T);
+		if (_apple == nil) {
+			rw_print("metal_fnconst_fold: Metal's own specialisation of %s failed too: %s\n", [[_base name] UTF8String],
+			         error != nil ? [[error description] UTF8String] : "no error given");
+		}
+	}
+	os_unfair_lock_unlock(&_lock);
+	return _apple;
+}
+
+@end
+
+/* -newFunctionWithDescriptor:error: (descriptor) or -newFunctionWithName:constantValues:error: (name, values) folded:
+ * a fold, retained, or the base function (that form, no constants), or nil -- Metal's own path then (the reason said) */
+static id
+alioth_fold(id library, id descriptor, NSString *name, id values)
+{
+	static Class device_class;
+	static SEL value_of;
+	uint64_t began = mach_absolute_time();
+	char what[200];
+
+	if (device_class == Nil) {
+		device_class = objc_getClass("AliothMetalDevice");
+		value_of = sel_registerName("constantValueWithFunctionConstant:");
+	}
+	id device = [library respondsToSelector:@selector(device)] ?
+	    ((id (*)(id, SEL))objc_msgSend)(library, @selector(device)) : nil;
+
+	if (device_class == Nil || ![device isKindOfClass:device_class]) {
+		alioth_fold_back(FB_DEVICE, name, NULL);
+		return nil;
+	}
+	if (descriptor != nil) {
+		const char *more;
+
+		if (![descriptor respondsToSelector:@selector(name)] || ![descriptor respondsToSelector:@selector(constantValues)]) {
+			alioth_fold_back(FB_DESCRIPTOR, nil, class_getName(object_getClass(descriptor)));
+			return nil;
+		}
+		name = [(MTLFunctionDescriptor *)descriptor name];
+		if ((more = alioth_fold_descriptor_more(descriptor)) != NULL) {
+			alioth_fold_back(FB_DESCRIPTOR, name, more);
+			return nil;
+		}
+		values = [(MTLFunctionDescriptor *)descriptor constantValues];
+	}
+	if (name == nil) {
+		alioth_fold_back(FB_BASE, nil, "no name");
+		return nil;
+	}
+
+	SEL plain = sel_registerName("newFunctionWithName:");
+	id<MTLFunction> base = alioth_fn_plain_imp != NULL ? alioth_fn_plain_imp(library, plain, name) :
+	    ((id (*)(id, SEL, NSString *))objc_msgSend)(library, plain, name);
+
+	if (base == nil) {
+		alioth_fold_back(FB_BASE, name, NULL);
+		return nil;
+	}
+	MTLFunctionType kind = [base functionType];
+
+	if (kind != MTLFunctionTypeVertex && kind != MTLFunctionTypeFragment && kind != MTLFunctionTypeKernel) {
+		snprintf(what, sizeof(what), "MTLFunctionType %lu", (unsigned long)kind);
+		[base release];
+		alioth_fold_back(FB_KIND, name, what);
+		return nil;
+	}
+	NSDictionary *declared = [base functionConstantsDictionary];
+	NSUInteger declared_count = [declared count];
+
+	if (declared_count == 0 && descriptor == nil) {
+		return base;    /* (Metal's own answer in that form: the base function, +1) */
+	}
+	if (declared_count != 0 && values != nil && ![values respondsToSelector:value_of]) {
+		[base release];
+		alioth_fold_back(FB_VALUES, name, class_getName(object_getClass(values)));
+		return nil;
+	}
+
+	struct rwa_constant *set = calloc(declared_count != 0 ? declared_count : 1, sizeof(*set));
+	unsigned count = 0, undefined = 0;
+
+	if (set == NULL) {
+		[base release];
+		alioth_fold_back(FB_VALUES, name, "out of memory");
+		return nil;
+	}
+	for (MTLFunctionConstant *c in [declared objectEnumerator]) {
+		const void *bytes = values != nil ? ((const void *(*)(id, SEL, id))objc_msgSend)(values, value_of, c) : NULL;
+		BOOL vector;
+		unsigned size = alioth_fold_size((NSUInteger)[c type], &vector);
+		uint64_t bits = 0;
+
+		if (bytes == NULL) {
+			/* not set (or set with another type, which Metal's own path refuses by name) */
+			if ([c required]) {
+				snprintf(what, sizeof(what), "%s (index %lu)", [[c name] UTF8String], (unsigned long)[c index]);
+				free(set);
+				[base release];
+				alioth_fold_back(FB_REQUIRED, name, what);
+				return nil;
+			}
+			undefined++;
+			continue;
+		}
+		if (size == 0 || (vector && alioth_fold_mode < 2)) {
+			snprintf(what, sizeof(what), "%s, MTLDataType %lu", [[c name] UTF8String], (unsigned long)[c type]);
+			free(set);
+			[base release];
+			alioth_fold_back(size == 0 ? FB_TYPE : FB_VECTOR, name, what);
+			return nil;
+		}
+		memcpy(&bits, bytes, size);
+		set[count].index = (unsigned)[c index];
+		set[count].bits = bits;
+		count++;
+	}
+
+	AliothFoldedFunction *fold = [AliothFoldedFunction alloc];
+
+	fold->_base = base;
+	fold->_library = [library retain];
+	fold->_descriptor = [descriptor copy];
+	fold->_name = descriptor == nil ? [name copy] : nil;
+	fold->_values = descriptor == nil ? [values copy] : nil;
+	fold->_constants = set;
+	fold->_count = count;
+	fold->_undefined = undefined;
+	fold->_lock = OS_UNFAIR_LOCK_INIT;
+
+	uint64_t took = mach_absolute_time() - began;
+
+	__atomic_fetch_add(&alioth_fold_counts[FF_FUNCTIONS], 1, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&alioth_fold_counts[FF_NONE], declared_count == 0 ? 1 : 0, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&alioth_fold_counts[FF_SET], count, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&alioth_fold_counts[FF_UNDEFINED], undefined, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&alioth_fold_counts[FF_T], took, __ATOMIC_RELAXED);
+	if (__atomic_fetch_add(&alioth_fold_said, 1, __ATOMIC_RELAXED) < 24) {
+		rw_print("metal_fnconst_fold: %s made here, Metal's request skipped -- %u constant%s set, %u left undefined, of "
+		         "%lu (%.2f ms)\n", [name UTF8String], count, count == 1 ? "" : "s", undefined,
+		         (unsigned long)declared_count, alioth_ms(took));
+	}
+	return fold;
+}
+
+/* a pipeline's function: whether it is a fold, and then its constants as the library takes them */
+static BOOL
+alioth_folded(id function, struct rwa_stage_constants *out)
+{
+	memset(out, 0, sizeof(*out));
+	if (function == nil || alioth_folded_class == Nil || object_getClass(function) != alioth_folded_class) {
+		return NO;
+	}
+	out->values = ((AliothFoldedFunction *)function)->_constants;
+	out->count = ((AliothFoldedFunction *)function)->_count;
+	return YES;
+}
+
+/* a fold's stage the library refused with its constants (`why`): Metal's own specialisation's bitcode instead, or nil */
+static NSData *
+alioth_fold_refused(id function, const char *why)
+{
+	static unsigned said;
+	AliothFoldedFunction *fold = function;
+
+	__atomic_fetch_add(&alioth_fold_counts[FF_REFUSED], 1, __ATOMIC_RELAXED);
+	if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 8) {
+		rw_print("metal_fnconst_fold: %s refused with its folded constants (%s) -- made from Metal's own specialisation "
+		         "instead (the first 8 said; metal_stats=1 counts them)\n", [[fold name] UTF8String], why);
+	}
+	id apple = [fold aliothAppleFunction];
+
+	return apple != nil ? ((NSData *(*)(id, SEL))objc_msgSend)(apple, sel_getUid("bitcodeData")) : nil;
+}
+
+/* metal_stats=1's window: "stats: fnconst:", when there is anything to say */
+static void
+alioth_fold_line(void)
+{
+	uint64_t c[FF_N], b[FB_N], backs = 0;
+
+	for (unsigned i = 0; i < FF_N; i++) {
+		c[i] = __atomic_exchange_n(&alioth_fold_counts[i], 0, __ATOMIC_RELAXED);
+	}
+	for (unsigned i = 0; i < FB_N; i++) {
+		b[i] = __atomic_exchange_n(&alioth_fold_backs[i], 0, __ATOMIC_RELAXED);
+		backs += b[i];
+	}
+	if (alioth_fold_mode == 0 || c[FF_FUNCTIONS] + c[FF_PIPELINES] + c[FF_REFUSED] + backs == 0) {
+		return;
+	}
+	rw_print("stats: fnconst: %llu functions made here, Metal's request skipped (%llu without constants; %llu constants "
+	         "set, %llu left undefined), %.3f ms each; %llu pipelines made with folded constants; Metal's own path for %llu "
+	         "(device %llu, descriptor %llu, no base %llu, kind %llu, values %llu, required unset %llu, type %llu, vector "
+	         "%llu); %llu stages refused with their constants, %.1f ms asking Metal for its own\n",
+	         (unsigned long long)c[FF_FUNCTIONS], (unsigned long long)c[FF_NONE], (unsigned long long)c[FF_SET],
+	         (unsigned long long)c[FF_UNDEFINED], c[FF_FUNCTIONS] != 0 ? alioth_ms(c[FF_T]) / (double)c[FF_FUNCTIONS] : 0.0,
+	         (unsigned long long)c[FF_PIPELINES], (unsigned long long)backs, (unsigned long long)b[FB_DEVICE],
+	         (unsigned long long)b[FB_DESCRIPTOR], (unsigned long long)b[FB_BASE], (unsigned long long)b[FB_KIND],
+	         (unsigned long long)b[FB_VALUES], (unsigned long long)b[FB_REQUIRED], (unsigned long long)b[FB_TYPE],
+	         (unsigned long long)b[FB_VECTOR], (unsigned long long)c[FF_REFUSED], alioth_ms(c[FF_APPLE_T]));
+}
+
+/* once, from alioth_stats_setup (when the device is made, before any function of it is asked for): the boot-arg read */
+static void
+alioth_fold_setup(const char *args)
+{
+	static const char key[] = "metal_fnconst_fold=";
+	const char *at = NULL;
+	unsigned mode;
+
+	for (const char *p = strstr(args, key); p != NULL; p = strstr(p + 1, key)) {
+		if (p == args || p[-1] == ' ') {
+			at = p + sizeof(key) - 1;
+		}
+	}
+	if (at == NULL || at[0] < '1' || at[0] > '2' || (at[1] != '\0' && at[1] != ' ')) {
+		return;
+	}
+	mode = (unsigned)(at[0] - '0');
+	if (mesa.render_create_fc == NULL || mesa.compute_create_fc == NULL) {
+		rw_print("metal_fnconst_fold=%u: this compiler library has no rwa_render_create_fc / rwa_compute_create_fc -- "
+		         "nothing folded, Metal specialises as before\n", mode);
+		return;
+	}
+	mach_timebase_info(&alioth_timebase);
+	alioth_folded_class = [AliothFoldedFunction class];
+	alioth_fold_mode = mode;
+	rw_print("metal_fnconst_fold=%u: function constants folded in this driver's own translation, Metal's specialisation "
+	         "request (MTLCompilerService) skipped -- %s\n", mode,
+	         mode == 2 ? "scalars, and vectors of up to 8 bytes" : "scalar constants; a function given a vector one goes "
+	         "Metal's own way");
+}
+
 static id
 alioth_fn_values(id self, SEL _cmd, NSString *name, id values, NSError **error)
 {
 	uint64_t began = mach_absolute_time();
-	id made = alioth_fn_values_imp(self, _cmd, name, values, error);
+	id made = alioth_fold_mode != 0 ? alioth_fold(self, nil, name, values) : nil;   /* (S2.5) */
 
+	if (made == nil) {
+		made = alioth_fn_values_imp(self, _cmd, name, values, error);
+	}
 	alioth_fn_took("-newFunctionWithName:constantValues:", name, began, FC_FUNCTIONS, FC_FUNCTION_T);
 	return made;
 }
@@ -1622,10 +2159,17 @@ static id
 alioth_fn_desc(id self, SEL _cmd, id descriptor, NSError **error)
 {
 	uint64_t began = mach_absolute_time();
-	id made = alioth_fn_desc_imp(self, _cmd, descriptor, error);
-	NSString *name = [descriptor respondsToSelector:@selector(name)] ? ((NSString *(*)(id, SEL))objc_msgSend)(descriptor, @selector(name)) : nil;
+	id made = alioth_fold_mode != 0 ? alioth_fold(self, descriptor, nil, nil) : nil;        /* (S2.5) */
 
-	alioth_fn_took("-newFunctionWithDescriptor:", name, began, FC_FUNCTIONS, FC_FUNCTION_T);
+	if (made == nil) {
+		made = alioth_fn_desc_imp(self, _cmd, descriptor, error);
+	}
+	if (alioth_stats_on) {
+		NSString *name = [descriptor respondsToSelector:@selector(name)] ?
+		    ((NSString *(*)(id, SEL))objc_msgSend)(descriptor, @selector(name)) : nil;
+
+		alioth_fn_took("-newFunctionWithDescriptor:", name, began, FC_FUNCTIONS, FC_FUNCTION_T);
+	}
 	return made;
 }
 
@@ -1640,10 +2184,11 @@ alioth_bitcode(id self, SEL _cmd)
 	return data;
 }
 
+/* (S2.5: also for metal_fnconst_fold alone, `timed_too` NO -- then -bitcodeData is left as it is) */
 static void
-alioth_time_functions(void)
+alioth_time_functions(BOOL timed_too)
 {
-	Class library = objc_lookUpClass("_MTLLibrary"), function = objc_lookUpClass("_MTLFunction");
+	Class library = objc_lookUpClass("_MTLLibrary"), function = timed_too ? objc_lookUpClass("_MTLFunction") : Nil;
 	Method m;
 	unsigned timed = 0;
 
@@ -1666,8 +2211,13 @@ alioth_time_functions(void)
 		alioth_bitcode_imp = (id (*)(id, SEL))method_setImplementation(m, (IMP)alioth_bitcode);
 		timed++;
 	}
-	rw_print("metal_stats=1: Metal's own function making timed (%u of 4 methods found: _MTLLibrary %s, _MTLFunction %s)\n",
-	         timed, library != Nil ? "yes" : "no", function != Nil ? "yes" : "no");
+	if (timed_too) {
+		rw_print("metal_stats=1: Metal's own function making timed (%u of 4 methods found: _MTLLibrary %s, _MTLFunction "
+		         "%s)\n", timed, library != Nil ? "yes" : "no", function != Nil ? "yes" : "no");
+	} else {
+		rw_print("metal_fnconst_fold: %u of _MTLLibrary's 3 function methods taken over (%s)\n", timed,
+		         library != Nil ? "the class found" : "no _MTLLibrary: nothing folded");
+	}
 }
 
 /* once, when the device is made: the boot-arg read, and -nextDrawable timed when it is on */
@@ -1682,7 +2232,14 @@ alioth_stats_setup(void)
 		Class layer;
 		Method m;
 
-		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0 || strstr(args, "metal_stats=1") == NULL) {
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
+			return;
+		}
+		alioth_fold_setup(args);        /* (2026-12-14, S2.5) metal_fnconst_fold= */
+		if (strstr(args, "metal_stats=1") == NULL) {
+			if (alioth_fold_mode != 0) {
+				alioth_time_functions(NO);      /* (the fold's own swaps, nothing timed) */
+			}
 			return;
 		}
 		mach_timebase_info(&alioth_timebase);
@@ -1694,7 +2251,7 @@ alioth_stats_setup(void)
 		alioth_stats_on = true;
 		rw_print("metal_stats=1: where command buffers' time goes, a line every 2 s (-nextDrawable %s)\n",
 		         m != NULL ? "timed too" : "not found, not timed");
-		alioth_time_functions();        /* (2026-12-13, S2.4) */
+		alioth_time_functions(YES);     /* (2026-12-13, S2.4) */
 	});
 }
 
@@ -1932,6 +2489,13 @@ GPU_LOCKED(int, argbuf_encode_sampler, (struct rwa_buffer *d, size_t o, unsigned
 GPU_LOCKED(struct rwa_render *, render_create, (struct rwa_device *d, const void *fb, size_t fn, const char *fe,
     const void *vb, size_t vn, const char *ve, const struct rwa_render_shape *s, struct rwa_render_info *i, char *w,
     size_t ws), (d, fb, fn, fe, vb, vn, ve, s, i, w, ws))
+/* (2026-12-14, S2.5) the same two with a fold's constants (metal_fnconst_fold=1), under the lock as they are */
+GPU_LOCKED(struct rwa_render *, render_create_fc, (struct rwa_device *d, const void *vb, size_t vn, const char *ve,
+    const void *fb, size_t fn, const char *fe, const struct rwa_render_shape *s, struct rwa_stage_constants *vc,
+    struct rwa_stage_constants *fc, struct rwa_render_info *i, char *w, size_t ws), (d, vb, vn, ve, fb, fn, fe, s, vc, fc,
+    i, w, ws))
+GPU_LOCKED(struct rwa_compute *, compute_create_fc, (struct rwa_device *d, const void *bc, size_t n, const char *e,
+    struct rwa_stage_constants *c, struct rwa_compute_info *i, char *w, size_t ws), (d, bc, n, e, c, i, w, ws))
 GPU_LOCKED_VOID(render_destroy, (struct rwa_render *r), (r))
 GPU_LOCKED(int, render_draw, (struct rwa_render *r, const struct rwa_draw *dr, char *w, size_t ws), (r, dr, w, ws))
 GPU_LOCKED(int, render_clear, (struct rwa_device *d, struct rwa_texture *const *c, unsigned n, const float *cc,
@@ -2395,6 +2959,8 @@ mesa_available(void)
 	*(void **)&mesa.query_end = dlsym(mesa.handle, "rwa_query_end");
 	*(void **)&mesa.query_result = dlsym(mesa.handle, "rwa_query_result");
 	*(void **)&mesa.query_destroy = dlsym(mesa.handle, "rwa_query_destroy");
+	*(void **)&mesa.render_create_fc = dlsym(mesa.handle, "rwa_render_create_fc");     /* (2026-12-14, S2.5) */
+	*(void **)&mesa.compute_create_fc = dlsym(mesa.handle, "rwa_compute_create_fc");
 	if (mesa.device_open == NULL || mesa.compute_create == NULL || mesa.dispatch == NULL ||
 	    mesa.texture_create == NULL || mesa.sampler_create == NULL) {
 		/* rwa_dispatch's arguments changed when textures were added to the contract, so
@@ -2436,6 +3002,8 @@ mesa_available(void)
 	GPU_LOCK_WRAP(argbuf_encode_texture);
 	GPU_LOCK_WRAP(argbuf_encode_sampler);
 	GPU_LOCK_WRAP(render_create);
+	GPU_LOCK_WRAP(render_create_fc);        /* (2026-12-14, S2.5) */
+	GPU_LOCK_WRAP(compute_create_fc);
 	GPU_LOCK_WRAP(render_destroy);
 	GPU_LOCK_WRAP(render_draw);
 	GPU_LOCK_WRAP(render_clear);
@@ -4316,12 +4884,61 @@ alioth_metal_plugin_strict_once(void)
 	char why[512] = { 0 };
 	struct rwa_render_info info = { 0 };
 	uint64_t made = mach_absolute_time();
-	struct rwa_render *render = mesa.render_create(_mesa,
-	    vertex_air != nil ? [vertex_air bytes] : NULL,
-	    vertex_air != nil ? [vertex_air length] : 0,
-	    vertex != nil ? [[vertex name] UTF8String] : NULL,
-	    fragment_air != nil ? [fragment_air bytes] : NULL, fragment_air != nil ? [fragment_air length] : 0,
-	    fragment != nil ? [[fragment name] UTF8String] : NULL, &shape, &info, why, sizeof(why));
+	/*
+	 * (2026-12-14, S2.5) metal_fnconst_fold=1: a stage whose function is a fold (AliothFoldedFunction) goes with the
+	 * constants it carries (rwa_render_create_fc); a stage the library refuses to translate with them is made from
+	 * Metal's own specialisation instead (alioth_fold_refused), and the pipeline asked for again -- at most twice.
+	 */
+	struct rwa_stage_constants vertex_fc, fragment_fc;
+	BOOL vertex_fold = alioth_folded(vertex, &vertex_fc), fragment_fold = alioth_folded(fragment, &fragment_fc);
+	struct rwa_render *render = NULL;
+
+	if (mesa.render_create_fc == NULL && vertex_fold) {
+		vertex_air = alioth_fold_refused(vertex, "this compiler library has no rwa_render_create_fc");
+		vertex_fold = NO;
+	}
+	if (mesa.render_create_fc == NULL && fragment_fold) {
+		fragment_air = alioth_fold_refused(fragment, "this compiler library has no rwa_render_create_fc");
+		fragment_fold = NO;
+	}
+	for (unsigned attempt = 0; attempt < 3; attempt++) {
+		/* (a stage whose bitcode could not be had -- Metal's own specialisation failed too, said by
+		 * -aliothAppleFunction -- is not made into a generated vertex stage or a depth-only pipeline) */
+		if ((vertex != nil && vertex_air == nil) || (fragment != nil && fragment_air == nil)) {
+			if (why[0] == '\0') {
+				snprintf(why, sizeof(why), "a folded function's own specialisation by Metal failed");
+			}
+			break;
+		}
+		if (vertex_fold || fragment_fold) {
+			render = mesa.render_create_fc(_mesa, vertex_air != nil ? [vertex_air bytes] : NULL,
+			    vertex_air != nil ? [vertex_air length] : 0, vertex != nil ? [[vertex name] UTF8String] : NULL,
+			    fragment_air != nil ? [fragment_air bytes] : NULL, fragment_air != nil ? [fragment_air length] : 0,
+			    fragment != nil ? [[fragment name] UTF8String] : NULL, &shape, vertex_fold ? &vertex_fc : NULL,
+			    fragment_fold ? &fragment_fc : NULL, &info, why, sizeof(why));
+		} else {
+			render = mesa.render_create(_mesa,
+			    vertex_air != nil ? [vertex_air bytes] : NULL,
+			    vertex_air != nil ? [vertex_air length] : 0,
+			    vertex != nil ? [[vertex name] UTF8String] : NULL,
+			    fragment_air != nil ? [fragment_air bytes] : NULL, fragment_air != nil ? [fragment_air length] : 0,
+			    fragment != nil ? [[fragment name] UTF8String] : NULL, &shape, &info, why, sizeof(why));
+		}
+		if (render != NULL || !((vertex_fold && vertex_fc.refused) || (fragment_fold && fragment_fc.refused))) {
+			break;
+		}
+		if (vertex_fold && vertex_fc.refused) {
+			vertex_air = alioth_fold_refused(vertex, why);
+			vertex_fold = NO;
+		}
+		if (fragment_fold && fragment_fc.refused) {
+			fragment_air = alioth_fold_refused(fragment, why);
+			fragment_fold = NO;
+		}
+	}
+	if (render != NULL && (vertex_fold || fragment_fold)) {
+		__atomic_fetch_add(&alioth_fold_counts[FF_PIPELINES], 1, __ATOMIC_RELAXED);
+	}
 
 	alioth_stat(ST_PIPELINE, made);         /* (the K40's, 11-16: metal_stats=1 says what making pipelines costs) */
 
@@ -5148,9 +5765,34 @@ alioth_metal_plugin_strict_once(void)
 	char why[512] = { 0 };
 	struct rwa_compute_info info = { 0 };
 	uint64_t made = mach_absolute_time();
-	struct rwa_compute *compute = mesa.compute_create(_mesa, [air bytes], [air length],
-							  [[function name] UTF8String], &info,
-							  why, sizeof(why));
+	/* (2026-12-14, S2.5) metal_fnconst_fold=1: a fold's kernel with its constants (rwa_compute_create_fc), and from
+	 * Metal's own specialisation when the library refuses it with them (as the render pipelines above) */
+	struct rwa_stage_constants fc;
+	BOOL fold = alioth_folded(function, &fc);
+	struct rwa_compute *compute = NULL;
+
+	if (fold && mesa.compute_create_fc == NULL) {
+		air = alioth_fold_refused(function, "this compiler library has no rwa_compute_create_fc");
+		fold = NO;
+	}
+	if (fold) {
+		compute = mesa.compute_create_fc(_mesa, [air bytes], [air length], [[function name] UTF8String], &fc, &info,
+		    why, sizeof(why));
+		if (compute == NULL && fc.refused) {
+			air = alioth_fold_refused(function, why);
+			fold = NO;
+		}
+	}
+	if (compute == NULL && !fold && air != nil) {
+		compute = mesa.compute_create(_mesa, [air bytes], [air length],
+					      [[function name] UTF8String], &info,
+					      why, sizeof(why));
+	} else if (compute == NULL && air == nil && why[0] == '\0') {
+		snprintf(why, sizeof(why), "a folded function's own specialisation by Metal failed");
+	}
+	if (compute != NULL && fold) {
+		__atomic_fetch_add(&alioth_fold_counts[FF_PIPELINES], 1, __ATOMIC_RELAXED);
+	}
 
 	alioth_stat(ST_PIPELINE, made);
 	if (compute == NULL) {
