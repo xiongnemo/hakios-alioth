@@ -859,7 +859,7 @@ static id (*alioth_next_drawable_imp)(id, SEL);
  * and the YCbCr copies' conversions.
  */
 enum { FC_TEXTURES, FC_TEXTURE_BYTES, FC_TEXTURE_T, FC_SURFACES, FC_SURFACE_T, FC_WRITES, FC_WRITE_BYTES, FC_WRITE_T,
-	FC_YCBCR, FC_YCBCR_T, FC_N };
+	FC_YCBCR, FC_YCBCR_T, FC_FUNCTIONS, FC_FUNCTION_T, FC_BITCODES, FC_BITCODE_T, FC_N };
 static uint64_t alioth_frame_t[ST_N], alioth_frame_n[ST_N], alioth_frame_c[FC_N];
 
 static void
@@ -1550,6 +1550,106 @@ alioth_next_drawable(id layer, SEL selector)
 	return drawable;
 }
 
+/*
+ * (2026-12-13, S2.4) with metal_stats=1: what METAL ITSELF spends making a function before this driver sees it -- the
+ * 12-13 breakdown of the compositor's long frames (ca_frames=1) found 90 % of a 500-690 ms frame outside the driver's
+ * own work, at the first opening of a screen (Control Center), where CoreAnimation asks for new variants of its
+ * shaders through function constants. -[_MTLLibrary newFunctionWithName:(constantValues:error:)],
+ * -newFunctionWithDescriptor:error: and -[_MTLFunction bitcodeData] timed (counts for ca_frames=1's long-frame line);
+ * one that takes over 20 ms is said with its name (at most 40 lines).
+ */
+static id (*alioth_fn_plain_imp)(id, SEL, NSString *);
+static id (*alioth_fn_values_imp)(id, SEL, NSString *, id, NSError **);
+static id (*alioth_fn_desc_imp)(id, SEL, id, NSError **);
+static id (*alioth_bitcode_imp)(id, SEL);
+static unsigned alioth_fn_said;
+
+static void
+alioth_fn_took(const char *how, NSString *name, uint64_t began, unsigned count, unsigned time)
+{
+	uint64_t took = mach_absolute_time() - began;
+
+	alioth_frame_count(count, 1);
+	alioth_frame_count(time, took);
+	if (alioth_ms(took) > 20.0 && alioth_fn_said < 40) {
+		alioth_fn_said++;
+		rw_print("metal_stats: Metal's %s took %.1f ms (%s)\n", how, alioth_ms(took),
+		         name != nil ? [[name description] UTF8String] : "?");
+	}
+}
+
+static id
+alioth_fn_plain(id self, SEL _cmd, NSString *name)
+{
+	uint64_t began = mach_absolute_time();
+	id made = alioth_fn_plain_imp(self, _cmd, name);
+
+	alioth_fn_took("-newFunctionWithName:", name, began, FC_FUNCTIONS, FC_FUNCTION_T);
+	return made;
+}
+
+static id
+alioth_fn_values(id self, SEL _cmd, NSString *name, id values, NSError **error)
+{
+	uint64_t began = mach_absolute_time();
+	id made = alioth_fn_values_imp(self, _cmd, name, values, error);
+
+	alioth_fn_took("-newFunctionWithName:constantValues:", name, began, FC_FUNCTIONS, FC_FUNCTION_T);
+	return made;
+}
+
+static id
+alioth_fn_desc(id self, SEL _cmd, id descriptor, NSError **error)
+{
+	uint64_t began = mach_absolute_time();
+	id made = alioth_fn_desc_imp(self, _cmd, descriptor, error);
+	NSString *name = [descriptor respondsToSelector:@selector(name)] ? ((NSString *(*)(id, SEL))objc_msgSend)(descriptor, @selector(name)) : nil;
+
+	alioth_fn_took("-newFunctionWithDescriptor:", name, began, FC_FUNCTIONS, FC_FUNCTION_T);
+	return made;
+}
+
+static id
+alioth_bitcode(id self, SEL _cmd)
+{
+	uint64_t began = mach_absolute_time();
+	id data = alioth_bitcode_imp(self, _cmd);
+	NSString *name = [self respondsToSelector:@selector(name)] ? ((NSString *(*)(id, SEL))objc_msgSend)(self, @selector(name)) : nil;
+
+	alioth_fn_took("-bitcodeData", name, began, FC_BITCODES, FC_BITCODE_T);
+	return data;
+}
+
+static void
+alioth_time_functions(void)
+{
+	Class library = objc_lookUpClass("_MTLLibrary"), function = objc_lookUpClass("_MTLFunction");
+	Method m;
+	unsigned timed = 0;
+
+	if (library != Nil && (m = class_getInstanceMethod(library, sel_registerName("newFunctionWithName:"))) != NULL) {
+		alioth_fn_plain_imp = (id (*)(id, SEL, NSString *))method_setImplementation(m, (IMP)alioth_fn_plain);
+		timed++;
+	}
+	if (library != Nil &&
+	    (m = class_getInstanceMethod(library, sel_registerName("newFunctionWithName:constantValues:error:"))) != NULL) {
+		alioth_fn_values_imp = (id (*)(id, SEL, NSString *, id, NSError **))method_setImplementation(m,
+		    (IMP)alioth_fn_values);
+		timed++;
+	}
+	if (library != Nil &&
+	    (m = class_getInstanceMethod(library, sel_registerName("newFunctionWithDescriptor:error:"))) != NULL) {
+		alioth_fn_desc_imp = (id (*)(id, SEL, id, NSError **))method_setImplementation(m, (IMP)alioth_fn_desc);
+		timed++;
+	}
+	if (function != Nil && (m = class_getInstanceMethod(function, sel_registerName("bitcodeData"))) != NULL) {
+		alioth_bitcode_imp = (id (*)(id, SEL))method_setImplementation(m, (IMP)alioth_bitcode);
+		timed++;
+	}
+	rw_print("metal_stats=1: Metal's own function making timed (%u of 4 methods found: _MTLLibrary %s, _MTLFunction %s)\n",
+	         timed, library != Nil ? "yes" : "no", function != Nil ? "yes" : "no");
+}
+
 /* once, when the device is made: the boot-arg read, and -nextDrawable timed when it is on */
 static void
 alioth_stats_setup(void)
@@ -1574,6 +1674,7 @@ alioth_stats_setup(void)
 		alioth_stats_on = true;
 		rw_print("metal_stats=1: where command buffers' time goes, a line every 2 s (-nextDrawable %s)\n",
 		         m != NULL ? "timed too" : "not found, not timed");
+		alioth_time_functions();        /* (2026-12-13, S2.4) */
 	});
 }
 
@@ -15720,7 +15821,8 @@ alioth_frame_say(const uint64_t *marks, unsigned n, double frame_ms)
 	         "%.1f ms of the library, flush %.1f ms, GPU %.1f ms), finish %llu x %.1f ms, waitUntilCompleted %llu x %.1f ms, "
 	         "the lock held elsewhere %llu x %.1f ms, nextDrawable %llu x %.1f ms, blits %llu + %llu by the GPU, pipelines "
 	         "made %llu in %.1f ms [these with metal_stats=1]; textures made %llu (%.1f MB as one level, %.1f ms), over "
-	         "IOSurfaces %llu (%.1f ms), the processor's writes %llu (%.1f MB, %.1f ms), YCbCr copies %llu (%.1f ms)\n",
+	         "IOSurfaces %llu (%.1f ms), the processor's writes %llu (%.1f MB, %.1f ms), YCbCr copies %llu (%.1f ms); "
+	         "Metal's own: functions made %llu (%.1f ms), bitcodeData %llu (%.1f ms) [metal_stats=1]\n",
 	         frame_ms, (unsigned long long)c[ST_ENCODE], alioth_ms(t[ST_ENCODE]), alioth_ms(t[ST_RUN]),
 	         (unsigned long long)c[ST_DRAW], alioth_ms(t[ST_DRAW]), alioth_ms(t[ST_FLUSH]), alioth_ms(t[ST_GPU]),
 	         (unsigned long long)c[ST_FINISH], alioth_ms(t[ST_FINISH]), (unsigned long long)c[ST_WAIT],
@@ -15730,7 +15832,8 @@ alioth_frame_say(const uint64_t *marks, unsigned n, double frame_ms)
 	         (unsigned long long)f[FC_TEXTURES], f[FC_TEXTURE_BYTES] / 1048576.0, alioth_ms(f[FC_TEXTURE_T]),
 	         (unsigned long long)f[FC_SURFACES], alioth_ms(f[FC_SURFACE_T]), (unsigned long long)f[FC_WRITES],
 	         f[FC_WRITE_BYTES] / 1048576.0, alioth_ms(f[FC_WRITE_T]), (unsigned long long)f[FC_YCBCR],
-	         alioth_ms(f[FC_YCBCR_T]));
+	         alioth_ms(f[FC_YCBCR_T]), (unsigned long long)f[FC_FUNCTIONS], alioth_ms(f[FC_FUNCTION_T]),
+	         (unsigned long long)f[FC_BITCODES], alioth_ms(f[FC_BITCODE_T]));
 }
 
 __attribute__((constructor))
