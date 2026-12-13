@@ -253,12 +253,40 @@ static pthread_t render_thread;                 /* the thread of the last frame 
 static uint64_t render_frames, render_longest;  /* since the last 60 s line (mach time) */
 static int render_watched;                      /* the watchdog runs (render_watchdog_start) */
 
+/*
+ * (2026-12-13, S2.4) boot-arg ca_frames=1 (off by default): every frame of the window server timed (render_update,
+ * below) whichever renderer draws it, and a line every 10 s that had frames: how many, how many took longer than 8.3,
+ * 16.7, 33.3 and 100 ms, their time in all and the longest. The owner saw the lock screen stutter with the compositor
+ * on Metal (12-13, cagray); this measures it the same way for OpenGL ES and for Metal.
+ */
+static int frames_on;                           /* frames_start() ran */
+static const char *frames_renderer = "OpenGL ES";
+static uint64_t frames_limits[4];               /* 8.3, 16.7, 33.3 and 100 ms in mach time */
+static uint64_t frames_n, frames_over[4], frames_busy, frames_longest;  /* since the last line (mach time) */
+
+static void
+frames_count(uint64_t took)
+{
+	uint64_t was = __atomic_load_n(&frames_longest, __ATOMIC_RELAXED);
+
+	__atomic_fetch_add(&frames_n, 1, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&frames_busy, took, __ATOMIC_RELAXED);
+	for (unsigned i = 0; i < 4; i++) {
+		if (took > frames_limits[i]) {
+			__atomic_fetch_add(&frames_over[i], 1, __ATOMIC_RELAXED);
+		}
+	}
+	while (took > was && !__atomic_compare_exchange_n(&frames_longest, &was, took, false, __ATOMIC_RELAXED,
+	    __ATOMIC_RELAXED)) {
+	}
+}
+
 static uintptr_t
 my_render_update(void *server, void *update, unsigned *flags)
 {
 	uint64_t began = 0;
 
-	if (render_watched) {
+	if (render_watched || __atomic_load_n(&frames_on, __ATOMIC_ACQUIRE)) {
 		began = mach_absolute_time();
 		render_thread = pthread_self();
 		__atomic_store_n(&render_began, began, __ATOMIC_RELEASE);
@@ -272,6 +300,9 @@ my_render_update(void *server, void *update, unsigned *flags)
 		__atomic_fetch_add(&render_frames, 1, __ATOMIC_RELAXED);
 		while (took > was && !__atomic_compare_exchange_n(&render_longest, &was, took, false, __ATOMIC_RELAXED,
 		    __ATOMIC_RELAXED)) {
+		}
+		if (__atomic_load_n(&frames_on, __ATOMIC_RELAXED)) {
+			frames_count(took);
 		}
 	}
 	if (calls_render++ < 6) {
@@ -2742,6 +2773,63 @@ render_watchdog_start(const char *arguments, void *metal)
 	pthread_attr_destroy(&attr);
 }
 
+/* (2026-12-13, S2.4) ca_frames=1: the line every 10 s (frames_count above), only for 10 s that had frames */
+static void *
+frames_thread(void *argument)
+{
+	mach_timebase_info_data_t tb;
+
+	(void)argument;
+	mach_timebase_info(&tb);
+	pthread_setname_np("hakios.ca_frames");
+	for (;;) {
+		uint64_t n, over[4], busy, longest;
+
+		sleep(10);
+		n = __atomic_exchange_n(&frames_n, 0, __ATOMIC_RELAXED);
+		busy = __atomic_exchange_n(&frames_busy, 0, __ATOMIC_RELAXED);
+		longest = __atomic_exchange_n(&frames_longest, 0, __ATOMIC_RELAXED);
+		for (unsigned i = 0; i < 4; i++) {
+			over[i] = __atomic_exchange_n(&frames_over[i], 0, __ATOMIC_RELAXED);
+		}
+		if (n == 0) {
+			continue;
+		}
+		double ms = (double)tb.numer / tb.denom / 1e6;
+
+		say("hakios: ca_frames=1 (%s): %llu frames in the last 10 s; over 8.3 ms %llu, over 16.7 ms %llu, over 33.3 ms "
+		    "%llu, over 100 ms %llu; %.0f ms in all, %.2f ms each, the longest %.1f ms\n", frames_renderer,
+		    (unsigned long long)n, (unsigned long long)over[0], (unsigned long long)over[1],
+		    (unsigned long long)over[2], (unsigned long long)over[3], (double)busy * ms, (double)busy * ms / n,
+		    (double)longest * ms);
+	}
+	return NULL;
+}
+
+static void
+frames_start(const char *renderer)
+{
+	static const double limits_ms[4] = { 8.333, 16.667, 33.333, 100.0 };
+	mach_timebase_info_data_t tb;
+	pthread_t thread;
+	pthread_attr_t attr;
+
+	mach_timebase_info(&tb);
+	for (unsigned i = 0; i < 4; i++) {
+		frames_limits[i] = (uint64_t)(limits_ms[i] * 1e6 * tb.denom / tb.numer);
+	}
+	frames_renderer = renderer;
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	if (pthread_create(&thread, &attr, frames_thread, NULL) != 0) {
+		say("hakios: ca_frames=1: no thread for it: frames not timed\n");
+	} else {
+		__atomic_store_n(&frames_on, 1, __ATOMIC_RELEASE);
+		say("hakios: ca_frames=1: the window server's frames timed (%s), a line every 10 s that had frames\n", renderer);
+	}
+	pthread_attr_destroy(&attr);
+}
+
 __attribute__((constructor))
 static void
 hakios_init(void)
@@ -2795,11 +2883,17 @@ hakios_init(void)
 		 * /private/var/tmp/ca_metal.strikes: after two failed starts it registers nothing and CoreAnimation stays on
 		 * OpenGL ES, as without the boot-arg). Off by default: OpenGL ES, as before.
 		 */
+		const char *renderer = "OpenGL ES";     /* (for ca_frames=1's line) */
+
 		if (boot_word(arguments, "ca_metal=1")) {
 			void *metal = dlopen("/redwood/lib/libhakios.metal.dylib", RTLD_NOW);
+			int (*on_metal)(void) = metal != NULL ? (int (*)(void))dlsym(metal, "alioth_ca_metal_is_armed") : NULL;
 
 			say("hakios: ca_metal=1: the Metal driver %s\n", metal != NULL ? "loaded into the window server" :
 			    "NOT loaded (an image without METAL=1?): OpenGL ES");
+			if (on_metal != NULL && on_metal()) {
+				renderer = "Metal";
+			}
 			render_watchdog_start(arguments, metal);
 			/* (2026-12-12, S2.0 e2) ca_metal_ycbcr=plane: CA's YCbCr surfaces as two planes (metal_ycbcr_planes) */
 			if (boot_word(arguments, "ca_metal_ycbcr=plane")) {
@@ -2810,6 +2904,9 @@ hakios_init(void)
 				    "cleared once its Metal context is made" : "the Metal driver did not register its device here: "
 				    "nothing done");
 			}
+		}
+		if (boot_word(arguments, "ca_frames=1")) {
+			frames_start(renderer);         /* (2026-12-13, S2.4) */
 		}
 		opengl_es();
 		window_server_fixes();
