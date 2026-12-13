@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- AliothMetal.bundle's Info.plist (src/alioth_metal_plugin.m; build.sh puts it in /redwood/lib/AliothMetal.bundle).
+	     Metal reads none of it: NSBundle needs the executable's name, and the principal class is what Metal takes when
+	     the class the kernel names (MetalPluginClassName) is not found by name. -->
+	<key>CFBundleIdentifier</key>
+	<string>com.hakios.aliothmetal</string>
+	<key>CFBundleName</key>
+	<string>AliothMetal</string>
+	<key>CFBundleExecutable</key>
+	<string>AliothMetal</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>NSPrincipalClass</key>
+	<string>AliothMetalPlugin</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>iPhoneOS</string>
+	</array>
+	<key>MinimumOSVersion</key>
+	<string>16.5</string>
+</dict>
+</plist>

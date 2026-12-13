@@ -484,7 +484,8 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 			# tree of its own by tools/mk-mesa-metal.sh, OpenGL ES's untouched), and the driver over Metal's own
 			# private classes, libhakios.metal.dylib (src/alioth_metal.m, src/alioth_drawable.m: hackios-xnu-
 			# userland a79ff07's, MIT). No ARC and -lobjc, as there: it links _OBJC_CLASS_$__MTLDevice itself.
-			# An application registers its device (Metal Check); nothing in the system loads it.
+			# An application registers its device (Metal Check); nothing in the system loads it (with the boot-arg
+			# metal_plugin=1 Metal's own discovery does, through the plug-in below, where its rules allow).
 			MM=../xnu-deps/build/mesa-metal/out
 			[ "$(cat $MM/built-from 2>/dev/null)" = "$( (for p in ../tools/mesa/*.patch; do
 				[ "$(basename "$p")" = air-ir3.patch ] || cat "$p"; done; cat ../tools/mesa/metal/*.patch \
@@ -497,6 +498,23 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 			llvm-nm -n --defined-only obj/libhakios.metal.dylib > obj/libhakios.metal.dylib.nm 2>/dev/null ||
 				rm -f obj/libhakios.metal.dylib.nm
 			[ -f $MM/libhakios.air.nm ] && cp $MM/libhakios.air.nm obj/libhakios.air.dylib.nm
+			# (2026-12-13) the Metal plug-in AliothMetal.bundle's executable (src/alioth_metal_plugin.m): the small class
+			# Metal's own discovery loads in every process that asks for a device once the kernel names it (boot-arg
+			# metal_plugin=1); it decides per process and hands Metal this driver's AliothMetalDevice, or nothing. A
+			# bundle (MH_BUNDLE), no ARC as the driver; ad hoc signed when ldid is here, without entitlements (unsigned
+			# it loads too, as every library in /redwood/lib does). The root takes it into lib/AliothMetal.bundle below.
+			$DYN -bundle -framework Foundation -framework IOKit -framework Metal -lobjc -o obj/AliothMetal \
+				src/alioth_metal_plugin.m
+			# (what discovery needs of it: the class, a subclass of Metal's _MTLDevice; no +load of its own)
+			plugin_nm=$(llvm-nm obj/AliothMetal 2> /dev/null || true)
+			if [ -n "$plugin_nm" ]; then
+				grep -q '_OBJC_CLASS_\$_AliothMetalPlugin$' <<< "$plugin_nm" &&
+					grep -q ' U _OBJC_CLASS_\$__MTLDevice$' <<< "$plugin_nm" ||
+					{ echo "build.sh: obj/AliothMetal has no AliothMetalPlugin, or it is not a _MTLDevice" >&2; exit 1; }
+				echo "build.sh: the Metal plug-in AliothMetal: class AliothMetalPlugin, a subclass of _MTLDevice"
+			fi
+			{ ${LDID:-ldid} -S obj/AliothMetal 2>/dev/null && echo "build.sh: the Metal plug-in AliothMetal, ad hoc signed"; } ||
+			  echo "build.sh: no ldid: the Metal plug-in AliothMetal is unsigned"
 			# (12-06, R-9 S1) CoreAnimation's own Metal renderer offscreen on this device, from a root shell:
 			# +[CARenderer rendererWithMTLTexture:options:] into an IOSurface, read back, pixels checked
 			# (src/ca_metal_probe.m; it dlopens libhakios.metal.dylib itself; backboardd untouched)
@@ -605,6 +623,13 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		cp obj/libhakios.air.dylib obj/libhakios.metal.dylib root/lib/
 		cp obj/air_metal_test root/bin/
 		if [ -f obj/ca_metal_probe ]; then cp obj/ca_metal_probe root/bin/; fi
+		# (2026-12-13) the Metal plug-in, which the system image's /System/Library/Extensions/AliothMetal.bundle links
+		# to (below); Metal opens it only where the kernel names it (boot-arg metal_plugin=1)
+		if [ -f obj/AliothMetal ]; then
+			mkdir -p root/lib/AliothMetal.bundle
+			cp obj/AliothMetal root/lib/AliothMetal.bundle/
+			cp src/alioth_metal_plugin.plist root/lib/AliothMetal.bundle/Info.plist
+		fi
 	fi
 	# a program is not started with a library that is not there: it would not start at all
 	echo "$INJECT" | while read -r library names; do
@@ -1292,6 +1317,12 @@ elif [ -f $IOS/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	# our audio device, where the audio server looks for such plug-ins (and for no others: Apple's are left out)
 	mkdir -p sysroot/System/Library/Audio/Plug-Ins/HAL
 	ln -s /redwood/lib/HakiosAudio.driver sysroot/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver
+	# (2026-12-13) the port's Metal plug-in where Metal's own discovery looks (the only folder it takes): with the boot-arg
+	# metal_plugin=1 the kernel's accelerator names "AliothMetal" (src/alioth_metal_plugin.m). A link into the root disk,
+	# as the audio device's: the plug-in comes with the root, never with this image. A root without the Metal driver
+	# leaves it dangling, and Metal then finds no bundle and no device -- as without the boot-arg.
+	mkdir -p sysroot/System/Library/Extensions
+	ln -sfn /redwood/lib/AliothMetal.bundle sysroot/System/Library/Extensions/AliothMetal.bundle
 	# the OS cryptex: on a device a separate volume grafted at /System/Cryptexes/OS. It holds the dyld
 	# shared cache (dyld looks there first) and a few libraries and resources outside the cache.
 	mkdir -p sysroot/System/Cryptexes

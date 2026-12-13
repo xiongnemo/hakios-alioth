@@ -3350,6 +3350,23 @@ alioth_mirror_texture(id device, MTLTextureDescriptor *d, char *base, NSUInteger
 	return made;
 }
 
+/*
+ * (2026-12-13) Metal's own discovery, boot-arg metal_plugin=1 (src/alioth_metal_plugin.m): the plug-in calls this just
+ * before it hands Metal an AliothMetalDevice to start, and the next -initWithAcceleratorPort: on this thread then
+ * answers nil where the compiler library did not open -- a device that refuses every pipeline is no device for a process
+ * that never had one (ca_metal=1 decides the same, alioth_ca_metal_register). Once: an application's own registration
+ * after it (inject_ui.c, when Metal found nothing) starts the device as it always did.
+ */
+static __thread BOOL alioth_plugin_strict;
+
+__attribute__((visibility("default"))) void alioth_metal_plugin_strict_once(void);
+
+__attribute__((visibility("default"))) void
+alioth_metal_plugin_strict_once(void)
+{
+	alioth_plugin_strict = YES;
+}
+
 @implementation AliothMetalDevice
 
 + (void)load
@@ -3359,6 +3376,9 @@ alioth_mirror_texture(id device, MTLTextureDescriptor *d, char *base, NSUInteger
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
 {
+	BOOL strict = alioth_plugin_strict;     /* (taken whatever comes next: once) */
+
+	alioth_plugin_strict = NO;
 	ensure_spi([self class]);
 
 	self = [super init];
@@ -3435,6 +3455,12 @@ alioth_mirror_texture(id device, MTLTextureDescriptor *d, char *base, NSUInteger
 				rw_print("indexed draws: every index walked on the processor (metal_index_walk=1)\n");
 			}
 		}
+	}
+	if (strict && _mesa == NULL) {
+		rw_print("found by Metal's discovery (metal_plugin=1) without the compiler library: no device for this "
+		         "process\n");
+		[self release];         /* (after -[_MTLDevice init]: -dealloc closes the GPU client and the service) */
+		return nil;
 	}
 	alioth_stats_setup();
 	alioth_listener_fix();
