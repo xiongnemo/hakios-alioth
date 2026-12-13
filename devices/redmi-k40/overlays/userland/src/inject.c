@@ -2985,8 +2985,10 @@ hakios_init(void)
 				frames_say = (void (*)(const uint64_t *, unsigned, double))dlsym(metal, "alioth_frame_say");
 			}
 			render_watchdog_start(arguments, metal);
-			/* (2026-12-12, S2.0 e2) ca_metal_ycbcr=plane: CA's YCbCr surfaces as two planes (metal_ycbcr_planes) */
-			if (boot_word(arguments, "ca_metal_ycbcr=plane")) {
+			/* (2026-12-12, S2.0 e2) ca_metal_ycbcr=plane: CA's YCbCr surfaces as two planes (metal_ycbcr_planes) --
+			 * (2026-12-14, the owner's word, after the camera's colours were checked) the DEFAULT with ca_metal=1;
+			 * ca_metal_ycbcr=copy keeps the RGBA8 copy converted on the processor */
+			if (!boot_word(arguments, "ca_metal_ycbcr=copy")) {
 				int (*armed)(void) = metal != NULL ? (int (*)(void))dlsym(metal, "alioth_ca_metal_is_armed") : NULL;
 
 				ycbcr_planes = armed != NULL && armed();

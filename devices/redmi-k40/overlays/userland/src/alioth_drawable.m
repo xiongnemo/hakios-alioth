@@ -472,7 +472,23 @@ static const struct rwd_format rwd_gray_formats[] = {
 	{   1, 'A008', 1, 0, "MTLPixelFormatA8Unorm (alpha)" },
 };
 
-/* metal_gray_surfaces=1 on the boot line (looked up once; two threads racing compute the same answer) */
+/* the boot line has WORD as a word of its own */
+static int
+rwd_boot_word(const char *args, const char *key)
+{
+	size_t n = strlen(key);
+
+	for (const char *at = strstr(args, key); at != NULL; at = strstr(at + 1, key)) {
+		if ((at == args || at[-1] == ' ') && (at[n] == '\0' || at[n] == ' ')) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* metal_gray_surfaces=1 on the boot line -- (2026-12-14, the owner's word) and by default where the boot line has
+ * ca_metal=1 (the compositor on Metal: AssistiveTouch's rings need it), metal_gray_surfaces=0 turning it off there.
+ * Looked up once; two threads racing compute the same answer. */
 static int rwd_gray_state = -1;
 
 static int
@@ -481,17 +497,11 @@ rwd_gray_on(void)
 	if (rwd_gray_state < 0) {
 		char args[1024] = "";
 		size_t len = sizeof(args) - 1;
-		const char *key = "metal_gray_surfaces=1", *at;
-		size_t n = strlen(key);
 		int on = 0;
 
 		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
-			for (at = strstr(args, key); at != NULL; at = strstr(at + 1, key)) {
-				if ((at == args || at[-1] == ' ') && (at[n] == '\0' || at[n] == ' ')) {
-					on = 1;
-					break;
-				}
-			}
+			on = rwd_boot_word(args, "metal_gray_surfaces=1") ||
+			    (rwd_boot_word(args, "ca_metal=1") && !rwd_boot_word(args, "metal_gray_surfaces=0"));
 		}
 		rwd_gray_state = on;
 	}
