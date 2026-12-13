@@ -1662,6 +1662,14 @@ alioth_fn_plain(id self, SEL _cmd, NSString *name)
  * metal_fnconst_fold=2 folds vectors of up to 8 bytes too (CoreAnimation's fc_color_opcodes%d is a uchar3), in the
  * packing air_to_nir.c reads -- component i at bit i x its width, the memcpy of the value -- which nothing has measured
  * yet (air_to_nir.c says so).
+ *
+ * (2026-12-14, the phone at 01:27 with =2: icons left out, colours wrong.) The library translated the fold's BASE
+ * module with the values but kept every argument and varying the values gate off -- CoreAnimation's uber shaders gate
+ * most of theirs -- so fixed_vert_lph_spc read buffers 3 and 4 nobody bound (its draws left out) and put its varyings
+ * in slots Metal's own fragment stage (a refused fold's) did not read. It now translates the module as Metal's
+ * specialisation leaves it (nir_air.h air_to_nir_options.specialize), checks the two stages' varyings against each
+ * other (air_metal.c varyings_agree; a disagreement is a refusal, so Metal's own), and a fold refused once goes to
+ * Metal's own straight away after. The first 24 folds are said with their values by name.
  */
 static unsigned alioth_fold_mode;       /* 0 off, 1 scalar constants, 2 vectors of up to 8 bytes too */
 static Class alioth_folded_class;
@@ -1797,6 +1805,7 @@ alioth_fold_descriptor_more(id descriptor)
 	unsigned _count, _undefined;
 	id _apple;                      /* Metal's own specialisation, once asked for (retained) */
 	BOOL _asked;
+	BOOL _refused;                  /* (12-14) a pipeline's library refused the fold: Metal's own from then on */
 	os_unfair_lock _lock;
 }
 - (id)aliothAppleFunction;
@@ -2001,6 +2010,10 @@ alioth_fold(id library, id descriptor, NSString *name, id values)
 
 	struct rwa_constant *set = calloc(declared_count != 0 ? declared_count : 1, sizeof(*set));
 	unsigned count = 0, undefined = 0;
+	/* (2026-12-14) the values as folded, by name, for the first folds' lines: what the next phone run must show */
+	BOOL say_values = __atomic_load_n(&alioth_fold_said, __ATOMIC_RELAXED) < 24;
+	char listed[2400] = "";
+	size_t used = 0;
 
 	if (set == NULL) {
 		[base release];
@@ -2023,6 +2036,10 @@ alioth_fold(id library, id descriptor, NSString *name, id values)
 				return nil;
 			}
 			undefined++;
+			if (say_values && used < sizeof(listed)) {
+				used += (size_t)snprintf(listed + used, sizeof(listed) - used, " %s[%lu]=undef", [[c name] UTF8String],
+				    (unsigned long)[c index]);
+			}
 			continue;
 		}
 		if (size == 0 || (vector && alioth_fold_mode < 2)) {
@@ -2036,6 +2053,22 @@ alioth_fold(id library, id descriptor, NSString *name, id values)
 		set[count].index = (unsigned)[c index];
 		set[count].bits = bits;
 		count++;
+		if (say_values && used < sizeof(listed)) {
+			char v[40];
+
+			if ((NSUInteger)[c type] == MTLDataTypeFloat) {
+				float f;
+
+				memcpy(&f, bytes, sizeof(f));
+				snprintf(v, sizeof(v), "%g", (double)f);
+			} else if (vector) {
+				snprintf(v, sizeof(v), "0x%0*llx", (int)size * 2, (unsigned long long)bits);   /* (component 0 lowest) */
+			} else {
+				snprintf(v, sizeof(v), "%llu", (unsigned long long)bits);
+			}
+			used += (size_t)snprintf(listed + used, sizeof(listed) - used, " %s[%lu]=%s", [[c name] UTF8String],
+			    (unsigned long)[c index], v);
+		}
 	}
 
 	AliothFoldedFunction *fold = [AliothFoldedFunction alloc];
@@ -2057,24 +2090,50 @@ alioth_fold(id library, id descriptor, NSString *name, id values)
 	__atomic_fetch_add(&alioth_fold_counts[FF_SET], count, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&alioth_fold_counts[FF_UNDEFINED], undefined, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&alioth_fold_counts[FF_T], took, __ATOMIC_RELAXED);
-	if (__atomic_fetch_add(&alioth_fold_said, 1, __ATOMIC_RELAXED) < 24) {
-		rw_print("metal_fnconst_fold: %s made here, Metal's request skipped -- %u constant%s set, %u left undefined, of "
-		         "%lu (%.2f ms)\n", [name UTF8String], count, count == 1 ? "" : "s", undefined,
-		         (unsigned long)declared_count, alioth_ms(took));
+	unsigned nth = __atomic_fetch_add(&alioth_fold_said, 1, __ATOMIC_RELAXED);
+
+	used = MIN(used, sizeof(listed) - 1);   /* (snprintf counts what did not fit) */
+	if (nth < 24) {
+		rw_print("metal_fnconst_fold: %s made here (fold %u, %p), Metal's request skipped -- %u constant%s set, %u left "
+		         "undefined, of %lu (%.2f ms)\n", [name UTF8String], nth + 1, (void *)fold, count, count == 1 ? "" : "s",
+		         undefined, (unsigned long)declared_count, alioth_ms(took));
+		/* the values, name[index]=value, in pieces a console line holds */
+		for (size_t at = 0, piece = 1; say_values && at < used; piece++) {
+			size_t n = MIN(used - at, (size_t)760);
+
+			while (at + n < used && n > 0 && listed[at + n] != ' ') {
+				n--;            /* (cut at a space) */
+			}
+			if (n == 0) {
+				n = MIN(used - at, (size_t)760);
+			}
+			rw_print("metal_fnconst_fold: fold %u values %zu:%.*s\n", nth + 1, piece, (int)n, listed + at);
+			at += n;
+		}
 	}
 	return fold;
 }
 
-/* a pipeline's function: whether it is a fold, and then its constants as the library takes them */
+static NSData *alioth_fold_apple_bitcode(AliothFoldedFunction *fold);
+
+/* a pipeline's function: whether it is a fold, and then its constants as the library takes them. (12-14) A fold the
+ * library refused once is not tried again: NO, and *air (the base's bitcode) becomes Metal's own specialisation's --
+ * nil when that failed too */
 static BOOL
-alioth_folded(id function, struct rwa_stage_constants *out)
+alioth_folded(id function, struct rwa_stage_constants *out, NSData **air)
 {
 	memset(out, 0, sizeof(*out));
 	if (function == nil || alioth_folded_class == Nil || object_getClass(function) != alioth_folded_class) {
 		return NO;
 	}
-	out->values = ((AliothFoldedFunction *)function)->_constants;
-	out->count = ((AliothFoldedFunction *)function)->_count;
+	AliothFoldedFunction *fold = function;
+
+	if (__atomic_load_n(&fold->_refused, __ATOMIC_RELAXED)) {
+		*air = alioth_fold_apple_bitcode(fold);
+		return NO;
+	}
+	out->values = fold->_constants;
+	out->count = fold->_count;
 	return YES;
 }
 
@@ -2086,10 +2145,19 @@ alioth_fold_refused(id function, const char *why)
 	AliothFoldedFunction *fold = function;
 
 	__atomic_fetch_add(&alioth_fold_counts[FF_REFUSED], 1, __ATOMIC_RELAXED);
-	if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 8) {
-		rw_print("metal_fnconst_fold: %s refused with its folded constants (%s) -- made from Metal's own specialisation "
-		         "instead (the first 8 said; metal_stats=1 counts them)\n", [[fold name] UTF8String], why);
+	__atomic_store_n(&fold->_refused, YES, __ATOMIC_RELAXED);     /* (12-14: not tried again, alioth_folded) */
+	if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 16) {
+		rw_print("metal_fnconst_fold: %s (%p) refused with its folded constants (%s) -- made from Metal's own "
+		         "specialisation instead (the first 16 said; metal_stats=1 counts them)\n", [[fold name] UTF8String],
+		         (void *)fold, why);
 	}
+	return alioth_fold_apple_bitcode(fold);
+}
+
+/* Metal's own specialisation of a fold's variant (asked for once, -aliothAppleFunction): its bitcode, or nil */
+static NSData *
+alioth_fold_apple_bitcode(AliothFoldedFunction *fold)
+{
 	id apple = [fold aliothAppleFunction];
 
 	return apple != nil ? ((NSData *(*)(id, SEL))objc_msgSend)(apple, sel_getUid("bitcodeData")) : nil;
@@ -4902,7 +4970,8 @@ alioth_metal_plugin_strict_once(void)
 	 * Metal's own specialisation instead (alioth_fold_refused), and the pipeline asked for again -- at most twice.
 	 */
 	struct rwa_stage_constants vertex_fc, fragment_fc;
-	BOOL vertex_fold = alioth_folded(vertex, &vertex_fc), fragment_fold = alioth_folded(fragment, &fragment_fc);
+	BOOL vertex_fold = alioth_folded(vertex, &vertex_fc, &vertex_air);
+	BOOL fragment_fold = alioth_folded(fragment, &fragment_fc, &fragment_air);
 	struct rwa_render *render = NULL;
 
 	if (mesa.render_create_fc == NULL && vertex_fold) {
@@ -5780,7 +5849,7 @@ alioth_metal_plugin_strict_once(void)
 	/* (2026-12-14, S2.5) metal_fnconst_fold=1: a fold's kernel with its constants (rwa_compute_create_fc), and from
 	 * Metal's own specialisation when the library refuses it with them (as the render pipelines above) */
 	struct rwa_stage_constants fc;
-	BOOL fold = alioth_folded(function, &fc);
+	BOOL fold = alioth_folded(function, &fc, &air);
 	struct rwa_compute *compute = NULL;
 
 	if (fold && mesa.compute_create_fc == NULL) {

@@ -4741,6 +4741,38 @@ stage_constants(void *mem_ctx, const struct rwa_stage_constants *given, struct a
    opts->module_constants = false;
    opts->constants = v;
    opts->num_constants = n;
+   /* (2026-12-14, phone 01:27) and translated as Metal's specialisation leaves the module: what the constants leave
+    * out is left out (no resource, varying slot, attribute or output), what they decide is decided -- without it the
+    * uber shaders kept every gated buffer and varying, so draws were left out for buffers nothing bound and the
+    * stages' varyings sat in different slots (nir_air.h air_to_nir_options.specialize) */
+   opts->specialize = true;
+}
+
+/*
+ * (2026-12-14, S2.5) THE TWO STAGES' VARYINGS AGREE: this library links a vertex output to a fragment input by its
+ * slot (VARYING_SLOT_VAR0 + its place among the stage's own), and each stage numbers what it has. Two stages
+ * specialised alike -- Metal's own pair, or two folded the same way -- agree; a folded stage beside one made otherwise
+ * may not. Every fragment input is looked for among the vertex outputs by the name both give it (air_varying.link);
+ * false, with the sentence written, when one is missing there or sits in another slot.
+ */
+static bool
+varyings_agree(const struct air_shader_info *vinfo, const struct air_shader_info *finfo, char *why, size_t why_size)
+{
+   for (unsigned i = 0; i < finfo->num_varyings; i++) {
+      const struct air_varying *in = &finfo->varyings[i];
+      const struct air_varying *out = NULL;
+      if (!in->link)
+         continue;
+      for (unsigned k = 0; k < vinfo->num_varyings && !out; k++)
+         if (vinfo->varyings[k].link && !strcmp(vinfo->varyings[k].link, in->link))
+            out = &vinfo->varyings[k];
+      if (!out || out->slot != in->slot) {
+         say(why, why_size, "the fragment stage reads %s at varying %d and the vertex stage %s", in->link,
+             (int)in->slot - VARYING_SLOT_VAR0, out ? "writes it at another" : "does not write it");
+         return false;
+      }
+   }
+   return true;
 }
 
 static struct rwa_compute *
@@ -8762,7 +8794,8 @@ translate_disk(struct rwa_device *device, void *mem_ctx, const void *bitcode, si
       uint8_t digest[SHA1_DIGEST_LENGTH];
       char hex[SHA1_DIGEST_STRING_LENGTH];
       const char *e = entry ? entry : "";
-      const uint8_t flags[4] = { opts->module_constants, opts->grid_inputs, opts->library_wrapper, device->software };
+      const uint8_t flags[5] = { opts->module_constants, opts->grid_inputs, opts->library_wrapper, device->software,
+                                 opts->specialize /* (2026-12-14, S2.5) */ };
 
       _mesa_sha1_init(&sha);
       _mesa_sha1_update(&sha, bitcode, size);
@@ -9395,6 +9428,17 @@ render_create(struct rwa_device *device,
              render->vinfo.stage >= MESA_SHADER_VERTEX &&
              render->vinfo.stage < MESA_SHADER_STAGES
                 ? _mesa_shader_stage_to_string(render->vinfo.stage) : "non-vertex");
+         goto fail;
+      }
+      /* (2026-12-14, S2.5) a stage folded with a pipeline's own constants: the two stages' varyings checked against
+       * each other (varyings_agree), and the folded stage(s) said refused when they do not agree -- the caller then
+       * makes them from Metal's own specialisation, which agrees with Metal's own other stage */
+      if ((vertex_given || fragment_given) && fragment_bitcode &&
+          !varyings_agree(&render->vinfo, &render->finfo, why, why_size)) {
+         if (vertex_given)
+            vertex_given->refused = 1;
+         if (fragment_given)
+            fragment_given->refused = 1;
          goto fail;
       }
       /*

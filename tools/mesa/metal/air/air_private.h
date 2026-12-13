@@ -217,7 +217,15 @@ struct air_ctx {
       unsigned location;      /* gl_varying_slot or gl_frag_result */
       unsigned index;         /* dual-source index */
       nir_variable *var;
+      bool absent;            /* (2026-12-14, S2.5) left out by its function-constant predicate (fc_gate) */
    } *outputs;
+
+   /* (2026-12-14, S2.5) air_to_nir_options.specialize: the body's values the pipeline's constants decide
+    * (body_known; value -> uint64_t, or the unknown marker), and what that decided: branches and switches, selects,
+    * blocks not translated, arguments and result fields left out */
+   struct hash_table *known;
+   unsigned decided_branches, decided_selects, pruned_blocks, gated_out;
+   bool in_static_init;    /* (run_static_initializers translating one in place) */
 
    unsigned scratch_size;
    unsigned shared_size;
@@ -237,7 +245,21 @@ struct air_ctx {
     * once on the pipeline's function constants (air_to_nir.c fc_evaluate): the resource indices and predicates
     * VideoToolbox's transfer kernels name by a global. fc_failed: a branch the constants did not decide. */
    bool fc_evaluated, fc_failed;
-   struct air_fc_global { bool known, poisoned; uint64_t v; } *fc_globals;
+   struct air_fc_global {
+      bool known, poisoned;
+      uint64_t v;
+      /* (2026-12-14, S2.5) its bytes as the static initializers leave them, field by field (CoreAnimation's
+       * fc_fragment_shader_config struct), and which of them are known: fc_image */
+      uint8_t *img, *img_known;
+      unsigned img_size;
+      bool no_img;
+   } *fc_globals;
+   /* (2026-12-14, S2.5) the static initializers did something fc_run could not follow (a store it could not place or
+    * value), so they are translated whatever the body reads; and the body read a program-scope variable it could not
+    * decide (air_to_nir_options.specialize translates the initializers only then); where those variables end in
+    * scratch */
+   bool fc_effects_unknown, needs_static_init;
+   unsigned globals_scratch_end;
 
    /* (W10 P3.3) a module that uses simdgroup_matrix or simdgroup_async_copy is translated on METAL'S 32-LANE
     * SIMD-group (air_to_nir.c simd32_module): Apple's 8x8 matrices live two elements a lane on 32 lanes and the
