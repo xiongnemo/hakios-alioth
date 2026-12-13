@@ -2687,7 +2687,10 @@ fc_location(struct air_ctx *c, const struct air_md *node, uint64_t *index, bool 
       return true;
    const char *arg = md_key_str(node, "air.arg_name");
    const char *gname = c->m->globals[g]->base.name;
-   if (!air_fc_locations_enabled())
+   /* (2026-12-14, S2.5) with a pipeline's own constants (specialize: a fold, metal_fnconst_fold) worked out whatever
+    * metal_fc_locations says -- the index is what Metal's specialisation would have made a number; one the static
+    * initializers do not decide is refused below, and the fold goes Metal's own way */
+   if (!air_fc_locations_enabled() && !(c->options && c->options->specialize))
       return air_error(c, "interface: %s's air.location_index is the value of %s, which the module's "
                           "air.static_init computes from function constants (metal_fc_locations=1 works it out)",
                        arg ? arg : "a resource", gname ? gname : "a global");
