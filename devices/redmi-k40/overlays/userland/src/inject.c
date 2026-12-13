@@ -118,12 +118,24 @@ static uintptr_t (*orig_render_update)(void *server, void *update, unsigned *fla
 
 static unsigned calls_ready, calls_ignore, calls_begin, calls_finish, calls_render;
 static int last_ready = -1, last_ignore = -1;
+/* (2026-12-14, S2.4) ca_frames=1: the display's side of each frame, for the 10 s line -- how often the display said it
+ * was not ready for one (CA waits for it: its framebuffers all in use), how often an update was ignored, and the time in
+ * begin_update / finish_update (the swap) -- the compositor on Metal paused for more than 4 refreshes between frames in
+ * Control Center (12-14) while its frames themselves were short */
+static int frames_on;                           /* frames_start() ran (ca_frames=1, below) */
+static uint64_t disp_ready_n, disp_not_ready, disp_ignored, disp_begin_t, disp_finish_t, disp_finish_max, disp_finish_n;
 
 static int
 my_is_ready(void *display)
 {
 	int ready = orig_is_ready(display);
 
+	if (__atomic_load_n(&frames_on, __ATOMIC_RELAXED)) {
+		__atomic_fetch_add(&disp_ready_n, 1, __ATOMIC_RELAXED);
+		if (!ready) {
+			__atomic_fetch_add(&disp_not_ready, 1, __ATOMIC_RELAXED);
+		}
+	}
 	if (ready != last_ready || calls_ready < 3) {
 		say("hakios: is_ready -> %d (call %u, flags %#llx, b233 %#x)\n", ready, calls_ready,
 		    (unsigned long long)DISPLAY_FLAGS(display), DISPLAY_B233(display));
@@ -138,6 +150,9 @@ my_ignore_update_p(void *display, void *update)
 {
 	int ignore = orig_ignore_update_p(display, update) & 1;
 
+	if (ignore && __atomic_load_n(&frames_on, __ATOMIC_RELAXED)) {
+		__atomic_fetch_add(&disp_ignored, 1, __ATOMIC_RELAXED);
+	}
 	if (ignore != last_ignore || calls_ignore < 3) {
 		uint64_t *q = (uint64_t *)((char *)display + 0x220);
 
@@ -155,8 +170,12 @@ my_ignore_update_p(void *display, void *update)
 static uintptr_t
 my_begin_update(void *display, void *update)
 {
+	uint64_t began = mach_absolute_time();
 	uintptr_t r = orig_begin_update(display, update);
 
+	if (__atomic_load_n(&frames_on, __ATOMIC_RELAXED)) {
+		__atomic_fetch_add(&disp_begin_t, mach_absolute_time() - began, __ATOMIC_RELAXED);
+	}
 	if (calls_begin++ < 6) {
 		say("hakios: begin_update -> %#lx (flags %#llx)\n", r, (unsigned long long)DISPLAY_FLAGS(display));
 	}
@@ -166,8 +185,18 @@ my_begin_update(void *display, void *update)
 static uintptr_t
 my_finish_update(void *display, void *update, unsigned flags)
 {
+	uint64_t began = mach_absolute_time();
 	uintptr_t r = orig_finish_update(display, update, flags);
 
+	if (__atomic_load_n(&frames_on, __ATOMIC_RELAXED)) {
+		uint64_t took = mach_absolute_time() - began, was = __atomic_load_n(&disp_finish_max, __ATOMIC_RELAXED);
+
+		__atomic_fetch_add(&disp_finish_t, took, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&disp_finish_n, 1, __ATOMIC_RELAXED);
+		while (took > was && !__atomic_compare_exchange_n(&disp_finish_max, &was, took, false, __ATOMIC_RELAXED,
+		    __ATOMIC_RELAXED)) {
+		}
+	}
 	if (calls_finish++ < 6) {
 		say("hakios: finish_update(%#x) -> %#lx\n", flags, r);
 	}
@@ -260,7 +289,6 @@ static int render_watched;                      /* the watchdog runs (render_wat
  * 16.7, 33.3 and 100 ms, their time in all and the longest. The owner saw the lock screen stutter with the compositor
  * on Metal (12-13, cagray); this measures it the same way for OpenGL ES and for Metal.
  */
-static int frames_on;                           /* frames_start() ran */
 static const char *frames_renderer = "OpenGL ES";
 static uint64_t frames_limits[4];               /* 8.3, 16.7, 33.3 and 100 ms in mach time */
 static uint64_t frames_n, frames_over[4], frames_busy, frames_longest;  /* since the last line (mach time) */
@@ -2819,6 +2847,14 @@ frames_thread(void *argument)
 		for (unsigned i = 0; i < 5; i++) {
 			gaps[i] = __atomic_exchange_n(&frames_gaps[i], 0, __ATOMIC_RELAXED);
 		}
+		/* (2026-12-14) the display's side (my_is_ready .. my_finish_update) */
+		uint64_t rd = __atomic_exchange_n(&disp_ready_n, 0, __ATOMIC_RELAXED);
+		uint64_t nrd = __atomic_exchange_n(&disp_not_ready, 0, __ATOMIC_RELAXED);
+		uint64_t ign = __atomic_exchange_n(&disp_ignored, 0, __ATOMIC_RELAXED);
+		uint64_t bt = __atomic_exchange_n(&disp_begin_t, 0, __ATOMIC_RELAXED);
+		uint64_t ft = __atomic_exchange_n(&disp_finish_t, 0, __ATOMIC_RELAXED);
+		uint64_t fn = __atomic_exchange_n(&disp_finish_n, 0, __ATOMIC_RELAXED);
+		uint64_t fmax = __atomic_exchange_n(&disp_finish_max, 0, __ATOMIC_RELAXED);
 		n = __atomic_exchange_n(&frames_n, 0, __ATOMIC_RELAXED);
 		busy = __atomic_exchange_n(&frames_busy, 0, __ATOMIC_RELAXED);
 		longest = __atomic_exchange_n(&frames_longest, 0, __ATOMIC_RELAXED);
@@ -2840,11 +2876,14 @@ frames_thread(void *argument)
 		}
 		say("hakios: ca_frames=1 (%s) %s: %llu frames in the last 10 s; over 8.3 ms %llu, over 16.7 ms %llu, over 33.3 ms "
 		    "%llu, over 100 ms %llu; %.0f ms in all, %.2f ms each, the longest %.1f ms; from a frame's start to the next "
-		    "1 refresh %llu, 2 %llu, 3 %llu, 4 %llu, more %llu\n", frames_renderer, when,
+		    "1 refresh %llu, 2 %llu, 3 %llu, 4 %llu, more %llu; the display: ready asked %llu, not ready %llu, updates "
+		    "ignored %llu, begin_update %.1f ms, finish_update %llu x %.2f ms (the longest %.1f)\n", frames_renderer, when,
 		    (unsigned long long)n, (unsigned long long)over[0], (unsigned long long)over[1],
 		    (unsigned long long)over[2], (unsigned long long)over[3], (double)busy * ms, (double)busy * ms / n,
 		    (double)longest * ms, (unsigned long long)gaps[0], (unsigned long long)gaps[1], (unsigned long long)gaps[2],
-		    (unsigned long long)gaps[3], (unsigned long long)gaps[4]);
+		    (unsigned long long)gaps[3], (unsigned long long)gaps[4], (unsigned long long)rd, (unsigned long long)nrd,
+		    (unsigned long long)ign, (double)bt * ms, (unsigned long long)fn, fn ? (double)ft * ms / fn : 0.0,
+		    (double)fmax * ms);
 	}
 	return NULL;
 }
