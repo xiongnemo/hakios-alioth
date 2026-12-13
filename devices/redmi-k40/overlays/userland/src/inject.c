@@ -263,6 +263,11 @@ static int frames_on;                           /* frames_start() ran */
 static const char *frames_renderer = "OpenGL ES";
 static uint64_t frames_limits[4];               /* 8.3, 16.7, 33.3 and 100 ms in mach time */
 static uint64_t frames_n, frames_over[4], frames_busy, frames_longest;  /* since the last line (mach time) */
+/* (2026-12-13, S2.4) on Metal, a frame over 100 ms broken down by the Metal driver (its alioth_frame_mark/_say, looked
+ * up when it is loaded): what of its work fell inside that frame. At most 60 such lines. */
+static unsigned (*frames_mark)(uint64_t *, unsigned);
+static void (*frames_say)(const uint64_t *, unsigned, double);
+static unsigned frames_said;
 
 static void
 frames_count(uint64_t took)
@@ -284,9 +289,13 @@ frames_count(uint64_t took)
 static uintptr_t
 my_render_update(void *server, void *update, unsigned *flags)
 {
-	uint64_t began = 0;
+	uint64_t began = 0, marks[64];
+	unsigned marked = 0;
 
 	if (render_watched || __atomic_load_n(&frames_on, __ATOMIC_ACQUIRE)) {
+		if (frames_mark != NULL && frames_said < 60 && __atomic_load_n(&frames_on, __ATOMIC_RELAXED)) {
+			marked = frames_mark(marks, sizeof(marks) / sizeof(marks[0]));
+		}
 		began = mach_absolute_time();
 		render_thread = pthread_self();
 		__atomic_store_n(&render_began, began, __ATOMIC_RELEASE);
@@ -303,6 +312,13 @@ my_render_update(void *server, void *update, unsigned *flags)
 		}
 		if (__atomic_load_n(&frames_on, __ATOMIC_RELAXED)) {
 			frames_count(took);
+			if (marked != 0 && took > frames_limits[3] && frames_say != NULL) {
+				mach_timebase_info_data_t tb;
+
+				mach_timebase_info(&tb);
+				frames_said++;
+				frames_say(marks, marked, (double)took * tb.numer / tb.denom / 1e6);
+			}
 		}
 	}
 	if (calls_render++ < 6) {
@@ -2893,6 +2909,9 @@ hakios_init(void)
 			    "NOT loaded (an image without METAL=1?): OpenGL ES");
 			if (on_metal != NULL && on_metal()) {
 				renderer = "Metal";
+				/* (2026-12-13, S2.4) ca_frames=1's long-frame breakdown, from the driver (absent: none) */
+				frames_mark = (unsigned (*)(uint64_t *, unsigned))dlsym(metal, "alioth_frame_mark");
+				frames_say = (void (*)(const uint64_t *, unsigned, double))dlsym(metal, "alioth_frame_say");
 			}
 			render_watchdog_start(arguments, metal);
 			/* (2026-12-12, S2.0 e2) ca_metal_ycbcr=plane: CA's YCbCr surfaces as two planes (metal_ycbcr_planes) */
