@@ -4678,9 +4678,13 @@ static uint32_t skel_handle;
  * cdsp_uri=calc (12-12): instead of our skel, the Hexagon SDK's calculator example skel, as a check of the transport
  * alone -- step 12 opens and closes it, nothing else, and the run ends there. The owner's machine puts
  * libcalculator_skel.so into fw/cdsp beside ours (served the same way); it is never in the repository.
+ * (12-13: the example skel on hand exports calculator_skel_invoke, the older single-domain entry, not
+ * calculator_skel_handle_invoke: with the mappings aligned the shell's loader relocated it and then answered
+ * 'Undefined symbol "calculator_skel_handle_invoke"' -- the transport was fine, the name was ours. Only opened and
+ * closed here, so the entry's calling convention never matters.)
  */
 #define CALC_SKEL_FILE          "libcalculator_skel.so"
-#define CALC_SKEL_URI           "file:///libcalculator_skel.so?calculator_skel_handle_invoke&_modver=1.0&_dom=cdsp"
+#define CALC_SKEL_URI           "file:///libcalculator_skel.so?calculator_skel_invoke&_modver=1.0&_dom=cdsp"
 static bool uri_calc;
 static uint32_t rpc_calls_n = 100;      /* cdsp_calls=: check 4's round trips */
 static uint32_t create_inputs = 6;      /* cdsp_create_in=4: INIT_CREATE_ATTR with mainline Linux's four inputs */
