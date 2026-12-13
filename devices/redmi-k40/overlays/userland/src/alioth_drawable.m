@@ -70,6 +70,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/sysctl.h>
 
 #include "alioth_drawable.h"
 
@@ -454,6 +455,70 @@ static const struct rwd_format rwd_formats[] = {
 	{ 555, 'w30r', 4, 1, "a ten-bit XR format" },
 };
 
+/*
+ * (2026-12-13, S2.2) metal_gray_surfaces=1, off by default: the one-plane grey and alpha surfaces, paired as
+ * CoreAnimation's compositor pairs them (QuartzCore CA::OGL::four_cc_to_mtl_format): 'LA08' and 'LA88' as RG8Unorm
+ * (30), 'L008' as R8Unorm (10), 'L016' as R16Unorm (20), 'A008' as A8Unorm (1). Without them, with ca_metal=1,
+ * AssistiveTouch's button lost its rings: they are an 'LA08' picture (314x184), refused 1,148 times in one boot as
+ * "no drawable: pixel format 30" (notes/at-nub-metal-1213.md); SpringBoard makes seven more such surfaces. Behind a
+ * switch because none of these has been imported here before, and the grey + alpha sampling CoreAnimation then uses
+ * ("srg") has never run through this compiler. A surface may match a row of either table (rwd_format_pair).
+ */
+static const struct rwd_format rwd_gray_formats[] = {
+	{  30, 'LA08', 2, 0, "MTLPixelFormatRG8Unorm (grey + alpha)" },
+	{  30, 'LA88', 2, 0, "MTLPixelFormatRG8Unorm (grey + alpha)" },
+	{  10, 'L008', 1, 0, "MTLPixelFormatR8Unorm (grey)" },
+	{  20, 'L016', 2, 0, "MTLPixelFormatR16Unorm (grey, 16 bits)" },
+	{   1, 'A008', 1, 0, "MTLPixelFormatA8Unorm (alpha)" },
+};
+
+/* metal_gray_surfaces=1 on the boot line (looked up once; two threads racing compute the same answer) */
+static int rwd_gray_state = -1;
+
+static int
+rwd_gray_on(void)
+{
+	if (rwd_gray_state < 0) {
+		char args[1024] = "";
+		size_t len = sizeof(args) - 1;
+		const char *key = "metal_gray_surfaces=1", *at;
+		size_t n = strlen(key);
+		int on = 0;
+
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
+			for (at = strstr(args, key); at != NULL; at = strstr(at + 1, key)) {
+				if ((at == args || at[-1] == ' ') && (at[n] == '\0' || at[n] == ' ')) {
+					on = 1;
+					break;
+				}
+			}
+		}
+		rwd_gray_state = on;
+	}
+	return rwd_gray_state;
+}
+
+/* a row of either table that pairs this Metal format with this surface FourCC (the grey ones only with the switch):
+ * its bytes a pixel and 0, or -1 */
+static int
+rwd_format_pair(unsigned metal_pixel_format, uint32_t surface_fourcc, unsigned *bytes_per_pixel)
+{
+	for (size_t i = 0; i < sizeof(rwd_formats) / sizeof(rwd_formats[0]); i++) {
+		if (rwd_formats[i].metal == metal_pixel_format && rwd_formats[i].fourcc == surface_fourcc &&
+		    !rwd_formats[i].substituted) {
+			*bytes_per_pixel = rwd_formats[i].bytes_per_pixel;
+			return 0;
+		}
+	}
+	for (size_t i = 0; rwd_gray_on() && i < sizeof(rwd_gray_formats) / sizeof(rwd_gray_formats[0]); i++) {
+		if (rwd_gray_formats[i].metal == metal_pixel_format && rwd_gray_formats[i].fourcc == surface_fourcc) {
+			*bytes_per_pixel = rwd_gray_formats[i].bytes_per_pixel;
+			return 0;
+		}
+	}
+	return -1;
+}
+
 int
 rwd_format_of_metal(unsigned metal_pixel_format, uint32_t *fourcc, unsigned *bytes_per_pixel,
 		    char *why, size_t why_size)
@@ -481,6 +546,18 @@ rwd_format_of_metal(unsigned metal_pixel_format, uint32_t *fourcc, unsigned *byt
 			*bytes_per_pixel = f->bytes_per_pixel;
 		}
 		return 0;
+	}
+	/* (12-13) metal_gray_surfaces=1: the grey and alpha formats the table above lacks (A8Unorm, R16Unorm, RG8Unorm) */
+	for (size_t i = 0; rwd_gray_on() && i < sizeof(rwd_gray_formats) / sizeof(rwd_gray_formats[0]); i++) {
+		if (rwd_gray_formats[i].metal == metal_pixel_format) {
+			if (fourcc != NULL) {
+				*fourcc = rwd_gray_formats[i].fourcc;
+			}
+			if (bytes_per_pixel != NULL) {
+				*bytes_per_pixel = rwd_gray_formats[i].bytes_per_pixel;
+			}
+			return 0;
+		}
 	}
 	/*
 	 * The YCbCr family, named rather than counted. Metal handles 500 to 629 as one block --
@@ -535,10 +612,28 @@ rwd_format_of_metal(unsigned metal_pixel_format, uint32_t *fourcc, unsigned *byt
 			*at += (size_t)wrote;
 		}
 	}
+	/* (12-13) with metal_gray_surfaces=1 the grey and alpha formats too, each number once */
+	for (size_t i = 0; rwd_gray_on() && i < sizeof(rwd_gray_formats) / sizeof(rwd_gray_formats[0]); i++) {
+		int seen = 0;
+
+		for (size_t j = 0; j < i; j++) {
+			seen |= rwd_gray_formats[j].metal == rwd_gray_formats[i].metal;
+		}
+		for (size_t j = 0; j < sizeof(rwd_formats) / sizeof(rwd_formats[0]); j++) {
+			seen |= rwd_formats[j].metal == rwd_gray_formats[i].metal;
+		}
+		if (!seen && sn < sizeof(served)) {
+			int wrote = snprintf(served + sn, sizeof(served) - sn, "%s%u", sn ? ", " : "", rwd_gray_formats[i].metal);
+
+			if (wrote > 0) {
+				sn += (size_t)wrote;
+			}
+		}
+	}
 	rwd_say(why, why_size, "pixel format %u is not one this import can lay over a single "
-	    "linear plane. It serves %s; it refuses %s because this kernel substitutes BGRA for "
+	    "linear plane. It serves %s%s; it refuses %s because this kernel substitutes BGRA for "
 	    "those FourCCs, and 500-629 because they are two planes", metal_pixel_format, served,
-	    refused);
+	    rwd_gray_on() ? "" : " (metal_gray_surfaces=1 adds the grey and alpha ones: 1, 20, 30)", refused);
 	return -1;
 }
 
@@ -729,7 +824,9 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 		return NULL;
 	}
 	rwd_padded_note(id, surface.width, surface.height, want);
-	if (surface.pixelFormat != fourcc) {
+	/* (12-13) or another row that pairs the same Metal format with this surface's FourCC -- 30 with 'LA88' as with
+	 * 'LA08', 10 with 'L008' as with 'A008' (the grey rows only with metal_gray_surfaces=1) */
+	if (surface.pixelFormat != fourcc && rwd_format_pair(want->pixel_format, surface.pixelFormat, &bytes_per_pixel) != 0) {
 		rwd_say(why, why_size, "surface %u is '%c%c%c%c' and Metal format %u is "
 		    "'%c%c%c%c'", id, (char)(surface.pixelFormat >> 24),
 		    (char)(surface.pixelFormat >> 16), (char)(surface.pixelFormat >> 8),
