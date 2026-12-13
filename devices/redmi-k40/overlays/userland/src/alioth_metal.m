@@ -851,6 +851,23 @@ alioth_swizzle_is_identity(MTLTextureSwizzleChannels s)
 static mach_timebase_info_data_t alioth_timebase;
 static id (*alioth_next_drawable_imp)(id, SEL);
 
+/*
+ * (2026-12-13, S2.4) counts that are never zeroed, for ca_frames=1's breakdown of one long frame of the window server
+ * (inject.c reads them before and after each frame: alioth_frame_mark / alioth_frame_say, at the end of this file):
+ * metal_stats=1's kinds (their times and counts; so with metal_stats=1 only) and, counted always, textures made (their
+ * bytes and the time making them took), textures over IOSurfaces, the processor's writes of texels (-replaceRegion:)
+ * and the YCbCr copies' conversions.
+ */
+enum { FC_TEXTURES, FC_TEXTURE_BYTES, FC_TEXTURE_T, FC_SURFACES, FC_SURFACE_T, FC_WRITES, FC_WRITE_BYTES, FC_WRITE_T,
+	FC_YCBCR, FC_YCBCR_T, FC_N };
+static uint64_t alioth_frame_t[ST_N], alioth_frame_n[ST_N], alioth_frame_c[FC_N];
+
+static void
+alioth_frame_count(unsigned which, uint64_t n)
+{
+	__atomic_fetch_add(&alioth_frame_c[which], n, __ATOMIC_RELAXED);
+}
+
 static void
 alioth_stat(unsigned which, uint64_t since)
 {
@@ -858,6 +875,8 @@ alioth_stat(unsigned which, uint64_t since)
 		uint64_t took = mach_absolute_time() - since;
 		uint64_t was = __atomic_load_n(&alioth_stats_max[which], __ATOMIC_RELAXED);
 
+		__atomic_fetch_add(&alioth_frame_t[which], took, __ATOMIC_RELAXED);    /* (S2.4, never zeroed) */
+		__atomic_fetch_add(&alioth_frame_n[which], 1, __ATOMIC_RELAXED);
 		__atomic_fetch_add(&alioth_stats_t[which], took, __ATOMIC_RELAXED);
 		__atomic_fetch_add(&alioth_stats_n[which], 1, __ATOMIC_RELAXED);
 		while (took > was && !__atomic_compare_exchange_n(&alioth_stats_max[which], &was, took, false,
@@ -4475,11 +4494,19 @@ alioth_mirror_texture(id device, MTLTextureDescriptor *d, char *base, NSUInteger
 	 */
 	BOOL lazy = [descriptor storageMode] == MTLStorageModeMemoryless && alioth_lazy_memoryless() &&
 	    alioth_swizzle_is_identity([descriptor swizzle]);
+	uint64_t made_at = mach_absolute_time();
 	struct rwa_texture *texture = lazy ? NULL : mesa.texture_create(_mesa, &shape, why, sizeof(why));
 
 	if (texture == NULL && !lazy) {
 		rw_print("%s\n", why);
 		return nil;
+	}
+	if (!lazy) {
+		/* (2026-12-13, S2.4) for ca_frames=1's long-frame line: the texture, its bytes as a packed one, the time */
+		alioth_frame_count(FC_TEXTURES, 1);
+		alioth_frame_count(FC_TEXTURE_BYTES, (uint64_t)alioth_texel_bytes(shape.pixel_format) * shape.width *
+		    MAX(shape.height, 1u) * MAX(shape.depth, 1u) * MAX(shape.array_length, 1u) * MAX(shape.sample_count, 1u));
+		alioth_frame_count(FC_TEXTURE_T, mach_absolute_time() - made_at);
 	}
 	AliothMetalTexture *made = [[AliothMetalTexture alloc] initWithAliothDevice:self texture:texture shape:&shape];
 
@@ -5580,7 +5607,18 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
  * CoreAnimation does not test what it gets back, so a bare nil becomes a CAMetalDrawable
  * whose -texture is nil, and the application finds out later and somewhere else.
  */
+/* (2026-12-13, S2.4) counted and timed for ca_frames=1's long-frame line; the import itself is the next method */
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(void *)s plane:(NSUInteger)p
+{
+	uint64_t began = mach_absolute_time();
+	id made = [self aliothTextureFor:d iosurface:s plane:p];
+
+	alioth_frame_count(FC_SURFACES, 1);
+	alioth_frame_count(FC_SURFACE_T, mach_absolute_time() - began);
+	return made;
+}
+
+- (id)aliothTextureFor:(MTLTextureDescriptor *)d iosurface:(void *)s plane:(NSUInteger)p
 {
 	char why[512] = { 0 };
 	struct rwd_surface took;
@@ -6805,7 +6843,7 @@ alioth_present_after_gpu(void)
 		const size_t cw = alioth_ycbcr_io.plane_width(s, 1), ch = alioth_ycbcr_io.plane_height(s, 1);
 
 		if (luma != NULL && chroma != NULL && cw != 0 && ch != 0 && lrow >= w && crow >= MIN(cw, (size_t)(w + 1) / 2) * 2) {
-			uint64_t began = alioth_stats_on ? mach_absolute_time() : 0;
+			uint64_t began = alioth_stats_on ? mach_absolute_time() : 0, frame_began = mach_absolute_time();
 
 			for (unsigned y = 0; y < h; y += strip) {
 				const unsigned n = MIN(strip, h - y);
@@ -6815,6 +6853,8 @@ alioth_present_after_gpu(void)
 			}
 			__atomic_store_n(&_ycbcrSeed, seed, __ATOMIC_RELAXED);
 			done = YES;
+			alioth_frame_count(FC_YCBCR, 1);        /* (2026-12-13, S2.4: ca_frames=1's long-frame line) */
+			alioth_frame_count(FC_YCBCR_T, mach_absolute_time() - frame_began);
 			if (began != 0) {
 				/* (2026-12-12, S2.0 d) the conversion and its time, for the "stats: ca:" line */
 				alioth_ca_count(CA_YCBCR, 1);
@@ -7121,12 +7161,30 @@ alioth_rwa_texture(id t)
 	return YES;
 }
 
+/* (2026-12-13, S2.4) counted and timed for ca_frames=1's long-frame line; the write itself is the next method */
 - (void)replaceRegion:(MTLRegion)region
 	  mipmapLevel:(NSUInteger)level
 		slice:(NSUInteger)slice
 	    withBytes:(const void *)bytes
 	  bytesPerRow:(NSUInteger)stride
 	bytesPerImage:(NSUInteger)image
+{
+	uint64_t began = mach_absolute_time();
+
+	[self aliothReplaceRegion:region mipmapLevel:level slice:slice withBytes:bytes bytesPerRow:stride
+		    bytesPerImage:image];
+	alioth_frame_count(FC_WRITES, 1);
+	alioth_frame_count(FC_WRITE_BYTES, (uint64_t)stride * MAX(region.size.height, (NSUInteger)1) *
+	    MAX(region.size.depth, (NSUInteger)1));
+	alioth_frame_count(FC_WRITE_T, mach_absolute_time() - began);
+}
+
+- (void)aliothReplaceRegion:(MTLRegion)region
+		mipmapLevel:(NSUInteger)level
+		      slice:(NSUInteger)slice
+		  withBytes:(const void *)bytes
+		bytesPerRow:(NSUInteger)stride
+	      bytesPerImage:(NSUInteger)image
 {
 	char why[256] = { 0 };
 	unsigned origin[3] = { (unsigned)region.origin.x, (unsigned)region.origin.y,
@@ -15614,6 +15672,65 @@ int
 alioth_ca_metal_is_armed(void)
 {
 	return alioth_ca_metal_armed ? 1 : 0;
+}
+
+/*
+ * (2026-12-13, S2.4) ca_frames=1's breakdown of one long frame of the window server (inject.c my_render_update): the
+ * never-zeroed counts (alioth_frame_t / _n / _c above) taken before a frame by alioth_frame_mark, and what of them
+ * happened inside it said by alioth_frame_say when the frame took long. The times of metal_stats=1's kinds come only
+ * with metal_stats=1; textures, IOSurface textures, the processor's writes and YCbCr copies always.
+ */
+enum { FM_N = 2 * ST_N + FC_N };
+__attribute__((visibility("default"))) unsigned alioth_frame_mark(uint64_t *marks, unsigned room);
+__attribute__((visibility("default"))) void alioth_frame_say(const uint64_t *marks, unsigned n, double frame_ms);
+
+unsigned
+alioth_frame_mark(uint64_t *marks, unsigned room)
+{
+	if (marks == NULL || room < FM_N) {
+		return 0;
+	}
+	for (unsigned i = 0; i < ST_N; i++) {
+		marks[i] = __atomic_load_n(&alioth_frame_t[i], __ATOMIC_RELAXED);
+		marks[ST_N + i] = __atomic_load_n(&alioth_frame_n[i], __ATOMIC_RELAXED);
+	}
+	for (unsigned i = 0; i < FC_N; i++) {
+		marks[2 * ST_N + i] = __atomic_load_n(&alioth_frame_c[i], __ATOMIC_RELAXED);
+	}
+	return FM_N;
+}
+
+void
+alioth_frame_say(const uint64_t *marks, unsigned n, double frame_ms)
+{
+	uint64_t now[FM_N], d[FM_N];
+
+	if (marks == NULL || n != FM_N || alioth_frame_mark(now, FM_N) != FM_N) {
+		return;
+	}
+	if (alioth_timebase.denom == 0) {
+		mach_timebase_info(&alioth_timebase);
+	}
+	for (unsigned i = 0; i < FM_N; i++) {
+		d[i] = now[i] - marks[i];
+	}
+	const uint64_t *t = d, *c = d + ST_N, *f = d + 2 * ST_N;
+
+	rw_print("ca_frames: a frame of %.1f ms -- in it: %llu command buffers (encode %.1f ms, run %.1f ms, %llu draws in "
+	         "%.1f ms of the library, flush %.1f ms, GPU %.1f ms), finish %llu x %.1f ms, waitUntilCompleted %llu x %.1f ms, "
+	         "the lock held elsewhere %llu x %.1f ms, nextDrawable %llu x %.1f ms, blits %llu + %llu by the GPU, pipelines "
+	         "made %llu in %.1f ms [these with metal_stats=1]; textures made %llu (%.1f MB as one level, %.1f ms), over "
+	         "IOSurfaces %llu (%.1f ms), the processor's writes %llu (%.1f MB, %.1f ms), YCbCr copies %llu (%.1f ms)\n",
+	         frame_ms, (unsigned long long)c[ST_ENCODE], alioth_ms(t[ST_ENCODE]), alioth_ms(t[ST_RUN]),
+	         (unsigned long long)c[ST_DRAW], alioth_ms(t[ST_DRAW]), alioth_ms(t[ST_FLUSH]), alioth_ms(t[ST_GPU]),
+	         (unsigned long long)c[ST_FINISH], alioth_ms(t[ST_FINISH]), (unsigned long long)c[ST_WAIT],
+	         alioth_ms(t[ST_WAIT]), (unsigned long long)c[ST_LOCK], alioth_ms(t[ST_LOCK]),
+	         (unsigned long long)c[ST_DRAWABLE], alioth_ms(t[ST_DRAWABLE]), (unsigned long long)c[ST_BLIT],
+	         (unsigned long long)c[ST_BLIT_GPU], (unsigned long long)c[ST_PIPELINE], alioth_ms(t[ST_PIPELINE]),
+	         (unsigned long long)f[FC_TEXTURES], f[FC_TEXTURE_BYTES] / 1048576.0, alioth_ms(f[FC_TEXTURE_T]),
+	         (unsigned long long)f[FC_SURFACES], alioth_ms(f[FC_SURFACE_T]), (unsigned long long)f[FC_WRITES],
+	         f[FC_WRITE_BYTES] / 1048576.0, alioth_ms(f[FC_WRITE_T]), (unsigned long long)f[FC_YCBCR],
+	         alioth_ms(f[FC_YCBCR_T]));
 }
 
 __attribute__((constructor))
