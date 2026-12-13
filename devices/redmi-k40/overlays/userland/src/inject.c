@@ -268,12 +268,25 @@ static uint64_t frames_n, frames_over[4], frames_busy, frames_longest;  /* since
 static unsigned (*frames_mark)(uint64_t *, unsigned);
 static void (*frames_say)(const uint64_t *, unsigned, double);
 static unsigned frames_said;
+/* (2026-12-13, S2.4) the pacing: from one frame's start to the next, in 120 Hz periods (up to 12.5, 20.8, 29.2, 37.5 ms,
+ * longer under 1 s) -- whether the compositor keeps every refresh or skips some when a frame runs long */
+static uint64_t frames_gap_limits[5], frames_gaps[5], frames_last_began;
 
 static void
-frames_count(uint64_t took)
+frames_count(uint64_t took, uint64_t began)
 {
 	uint64_t was = __atomic_load_n(&frames_longest, __ATOMIC_RELAXED);
 
+	if (frames_last_began != 0 && began > frames_last_began && began - frames_last_began < frames_gap_limits[4]) {
+		uint64_t gap = began - frames_last_began;
+		unsigned k = 0;
+
+		while (k < 4 && gap >= frames_gap_limits[k]) {
+			k++;
+		}
+		__atomic_fetch_add(&frames_gaps[k], 1, __ATOMIC_RELAXED);
+	}
+	frames_last_began = began;      /* (the render thread's own: one frame at a time) */
 	__atomic_fetch_add(&frames_n, 1, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&frames_busy, took, __ATOMIC_RELAXED);
 	for (unsigned i = 0; i < 4; i++) {
@@ -311,7 +324,7 @@ my_render_update(void *server, void *update, unsigned *flags)
 		    __ATOMIC_RELAXED)) {
 		}
 		if (__atomic_load_n(&frames_on, __ATOMIC_RELAXED)) {
-			frames_count(took);
+			frames_count(took, began);
 			if (marked != 0 && took > frames_limits[3] && frames_say != NULL) {
 				mach_timebase_info_data_t tb;
 
@@ -2799,9 +2812,12 @@ frames_thread(void *argument)
 	mach_timebase_info(&tb);
 	pthread_setname_np("hakios.ca_frames");
 	for (;;) {
-		uint64_t n, over[4], busy, longest;
+		uint64_t n, over[4], busy, longest, gaps[5];
 
 		sleep(10);
+		for (unsigned i = 0; i < 5; i++) {
+			gaps[i] = __atomic_exchange_n(&frames_gaps[i], 0, __ATOMIC_RELAXED);
+		}
 		n = __atomic_exchange_n(&frames_n, 0, __ATOMIC_RELAXED);
 		busy = __atomic_exchange_n(&frames_busy, 0, __ATOMIC_RELAXED);
 		longest = __atomic_exchange_n(&frames_longest, 0, __ATOMIC_RELAXED);
@@ -2814,10 +2830,12 @@ frames_thread(void *argument)
 		double ms = (double)tb.numer / tb.denom / 1e6;
 
 		say("hakios: ca_frames=1 (%s): %llu frames in the last 10 s; over 8.3 ms %llu, over 16.7 ms %llu, over 33.3 ms "
-		    "%llu, over 100 ms %llu; %.0f ms in all, %.2f ms each, the longest %.1f ms\n", frames_renderer,
+		    "%llu, over 100 ms %llu; %.0f ms in all, %.2f ms each, the longest %.1f ms; from a frame's start to the next "
+		    "1 refresh %llu, 2 %llu, 3 %llu, 4 %llu, more %llu\n", frames_renderer,
 		    (unsigned long long)n, (unsigned long long)over[0], (unsigned long long)over[1],
 		    (unsigned long long)over[2], (unsigned long long)over[3], (double)busy * ms, (double)busy * ms / n,
-		    (double)longest * ms);
+		    (double)longest * ms, (unsigned long long)gaps[0], (unsigned long long)gaps[1], (unsigned long long)gaps[2],
+		    (unsigned long long)gaps[3], (unsigned long long)gaps[4]);
 	}
 	return NULL;
 }
@@ -2831,8 +2849,13 @@ frames_start(const char *renderer)
 	pthread_attr_t attr;
 
 	mach_timebase_info(&tb);
+	static const double gaps_ms[5] = { 12.5, 20.833, 29.167, 37.5, 1000.0 };
+
 	for (unsigned i = 0; i < 4; i++) {
 		frames_limits[i] = (uint64_t)(limits_ms[i] * 1e6 * tb.denom / tb.numer);
+	}
+	for (unsigned i = 0; i < 5; i++) {
+		frames_gap_limits[i] = (uint64_t)(gaps_ms[i] * 1e6 * tb.denom / tb.numer);
 	}
 	frames_renderer = renderer;
 	pthread_attr_init(&attr);
