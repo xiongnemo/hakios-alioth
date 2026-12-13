@@ -193,6 +193,10 @@ struct air_resource {
 struct air_varying {
    const char *name;  /* the AIR name that links vertex to fragment */
    unsigned slot;     /* gl_varying_slot assigned by the translator */
+   /* (2026-12-14, S2.5) the name both stages give it, air.vertex_output's and air.fragment_input's own string
+    * ("generated(10texcoord0ADv2_f)") -- `name` is the argument's name on the fragment side -- for the runtime's check
+    * that the two stages' slots agree (air_metal.c varyings_agree) */
+   const char *link;
    unsigned components;
    bool flat, centroid, sample, no_perspective;
 };
@@ -400,6 +404,15 @@ struct air_to_nir_options {
     * them, and then the compute state wants AIR_GRID_INPUT_BYTES of input.
     */
    bool grid_inputs;
+
+   /* (the K40's, 2026-12-14, S2.5) `constants` are a PIPELINE'S OWN (rwa_render_create_fc; air2nir with AIR_FC set),
+    * and the module is translated as Metal's specialisation would leave it: an argument or a result field whose
+    * air.function_constant predicate comes out false on them is not there -- no resource, varying slot, attribute
+    * or output (the uber shaders link their stages by those slots) -- and a branch or a select the constants decide is
+    * decided while translating, so that code they rule out, which may use what they left out, is not translated. A
+    * predicate the module's air.static_init does not decide is a refusal. False: as before.
+    */
+   bool specialize;
 };
 
 /* (the K40's, 11-17) the kernel inputs of grid_inputs, 32-bit words at these byte offsets: the launch's first

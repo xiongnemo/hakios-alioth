@@ -23,7 +23,7 @@
 #include "util/ralloc.h"
 #include "nir_air.h"
 
-#define AIR_BLOB_MAGIC 0x41495231u   /* "AIR1" */
+#define AIR_BLOB_MAGIC 0x41495232u   /* "AIR2" (2026-12-14, S2.5: a varying's link name; "AIR1" before) */
 
 static void
 put_str(struct blob *b, const char *s)
@@ -63,6 +63,7 @@ air_translation_serialize(struct blob *b, const nir_shader *nir, const struct ai
    for (unsigned i = 0; i < info->num_varyings; i++) {
       blob_write_bytes(b, &info->varyings[i], sizeof(info->varyings[i]));
       put_str(b, info->varyings[i].name);
+      put_str(b, info->varyings[i].link);   /* (2026-12-14, S2.5) */
    }
    for (unsigned i = 0; i < info->num_vertex_attributes; i++) {
       const struct air_vertex_attribute *a = &info->vertex_attributes[i];
@@ -115,6 +116,7 @@ deserialize(void *mem_ctx, const nir_shader_compiler_options *options, const voi
       for (unsigned i = 0; i < info->num_varyings && !r.overrun; i++) {
          blob_copy_bytes(&r, &info->varyings[i], sizeof(info->varyings[i]));
          info->varyings[i].name = get_str(mem_ctx, &r);
+         info->varyings[i].link = get_str(mem_ctx, &r);
       }
    } else {
       info->varyings = NULL;
