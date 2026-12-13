@@ -48,7 +48,6 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/sysctl.h>
 #include <unistd.h>
 
 static void
@@ -441,46 +440,6 @@ register_hevc_encoder(void)
 	say("hakios: mediaserverd: the software HEVC encoder of VCPHEVC.videocodec registered for 'hvc1' (%d)\n", status);
 }
 
-/*
- * (2026-12-14) boot-arg cam_nofence=1 (off by default): a preview sink's fence support is left off. Magnifier's
- * viewfinder is an AVSpatialOverCaptureVideoPreviewLayer; for that layer class AVFoundation asks for a primary capture
- * rect, and here -[FigCapturePreviewSinkPipeline _buildImageQueuePreviewSinkPipeline:...] turns that into
- * -[BWImageQueueSinkNode setFenceSupportEnabled:YES]: every frame then goes out inside a CATransaction of this process
- * tied to a fence port Magnifier made. Camera.app (no spatial layer on an iPhone X) never takes that road, and its
- * viewfinder works; Magnifier's stays black and backboardd never makes a texture from its frames although the camera
- * delivers them (work notes magnifier-black-1213). Whether the fenced road is what is lost is what this tries: with it
- * off, the frames take Camera's road.
- */
-static void (*original_set_fence_support)(id, SEL, BOOL);
-
-static void
-image_queue_no_fence(id self, SEL selector, BOOL enabled)
-{
-	static unsigned said;
-
-	if (enabled && said++ < 4) {
-		say("hakios: mediaserverd: cam_nofence=1: a preview sink asked for fence support (a spatial preview layer: "
-		    "Magnifier); left off\n");
-	}
-	original_set_fence_support(self, selector, NO);
-}
-
-static char bootargs[1024];
-
-/* the boot line has WORD as a word of its own */
-static bool
-boot_word(const char *word)
-{
-	size_t n = strlen(word);
-
-	for (const char *at = bootargs; (at = strstr(at, word)) != NULL; at += n) {
-		if ((at == bootargs || at[-1] == ' ') && (at[n] == '\0' || at[n] == ' ')) {
-			return true;
-		}
-	}
-	return false;
-}
-
 struct method_spec {
 	const char *selector, *types;
 	IMP imp;
@@ -530,7 +489,6 @@ static struct replacement {
 	IMP replacement, *original;
 	bool instance;                  /* an instance method, not a class method */
 	bool done;
-	const char *only_with;          /* (12-14) replaced only with this boot-arg; NULL: always */
 } replacements[] = {
 	{ "BWCoreImageFilterRenderer", "prewarmPortraitFilterVersion:semanticStyleFilters:", 0x1a2115c0cUL,
 	  (IMP)prewarm_portrait_filter, NULL, false, false },
@@ -545,8 +503,6 @@ static struct replacement {
 	  (IMP)quality_prioritization, &original_quality_prioritization, true, false },
 	{ "BWGNRNode", "renderSampleBuffer:forInput:", 0x1a1ec83b8UL, (IMP)gnr_render, NULL, true, false },
 	{ "BWNodeOutput", "emitSampleBuffer:", 0x1a1ea37e0UL, (IMP)emit_sample_buffer, &original_emit_sample_buffer, true, false },
-	{ "BWImageQueueSinkNode", "setFenceSupportEnabled:", 0x1a1f83430UL, (IMP)image_queue_no_fence,
-	  (IMP *)&original_set_fence_support, true, false, "cam_nofence=1" },
 };
 
 static void
@@ -562,9 +518,6 @@ image_added(__unused const struct mach_header *header, __unused intptr_t image_s
 			continue;
 		}
 		r->done = true;
-		if (r->only_with != NULL && !boot_word(r->only_with)) {
-			continue;               /* (off: its boot-arg is not given) */
-		}
 		method = r->instance ? class_getInstanceMethod(cls, sel_registerName(r->selector)) :
 		    class_getClassMethod(cls, sel_registerName(r->selector));
 		original = method ? method_getImplementation(method) : NULL;
@@ -593,10 +546,6 @@ hakios_media_init(void)
 		return;
 	}
 	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
-	length = sizeof(bootargs) - 1;
-	if (sysctlbyname("kern.bootargs", bootargs, &length, NULL, 0) != 0) {
-		bootargs[0] = '\0';
-	}
 	torch = open("/dev/hakios-torch", O_WRONLY);
 	camera = access("/dev/hakios-camera", F_OK) == 0;
 	if (torch >= 0) {
