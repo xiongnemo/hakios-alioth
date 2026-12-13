@@ -272,6 +272,11 @@ echo "$MODEM_WANT" > "$MODEM_STAMP"        # (what this system image was made wi
 if [ "$METAL_WANT" = 1 ] && [ ! -f "$U/root/lib/libhakios.metal.dylib" ]; then
 	die "METAL=1 but the root disk has no libhakios.metal.dylib (log: $KIT/userland.log)"
 fi
+# (2026-12-13) and the Metal plug-in beside it, which Metal's own discovery opens with the boot-arg metal_plugin=1 (a kit
+# built before it has none; the system image's link to it is made with the system image, SYSTEM=1 once)
+if [ "$METAL_WANT" = 1 ] && [ -f "$PRE/AliothMetal" ] && [ ! -f "$U/root/lib/AliothMetal.bundle/AliothMetal" ]; then
+	die "METAL=1 but the root disk has no lib/AliothMetal.bundle (log: $KIT/userland.log)"
+fi
 
 log "5/5 the loader (with the identity from the IPSW), the boot image and the payload"
 (cd "$ROOT" && bash devices/redmi-k40/build-loader.sh > "$KIT/loader.log" 2>&1) || { tail -20 "$KIT/loader.log"; die "the loader did not build"; }

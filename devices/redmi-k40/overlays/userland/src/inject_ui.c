@@ -49,6 +49,7 @@
 #include <unistd.h>
 
 #include "wmm2025.h"
+#include "metal_allow.h"        /* (2026-12-13: who gets Metal, shared with the Metal plug-in, src/alioth_metal_plugin.m) */
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
@@ -1314,16 +1315,7 @@ location_services_available(id self, SEL c)
 static bool
 third_party(void)
 {
-	static int known = -1;
-
-	if (known < 0) {
-		char path[1024];
-		uint32_t size = sizeof(path);
-
-		known = _NSGetExecutablePath(path, &size) == 0 && strstr(path, ".app/") != NULL &&
-		    strncmp(path, "/Applications/", 14) != 0 && strncmp(path, "/System/", 8) != 0 && strncmp(path, "/usr/", 5) != 0;
-	}
-	return known == 1;
+	return metal_allow_third_party();       /* (2026-12-13: the test is in metal_allow.h, which Metal's rules share) */
 }
 
 static void
@@ -1764,140 +1756,26 @@ hakios_compass_init(void)
  * In the constructor, because a game makes its device in -application:didFinishLaunching... or earlier. CoreFoundation,
  * Metal and IOKit are taken by dlopen and dlsym only when a list exists, so every other application loads nothing more
  * than before; dlopen runs their initialisers, CoreFoundation's among them, before anything of theirs is used.
+ *
+ * (2026-12-13) The rules themselves -- whose application, the lists, Flutter, MediaRemoteUI with mrui_metal=1 -- are in
+ * metal_allow.h, one copy shared with the Metal plug-in that Metal's own discovery loads with the boot-arg
+ * metal_plugin=1 (src/alioth_metal_plugin.m). With it Metal finds the device here by itself, and the call to its
+ * discovery below then says "Metal has a device of its own already"; without it nothing here changed.
  */
-#define METAL_DRIVER "/redwood/lib/libhakios.metal.dylib"
-#define METAL_APPS_FILE "/redwood/etc/metal-apps"
-
-/* whether `want` is one of the entries of `list`, separated by `separator` (blanks around an entry ignored) */
-static bool
-metal_listed(const char *want, const char *list, char separator)
-{
-	size_t n = strlen(want);
-
-	for (const char *p = list; p != NULL && *p != '\0';) {
-		const char *end = strchr(p, separator);
-		size_t len = end != NULL ? (size_t)(end - p) : strlen(p);
-
-		while (len != 0 && (*p == ' ' || *p == '\t')) {
-			p++;
-			len--;
-		}
-		while (len != 0 && (p[len - 1] == ' ' || p[len - 1] == '\t' || p[len - 1] == '\r' || p[len - 1] == '\n')) {
-			len--;
-		}
-		if (len == n && strncmp(p, want, n) == 0) {
-			return true;
-		}
-		if (end == NULL) {
-			break;
-		}
-		p = end + 1;
-	}
-	return false;
-}
-
 static void
 metal_for_allowed(void)
 {
-	char path[1024], args[1024] = "", apps[1024] = "", file[4096] = "", bundle_id[256] = "";
-	uint32_t path_size = sizeof(path);
+	char args[1024] = "", bundle_id[256] = "", why[600];
 	size_t args_size = sizeof(args) - 1;
-	const char *a;
-	int fd;
-
-	/*
-	 * (2026-12-01) mrui_metal=1: MediaRemoteUI as well, the one program of the system's ever given the device. Since
-	 * iOS 16.1 the lock screen's Now Playing is its scene, and for a song with a cover image it makes the cover's
-	 * backdrop, CoverSheetBackgroundView: MediaCoreUI's Backdrop.CompositeRenderer in an MTKView on
-	 * MetalContext.shared, which it force-unwraps -- nil without a device, so MediaRemoteUI trapped (brk #1 at
-	 * 0x100006c8c of 20F66's binary, -[_TtC13MediaRemoteUI24CoverSheetBackgroundView initWithFrame:]) every time
-	 * it was started, and the platter stayed an empty panel (runs 114714, 123043, 125236). Off by default.
-	 */
-	bool mrui = getprogname() != NULL && strcmp(getprogname(), "MediaRemoteUI") == 0;
+	enum metal_allow_answer answer;
 
 	(void)sysctlbyname("kern.bootargs", args, &args_size, NULL, 0);
-	mrui = mrui && strstr(args, "mrui_metal=1") != NULL;
-	if ((!third_party() && !mrui) || _NSGetExecutablePath(path, &path_size) != 0 || strstr(path, ".appex/") != NULL) {
+	answer = metal_allow_application(args, bundle_id, sizeof(bundle_id), why, sizeof(why));
+	if (why[0] != '\0') {
+		say("metal: %s\n", why);
+	}
+	if (answer != METAL_ALLOW_YES) {
 		return;
-	}
-	if ((a = strstr(args, "metal_apps=")) != NULL) {
-		size_t k = 0;
-
-		for (a += 11; *a != '\0' && *a != ' ' && k < sizeof(apps) - 1; a++) {
-			apps[k++] = *a;
-		}
-		apps[k] = '\0';
-	} else {
-		strcpy(apps, "*");      /* (12-02: the daily line's metal_apps=*, now the default; metal_apps= (empty): none) */
-	}
-	if ((fd = open(METAL_APPS_FILE, O_RDONLY)) >= 0) {
-		ssize_t got = read(fd, file, sizeof(file) - 1);
-
-		file[got > 0 ? got : 0] = '\0';
-		close(fd);
-	}
-	/*
-	 * (the K40's) metal_flutter=1: an application that embeds Flutter.framework is allowed without being named. Flutter
-	 * on an iPhone draws through Metal and nothing else -- given no device, its engine stops the application at launch
-	 * (Flutter Check: SIGABRT 0.1 s in, 2026-11-10).
-	 */
-	bool flutter = false;
-
-	if (strstr(args, "metal_flutter=1") != NULL) {
-		char framework[sizeof(path) + 48];
-		const char *slash = strrchr(path, '/');
-
-		if (slash != NULL) {
-			snprintf(framework, sizeof(framework), "%.*s/Frameworks/Flutter.framework/Flutter", (int)(slash - path),
-			    path);
-			flutter = access(framework, F_OK) == 0;
-		}
-	}
-	if (apps[0] == '\0' && file[0] == '\0' && !flutter && !mrui) {
-		return;                 /* (no list: nothing allowed, nothing loaded, nothing said) */
-	}
-
-	/* the bundle ID, through CoreFoundation taken by name (this library links none of it) */
-	void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_NOW);
-	void *(*main_bundle)(void) = cf ? (void *(*)(void))dlsym(cf, "CFBundleGetMainBundle") : NULL;
-	const void *(*identifier)(void *) = cf ? (const void *(*)(void *))dlsym(cf, "CFBundleGetIdentifier") : NULL;
-	bool (*c_string)(const void *, char *, long, uint32_t) =
-	    cf ? (bool (*)(const void *, char *, long, uint32_t))dlsym(cf, "CFStringGetCString") : NULL;
-	void *bundle = main_bundle ? main_bundle() : NULL;
-	const void *bid = bundle && identifier ? identifier(bundle) : NULL;
-
-	if (bid == NULL || c_string == NULL ||
-	    !c_string(bid, bundle_id, sizeof(bundle_id), 0x08000100 /* kCFStringEncodingUTF8 */)) {
-		say("metal: no bundle ID to look up in the allow-list; not allowed\n");
-		return;
-	}
-	/*
-	 * (the K40's) "*" in the list: every application of the owner's, the owner's choice for the release (2026-11-11).
-	 * Still never a program of the system's nor an app extension (third_party() and the .appex test above): only what
-	 * IPAs installed. An application that would draw better through OpenGL ES can be left out of it by naming it
-	 * in /redwood/etc/metal-apps as "-ID".
-	 */
-	bool everyone = metal_listed("*", apps, ',') || metal_listed("*", file, '\n');
-	char refused[260];
-
-	snprintf(refused, sizeof(refused), "-%s", bundle_id);
-	if (mrui) {
-		say("metal: %s (mrui_metal=1): allowed, for the lock screen's cover backdrop\n", bundle_id);
-	} else if (everyone && (metal_listed(refused, apps, ',') || metal_listed(refused, file, '\n'))) {
-		say("metal: %s is left out of metal_apps=* (\"-%s\"); not allowed\n", bundle_id, bundle_id);
-		return;
-	}
-	if (mrui) {
-		/* (said above) */
-	} else if (everyone) {
-		say("metal: %s, an application of the owner's (metal_apps=*): allowed\n", bundle_id);
-	} else if (!metal_listed(bundle_id, apps, ',') && !metal_listed(bundle_id, file, '\n')) {
-		if (!flutter) {
-			say("metal: %s is not on the allow-list (metal_apps=, %s); not allowed\n", bundle_id, METAL_APPS_FILE);
-			return;
-		}
-		say("metal: %s embeds Flutter.framework, which draws through Metal only (metal_flutter=1): allowed\n",
-		    bundle_id);
 	}
 
 	void *metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW);
