@@ -913,16 +913,30 @@ if ls ../fw-camera/com.qti.sensormodule.alioth_*.bin >/dev/null 2>&1; then
 	mkdir -p root/fw
 	for sensor in imx582 imx355 s5k3t2 s5k5e9; do
 		module=
-		[ -f ../fw-camera/fitted ] && module=$(grep -m1 "_${sensor}" ../fw-camera/fitted)
-		[ -n "$module" ] && module=../fw-camera/com.qti.sensormodule.$module.bin
+		# (2026-12-13, issue #9 by @achrafezzuz) a phone the list says has another part there -- e.g. POCO F3s whose
+		# macro camera is SK Hynix's hi556 (alioth_ofilm_hi556_macro), not the s5k5e9 -- gets no table for this sensor:
+		# the kernel then leaves that camera alone ("camera: no camera-<sensor>.tab"). Before, grep finding no line ended
+		# the whole build here (set -e). Without the list (an older pull), the first module there is, as before.
+		if [ -f ../fw-camera/fitted ]; then
+			module=$(grep -m1 "_${sensor}" ../fw-camera/fitted || true)
+			if [ -z "$module" ]; then
+				echo "build.sh: this phone has no $sensor fitted (../fw-camera/fitted: $(tr '\n' ' ' < ../fw-camera/fitted)): no camera-$sensor.tab"
+				continue
+			fi
+			module=../fw-camera/com.qti.sensormodule.$module.bin
+		fi
 		[ -f "$module" ] || module=$(ls ../fw-camera/com.qti.sensormodule.alioth_*_${sensor}*.bin 2>/dev/null | head -1)
 		[ -f "$module" ] || continue
 		python3 ../devices/redmi-k40/tools/alioth-camsensor.py "$module" "root/fw/camera-$sensor.tab" >/dev/null ||
 			echo "build.sh: $module: no camera table made"
 		# ... and its colour tuning beside it (com.qti.tuned.<the same name>.bin): camera-<sensor>.isp
 		tuned=${module/com.qti.sensormodule./com.qti.tuned.}
-		[ -f "$tuned" ] && { python3 ../devices/redmi-k40/tools/alioth-camtuning.py "$tuned" "root/fw/camera-$sensor.isp" >/dev/null ||
-			echo "build.sh: $tuned: no colour tuning made"; }
+		# (an "if", not "[ -f ] && ...": for the last sensor that would be the loop's status, and set -e then ends the
+		# build when its tuning file is missing)
+		if [ -f "$tuned" ]; then
+			python3 ../devices/redmi-k40/tools/alioth-camtuning.py "$tuned" "root/fw/camera-$sensor.isp" >/dev/null ||
+				echo "build.sh: $tuned: no colour tuning made"
+		fi
 	done
 elif [ "${DEVICE:-}" = umi ]; then
 	module=../fw-camera/com.qti.sensormodule.umi_semco_s5khmx.bin
