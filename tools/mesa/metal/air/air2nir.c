@@ -300,7 +300,8 @@ print_buffer_stores(nir_shader *nir, const struct air_shader_info *info)
  * remote-tracking branch 'origin/main' into renoir", apply_fc_env) AIR_FC="INDEX=VALUE ..." gives function constant
  * INDEX a value instead of zero, and INDEX=undef leaves it out (air.is_function_constant_defined false): a module run
  * the way a pipeline would make it (metal_fc_locations' VideoToolbox check). Unset, nothing changes. Returns the new
- * count. */
+ * count. (2026-12-14, S2.5) Set, the module is also translated as a pipeline's specialisation
+ * (air_to_nir_options.specialize: what the constants leave out is left out, what they decide is decided). */
 static unsigned
 apply_fc_env(struct air_constant_value *fc, unsigned num_fc)
 {
@@ -430,7 +431,8 @@ interface_module(const struct module_ref *mod)
    unsigned num_fc = air_module_function_constants(ctx, mod->bitcode, mod->size, &fc);
    num_fc = apply_fc_env(fc, num_fc);
    struct air_to_nir_options options = { .constants = fc, .num_constants = num_fc,
-                                        .library_wrapper = library_wrapper };
+                                        .library_wrapper = library_wrapper,
+                                        .specialize = getenv("AIR_FC") != NULL };   /* (S2.5) */
    struct air_shader_info info;
    nir_shader *nir = air_to_nir(ctx, mod->bitcode, mod->size, NULL, &options,
                                 &default_options, &info, &err);
@@ -459,10 +461,15 @@ interface_module(const struct module_ref *mod)
              a->used ? "yes" : "no",
              a->function_constant ? a->function_constant : "-");
    }
-   for (unsigned i = 0; i < info.num_varyings; i++)
-      printf("varying\tslot=%u\tcomponents=%u\tname=%s\n", info.varyings[i].slot,
+   for (unsigned i = 0; i < info.num_varyings; i++) {
+      printf("varying\tslot=%u\tcomponents=%u\tname=%s", info.varyings[i].slot,
              info.varyings[i].components,
              info.varyings[i].name ? info.varyings[i].name : "-");
+      /* (S2.5) with AIR_FC only, so that every other interface stays as it was */
+      if (getenv("AIR_FC"))
+         printf("\tlink=%s", info.varyings[i].link ? info.varyings[i].link : "-");
+      printf("\n");
+   }
    for (unsigned i = 0; i < info.num_resources; i++) {
       const struct air_resource *r = &info.resources[i];
       /* set and id are the Metal name of an argument-buffer member, which is
@@ -618,7 +625,8 @@ report_one(const struct module_ref *mod)
    unsigned num_fc = air_module_function_constants(ctx, mod->bitcode, mod->size, &fc);
    num_fc = apply_fc_env(fc, num_fc);
    struct air_to_nir_options options = { .constants = fc, .num_constants = num_fc,
-                                        .library_wrapper = library_wrapper };
+                                        .library_wrapper = library_wrapper,
+                                        .specialize = getenv("AIR_FC") != NULL };   /* (S2.5) */
    if (num_fc)
       printf("\tfc=%u", num_fc);
 
@@ -752,7 +760,8 @@ main(int argc, char **argv)
       unsigned num_fc = air_module_function_constants(ctx, mods[k].bitcode, mods[k].size, &fc);
       num_fc = apply_fc_env(fc, num_fc);
       struct air_to_nir_options options = { .constants = fc, .num_constants = num_fc,
-                                        .library_wrapper = library_wrapper };
+                                        .library_wrapper = library_wrapper,
+                                        .specialize = getenv("AIR_FC") != NULL };   /* (S2.5) */
       struct air_shader_info info;
       nir_shader *nir = air_to_nir(ctx, mods[k].bitcode, mods[k].size, NULL, &options,
                                    &default_options, &info, &err);
