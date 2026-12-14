@@ -117,6 +117,8 @@ All of these are RAM-only: `fastboot boot` puts an image in RAM for one start.
    the plain command line.)
 4. V4: `fastboot boot boot_a-dualboot-forced-ios-RAM-ONLY.img`: the tail takes the iOS path, the UEFI and the loader
    start in USB mode; `fastboot oem handoff` shows what the tail saw; iOS then starts from the PC as usual.
+5. V4b (the same without `--usb`): the loader reads `boot_a` as flashed (read only), finds no bundle in the stock
+   image, says so on the screen and resets into Android after 10 seconds: the UFS read and the way back, tested.
 
 Reach fastboot with vol-down + power from power-off (`adb reboot bootloader` makes Android write `bootonce-bootloader`
 into misc).

@@ -221,8 +221,10 @@ def main():
     else:
         warn('no AVB footer (a --ram image): `fastboot boot` only')
         tail_room = image_end
-    if bundle_at is not None:
-        bh = d[bundle_at:bundle_at + 88]
+    if bundle_at is not None and (len(d) < bundle_at + PAGE or d[bundle_at:bundle_at + 8] != b'HKDBNDL1') and rules & 0x100:
+        warn('no bundle in this image: in a RAM test the loader reads boot_a as flashed, finds none, and Android starts')
+    elif bundle_at is not None:
+        bh = d[bundle_at:bundle_at + 88].ljust(88, b'\0')
         mg, size, digest, label, hsum = struct.unpack('<8sQ32s32sQ', bh)
         check(bundle_at >= align(tail_room, PAGE), f'bundle at {bundle_at:#x}, past the vbmeta')
         check(mg == b'HKDBNDL1' and hsum == fnv64(bh[:80]), 'bundle header: magic and sum')

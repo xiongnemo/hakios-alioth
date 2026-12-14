@@ -144,7 +144,8 @@ refuse "an image patched already" --boot "$T/dual.img" --loader "$I/loader.efi"
 mk --boot "$I/boot.img" --loader "$I/loader.efi" --key-rule -o "$T/dual-key.img" > /dev/null || no "mkdualboot --key-rule"
 mk --boot "$I/boot.img" --loader "$I/loader.efi" --force-ios --usb -o "$T/dual-forced.img" > /dev/null || no "mkdualboot --force-ios"
 mk --boot "$I/boot.img" --loader "$I/loader.efi" --ram -o "$T/dual-ram.img" > /dev/null || no "mkdualboot --ram"
-for v in dual dual-key dual-forced dual-ram; do
+mk --boot "$I/boot.img" --loader "$I/loader.efi" --force-ios -o "$T/dual-forced-nousb.img" > /dev/null || no "mkdualboot --force-ios (no usb)"
+for v in dual dual-key dual-forced dual-ram dual-forced-nousb; do
 	if python3 "$DB/check.py" "$T/$v.img" --stock "$I/boot.img" --fd "$I/fd.bin" --loader "$I/loader.efi" \
 		--tail "$T/tail.bin" --slot "$T/$v.slot" > "$T/$v.check" 2>&1; then ok; else no "check.py $v"; cat "$T/$v.check"; fi
 done
@@ -177,6 +178,7 @@ else
 	runs "$T/dual.slot" 1
 	runs "$T/dual-key.slot" 2
 	runs "$T/dual-forced.slot" 3
+	runs "$T/dual-forced-nousb.slot" 3
 	runs "$T/dual.slot" 1 0x8a280000
 	for s in "${SLOTS[@]}"; do
 		echo "  the given slot $s, alarm rule:"

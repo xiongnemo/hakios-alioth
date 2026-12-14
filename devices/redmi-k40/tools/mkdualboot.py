@@ -23,7 +23,8 @@ What it makes (docs/alioth/dualboot.md; the layout follows Project-Aloha's DualB
 The loader must be built with LOADER_BOOTPART=1 (build-loader.sh): the default loader would take a payload with no
 kernel for an installed device's menu (flashboot.c). Checked by its "bootpart: v1" mark.
 
---force-ios: the tail ignores the signal (RAM test V4 only: NEVER flash it). --key-rule: also iOS on a cold
+--force-ios: the tail ignores the signal (RAM test V4 only: NEVER flash it); the bundle's place is named, so without
+--usb the loader looks for it in boot_a as flashed (read only), finds none and resets into Android. --key-rule: also iOS on a cold
 vol-up + power boot. --ram: the image alone (no free space, footer or bundle), for `fastboot boot` when the
 partition-sized file is too big to download.
 
@@ -224,7 +225,9 @@ def main():
 
     # the XNUP of the slot: loader first (the UEFI's hook loads it), the handoff record, where the bundle is
     entries = [('loader.efi', loader), ('handoff', bytes(HANDOFF_SIZE))]
-    if a.bundle:
+    if a.bundle or a.force_ios:
+        # (--force-ios: the place only -- in a RAM test the loader reads boot_a as flashed, finds no bundle there, says
+        # so and resets into Android: the UFS read is tested without anything written)
         if a.bundle_offset % PAGE:
             die('the bundle offset must be 4 KiB aligned')
         entries.append(('bundle', f'{a.part} {a.bundle_offset:x}'.encode() + b'\0'))
