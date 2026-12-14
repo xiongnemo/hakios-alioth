@@ -387,6 +387,8 @@ time_photo_encoder(id output, CMSampleBufferRef sample_buffer)
  * preview black for a second each time. A NULL is not passed on.
  */
 static IMP original_emit_sample_buffer;
+static bool graph_log;                  /* cam_graphlog=1 (see graph_log_buffer below) */
+static void graph_log_buffer(id output, CMSampleBufferRef sample_buffer);
 
 static void
 emit_sample_buffer(id self, SEL selector, CMSampleBufferRef sample_buffer)
@@ -399,6 +401,9 @@ emit_sample_buffer(id self, SEL selector, CMSampleBufferRef sample_buffer)
 			say("hakios: mediaserverd: a node's output was given no sample buffer (the silent audio source's): not passed on\n");
 		}
 		return;
+	}
+	if (graph_log) {
+		graph_log_buffer(self, sample_buffer);
 	}
 	time_photo_encoder(self, sample_buffer);
 	((void (*)(id, SEL, CMSampleBufferRef))original_emit_sample_buffer)(self, selector, sample_buffer);
@@ -725,6 +730,81 @@ set_primary_rect(id self, SEL selector, double aspect, struct sl_point center, i
 	original_set_primary_rect(self, selector, aspect, center, port, unique);
 }
 
+/*
+ * (2026-12-15) boot-arg cam_graphlog=1 (off by default): where the camera's pictures go in the capture graph and how
+ * late each step hands them on. Every node output that emits a picture (a pixel buffer; not audio, not metadata) is
+ * said at its 1st and 2nd picture and every 100th: the node's class and the output's name -- for the camera's source
+ * node which of its outputs it is (video capture, preview, still image) --, the node it goes to, the picture's size and
+ * pixel format, and how long after the frame's time (the camera's time stamp) it was handed on. For Magnifier's
+ * session (camera_device.c's cam_bigout): what is done with the camera's 4032x3024 video capture output, and whether
+ * turning those pictures into the video data output's BGRA costs more down the graph. Through the emitSampleBuffer:
+ * hook that is always there (emit_sample_buffer above); off, it costs one test a buffer.
+ */
+static struct {
+	id output, node;
+	unsigned long pictures;
+} gl_outputs[128];
+static pthread_mutex_t gl_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static id
+gl_send(id object, const char *selector)
+{
+	SEL sel = sel_registerName(selector);
+
+	return object != nil && class_respondsToSelector(object_getClass(object), sel) ? ((id (*)(id, SEL))objc_msgSend)(object, sel) :
+	    nil;
+}
+
+static void
+graph_log_buffer(id output, CMSampleBufferRef sample_buffer)
+{
+	CVImageBufferRef image = CMSampleBufferGetImageBuffer(sample_buffer);
+	id node, next, input;
+	unsigned long n = 0;
+	const char *role = "";
+	char name[48];
+	uint32_t format;
+
+	if (image == NULL || CFGetTypeID(image) != CVPixelBufferGetTypeID()) {
+		return;
+	}
+	node = gl_send(output, "node");
+	pthread_mutex_lock(&gl_lock);
+	for (unsigned i = 0; i < sizeof(gl_outputs) / sizeof(gl_outputs[0]); i++) {
+		if (gl_outputs[i].output == output && gl_outputs[i].node == node) {
+			n = ++gl_outputs[i].pictures;
+			break;
+		}
+		if (gl_outputs[i].output == nil || (gl_outputs[i].output == output && gl_outputs[i].node != node)) {
+			/* (new, or an output's address used again by another graph's) */
+			gl_outputs[i].output = output;
+			gl_outputs[i].node = node;
+			n = gl_outputs[i].pictures = 1;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&gl_lock);
+	if (n == 0 || (n > 2 && n % 100 != 0)) {
+		return;                 /* (n 0: more outputs than the table holds; not said) */
+	}
+	if (node != nil && strcmp(object_getClassName(node), "BWMultiStreamCameraSourceNode") == 0) {
+		role = output == gl_send(node, "videoCaptureOutput") ? " (video capture)" : output == gl_send(node, "previewOutput") ?
+		    " (preview)" : output == gl_send(node, "stillImageOutput") ? " (still image)" : "";
+	}
+	input = gl_send(gl_send(output, "connection"), "input");
+	next = gl_send(input, "node");
+
+	CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample_buffer);
+	double now = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()));
+
+	format = CVPixelBufferGetPixelFormatType(image);
+	say("hakios: mediaserverd: cam_graphlog: %s '%s'%s -> %s: %zux%zu '%c%c%c%c', picture %lu, %.0f ms after the frame\n",
+	    node != nil ? object_getClassName(node) : "?", sl_text(output, "name", name, sizeof(name)), role,
+	    next != nil ? object_getClassName(next) : "(nothing)", CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image),
+	    format >> 24 & 255, format >> 16 & 255, format >> 8 & 255, format & 255, n,
+	    CMTIME_IS_NUMERIC(pts) ? (now - CMTimeGetSeconds(pts)) * 1000 : 0.0);
+}
+
 static char bootargs[1024];
 
 /* the boot line has WORD as a word of its own */
@@ -871,6 +951,10 @@ hakios_media_init(void)
 	}
 	torch = open("/dev/hakios-torch", O_WRONLY);
 	camera = access("/dev/hakios-camera", F_OK) == 0;
+	graph_log = camera && boot_word("cam_graphlog=1");
+	if (graph_log) {
+		say("hakios: mediaserverd: cam_graphlog=1: the capture graph's pictures said at each node output\n");
+	}
 	if (torch >= 0) {
 		flashlight_classes();
 		say("hakios: mediaserverd: the kernel has a flashlight (/dev/hakios-torch)\n");
