@@ -549,6 +549,36 @@ main(int argc, char **argv)
 			failures++;
 		}
 	}
+	/* (P6.4 S1) the kernel's self-test picture (hkdsp_abi.h): what the phone's DSP must give, by its checksum */
+	{
+		uint32_t sum = HKDSP_FNV1A_START, y_len = HKDSP_SELFTEST_W * HKDSP_SELFTEST_H, uv_len = y_len / 2;
+		int rc2;
+
+		hkdsp_selftest_params(pbuf);
+		for (uint32_t i = 0; i < 4096; i++) {
+			gbuf[i] = gamma[i];
+		}
+		clear_out();
+		rc2 = skel_preview2(HKDSP_SELFTEST_PARAMS, frame0, F0_BYTES, y_len, uv_len);
+		check(rc2, "self-test picture");
+		sum = hkdsp_fnv1a(hkdsp_fnv1a(sum, ybuf, y_len), uvbuf, uv_len);
+		hk_say_hex("self-test picture's checksum ", sum);
+		section("selftest.sum", &sum, sizeof(sum));
+	}
+	/* CLOCK: under qemu the timer stands still, so the loop ends at loops_max */
+	{
+		struct hkdsp_clock_ask ask = { 1000, 5000 };
+		struct hkdsp_clock out = { 0, 0, 0, 0 };
+		hkdsp_remote_arg a[2];
+
+		a[0].buf.pv = &ask, a[0].buf.len = sizeof(ask);
+		a[1].buf.pv = &out, a[1].buf.len = sizeof(out);
+		check(hakios_hvx_skel_handle_invoke(0x484b0001, HKDSP_SC_CLOCK, a), "clock");
+		if (out.loops != 5000) {
+			hk_say_hex("clock: loops ", out.loops);
+			failures++;
+		}
+	}
 	hk_say_hex("failures ", (uint32_t)failures);
 	return failures != 0;
 }

@@ -160,6 +160,38 @@ preview(uint32_t sc, hkdsp_remote_arg *a)
 	return rc;
 }
 
+/* CLOCK: a busy loop of `ticks' of the 19.2 MHz timer (or loops_max turns), the cycles and ticks it took */
+static int
+clock_read(uint32_t sc, hkdsp_remote_arg *a)
+{
+	struct hkdsp_clock_ask ask;
+	struct hkdsp_clock out;
+	volatile uint32_t turns = 0;
+	uint64_t c0, t0, t = 0;
+
+	if (HKDSP_SC_IN(sc) != 1 || HKDSP_SC_OUT(sc) != 1) {
+		return HKDSP_E_SCALARS;
+	}
+	if (a[0].buf.len < sizeof(ask) || a[1].buf.len < sizeof(out)) {
+		return HKDSP_E_SIZE;
+	}
+	copy(&ask, a[0].buf.pv, sizeof(ask));
+	if (ask.ticks > 19200000u) {
+		return HKDSP_E_PARAM;
+	}
+	t0 = hkdsp_utimer();
+	c0 = hkdsp_pcycles();
+	while ((t = hkdsp_utimer() - t0) < ask.ticks && turns < ask.loops_max) {
+		turns = turns + 1;
+	}
+	out.pcycles = hkdsp_pcycles() - c0;
+	out.ticks = t;
+	out.loops = turns;
+	out.reserved = 0;
+	copy(a[1].buf.pv, &out, sizeof(out));
+	return 0;
+}
+
 /* PREVIEW2: in struct hkdsp_isp2 + maps, the frame, gamma[4096]; out Y, CbCr (isp2_hvx.c) */
 static int
 preview2(uint32_t sc, hkdsp_remote_arg *a)
@@ -275,6 +307,8 @@ hakios_hvx_skel_handle_invoke(uint64_t handle, uint32_t sc, hkdsp_remote_arg *a)
 		return preview(sc, a);
 	case HKDSP_M_PREVIEW2:
 		return preview2(sc, a);
+	case HKDSP_M_CLOCK:
+		return clock_read(sc, a);
 	default:
 		return HKDSP_E_METHOD;
 	}

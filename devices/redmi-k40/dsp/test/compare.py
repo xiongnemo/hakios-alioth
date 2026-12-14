@@ -5,6 +5,7 @@ computer's side) within 2 codes; PREVIEW2's cases (F on; P6.4) within 2 codes pe
 themselves exact. Prints a table (and appends it to $GITHUB_STEP_SUMMARY); exit 1 on any failure.
 usage: compare.py DSP.bin REF.bin [REF_ARM64.bin]"""
 import os
+import re
 import struct
 import sys
 
@@ -94,6 +95,17 @@ def main():
         for label, other in refs[1:]:
             for k in (f'{case}.y.ref', f'{case}.uv.ref'):
                 row(f'camera_isp.c x86 vs {label}: {k}', ref[k], other[k], 2)
+    # (P6.4 S1) the kernel's self-test picture: its checksum here must be the one hkdsp_abi.h gives the kernel
+    abi = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'hkdsp_abi.h')).read()
+    m = re.search(r'#define HKDSP_SELFTEST_SUM\s+(0x[0-9a-fA-F]+)u', abi)
+    want = int(m.group(1), 16) if m else None
+    got = struct.unpack('<I', dsp['selftest.sum'])[0] if 'selftest.sum' in dsp else None
+    ok = got is not None and got == want
+    bad += not ok
+    text = f'{got:#010x}' if got is not None else 'none'
+    if not ok:
+        text += f' -- hkdsp_abi.h HKDSP_SELFTEST_SUM says {want:#010x}' if want is not None else ' -- no HKDSP_SELFTEST_SUM'
+    rows.append(('S1 self-test picture (cdsp_selftest=1): checksum, the phone must say the same', 4, text, 'ok' if ok else 'FAIL'))
     info = struct.unpack_from('<IIIIiIIIQQII', dsp['info.skel'])
     magic, version, arch, hvx_bytes, lock, mode = info[:6]
     ok = magic == 0x534b4448 and version == 2 and arch == 66 and hvx_bytes == 128 and lock == 0 and mode == 1

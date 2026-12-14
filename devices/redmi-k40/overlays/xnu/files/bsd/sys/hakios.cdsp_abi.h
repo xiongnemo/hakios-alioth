@@ -41,6 +41,7 @@ enum {
 	HKDSP_M_RAW10_UNPACK = 4,       /* in: struct hkdsp_isp, the frame; out: lines first_row..end_row as uint16 */
 	HKDSP_M_PREVIEW_NV12 = 5,       /* in: struct hkdsp_isp, the frame, gamma[4096]; out: Y, CbCr of the rows */
 	HKDSP_M_PREVIEW2 = 6,           /* in: struct hkdsp_isp2 + its maps, the frame, gamma[4096]; out: Y, CbCr (skel v2) */
+	HKDSP_M_CLOCK = 7,              /* in: struct hkdsp_clock_ask; out: struct hkdsp_clock -- the DSP's clock, read busy (v2) */
 	HKDSP_M_COUNT
 };
 
@@ -50,9 +51,10 @@ enum {
 #define HKDSP_SC_RAW10_UNPACK   HKDSP_SCALARS(0, HKDSP_M_RAW10_UNPACK, 2, 1, 0, 0)
 #define HKDSP_SC_PREVIEW_NV12   HKDSP_SCALARS(0, HKDSP_M_PREVIEW_NV12, 3, 2, 0, 0)
 #define HKDSP_SC_PREVIEW2       HKDSP_SCALARS(0, HKDSP_M_PREVIEW2, 3, 2, 0, 0)
+#define HKDSP_SC_CLOCK          HKDSP_SCALARS(0, HKDSP_M_CLOCK, 1, 1, 0, 0)
 
 #define HKDSP_MAGIC             0x534b4448u     /* "HDKS" */
-#define HKDSP_VERSION           2               /* 2: PREVIEW2 */
+#define HKDSP_VERSION           2               /* 2: PREVIEW2, CLOCK */
 
 /* errors of ours (the FastRPC answer's value; 0 is success) */
 enum {
@@ -75,6 +77,23 @@ struct hkdsp_info {
 	uint64_t        utimer;         /* its 19.2 MHz timer (UTIMER) */
 	uint32_t        calls;          /* calls into the skel since it was loaded */
 	uint32_t        imports;        /* bit i: the i-th optional import (hkdsp_rt.h's list) was resolved */
+};
+
+/*
+ * CLOCK (P6.4 S1): the DSP's clock read inside ONE call that keeps its thread busy -- check 5 read it from two INFOs
+ * 100 ms apart and got ~1 MHz, which is not believable (its cycle counter likely counts only while our thread runs):
+ * a loop until the 19.2 MHz timer has moved `ticks` (or `loops_max` turns: qemu's timer stands still), the cycles
+ * and the timer's ticks it took, and the turns (a loop of a known few instructions: a second reading).
+ */
+struct hkdsp_clock_ask {
+	uint32_t        ticks;          /* of the 19.2 MHz timer to spin for (at most 19,200,000: a second) */
+	uint32_t        loops_max;
+};
+struct hkdsp_clock {
+	uint64_t        pcycles;        /* the cycle counter's move over the loop */
+	uint64_t        ticks;          /* the timer's */
+	uint32_t        loops;
+	uint32_t        reserved;
 };
 
 /*
@@ -136,5 +155,67 @@ struct hkdsp_isp2 {
 };
 #define HKDSP_ISP2_LSC          0x100   /* lens shading by lsc[] (else none) */
 #define HKDSP_ISP2_NO_VTCM      0x200   /* gather cells and gamma by plain loads, VTCM or not (to compare) */
+
+/*
+ * (P6.4 S1) The kernel's self-test picture (boot-arg cdsp_selftest=1, bsd/dev/hakios.cdsp.c), made by this one
+ * function there and in dsp-check (dsp/test/isp_hvx_test.c), so that CI says what the phone's DSP must give:
+ * PREVIEW2 of synth.h's 4000x3000 frame 0 (synth_frame(), seed 0x9e3779b9; the gamma table synth_gamma()) to a
+ * 1504x1128 420f picture, turned, lens-shaded (corners ~4x) and through a colour matrix; Y from byte 0, CbCr right
+ * after it, both with lines of 1504 bytes. HKDSP_SELFTEST_SUM: FNV-1a (hkdsp_fnv1a()) of the Y, then the CbCr bytes.
+ */
+#define HKDSP_SELFTEST_W        1504u
+#define HKDSP_SELFTEST_H        1128u
+#define HKDSP_SELFTEST_PARAMS   ((uint32_t)sizeof(struct hkdsp_isp2) + 2 * (HKDSP_SELFTEST_W + HKDSP_SELFTEST_H))
+#define HKDSP_SELFTEST_SUM      0xf5c59650u
+
+static inline void
+hkdsp_selftest_params(void *params)     /* HKDSP_SELFTEST_PARAMS bytes, 4-aligned */
+{
+	static const int32_t m[3][3] = { { 260000, -40000, -10000 }, { -20000, 90000, -15000 }, { 5000, -50000, 200000 } };
+	struct hkdsp_isp2 *p = (struct hkdsp_isp2 *)params;
+	uint16_t *colmap = (uint16_t *)(p + 1), *rowmap = colmap + HKDSP_SELFTEST_W;
+	uint8_t *b = (uint8_t *)params;
+	uint32_t step = (2000u << 16) / HKDSP_SELFTEST_W;     /* (camera_isp.c's crop: the whole 2000x1500 cells) */
+
+	for (uint32_t i = 0; i < (uint32_t)sizeof(*p); i++) {
+		b[i] = 0;
+	}
+	p->size = (uint32_t)sizeof(*p);
+	p->width = 4000, p->height = 3000, p->stride = 5000, p->bayer = 0, p->black = 64;
+	p->out_width = HKDSP_SELFTEST_W, p->out_height = HKDSP_SELFTEST_H;
+	p->first_row = 0, p->end_row = HKDSP_SELFTEST_H;
+	p->y_stride = HKDSP_SELFTEST_W, p->uv_stride = HKDSP_SELFTEST_W;
+	p->flags = HKDSP_ISP2_LSC;
+	for (int c = 0; c < 3; c++) {
+		for (int j = 0; j < 3; j++) {
+			p->m[c][j] = m[c][j];
+		}
+		for (int gy = 0; gy < 13; gy++) {
+			for (int gx = 0; gx < 17; gx++) {
+				uint32_t r2 = (uint32_t)((gx - 8) * (gx - 8) * 36 + (gy - 6) * (gy - 6) * 64);
+
+				p->lsc[c][gy][gx] = (1u << 20) + r2 * (600u + 50u * (uint32_t)c);
+			}
+		}
+	}
+	p->lsc_dx = (uint32_t)((16ull << 32) / 1999);
+	p->lsc_dy = (uint32_t)((12ull << 32) / 1499);
+	for (uint32_t x = 0; x < HKDSP_SELFTEST_W; x++) {
+		colmap[HKDSP_SELFTEST_W - 1 - x] = (uint16_t)((x * step) >> 16);
+	}
+	for (uint32_t r = 0; r < HKDSP_SELFTEST_H; r++) {
+		rowmap[r] = (uint16_t)((HKDSP_SELFTEST_H - 1 - r) * 1500u / HKDSP_SELFTEST_H);
+	}
+}
+
+static inline uint32_t
+hkdsp_fnv1a(uint32_t h, const uint8_t *p, uint32_t n)
+{
+	for (uint32_t i = 0; i < n; i++) {
+		h = (h ^ p[i]) * 16777619u;
+	}
+	return h;
+}
+#define HKDSP_FNV1A_START       2166136261u
 
 #endif
