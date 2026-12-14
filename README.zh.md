@@ -233,13 +233,13 @@ GLONASS、Galileo、QZSS）和各自的信号强度、它的定位结果，以�
 | 显示 | 120 Hz（面板 TE 每 8.2 ms 一次）；亮度；深色模式；自动旋转 |
 | 辅助功能 | 辅助触控（悬浮按钮、菜单、从菜单打开控制中心）；粗体文本；智能反转和经典反转；色彩滤镜（灰度、色盲滤镜、色调）；夜览；根据环境光的自动亮度。颜色效果由显示引擎的颜色校正实现，和真 iPhone 一样 |
 | 图形 | 系统合成和 App 都通过 Mesa（freedreno）在 Adreno 650 上渲染：OpenGL ES 1、2、3，GLKit、SceneKit、SpriteKit、Core Image；PVRTC 纹理由处理器解码；每个进程独立的 GPU 地址空间；GPU 卡死约 2 秒后自动复位 |
-| Metal | 自己装的 App 可以用 Metal（这个移植自己的驱动，跑在 Adreno 650 上）：Map 用 Metal 约 60 帧，SceneKit、SpriteKit、Core Image、Flutter 都能走 Metal；System Check 的 101 项 Metal 测试通过 98 项（唯一失败的那项是系统里没有登记 Metal 驱动插件，这里有意这样做） |
+| Metal | 自己装的 App 可以用 Metal（这个移植自己的驱动，跑在 Adreno 650 上）：Map 用 Metal 约 60 帧，SceneKit、SpriteKit、Core Image、Flutter 都能走 Metal；System Check 的 101 项 Metal 测试通过 98 项；打开 `metal_plugin=1`（默认关）后，加速器服务也会把这个驱动登记成 Metal 插件，苹果自己的设备发现就能找到它，那一项也通过（2026-12-13） |
 | 基带和 GPS | 外置的骁龙 X55 基带开机由内核通过 PCIe 启动（MHI、Sahara、QRTR、QMI）。GPS、北斗、GLONASS、Galileo、QZSS 定位交给 iOS 的定位服务，所有 App 都能用；辅助定位（网络时间、XTRA 星历、Wi-Fi 粗定位）下第一次定位 41–63 秒。「关于本机」显示 IMEI，设置里有「蜂窝网络」。蜂窝网络的代码（社区移植，见上）已合并，默认关闭；我们的手机没有 SIM 卡 |
 | 输入 | 多点触摸、电源键和音量键、振动；和 iPhone 一样的「轻点唤醒」（这里默认关闭）。换过的（非原装）屏幕只能尽力支持：带 FocalTech 触摸芯片的一种加 [`touch_crc0=1`](docs/alioth/boot-args.zh.md) 能用 |
 | 声音 | 扬声器（CS35L41）、麦克风（语音备忘录能录音） |
 | Wi-Fi | 自动连接构建时写入的网络，优先 5 GHz；也可以在「设置 → Wi-Fi」里选网络、输入密码、切换（[SunStarJ](https://github.com/SunStarJ) 做的），打包时也可以不写入任何网络（`wifi_file=0`） |
 | 蓝牙 | 可被发现、搜索、配对，蓝牙音频可输出到音箱和耳机；蓝牙 LE 键盘和鼠标（配对、打字、指针、电量） |
-| 相机 | 相机 App 预览和拍照：主摄（IMX582，自动对焦）和前置（S5K3T2）；也可以在启动时改用超广角（IMX355）或微距（S5K5E9）当后置 |
+| 相机 | 相机 App 预览和拍照：主摄（IMX582，自动对焦）和前置（S5K3T2）；也可以在启动时改用超广角（IMX355）或微距（S5K5E9）当后置。放大镜打开 `cam_noprimary=1`（默认关，2026-12-14）后有实时画面，目前约每秒 2 帧 |
 | 手电筒 | 从控制中心打开 |
 | 电源 | 电量显示和充电；处理器和 GPU 按负载调频；熄屏时面板睡眠 |
 | 传感器 | 通过传感器 DSP 提供环境光、加速度计、陀螺仪、姿态、指南针（有定位时为真北） |
@@ -249,7 +249,7 @@ GLONASS、Galileo、QZSS）和各自的信号强度、它的定位结果，以�
 | 安装 | 系统镜像放在手机自己的存储里，做成 Android 的 DSU 镜像：在 Android 里安装（`gsi_tool`，需要 root），在存储上不加密，不用重新分区，Android 的东西一样都不动，`gsi_tool wipe` 就能删掉；引导程序 2.3 秒读进来，不用再从电脑传 2.3 GB。启动仍然是 tethered 的：引导程序本身还是要从电脑 `fastboot boot` 进去。目前在开发用的手机上用开发工具完成，kit 的 `start.bat` 还没用上 |
 | App | 未签名、已解密的 IPA 可以在启动时由电脑安装，或用手机上的安装器安装；App 的数据（比如登录状态）可以存到电脑上，下次启动装好它以后放回去 |
 | 终端 | [Term](https://github.com/xiongnemo/ios-terminal)（我们自己的，仿 Termux）或 NewTerm，加上 `/var/jb` 里的 bash 和 Procursus 软件包：`apt update`、`apt install`、常用命令行工具。有 HFS+ 数据卷时，前缀和 apt 装的东西重启以后都在。用 `JB_ROOT=1` 构建的镜像（2026-12-03 第一次跑） |
-| 数据存在手机上 | 装了 DSU 以后，iOS 的数据卷（`/private/var`）可以不用内存盘，而是手机自己存储上的 HFS+ 卷：约 48 GiB（「设置」里显示 52 GB），带日志，写进去就留着：照片、App 和它们的数据重启以后都在，不用另外保存。默认关闭（`var_hfs=`，见[开机参数](docs/alioth/boot-args.zh.md)）；2026-12-02 第一次跑通，kit 还没用上 |
+| 数据存在手机上 | 装了 DSU 以后，iOS 的数据卷（`/private/var`）可以不用内存盘，而是手机自己存储上的 HFS+ 卷：约 48 GiB（「设置」里显示 52 GB），带日志，写进去就留着：照片、App 和它们的数据重启以后都在，不用另外保存。默认关闭（`var_hfs=`，见[开机参数](docs/alioth/boot-args.zh.md)）；2026-12-02 第一次跑通，kit 还没用上。旧版本留下的、丢了访问控制列表的系统容器，打开 `var_fix=1` 后会在开机时修好（2026-12-13 用故意弄坏的容器试过） |
 
 <p align="center">
   <img src="docs/alioth/screenshots/system/about-data-volume.png" width="420" alt="设置 → 关于本机：容量 52 GB，可用 50.37 GB，照片 1 —— 重启以后的 HFS+ 数据卷">
@@ -263,10 +263,10 @@ IPA 在各个仓库的 Releases 页面。
 
 ## 还不能用的
 
-- 系统自己的程序（桌面、合成）画图用的是 OpenGL ES，不是 Metal；苹果地图和测距仪不在系统镜像里。
+- 系统自己的程序（桌面）画图用的是 OpenGL ES。合成器可以改用 Metal（`ca_metal=1`，默认关）：试过的界面都画得对（2026-12-14），但还没有 OpenGL ES 时流畅。苹果地图和测距仪不在系统镜像里。
 - **iOS 的数据默认存在存储上**：HFS+ 数据卷（「能用的」里的「数据存在手机上」）需要先装 DSU，现在还要手动打开（`var_hfs=`）；不开的话数据卷是内存盘，每次开机都是空的。kit 里还没有。
-- **不用电脑启动**（untethered）：还不行。引导程序得从手机自己的 boot 分区启动，空着能用的只有另一个 A/B 槽位的，
-  但这台手机切换槽位时启动固件也会一起换到另一个槽位，而那个槽位的固件在这台手机上没有装。
+- **不用电脑启动**（untethered）：还不行。正在做一种不动 Android、不动它的 boot 槽位和 A/B 布局的办法：在 `boot_a` 里
+  Android 内核前面放一小段选择程序，Android 执行 `reboot rtc` 之后的那一次开机进 iOS（这个信号 2026-12-15 在手机上验证过）。还没有刷写任何东西。
 - 「文件」里看 USB 硬盘：盘已经能作为单独的位置出现（2026-12-04，`usb_live=1`，目前要手动挂上），「我的 iPhone」里也能看到它的文件夹，但列不出盘里的内容：「文件」的扩展读盘时，硬盘会从 USB 上掉下来，这是现在的主要障碍；插上就自动挂上也还没做。Filza 能正常浏览。写盘（`usbmsc_write=1`）还没试。以前开机留下的位置，盘不在了的话下次开机会删掉。
 - 我们手机上插 SIM 卡的蜂窝网络（通话、短信、移动数据）：代码已经合并（见上），但没有 SIM 卡可试。读卡以外的 NFC：模拟卡、Apple Pay、Core NFC 里的 NDEF 和 ISO 15693。指纹、距离传感器。
 - **不支持 AirDrop。** AirDrop 两台设备之间的连接用的是 AWDL，苹果自己的 Wi-Fi 点对点协议，iPhone 上由博通的
@@ -275,8 +275,8 @@ IPA 在各个仓库的 Releases 页面。
   USB 无线网卡才有可能，那要几个月的工作，目前不打算做。同一 Wi-Fi 下的设备之间传文件：kit 的 `apps/` 里带了
   [LocalSend](https://github.com/localsend/localsend)（Apache-2.0），由 [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools)
   从它的源码编译；还没在这里试过。
-- 功耗：熄屏后面板睡眠、GPU 断电，但显示引擎还没有断电，处理器核心也还没有深度空闲：熄屏耗电约 450 mA（2026-12-05），
-  满电约 10 小时。
+- 功耗：熄屏后面板睡眠、GPU 断电，但显示引擎还没有断电，芯片也还进不了睡眠状态：熄屏耗电约 336 mA（2026-12-12），
+  满电约 13 小时。处理器核心的深度空闲（`cpu_suspend=0x7e`，默认关）能用，省多少电还没测。
 
 各部分怎么实现、测到了什么、接下来做什么：[docs/alioth/status.zh.md](docs/alioth/status.zh.md)。
 
