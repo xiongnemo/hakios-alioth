@@ -130,6 +130,9 @@ struct rwa_device {
     */
    struct {
       void *blend, *dsa, *rast, *vs, *fs, *velem;
+      /* (2026-12-15, ca-fastdraw) the elements `velem` was made of (its pipeline's vertex state; that pipeline's
+       * destroy clears all of this) */
+      const struct rwa_vertex_state *velem_state;
       struct pipe_viewport_state viewport;
       struct pipe_stencil_ref stencil_ref;
       bool viewport_set, stencil_ref_set;
@@ -316,6 +319,26 @@ struct rwa_device {
     * freedreno's tiles reach past an area that is not a multiple of 16 x 4 pixels into a larger attachment; that is
     * tools/mesa/metal/fd-mixed-sysmem.patch's (HAKIOS_FDM_MIXED_SYSMEM). Off: such a pass refused by name, as before. */
    bool mixed_sizes;
+
+   /* (2026-12-15, ca-fastdraw) HAKIOS_METAL_CA_FASTDRAW=1 (alioth_metal.m metal_ca_fastdraw=1): CoreAnimation's draws --
+    * a few pipelines, many small quads, each with its vertices and constants at new offsets of the same buffers --
+    * made with less of the processor (tools/air/cadraws.c measures it on the PC: freedreno a650 through Mesa's noop
+    * drm-shim, CoreAnimation's own pipelines):
+    *   - the library's own bookkeeping of a draw: draw_lean's caches of the attachment and binding checks (the same
+    *     answers, W11 A2), the binding tables zeroed only as far as the stage's resources reach (bind_stage cleared
+    *     ~4 KB a draw), the vertex streams walked by their mask (31 slots a draw), and the framebuffer not set again
+    *     when a keep_bound draw's is the one set (fast_fb);
+    *   - VERTEX OFFSETS FOLDED: the streams stay bound, and a draw whose stream offsets lie a whole number of
+    *     vertices past the bound ones -- the same number for every per-vertex stream -- draws with that number added
+    *     to its first vertex (index bias) instead: no set_vertex_buffers, so freedreno builds no vertex-buffer state
+    *     again (fd6 build_vbo_state) for every quad. Only for a vertex stage that reads no vertex or instance
+    *     numbering (render->vs_numbering), where the two draws are the same draw;
+    *   - vertex elements of the SAME CONTENTS as the bound ones not bound again (another pipeline's, CoreAnimation's
+    *     pipelines share one vertex function): a bind forces the streams to be bound again (p_context.h).
+    * Off (the default): every draw exactly as before. */
+   bool ca_fastdraw;
+   struct pipe_framebuffer_state fast_fb;    /* what a fast keep_bound draw set last (fast_fb_set) */
+   bool fast_fb_set;
 };
 
 /* (2026-12-09, W10 P0.3) every entry of rwa_device.held unknown: the next bind of each slot is made, and not the same */
@@ -1734,6 +1757,8 @@ device_switches(struct rwa_device *device)
    device->lean_gen = 1;                     /* (0 is a cache's "nothing stored") */
    e = getenv("HAKIOS_METAL_MIXED_SIZES");   /* (S2.1: rwa_device.mixed_sizes) */
    device->mixed_sizes = e && e[0] == '1';
+   e = getenv("HAKIOS_METAL_CA_FASTDRAW");   /* (2026-12-15, ca-fastdraw: rwa_device.ca_fastdraw) */
+   device->ca_fastdraw = e && e[0] == '1';
 }
 
 struct rwa_device *
@@ -5789,7 +5814,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
     * at n and a `device` one is an SSBO at n, and binding a constant buffer as an SSBO
     * would leave the shader reading an unbound slot.
     */
-   struct pipe_shader_buffer sb[PIPE_MAX_SHADER_BUFFERS] = { 0 };
+   struct pipe_shader_buffer sb[PIPE_MAX_SHADER_BUFFERS];
    unsigned num_ssbo = 0, writable = 0;
 
    /* and each texture as the kind of view its own instructions ask for. A read-only
@@ -5798,10 +5823,34 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
     * an image view (air_to_nir.c, air_run.c's texture_shapes). BlitKernel_Unorm has
     * one of each, and binding only the image left its fetch reading nothing.
     */
-   struct pipe_sampler_view *views[RWA_MAX_TEXTURES] = { 0 };
-   struct pipe_image_view images[RWA_MAX_TEXTURES] = { 0 };
-   void *samplers[RWA_MAX_TEXTURES] = { 0 };
+   struct pipe_sampler_view *views[RWA_MAX_TEXTURES];
+   struct pipe_image_view images[RWA_MAX_TEXTURES];
+   void *samplers[RWA_MAX_TEXTURES];
    unsigned num_views = 0, num_images = 0, num_samplers = 0;
+
+   /* All four tables zeroed -- or (2026-12-15, ca-fastdraw: rwa_device.ca_fastdraw) only as far as this stage's
+    * resources reach and what is kept bound reaches beyond them: every use below stops at a count under these, and the
+    * kept tables' entries past their counts are zero and stay so (the copies into them take these prefixes). ~2 KB a
+    * stage a draw before. */
+   unsigned zero_sb = PIPE_MAX_SHADER_BUFFERS, zero_tex = RWA_MAX_TEXTURES;
+   if (device->ca_fastdraw) {
+      zero_sb = zero_tex = 0;
+      for (unsigned i = 0; i < info->num_resources; i++) {
+         const struct air_resource *r = &info->resources[i];
+
+         if (r->kind == AIR_RESOURCE_DEVICE_BUFFER)
+            zero_sb = MAX2(zero_sb, MIN2(r->index + 1, (unsigned)PIPE_MAX_SHADER_BUFFERS));
+         else if (r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE || r->kind == AIR_RESOURCE_SAMPLER)
+            zero_tex = MAX2(zero_tex, MIN2(r->index + 1, (unsigned)RWA_MAX_TEXTURES));
+      }
+      if (k >= 0)
+         zero_tex = MAX2(zero_tex, MAX3(device->kept[k].num_views, device->kept[k].num_samplers,
+                                        device->kept[k].num_images));
+   }
+   memset(sb, 0, zero_sb * sizeof(sb[0]));
+   memset(views, 0, zero_tex * sizeof(views[0]));
+   memset(images, 0, zero_tex * sizeof(images[0]));
+   memset(samplers, 0, zero_tex * sizeof(samplers[0]));
 
    for (unsigned i = 0; i < info->num_resources; i++) {
       const struct air_resource *r = &info->resources[i];
@@ -6138,7 +6187,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
     * stage's images dirty at every bind and rebuilds its descriptor set for them (fd6_set_shader_images), and they were
     * bound before each draw and unbound after it. The context holds a reference on each one's resource, so no new
     * resource can be at a kept one's address; rwa_texture_destroy lets them go with the texture (kept_holds_image). */
-   const bool keep_images = k >= 0 && keep && device->draw_lean;
+   const bool keep_images = k >= 0 && keep && (device->draw_lean || device->ca_fastdraw);
 
    if (keep_images) {
       struct rwa_device *d = device;
@@ -6149,7 +6198,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       if (num_images != had_images || memcmp(images, d->kept[k].images, num_images * sizeof(images[0])) != 0) {
          pipe->set_shader_images(pipe, stage, 0, num_images, had_images > num_images ? had_images - num_images : 0,
                                  images);
-         memcpy(d->kept[k].images, images, sizeof(d->kept[k].images));
+         memcpy(d->kept[k].images, images, zero_tex * sizeof(images[0]));   /* (all of it unless ca_fastdraw) */
          d->kept[k].num_images = num_images;
       } else if (num_images) {
          d->bind_counts[RWA_BC_LEAN_IMAGES_SAME]++;
@@ -6169,7 +6218,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       if (num_views != had_views || memcmp(views, d->kept[k].views, num_views * sizeof(views[0])) != 0) {
          pipe->set_sampler_views(pipe, stage, 0, num_views, had_views > num_views ? had_views - num_views : 0, false,
                                  views);
-         memcpy(d->kept[k].views, views, sizeof(d->kept[k].views));
+         memcpy(d->kept[k].views, views, zero_tex * sizeof(views[0]));
          d->kept[k].num_views = num_views;
       } else if (num_views) {
          d->bind_counts[RWA_BC_VIEWS_SAME]++;
@@ -6179,7 +6228,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
          d->bind_counts[RWA_BC_SAMPLERS]++;
       if (num_samplers != had_samplers || memcmp(samplers, d->kept[k].samplers, ns * sizeof(samplers[0])) != 0) {
          pipe->bind_sampler_states(pipe, stage, 0, ns, samplers);
-         memcpy(d->kept[k].samplers, samplers, sizeof(d->kept[k].samplers));
+         memcpy(d->kept[k].samplers, samplers, zero_tex * sizeof(samplers[0]));
          d->kept[k].num_samplers = num_samplers;
       } else if (num_samplers) {
          d->bind_counts[RWA_BC_SAMPLERS_SAME]++;
@@ -6194,8 +6243,10 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       bound->num_samplers = num_samplers;
    }
 
-   if (device->software && stage == PIPE_SHADER_FRAGMENT)
-      memcpy(device->sw_frag_samplers, samplers, sizeof(device->sw_frag_samplers));   /* (12-09: rwa_render_draw) */
+   if (device->software && stage == PIPE_SHADER_FRAGMENT) {
+      memcpy(device->sw_frag_samplers, samplers, zero_tex * sizeof(samplers[0]));   /* (12-09: rwa_render_draw) */
+      memset(device->sw_frag_samplers + zero_tex, 0, (RWA_MAX_TEXTURES - zero_tex) * sizeof(samplers[0]));
+   }
 
    bound->num_ssbo = num_ssbo;
    bound->num_images = keep_images ? 0 : num_images;   /* (W11 A2: kept images are left bound, as kept views) */
@@ -7776,6 +7827,10 @@ struct rwa_render {
     * HAKIOS_METAL_UBO_RANGE; zeros otherwise) */
    unsigned vs_ubo_end[PIPE_MAX_CONSTANT_BUFFERS], fs_ubo_end[PIPE_MAX_CONSTANT_BUFFERS];
    bool stages_ready;             /* (11-18) their compile waited for once, without the lock: rwa_render_draw */
+   /* (2026-12-15, ca-fastdraw) the vertex stage reads the vertex's NUMBER (vertex_id, its zero-based form, the base or
+    * first vertex): then a draw's first vertex is what it reads, and its stream offsets are never folded into it
+    * (rwa_device.ca_fastdraw, vs_reads_numbering) */
+   bool vs_numbering;
    void *blend, *dsa, *rast, *velem;
 
    /* (the K40's) the encoder's rasterizer state -- -setCullMode:, -setFrontFacingWinding:,
@@ -7863,6 +7918,33 @@ ubo_read_ends(nir_shader *nir, unsigned end[PIPE_MAX_CONSTANT_BUFFERS])
    for (unsigned i = 0; i < PIPE_MAX_CONSTANT_BUFFERS; i++)
       if (unknown[i] || any_slot)
          end[i] = 0;
+}
+
+/* (2026-12-15, ca-fastdraw) Whether a vertex stage reads its vertex's number in any form -- vertex_id, the zero-based
+ * one, the base vertex or the first vertex: a draw whose stream offsets are folded into its first vertex / index bias
+ * (rwa_render_draw) numbers its vertices differently, which only such a stage can tell. Read off the NIR before the
+ * driver's lowering, which turns one of these into others of them and never into nothing. */
+static bool
+vs_reads_numbering(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_load_vertex_id:
+            case nir_intrinsic_load_vertex_id_zero_base:
+            case nir_intrinsic_load_base_vertex:
+            case nir_intrinsic_load_first_vertex:
+               return true;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   return false;
 }
 
 /* (2026-12-09, W10 P2b) `ubo_end`, when not NULL and HAKIOS_METAL_UBO_RANGE is on: ubo_read_ends of what the driver
@@ -9538,6 +9620,7 @@ render_create(struct rwa_device *device,
     * before the generated stage is freed below: the rasterizer enables that many planes
     */
    unsigned clip_planes = vs ? MIN2(vs->info.clip_distance_array_size, 8) : 0;
+   render->vs_numbering = !vs || vs_reads_numbering(vs);   /* (2026-12-15, ca-fastdraw) */
    render->vs_cso = make_stage_cso(device, vs, render->vs_ubo_end, why, why_size);
    /* the generated stage is standalone (not under mem_ctx); the driver has a clone, so
     * the source is this library's to free either way
@@ -9862,12 +9945,40 @@ rwa_device_bind_counts(struct rwa_device *device, uint64_t *out, unsigned n)
    uint64_t *fd = fd_stat();
 
    for (unsigned i = 0; i < filled; i++) {
-      if (i >= RWA_BC_FD_STREAM_RINGS)
+      if (i >= RWA_BC_FD_STREAM_RINGS && i <= RWA_BC_FD_DESC_KEPT)   /* (freedreno's; the library's again after them) */
          out[i] = fd ? __atomic_exchange_n(&fd[i - RWA_BC_FD_STREAM_RINGS], 0, __ATOMIC_RELAXED) : 0;
       else
          out[i] = device ? __atomic_exchange_n(&device->bind_counts[i], 0, __ATOMIC_RELAXED) : 0;
    }
    return filled;
+}
+
+/* (2026-12-15, ca-fastdraw) air_metal.h: freedreno's calls to the kernel's GPU driver, counted by the Darwin libdrm */
+#if defined(__APPLE__) && defined(GALLIUM_FREEDRENO)
+#include <mach/mach_time.h>
+unsigned hakios_drm_calls(uint64_t *count, uint64_t *ticks, unsigned n);   /* (tools/mesa/hakios-drm/hakios.drm.c) */
+#endif
+
+unsigned
+rwa_kernel_calls(uint64_t *count, uint64_t *ns, unsigned n)
+{
+#if defined(__APPLE__) && defined(GALLIUM_FREEDRENO)
+   static mach_timebase_info_data_t tb;
+
+   if (!count || !ns)
+      return 0;
+   if (tb.denom == 0)
+      mach_timebase_info(&tb);
+   unsigned got = hakios_drm_calls(count, ns, n);
+   for (unsigned i = 0; i < got; i++)
+      ns[i] = ns[i] * tb.numer / tb.denom;
+   return got;
+#else
+   (void)count;
+   (void)ns;
+   (void)n;
+   return 0;
+#endif
 }
 
 /* (the K40's, 11-16) the caller's lock (air_metal.h) */
@@ -9996,11 +10107,17 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    struct pipe_context *pipe = device->pipe;
    const char *fname = render->finfo.entry_point ? render->finfo.entry_point
                                                  : "the fragment shader";
+   /* (2026-12-15, ca-fastdraw) HAKIOS_METAL_CA_FASTDRAW=1: rwa_device.ca_fastdraw */
+   const bool fast = device->ca_fastdraw;
+   /* (and draw_lean's caches of the checks, which it uses too) */
+   const bool lean = device->draw_lean || fast;
 
    if (!draw) {
       say(why, why_size, "a draw with no description");
       return -1;
    }
+   if (fast)
+      device->bind_counts[RWA_BC_FAST_DRAWS]++;
    /* (the K40's, 11-18) A pipeline's first draw waits for its stages' compile -- freedreno's initial variants, on the
     * ir3q threads -- WITHOUT the caller's lock. Inside the draw it waited holding it (ir3_get_shader, from fd6's
     * program emit), and every other thread's Metal call stood behind it: metal_stats "the library's lock held
@@ -10200,7 +10317,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    const struct rwa_vertex_state *vst = &render->vstate;
    int64_t low_vertex = (int64_t)min_index + (index_size ? draw->base_vertex : 0);
    int64_t high_vertex = (int64_t)max_index + (index_size ? draw->base_vertex : 0);
-   for (unsigned k = 0; vst->count && k < RWA_MAX_VERTEX_BUFFERS; k++) {
+   /* (2026-12-15, ca-fastdraw) the slots in the same order, by the mask's bits: without the 31-slot walk when fast */
+   const unsigned stream_walk = !vst->count ? 0u
+                                : (fast ? vst->stream_mask : ~0u) & BITFIELD_MASK(RWA_MAX_VERTEX_BUFFERS);
+   u_foreach_bit (k, stream_walk) {
       if (!(vst->stream_mask & (1u << k)))
          continue;
       const struct rwa_vertex_stream *s =
@@ -10270,7 +10390,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * this tile mask at the last draw, and nothing they read can have changed since unless lean_gen has (a texture's
     * shape, usage and format are fixed for its life; the pipeline's are its own) -- so they pass again, and the size
     * they found is the pass's (rwa_device.lean_att) */
-   const bool att_known = device->draw_lean && device->lean_att.gen == device->lean_gen &&
+   const bool att_known = lean && device->lean_att.gen == device->lean_gen &&
                           device->lean_att.render == render && device->lean_att.color_count == draw->color_count &&
                           device->lean_att.tile_mask == tile_mask && device->lean_att.depth == draw->depth &&
                           draw->color_count <= PIPE_MAX_COLOR_BUFS && (draw->color || draw->color_count == 0) &&
@@ -10372,7 +10492,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
    }
    /* (2026-12-10, W11 A2) passed: kept for the next draw (att_known above) */
-   if (device->draw_lean && !att_known && draw->color_count <= PIPE_MAX_COLOR_BUFS) {
+   if (lean && !att_known && draw->color_count <= PIPE_MAX_COLOR_BUFS) {
       device->lean_att.render = render;
       device->lean_att.color_count = draw->color_count;
       for (unsigned i = 0; i < draw->color_count; i++)
@@ -10396,7 +10516,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
 
    /* Everything each stage declares has to be bound, the same check a dispatch makes.
     * (2026-12-10, W11 A2) HAKIOS_METAL_DRAW_LEAN=1: check_bindings_lean, the same answers. */
-   if ((device->draw_lean
+   if ((lean
            ? check_bindings_lean(device, 0, &render->finfo, render->frag_slots, &draw->fragment,
                                  draw->fragment_buffer_table, draw->fragment_buffer_table_count, fname,
                                  why, why_size)
@@ -10407,7 +10527,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    const char *vname = NULL;
    if (!render->generated_vertex) {
       vname = render->vinfo.entry_point ? render->vinfo.entry_point : "the vertex shader";
-      if ((device->draw_lean
+      if ((lean
               ? check_bindings_lean(device, 1, &render->vinfo, render->vert_slots, &draw->vertex,
                                     draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname,
                                     why, why_size)
@@ -10457,7 +10577,22 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
       fb.zsbuf = zsurf;
    }
-   pipe->set_framebuffer_state(pipe, &fb);
+   /* (2026-12-15, ca-fastdraw) a keep_bound draw whose framebuffer is the one a fast draw set last is not set again --
+    * freedreno validates every surface (fd6_set_framebuffer_state) to find it the same as what it holds. Every other
+    * framebuffer this library sets forgets it (fast_fb_set), and the context holds a reference on each surface of the
+    * one set, so no new surface can be at one of these addresses while it is remembered. */
+   bool fb_same = fast && draw->keep_bound && device->fast_fb_set && device->fast_fb.width == fb.width &&
+                  device->fast_fb.height == fb.height && device->fast_fb.nr_cbufs == fb.nr_cbufs &&
+                  device->fast_fb.samples == fb.samples && device->fast_fb.zsbuf == fb.zsbuf;
+   for (unsigned i = 0; fb_same && i < fb.nr_cbufs; i++)
+      fb_same = device->fast_fb.cbufs[i] == fb.cbufs[i];
+   if (fb_same) {
+      device->bind_counts[RWA_BC_FAST_FB_KEPT]++;
+   } else {
+      pipe->set_framebuffer_state(pipe, &fb);
+      device->fast_fb = fb;
+      device->fast_fb_set = fast && draw->keep_bound;
+   }
 
    /* The viewport, and now its z as well. Gallium's window depth is
     * clip_z/w * scale[2] + translate[2], and with clip_halfz (the rasterizer state
@@ -10629,12 +10764,12 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
        * this line sets the context's scissor; freedreno's blitter puts back what it saved (fd_blitter_pipe_end), a
        * framebuffer change leaves it as it is (its disabled-scissor rectangle is its own), and a new batch emits it
        * again by itself (fd_context_all_dirty). */
-      if (device->draw_lean && device->lean_scissor_set && memcmp(&device->lean_scissor, &sc, sizeof(sc)) == 0) {
+      if (lean && device->lean_scissor_set && memcmp(&device->lean_scissor, &sc, sizeof(sc)) == 0) {
          device->bind_counts[RWA_BC_LEAN_SCISSOR]++;
       } else {
          pipe->set_scissor_states(pipe, 0, 1, &sc);
          device->lean_scissor = sc;
-         device->lean_scissor_set = device->draw_lean;
+         device->lean_scissor_set = lean;
       }
    }
    if (device->bound.rast != rast) {
@@ -10697,10 +10832,13 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * where the placeholder for a gated, unconfigured attribute reads this library's own
     * quad.
     */
-   struct pipe_vertex_buffer vbs[PIPE_MAX_ATTRIBS] = { 0 };
+   struct pipe_vertex_buffer vbs[PIPE_MAX_ATTRIBS];
    unsigned nvb = 1;
-   if (vst->count) {
+   if (vst->count)
       nvb = MIN2(vst->stream_count, (unsigned)PIPE_MAX_ATTRIBS);
+   /* (2026-12-15, ca-fastdraw) the slots used only, where all of them were zeroed: nothing reads past nvb */
+   memset(vbs, 0, (fast ? nvb : (unsigned)PIPE_MAX_ATTRIBS) * sizeof(vbs[0]));
+   if (vst->count) {
       for (unsigned k = 0; k < nvb; k++) {
          if (k == RWA_MAX_VERTEX_BUFFERS) {
             pipe_resource_reference(&vbs[k].buffer.resource, render->vbuf);
@@ -10723,9 +10861,19 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     */
    bool velem_bound = false;   /* (2026-12-09, W10: the elements bound now, so the buffers must be too, below) */
    if (device->bound.velem != render->velem) {
-      pipe->bind_vertex_elements_state(pipe, render->velem);
-      device->bound.velem = render->velem;
-      velem_bound = true;
+      /* (2026-12-15, ca-fastdraw) elements of the same contents as the bound ones -- another pipeline of the same
+       * vertex function and descriptor, as CoreAnimation's are -- serve as they are: freedreno's vertex state is made
+       * of nothing else (fd6_vertex_state_create), and binding it would force the streams to be bound again */
+      const struct rwa_vertex_state *had = device->bound.velem_state;
+      if (fast && had && had->count && had->count == vst->count &&
+          memcmp(had->element, vst->element, vst->count * sizeof(vst->element[0])) == 0) {
+         device->bind_counts[RWA_BC_FAST_VELEM_SHARED]++;
+      } else {
+         pipe->bind_vertex_elements_state(pipe, render->velem);
+         device->bound.velem = render->velem;
+         device->bound.velem_state = vst;
+         velem_bound = true;
+      }
    }
    /* (2026-12-09, W10 P0.3) whether the context holds these vertex buffers already: the same resources at the same
     * offsets in the same number of slots, the elements not bound again (rwa_device.held) */
@@ -10738,10 +10886,59 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    device->bind_counts[RWA_BC_VB]++;
    if (vb_same)
       device->bind_counts[RWA_BC_VB_SAME]++;
+   /*
+    * (2026-12-15, ca-fastdraw) VERTEX OFFSETS FOLDED. The streams the context holds (rwa_device.held) are the same
+    * buffers as this draw's, each per-vertex stream's new offset lies the SAME whole number of vertices `fold` (>= 0)
+    * past the held one, and every other slot -- an instance or constant stream, an empty one, the placeholder quad --
+    * is as held: then the held streams with `fold` added to the draw's first vertex (index bias) fetch exactly the
+    * same bytes, and nothing is bound. Only for a vertex stage that does not read the vertex's number (the two draws
+    * number their vertices differently: render->vs_numbering), not for an indirect draw (the GPU reads its first
+    * vertex), not right after the elements were bound (p_context.h). The fetch window of a held stream starts at its
+    * held offset, so it covers the new one. freedreno re-emits held streams in a new batch by itself (fd_context_batch).
+    */
+   int64_t fold = 0;
+   bool folded = fast && vst->count && !render->vs_numbering && !indirect && !velem_bound && device->held_vb_known &&
+                 device->held_nvb == nvb;
+   bool fold_set = false;
+   for (unsigned v = 0; folded && v < nvb; v++) {
+      const struct pipe_vertex_buffer *hv = &device->held_vb[v];
+      const bool fetched = v < RWA_MAX_VERTEX_BUFFERS && (vst->stream_mask & (1u << v));
+      const unsigned stride = fetched ? vst->stride[v] : 0;
+
+      folded = hv->buffer.resource == vbs[v].buffer.resource && hv->is_user_buffer == vbs[v].is_user_buffer;
+      if (!folded || hv->buffer_offset == vbs[v].buffer_offset) {
+         /* (a per-vertex stream at its held offset folds by 0, which every other one must then agree with) */
+         if (folded && fetched && (vst->per_vertex & (1u << v)) && stride) {
+            folded = !fold_set || fold == 0;
+            fold_set = true;
+         }
+         continue;
+      }
+      if (!fetched || !(vst->per_vertex & (1u << v)) || !stride || vbs[v].buffer_offset < hv->buffer_offset ||
+          (vbs[v].buffer_offset - hv->buffer_offset) % stride != 0) {
+         folded = false;
+         continue;
+      }
+      const int64_t d = (vbs[v].buffer_offset - hv->buffer_offset) / stride;
+      folded = !fold_set || fold == d;
+      fold = d;
+      fold_set = true;
+   }
+   /* (and the first vertex or the bias must still fit their fields) */
+   if (folded && fold != 0)
+      folded = index_size ? (int64_t)draw->base_vertex + fold <= INT32_MAX
+                          : (uint64_t)draw->vertex_start + (uint64_t)fold + draw->vertex_count <= UINT32_MAX;
+   if (!folded)
+      fold = 0;
+   if (folded) {
+      device->bind_counts[RWA_BC_FAST_FOLDED]++;
+      for (unsigned v = 0; v < nvb; v++)
+         if (!vbs[v].is_user_buffer)
+            pipe_resource_reference(&vbs[v].buffer.resource, NULL);
    /* (2026-12-09, W10 P2c) metal_bind_filter=1: the same streams are not bound again -- the references taken for
     * them above, which set_vertex_buffers would have taken over, let go here instead. Never when the elements were
     * bound just now: p_context.h wants set_vertex_buffers after every bind_vertex_elements_state. */
-   if (vb_same && device->bind_filter) {
+   } else if (vb_same && device->bind_filter) {
       device->bind_counts[RWA_BC_VB_SKIPPED]++;
       for (unsigned v = 0; v < nvb; v++)
          if (!vbs[v].is_user_buffer)
@@ -10755,8 +10952,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
 
    struct rwa_bound fbound = { 0 }, vbound = { 0 };
    struct pipe_sampler_view *sw_fetch[8] = { 0 };   /* (12-09: softpipe's framebuffer fetch, below) */
-   void *sw_samplers[RWA_FBFETCH_UNIT + 8] = { 0 };
+   void *sw_samplers[RWA_FBFETCH_UNIT + 8];   /* (read only on a software screen: zeroed there alone, 2026-12-15) */
    unsigned sw_fetch_units = 0;
+   if (device->software)
+      memset(sw_samplers, 0, sizeof(sw_samplers));
    int rc = -1;
    if (bind_stage(device, PIPE_SHADER_FRAGMENT, &render->finfo, render->frag_own_sampler,
                   render->frag_compare_sampler, render->fs_ubo_end,
@@ -10898,7 +11097,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       struct pipe_draw_info info = {
          .mode = prim, .index_bounds_valid = !indirect && index_bounds,
          .index_size = (uint16_t)index_size,
-         .min_index = indirect ? 0 : min_index, .max_index = indirect ? ~0u : max_index,
+         /* ((2026-12-15, ca-fastdraw) a non-indexed draw's range moves with its first vertex: `fold`, 0 unless folded) */
+         .min_index = indirect ? 0 : min_index + (index_size ? 0u : (unsigned)fold),
+         .max_index = indirect ? ~0u : max_index + (index_size ? 0u : (unsigned)fold),
          .instance_count = instances,
          .start_instance = draw->base_instance,
          .primitive_restart = index_size != 0,
@@ -10907,9 +11108,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       if (index_size)
          info.index.resource = draw->index_buffer->res;
       struct pipe_draw_start_count_bias sc = {
-         .start = index_size ? index_start : draw->vertex_start,
+         .start = index_size ? index_start : draw->vertex_start + (unsigned)fold,
          .count = draw->vertex_count,
-         .index_bias = index_size ? draw->base_vertex : 0,
+         .index_bias = index_size ? draw->base_vertex + (int)fold : 0,
       };
       /* (the K40's) an indirect draw: the counts are the GPU's own read of its arguments */
       struct pipe_draw_indirect_info ind = {
@@ -10954,8 +11155,10 @@ unbind:
     * reference: a framebuffer still holding one keeps it, and its resource, alive -- the
     * trap a destroyed surface under a bound framebuffer was (rwa_sampler_destroy's kin).
     */
-   if (!draw->keep_bound)
+   if (!draw->keep_bound) {
       pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
+      device->fast_fb_set = false;   /* (2026-12-15, ca-fastdraw: rwa_render_draw's fb_same) */
+   }
    return rc;
 }
 
@@ -11052,6 +11255,7 @@ rwa_render_clear(struct rwa_device *device, struct rwa_texture *const *color,
          mask |= PIPE_CLEAR_STENCIL;
    }
    pipe->set_framebuffer_state(pipe, &fb);
+   device->fast_fb_set = false;   /* (2026-12-15, ca-fastdraw: rwa_render_draw's fb_same) */
    for (unsigned c = 0; c < 4; c++)
       clear.f[c] = clear_color ? clear_color[c] : 0.0f;
    bool cleared = false;

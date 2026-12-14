@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include <IOKit/IOKitLib.h>
+#include <mach/mach_time.h>
 
 #include "xf86drm.h"
 
@@ -52,12 +53,39 @@ drmOpenWithType(const char *name, const char *busid, int type)
 	return dup(connection_fd);
 }
 
+/*
+ * (2026-12-15, ca-fastdraw) Every call counted and timed by its number -- once a reader has asked (hakios_drm_calls:
+ * libhakios.air's rwa_kernel_calls, the Metal driver's metal_stats=1 "stats: kernel:" line); until then nothing is.
+ */
+static int calls_counted;
+static uint64_t calls_n[256], calls_t[256];
+
+/* the counts and mach times since the last read, zeroed; the first read starts the counting. 256 numbers. */
+unsigned hakios_drm_calls(uint64_t *count, uint64_t *ticks, unsigned n);
+unsigned
+hakios_drm_calls(uint64_t *count, uint64_t *ticks, unsigned n)
+{
+	n = n < 256 ? n : 256;
+	__atomic_store_n(&calls_counted, 1, __ATOMIC_RELAXED);
+	for (unsigned i = 0; i < n; i++) {
+		count[i] = __atomic_exchange_n(&calls_n[i], 0, __ATOMIC_RELAXED);
+		ticks[i] = __atomic_exchange_n(&calls_t[i], 0, __ATOMIC_RELAXED);
+	}
+	return n;
+}
+
 static int
 call(unsigned number, void *data, size_t size)
 {
 	size_t returned = size;
+	const int counted = __atomic_load_n(&calls_counted, __ATOMIC_RELAXED);
+	const uint64_t t0 = counted ? mach_absolute_time() : 0;
 	kern_return_t result = IOConnectCallStructMethod(connection, number, data, size, data, &returned);
 
+	if (counted) {
+		__atomic_fetch_add(&calls_n[number & 0xff], 1, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&calls_t[number & 0xff], mach_absolute_time() - t0, __ATOMIC_RELAXED);
+	}
 	switch (result) {
 	case 0:
 		return 0;

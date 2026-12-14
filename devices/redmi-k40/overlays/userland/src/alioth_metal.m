@@ -785,7 +785,11 @@ static void alioth_gpu_give(void *unused) { (void)unused; alioth_lock_letting_go
 #include <os/lock.h>
 
 enum { ST_ENCODE, ST_RUN, ST_DRAW, ST_FLUSH, ST_GPU, ST_FINISH, ST_WAIT, ST_LOCK, ST_DRAWABLE, ST_SIGNAL, ST_BLIT,
-	ST_BLIT_GPU, ST_PIPELINE, ST_N };
+	ST_BLIT_GPU, ST_PIPELINE,
+	/* (2026-12-15, ca-fastdraw) of ST_DRAW, the draws that began a render pass (another colour or depth attachment
+	 * than the draw before in their command buffer): where freedreno starts a batch, and flushes the pass before when
+	 * this one reads what it drew */
+	ST_DRAW_FIRST, ST_N };
 static bool alioth_stats_on;
 /* (the K40's, 11-16) and the longest of each in the window: a pipeline made, or a first draw compiling its shader
  * variant, mid-animation is one long stall, not a higher average */
@@ -830,7 +834,12 @@ enum { BC_DRAWS, BC_CB, BC_CB_SAME, BC_CB_SKIPPED, BC_COPY_OFFSET, BC_COPY_OFFSE
 	/* (2026-12-10, W11 A2) metal_draw_lean=1's, then freedreno's (metal_state_stream=1, metal_keep_desc=1) */
 	BC_LEAN_ATTACH, BC_LEAN_CHECKS, BC_LEAN_SCISSOR, BC_LEAN_IMAGES, BC_LEAN_IMAGES_SAME, BC_FD_STREAM_RINGS,
 	BC_FD_STREAM_SKIPS, BC_FD_STREAM_BOS, BC_FD_STREAM_BO_BYTES, BC_FD_TABLE_RESERVED, BC_FD_DESC_SETS, BC_FD_DESC_KEPT,
+	/* (2026-12-15, ca-fastdraw) metal_ca_fastdraw=1's (the library's RWA_BC_FAST_*; 0 from a library without them) */
+	BC_FAST_DRAWS, BC_FAST_FOLDED, BC_FAST_FB_KEPT, BC_FAST_VELEM_SHARED,
 	BC_N };
+/* (2026-12-15, ca-fastdraw) the calls freedreno made to the kernel's GPU driver in the window, by their number, and
+ * their time (the library's rwa_kernel_calls over hakios.drm.c's count; looked up, not required) */
+static unsigned (*alioth_kernel_calls)(uint64_t *, uint64_t *, unsigned);
 
 /*
  * (2026-12-12, S2.0 d) metal_stats=1's "stats: ca:" line: what CoreAnimation's compositor on Metal (ca_metal=1) asks of
@@ -1046,6 +1055,54 @@ alioth_fence_wait(struct rwa_device *device, void *fence, char *why, size_t size
 	return rc;
 }
 
+/*
+ * (2026-12-15, ca-fastdraw) metal_stats=1's "stats: kernel:" line: freedreno's calls to the kernel's GPU driver in the
+ * window, by number (hakios.drm.c's IOConnect calls, every thread of the process: DRM_COMMAND_BASE 0x40 + the msm
+ * request -- 0x46 a submission, 0x47 a fence wait, 0x42 a new buffer, 0x43 a buffer's address, 0x44/0x45 a processor
+ * wait/end -- 0x09 a buffer closed, 0x7e an IOSurface's buffer), a second, with their time: the four that took longest.
+ * The library counts them only after the first read (rwa_kernel_calls), which this is.
+ */
+static void
+alioth_kernel_line(double seconds)
+{
+	uint64_t count[256] = { 0 }, ns[256] = { 0 };
+
+	if (alioth_kernel_calls == NULL || seconds <= 0.0 || alioth_kernel_calls(count, ns, 256) == 0) {
+		return;
+	}
+	uint64_t all = 0, all_ns = 0;
+	unsigned top[4] = { 0, 0, 0, 0 };
+	bool have[4] = { false, false, false, false };
+
+	for (unsigned i = 0; i < 256; i++) {
+		all += count[i];
+		all_ns += ns[i];
+		for (unsigned k = 0; count[i] != 0 && k < 4; k++) {
+			if (!have[k] || ns[i] > ns[top[k]]) {
+				for (unsigned j = 3; j > k; j--) {
+					top[j] = top[j - 1];
+					have[j] = have[j - 1];
+				}
+				top[k] = i;
+				have[k] = true;
+				break;
+			}
+		}
+	}
+	if (all == 0) {
+		return;
+	}
+	char most[192] = "";
+	size_t used = 0;
+
+	for (unsigned k = 0; k < 4 && have[k] && used < sizeof(most) - 48; k++) {
+		used += (size_t)snprintf(most + used, sizeof(most) - used, "%s0x%02x %.1f/s x %.1f us", k ? ", " : "", top[k],
+		    count[top[k]] / seconds, ns[top[k]] / 1e3 / (double)count[top[k]]);
+	}
+	rw_print("stats: kernel: %.1f calls a second, %.2f ms of them a second; the longest: %s\n", all / seconds,
+	    all_ns / 1e6 / seconds, most);
+}
+
 /* (2026-12-10, W11 A1) the window's submit / wait line, a second (alioth_stats_commit) */
 static void
 alioth_sw_line(double seconds)
@@ -1259,6 +1316,25 @@ alioth_stats_commit(void)
 		    (unsigned long long)bc[BC_COPY_OTHER], bc[BC_COPY_OTHER_BYTES] / 1024.0,
 		    bc[BC_COPY_TRIMMED_BYTES] / 1024.0);
 	}
+	/* (2026-12-15, ca-fastdraw) what metal_ca_fastdraw=1 did, and where the library's draw time went: the draws that
+	 * began a render pass (a batch of freedreno's: the pass before flushed in it when this one reads what that drew)
+	 * against the others */
+	if (bc[BC_FAST_DRAWS] != 0) {
+		rw_print("stats: ca_fastdraw: %llu draws the fast way: %llu with their vertex offsets folded (no vertex buffers "
+		    "bound), %llu with the framebuffer as set, %llu with another pipeline's vertex elements as bound\n",
+		    (unsigned long long)bc[BC_FAST_DRAWS], (unsigned long long)bc[BC_FAST_FOLDED],
+		    (unsigned long long)bc[BC_FAST_FB_KEPT], (unsigned long long)bc[BC_FAST_VELEM_SHARED]);
+	}
+	if (n[ST_DRAW] != 0) {
+		uint64_t others = n[ST_DRAW] - MIN(n[ST_DRAW_FIRST], n[ST_DRAW]);
+		uint64_t others_t = t[ST_DRAW] - MIN(t[ST_DRAW_FIRST], t[ST_DRAW]);
+
+		rw_print("stats: draws in the library: %llu began a render pass, %.3f ms each (the longest %.2f ms); the other "
+		    "%llu %.3f ms each\n", (unsigned long long)n[ST_DRAW_FIRST], alioth_stat_avg(t, n, ST_DRAW_FIRST),
+		    alioth_ms(longest[ST_DRAW_FIRST]), (unsigned long long)others,
+		    others != 0 ? alioth_ms(others_t) / (double)others : 0.0);
+	}
+	alioth_kernel_line(alioth_ms(now - since) / 1000.0);
 	alioth_refused_line();          /* (2026-12-10, W10 P7.1) */
 	alioth_fold_line();             /* (2026-12-14, S2.5) */
 	alioth_sw_line(alioth_ms(now - since) / 1000.0);        /* (2026-12-10, W11 A1) */
@@ -2923,6 +2999,20 @@ mesa_available(void)
 			}
 			rw_print("metal_draw_lean=1: a draw checks and binds again only what can differ from the draw before\n");
 		}
+		/* (2026-12-15, ca-fastdraw) metal_ca_fastdraw=1: CoreAnimation's draws -- few pipelines, many small quads,
+		 * each with its vertices and constants at new offsets of the same buffers -- with less of the processor in the
+		 * library (air_metal.c rwa_device.ca_fastdraw, HAKIOS_METAL_CA_FASTDRAW): the vertex streams kept bound and
+		 * each draw's offsets folded into its first vertex where its vertex stage does not read the vertex's number,
+		 * another pipeline's vertex elements of the same contents left bound, the framebuffer not set again, the
+		 * binding tables cleared only as far as used, and the checks of attachments and bindings remembered as
+		 * metal_draw_lean's. Read at device_open, after this. Off by default; every process with Metal, not only
+		 * backboardd (its gains are CoreAnimation's: the compositor with ca_metal=1, apps' own layers) */
+		if ((at = strstr(args, "metal_ca_fastdraw=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_METAL_CA_FASTDRAW") == NULL) {
+			setenv("HAKIOS_METAL_CA_FASTDRAW", "1", 0);
+			rw_print("metal_ca_fastdraw=1: vertex offsets folded into the draw, vertex elements, framebuffer and checks "
+			    "kept where they are the same\n");
+		}
 		/* (11-21) metal_upload=1: -replaceRegion:'s copy outside the library's lock (locked_texture_write) */
 		if ((at = strstr(args, "metal_upload=1")) != NULL && (at == args || at[-1] == ' ')) {
 			metal_upload_split = true;
@@ -2969,6 +3059,7 @@ mesa_available(void)
 	*(void **)&alioth_translation_times = dlsym(mesa.handle, "rwa_translation_times");
 	*(void **)&alioth_translation_disk = dlsym(mesa.handle, "rwa_translation_disk");
 	*(void **)&alioth_bind_counts = dlsym(mesa.handle, "rwa_device_bind_counts");   /* (2026-12-09, W10 P0.3) */
+	*(void **)&alioth_kernel_calls = dlsym(mesa.handle, "rwa_kernel_calls");        /* (2026-12-15, ca-fastdraw) */
 	*(void **)&alioth_refusal_counts = dlsym(mesa.handle, "rwa_refusal_counts");    /* (2026-12-10, W10 P7.1) */
 	*(void **)&alioth_render_kinds = dlsym(mesa.handle, "rwa_device_render_kinds");    /* (2026-12-12, S2.0 d) */
 	*(void **)&mesa.texture_write = dlsym(mesa.handle, "rwa_texture_write");
@@ -10254,6 +10345,8 @@ static int alioth_ca_metal_drill_fired;
 @implementation AliothMetalCommandBuffer {
 	AliothMetalCommandQueue *_queue;
 	NSMutableArray *_work;
+	/* (2026-12-15, ca-fastdraw) the attachments of the last draw -aliothRun made, compared only (ST_DRAW_FIRST) */
+	const void *_lastDrawColor, *_lastDrawDepth;
 	NSError *_error;
 	NSUInteger _status;
 	BOOL _owesSlot;                 /* this buffer holds one of the queue's slots */
@@ -11532,6 +11625,7 @@ alioth_strict(void)
 	_kernelStart = committed;
 	alioth_stat(ST_ENCODE, _created);
 	_status = RW_CB_COMMITTED;
+	_lastDrawColor = _lastDrawDepth = NULL;         /* (2026-12-15: its first draw begins a pass) */
 	/* (12-09, metal_nocopy=1) the mirrors it uses filled from the caller's memory first; looked for only while any live */
 	if (__atomic_load_n(&alioth_mirrors, __ATOMIC_RELAXED) != 0) {
 		[self aliothMirrorsIn];
@@ -12130,6 +12224,16 @@ alioth_tile_skip_any(void)
 		return NO;
 	}
 	alioth_stat(ST_DRAW, drawn);
+	/* (2026-12-15, ca-fastdraw) and again as a pass's first draw: other attachments than the draw before's */
+	if (alioth_stats_on) {
+		const void *c0 = work->colorCount != 0 ? (const void *)work->color[0] : NULL, *z = (const void *)work->depth;
+
+		if (c0 != _lastDrawColor || z != _lastDrawDepth) {
+			alioth_stat(ST_DRAW_FIRST, drawn);
+			_lastDrawColor = c0;
+			_lastDrawDepth = z;
+		}
+	}
 	return YES;
 }
 
