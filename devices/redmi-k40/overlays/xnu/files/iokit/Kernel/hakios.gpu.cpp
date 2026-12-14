@@ -274,6 +274,7 @@ static struct {
 	uint64_t freeing;
 	uint32_t scan_held, scan_gave_up;       /* (11-19, fb_swap_async) submissions held for the surface on the panel */
 	uint64_t scan_holding;                  /* ... and for how long together (processor's clock) */
+	uint32_t scan_passed;                   /* (2026-12-14, ca_metal_async=1) ... let through: the work of the frame it waits for */
 } gGPUStat;
 static uint64_t gIrqSeen, gIrqEmptySeen;        /* (11-19) the interrupt's counts at the last 5-s line */
 static TUNABLE(uint32_t, gInvalScan, "gpu_inval_scan", 0);
@@ -316,6 +317,15 @@ static TUNABLE(uint32_t, gWrapAgainMs, "gpu_wrap_ms", 100);
 #define SCAN_GUARD_MS           50
 static uint32_t gScanGuard;
 static IOLock * gScanGuardLock;
+/*
+ * (2026-12-14, boot-arg ca_metal_async=1, MiniIOMobileFramebuffer.cpp) CoreAnimation may now swap a frame BEFORE its work
+ * is submitted: the guard named at that SwapEnd waits for that frame's flip, and the flip waits for that work. So the
+ * work of the frame the guard waits for -- the oldest not yet on the panel, while its promised work is not all submitted
+ * (MiniIOSurface.h promised/submitted) -- is let through: a submission naming that frame's own surface. (By the order
+ * the compositor's buffers run in, its next frame's work comes only after all of that one's: it is held as before.)
+ * The framebuffer's word: that frame's surface << 32 | the promise it waits for; 0: none.
+ */
+extern "C" uint64_t hakios_fb_async_head(void);
 
 /*
  * (11-19) A buffer's memory let go of AFTER gGPULock: freeBuffer(), reap() and dropKept() released it under the lock,
@@ -1573,6 +1583,18 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 
 			names = b != NULL && b->surface != NULL && b->surface->sid == guard;
 		}
+		uint64_t head = names ? hakios_fb_async_head() : 0;
+
+		for (uint32_t i = 0; head != 0 && names && i < request->nr_bos; i++) {
+			/* (ca_metal_async=1) the work of the frame the guard waits for, its promise not kept yet: let through */
+			struct gpu_buffer * b = buffer(bos[i].handle);
+
+			if (b != NULL && b->surface != NULL && b->surface->sid == (uint32_t) (head >> 32) &&
+			    (int32_t) ((uint32_t) head - __atomic_load_n(&b->surface->submitted, __ATOMIC_ACQUIRE)) > 0) {
+				names = false;
+				gGPUStat.scan_passed++;
+			}
+		}
 		if (names) {
 			uint64_t held = mach_absolute_time();
 			AbsoluteTime until;
@@ -1818,6 +1840,10 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			IOLog("HakiosGPU: %u submissions waited for the surface on the panel to be replaced (fb_swap_async), %llu us "
 			    "each; %u gave up after %u ms\n", gGPUStat.scan_held, holding / NSEC_PER_USEC / gGPUStat.scan_held,
 			    gGPUStat.scan_gave_up, SCAN_GUARD_MS);
+		}
+		if (gGPUStat.scan_passed != 0) {
+			IOLog("HakiosGPU: %u submissions naming the surface on the panel let through: the work of the frame the guard "
+			    "waits for, swapped before it was submitted (ca_metal_async)\n", gGPUStat.scan_passed);
 		}
 		IOLog("HakiosGPU: %u submissions in %llu ms: %u command buffers and %u buffers named, %llu KB out of the cache "
 		    "in %llu us a submission; the GPU worked %llu us on each of %u (%u under 0.1 ms, %u under 0.25, %u under 0.5, "

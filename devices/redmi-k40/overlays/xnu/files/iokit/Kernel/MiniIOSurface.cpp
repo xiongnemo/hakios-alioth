@@ -100,6 +100,14 @@ static uint32_t         gSurfaceUnheld;         /* surfaces around client memory
 static uint64_t         gSurfaceMaking, gSurfaceFreeing;
 static uint32_t         gSurfacesMade, gSurfacesFreed;
 static uint64_t         gSurfaceLogged[2];                      /* selectors already complained about */
+/*
+ * (2026-12-14, ca_metal_async=1) The promises of GPU work and their submissions (MiniIOSurface.h promised/submitted):
+ * a waiter -- the display's presenter -- sleeps on gAsyncLock until a submission is said. Taken after gSurfaceLock is
+ * let go of, never under it (the framebuffer takes gSurfaceLock under its own lock: MiniIOSurfaceCopy at SwapEnd).
+ */
+static IOLock *         gAsyncLock;
+static uint32_t         gAsyncPromises, gAsyncSubmits, gAsyncExtra;
+static uint32_t         gAsyncWake;                             /* (only its address: the waiters' event) */
 
 /*
  * (the K40's, 11-16) Refused selectors, COUNTED: "logged once" hid that selector 6 (IOSurfaceWrapClientImage) was
@@ -1147,6 +1155,7 @@ MiniIOSurfaceStart(IOService * provider)
 	gSurfaceLock = IOLockAlloc();
 	gSurfaceKeptLock = IOLockAlloc();
 	gEventLock = IOLockAlloc();
+	gAsyncLock = IOLockAlloc();
 	if (!PE_parse_boot_arg_str("surftrace_of", gSurfaceTraceOf, sizeof(gSurfaceTraceOf))) {
 		gSurfaceTraceOf[0] = 0;
 	}
@@ -1813,6 +1822,7 @@ IOSurfaceRootUserClient::methodSetValue(IOExternalMethodArguments * args, const 
 	OSArray * array;
 	struct minisurf_client_ref * ref;
 	IOReturn ret = kIOReturnBadArgument;
+	bool submittedSaid = false;     /* (ca_metal_async=1) a waiter to wake, once gSurfaceLock is let go of */
 
 	if (inSize < 12) {
 		return kIOReturnBadArgument;
@@ -1840,6 +1850,37 @@ IOSurfaceRootUserClient::methodSetValue(IOExternalMethodArguments * args, const 
 		ref->surface->drawn_moves++;
 		seed = ref->surface->shared()->valuesSeed;
 		ret = kIOReturnSuccess;
+	} else if (named != NULL && named->isEqualTo("HakiosGPUPromise")) {
+		/*
+		 * (2026-12-14, ca_metal_async=1) "GPU work that draws into these pixels is on its way": said by libhakios.metal
+		 * at the commit of a command buffer of CoreAnimation's, before that frame's swap. Not kept as a value either.
+		 */
+		__atomic_add_fetch(&ref->surface->promised, 1, __ATOMIC_ACQ_REL);
+		__atomic_add_fetch(&gAsyncPromises, 1, __ATOMIC_RELAXED);
+		seed = ref->surface->shared()->valuesSeed;
+		ret = kIOReturnSuccess;
+	} else if (named != NULL && named->isEqualTo("HakiosGPUSubmitted")) {
+		/*
+		 * (ca_metal_async=1) "... and it is in HakiosGPU now" (the submission made, the surface's `drawn` its fence):
+		 * the run thread of that command buffer, after its work was handed to the kernel. Never counted past the
+		 * promises: a late one, after a wait gave the promise up (MiniIOSurfaceAwaitSubmitted), is dropped.
+		 */
+		MiniIOSurface * s = ref->surface;
+		uint32_t now = __atomic_load_n(&s->submitted, __ATOMIC_ACQUIRE);
+
+		for (;;) {
+			if ((int32_t) (__atomic_load_n(&s->promised, __ATOMIC_ACQUIRE) - now) <= 0) {
+				__atomic_add_fetch(&gAsyncExtra, 1, __ATOMIC_RELAXED);
+				break;
+			}
+			if (__atomic_compare_exchange_n(&s->submitted, &now, now + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				__atomic_add_fetch(&gAsyncSubmits, 1, __ATOMIC_RELAXED);
+				submittedSaid = true;
+				break;
+			}
+		}
+		seed = s->shared()->valuesSeed;
+		ret = kIOReturnSuccess;
 	} else if (ref->surface->values != NULL) {
 		MiniIOSurface * s = ref->surface;
 		OSString * key = OSDynamicCast(OSString, array->getObject(1));
@@ -1862,8 +1903,60 @@ IOSurfaceRootUserClient::methodSetValue(IOExternalMethodArguments * args, const 
 		}
 	}
 	IOLockUnlock(gSurfaceLock);
+	if (submittedSaid && gAsyncLock != NULL) {
+		IOLockLock(gAsyncLock);
+		IOLockWakeup(gAsyncLock, &gAsyncWake, false);
+		IOLockUnlock(gAsyncLock);
+	}
 	obj->release();
 	return ret == kIOReturnSuccess ? returnSeed(args, seed) : ret;
+}
+
+/* (2026-12-14, ca_metal_async=1) MiniIOSurface.h */
+uint32_t
+MiniIOSurfacePromised(MiniIOSurface * surface)
+{
+	return surface != NULL ? __atomic_load_n(&surface->promised, __ATOMIC_ACQUIRE) : 0;
+}
+
+int
+MiniIOSurfaceAwaitSubmitted(MiniIOSurface * surface, uint32_t promised, uint64_t milliseconds)
+{
+	AbsoluteTime deadline;
+	int result = 1;
+
+	if (surface == NULL || gAsyncLock == NULL ||
+	    (int32_t) (promised - __atomic_load_n(&surface->submitted, __ATOMIC_ACQUIRE)) <= 0) {
+		return 0;
+	}
+	clock_interval_to_deadline((uint32_t) milliseconds, kMillisecondScale, &deadline);
+	IOLockLock(gAsyncLock);
+	/* (the condition read under gAsyncLock, which the waker takes before its wakeup: no wakeup falls in between) */
+	while ((int32_t) (promised - __atomic_load_n(&surface->submitted, __ATOMIC_ACQUIRE)) > 0) {
+		if (IOLockSleepDeadline(gAsyncLock, &gAsyncWake, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
+		    (int32_t) (promised - __atomic_load_n(&surface->submitted, __ATOMIC_ACQUIRE)) > 0) {
+			result = -1;
+			break;
+		}
+	}
+	IOLockUnlock(gAsyncLock);
+	if (result < 0) {
+		/* given up on: taken as come (a buffer that never ran must not hold every later frame of the surface too) */
+		uint32_t now = __atomic_load_n(&surface->submitted, __ATOMIC_ACQUIRE);
+
+		while ((int32_t) (promised - now) > 0 &&
+		    !__atomic_compare_exchange_n(&surface->submitted, &now, promised, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		}
+	}
+	return result;
+}
+
+void
+MiniIOSurfaceAsyncCounts(uint32_t * promises, uint32_t * submits, uint32_t * extra)
+{
+	*promises = __atomic_exchange_n(&gAsyncPromises, 0, __ATOMIC_RELAXED);
+	*submits = __atomic_exchange_n(&gAsyncSubmits, 0, __ATOMIC_RELAXED);
+	*extra = __atomic_exchange_n(&gAsyncExtra, 0, __ATOMIC_RELAXED);
 }
 
 IOReturn

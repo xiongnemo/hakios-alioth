@@ -129,6 +129,13 @@ public:
 	/* (11-19) the seed's moves that said "HakiosGPUDrawn" (a GPU drew the pixels, no processor wrote them: eagl.c
 	 * gl_drawn_seed): hakios.gpu.cpp's cache pass takes the seed less these, so that only the other moves push it */
 	uint32_t                        drawn_moves;
+	/*
+	 * (2026-12-14, ca_metal_async=1) GPU work for the pixels PROMISED -- said by libhakios.metal at the commit of a
+	 * command buffer of CoreAnimation's that draws into them, before the swap of that frame ("HakiosGPUPromise") -- and
+	 * SUBMITTED, said once that work is in HakiosGPU ("HakiosGPUSubmitted"; never counted past `promised`). The display's
+	 * driver waits, bounded, for `submitted` to reach what was promised at SwapEnd (MiniIOSurfaceAwaitSubmitted()).
+	 */
+	uint32_t                        promised, submitted;
 	struct minisurf_result          info;           /* addresses not filled in */
 	struct minisurf_plane           planes[MINISURF_MAX_PLANES];
 	OSDictionary *                  values;
@@ -152,6 +159,7 @@ public:
 		gpu_written = false;
 		gpu_only = false;
 		drawn_moves = 0;
+		promised = submitted = 0;
 		scanPhys = 0;
 		readMap = NULL;
 		kreadPixels = NULL;
@@ -206,6 +214,17 @@ void            MiniIOSurfaceCost(uint32_t * made, uint64_t * making, uint32_t *
 void            MiniIOSurfaceClearKept(void);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (hakios.gpu.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+/* (2026-12-14, ca_metal_async=1) the GPU work promised for a surface so far (SwapEnd's note of it) */
+uint32_t        MiniIOSurfacePromised(MiniIOSurface * surface);
+/*
+ * (ca_metal_async=1) Wait, so many milliseconds at most, until the GPU work promised for the surface up to `promised` is
+ * submitted. 0: there was nothing to wait for; 1: waited, and it came; -1: it did not come in time -- the count is then
+ * taken as come, so that one promise never kept (a buffer that never ran) does not hold every later frame as well.
+ */
+int             MiniIOSurfaceAwaitSubmitted(MiniIOSurface * surface, uint32_t promised, uint64_t milliseconds);
+/* (ca_metal_async=1) since the last call: promises said, submissions said, submissions said with none promised (not
+ * counted: late ones, after a wait gave their promise up) */
+void            MiniIOSurfaceAsyncCounts(uint32_t * promises, uint32_t * submits, uint32_t * extra);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
 /*
  * Surfaces of this size with 4-byte pixels get their pixels in one of `slots` pieces of `slotBytes` from
