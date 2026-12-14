@@ -30,9 +30,17 @@ EOF
 DWC3_DIR="$DEVICE_DIR/overlays/xnu/files/bsd/dev"
 CFLAGS=(--target=aarch64-unknown-windows -ffreestanding -fno-builtin -fno-stack-protector -fshort-wchar
   -mgeneral-regs-only -O1 -Wall -Wextra -Wno-unused-parameter)
-clang "${CFLAGS[@]}" -DLOADER_UMI -DLOADER_ALIOTH \
-  -I"$OUT" -I"$DEVICE_DIR/loader" -I"$DWC3_DIR" -c "$DEVICE_DIR/loader/loader.c" -o "$OUT/loader.obj"
+# (2026-12-14) LOADER_BOOTPART=1: the dual-boot loader (loader/bootpart.c: the iOS bundle from boot_a's free space,
+# "oem handoff"), for tools/mkdualboot.py -- as out/redmi-k40/loader-bootpart.efi; loader.efi stays the default one
+DEFS=(-DLOADER_UMI -DLOADER_ALIOTH)
+NAME=loader
+if [ "${LOADER_BOOTPART:-0}" = 1 ]; then
+  DEFS+=(-DLOADER_BOOTPART)
+  NAME=loader-bootpart
+fi
+clang "${CFLAGS[@]}" "${DEFS[@]}" \
+  -I"$OUT" -I"$DEVICE_DIR/loader" -I"$DWC3_DIR" -c "$DEVICE_DIR/loader/loader.c" -o "$OUT/$NAME.obj"
 clang "${CFLAGS[@]}" -I"$DWC3_DIR" -c "$DWC3_DIR/hakios.dwc3.c" -o "$OUT/dwc3.obj"
 lld-link /subsystem:efi_application /entry:efi_main /nodefaultlib /base:0xA1000000 \
-  /out:"$OUT/loader.efi" "$OUT/loader.obj" "$OUT/dwc3.obj"
-ls -l "$OUT/loader.efi"
+  /out:"$OUT/$NAME.efi" "$OUT/$NAME.obj" "$OUT/dwc3.obj"
+ls -l "$OUT/$NAME.efi"
