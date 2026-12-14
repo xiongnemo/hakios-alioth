@@ -1725,7 +1725,7 @@ look_around(void)
  *          camnoc_dcd_xo, camnoc_axi, ife_lite_axi and GCC's two (N is the sensor's CSIPHY)
  * Everything is taken back in the reverse order at the end, and on any fault (but the votes).
  */
-extern int umi_rpmh_arc_level(const char *res, unsigned corner);
+extern int umi_rpmh_arc_vote(const char *client, const char *res, unsigned corner);    /* (umi_rpmh_arc_level, as "camera") */
 static bool rails_voted;
 
 /* MMCX and MX at NOM (256), once a run. True: RPMh has said done. */
@@ -1735,7 +1735,7 @@ rails(bool on)
 	if (!on || rails_voted) {
 		return true;
 	}
-	int mmcx = umi_rpmh_arc_level("mmcx.lvl", 256), mx = umi_rpmh_arc_level("mx.lvl", 256);
+	int mmcx = umi_rpmh_arc_vote("camera", "mmcx.lvl", 256), mx = umi_rpmh_arc_vote("camera", "mx.lvl", 256);
 
 	say("camera: RPMh: MMCX at NOM %s, MX at NOM %s\n", mmcx == 0 ? "taken" : "NOT TAKEN", mx == 0 ? "taken" : "NOT TAKEN");
 	rails_voted = mmcx == 0 && mx == 0;

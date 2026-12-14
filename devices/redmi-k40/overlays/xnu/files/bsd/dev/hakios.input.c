@@ -841,6 +841,10 @@ hakios_input_init(void)
 	}
 	hakios_prof_init();     /* boot-arg prof=1: osfmk/arm64/hakios_prof.c */
 	{
+		extern void umi_rpmh_sleep_init(void);
+		umi_rpmh_sleep_init();          /* (rpmh_sleep=1: RPMh's sleep and wake sets, umi_rpmh.c; the system sleep's S1) */
+	}
+	{
 		extern void hakios_sleep_census_init(void);
 		hakios_sleep_census_init();     /* (sleep_census=1: the SoC's sleep counters, read only, hakios.sleep_census.c) */
 	}

@@ -54,6 +54,11 @@ extern int mdevgetkernelrange(dev_t dev, vm_offset_t *base, uint64_t *size);
 extern lck_mtx_t hakios_aop_mailbox_lock;
 extern lck_mtx_t hakios_smem_alloc_lock;
 extern lck_mtx_t hakios_rsc_lock;            /* RPMh's sequencer, shared with the other DSP's driver */
+/* (12-15) rpmh_sleep=1 (umi_rpmh.c, the system sleep's stage S1): the rails' votes through its table, under the lock above */
+extern bool umi_rpmh_sleep_enabled(void);
+extern uint32_t umi_rpmh_sleep_vote_locked(const char *client, const char *res, uint32_t address, uint32_t value,
+    uint32_t sleep);
+extern void umi_rpmh_sleep_sent_locked(uint32_t address, uint32_t value, bool ok);
 
 static LCK_GRP_DECLARE(slpi_lock_group, "hakios-slpi");
 
@@ -883,6 +888,15 @@ rails(uint32_t level)
 		lck_mtx_unlock(&hakios_rsc_lock);
 		return false;
 	}
+	/*
+	 * (12-15) rpmh_sleep=1: the highest of the DSPs' votes goes out -- the audio DSP's (hakios.adsp.c) may still hold
+	 * these rails when this one gives them back. Asleep as awake (Linux's proxy votes on lcx/lmx are not _ao ones).
+	 */
+	if (!leaving && umi_rpmh_sleep_enabled()) {
+		for (unsigned r = 0; r < 2; r++) {
+			values[r] = umi_rpmh_sleep_vote_locked("slpi", names[r], addresses[r], values[r], values[r]);
+		}
+	}
 	printf("slpi: %u: about to ask RPMh, through TCS %u, for lcx.lvl (%#x) = %u and lmx.lvl (%#x) = %u (level %u%s)\n", step,
 	    RPMH_TCS, addresses[0], values[0], addresses[1], values[1], level, level == 0 ? ": given back" : "");
 	snprintf(last_write, sizeof(last_write), "step %u asked RPMh for the sensor DSP's rails at level %u", step, level);
@@ -913,6 +927,11 @@ rails(uint32_t level)
 	wr(rsc.base + RSC_IRQ_CLEAR, 1u << RPMH_TCS);
 	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) & ~(TCS_TRIGGER | TCS_ACTIVE_MODE));
 	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_ENABLED, 0);
+	if (!leaving && umi_rpmh_sleep_enabled()) {
+		for (unsigned r = 0; r < 2; r++) {
+			umi_rpmh_sleep_sent_locked(addresses[r], values[r], done != 0);
+		}
+	}
 	lck_mtx_unlock(&hakios_rsc_lock);
 	return done != 0;
 }

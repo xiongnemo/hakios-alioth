@@ -971,6 +971,11 @@ ddr_slots(void)
 #define BCM_ACV_APPS            8
 #define DDR_REST                1024            /* the vote left for the loader (ddr_rest=N); see hakios_ddr_quiesce() */
 
+/* (12-15) rpmh_sleep=1, umi_rpmh.c: the votes ddr_raise() makes by itself, into the table of DRV 2's votes */
+extern bool umi_rpmh_sleep_enabled(void);
+extern void umi_rpmh_sleep_note(const char *client, const char *res, uint32_t address, uint32_t value, uint32_t sleep,
+    bool ok);
+
 static vm_offset_t ddr_rsc;
 static uint32_t ddr_mc0, ddr_sh0, ddr_acv;
 static bool ddr_voted;
@@ -1072,6 +1077,17 @@ ddr_raise(void)
 	ddr_rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
 	ddr_voted = ddr_vote(vote);
 	ddr_on_vote = vote;             /* (what hakios_screen_power() puts back when the display comes on) */
+	if (umi_rpmh_sleep_enabled()) {
+		/*
+		 * (12-15, rpmh_sleep=1: the system sleep's stage S1) the three votes just made, into umi_rpmh.c's table as the
+		 * memory's client, "ddr" -- the only one of these commands (the display's MC0/SH0 votes are "ddr"'s too), so what
+		 * went out is the highest -- with no request for while the system sleeps. This write stays as it is: the boot's
+		 * first, it is the one that clears the loader's trigger from TCS 0.
+		 */
+		umi_rpmh_sleep_note("ddr", "MC0", ddr_mc0, BCM_VOTE(vote, vote), BCM_COMMIT, ddr_voted);
+		umi_rpmh_sleep_note("ddr", "SH0", ddr_sh0, BCM_VOTE(vote, vote), BCM_COMMIT, ddr_voted);
+		umi_rpmh_sleep_note("ddr", "ACV", ddr_acv, BCM_VOTE(0, BCM_ACV_APPS), BCM_COMMIT, ddr_voted);
+	}
 	tell("ddr: memory bandwidth vote %u on MC0 (%#x) and SH0 (%#x)%s\n", vote, ddr_mc0, ddr_sh0, ddr_voted ? "" : ": FAILED");
 }
 

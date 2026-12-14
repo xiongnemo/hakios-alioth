@@ -18,10 +18,41 @@ prelude = r'''
 #include <string.h>
 #include <assert.h>
 #include <errno.h>
+#include <stdarg.h>
+#include <stdlib.h>
 typedef uintptr_t vm_offset_t;
 typedef unsigned long vm_size_t;
 typedef int lck_mtx_t;
 #define __printflike(a,b)
+/* (12-15) what rpmh_sleep=1's part uses; with these the votes below go as before (no boot-arg: off) */
+typedef void *thread_call_t;
+typedef void *thread_call_param_t;
+typedef void (*thread_call_func_t)(thread_call_param_t, thread_call_param_t);
+#define THREAD_CALL_PRIORITY_LOW 0
+#define NSEC_PER_SEC 1000000000ull
+static thread_call_t thread_call_allocate_with_options(thread_call_func_t f, thread_call_param_t p, int pri, int o)
+{ (void)f; (void)p; (void)pri; (void)o; return NULL; }
+static bool thread_call_enter_delayed(thread_call_t c, uint64_t d) { (void)c; (void)d; return false; }
+static uint64_t mach_absolute_time(void) { return 0; }
+static void nanoseconds_to_absolutetime(uint64_t n, uint64_t *a) { *a = n; }
+static void absolutetime_to_nanoseconds(uint64_t a, uint64_t *n) { *n = a; }
+static bool PE_parse_boot_argn(const char *n, void *v, int s) { (void)n; (void)v; (void)s; return false; }
+static bool hakios_board_is_alioth(void) { return true; }
+#define Z_WAITOK 0
+#define Z_ZERO 0
+#define kalloc_data(s, f) calloc(1, (s))
+#define kfree_data(p, s) free(p)
+struct sysctl_oid;
+struct sysctl_req;
+#define SYSCTL_HANDLER_ARGS (struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+#define SYSCTL_DECL(name) extern int fake_decl_##name
+#define SYSCTL_OUT(r, p, l) ((void)(r), (void)(p), (void)(l), 0)
+#define SYSCTL_PROC(parent, nbr, name, access, ptr, arg, handler, fmt, descr) \
+	int (*fake_sysctl_##name)(struct sysctl_oid *, void *, int, struct sysctl_req *) = handler
+#define OID_AUTO 0
+#define CTLTYPE_STRING 3
+#define CTLFLAG_RD 0
+#define CTLFLAG_LOCKED 0
 static unsigned mutex_depth, writes;
 static bool mutex_busy, interrupts_on;
 static uint32_t mock_read(uintptr_t);

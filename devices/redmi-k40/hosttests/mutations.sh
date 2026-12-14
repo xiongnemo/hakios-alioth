@@ -164,3 +164,41 @@ m battery_time_test $F 'battery_time = on != 0;' 'battery_time = 1;' \
 	'on without the boot-arg'
 m battery_time_test $F '} else if (!b->external) {' '} else {' \
 	'a time to empty said on the charger, full'
+
+F=bsd/dev/umi_rpmh.c
+m rpmh_sleep_test $F 'error = rh_sleep_on() ? rh_vote(rh_bcm_client(res), res, address, offsets, values, sleeps, 1) :' 'error = 1 ? rh_vote(rh_bcm_client(res), res, address, offsets, values, sleeps, 1) :' \
+	'rpmh_sleep off, a vote goes through the table anyway'
+m rpmh_sleep_test $F 'send[c] = e[c] != NULL && rh_agg_value(e[c], false) != RH_UNSET ? rh_agg_value(e[c], false) : values[c];' 'send[c] = values[c];' \
+	'the last writer wins again (a lower vote replaces a higher one)'
+m rpmh_sleep_test $F 'return rh_bcm_word(ax > bx ? ax : bx, ay > by ? ay : by);' 'return a > b ? a : b;' \
+	'a BCM vote compared as a word, not its x and y each'
+m rpmh_sleep_test $F 'return *sleep == *wake ? 1 : 0;' 'return 0;' \
+	'commands the same asleep written into the sets'
+m rpmh_sleep_test $F 'if (!e->sent_ok || e->sent != *wake) {' 'if (0) {' \
+	'a command whose ACTIVE vote did not go through written into the wake set'
+m rpmh_sleep_test $F 'if (*wake == RH_UNSET || *sleep == RH_UNSET) {' 'if (0) {' \
+	'an unpaired command not counted as such'
+m rpmh_sleep_test $F 'for (uint32_t t = 0; t < RH_SLEEP_TCS + 2 * RH_SET_TCS; t++) {' 'for (uint32_t t = RH_SLEEP_TCS + 2 * RH_SET_TCS; t < RH_SLEEP_TCS + 2 * RH_SET_TCS; t++) {' \
+	'a set written while a TCS is not idle'
+m rpmh_sleep_test $F 'if (!lck_mtx_try_lock(&hakios_rsc_lock)) {' 'if (0) {' \
+	'the S2 flush writes while hakios_rsc_lock is held'
+m rpmh_sleep_test $F 'rh_write(rh_tcs, b + RH_MSGID, used ? (set ? RH_WRITE_ACK : RH_MSGID_SLEEP) : 0);' 'rh_write(rh_tcs, b + RH_MSGID, used ? RH_MSGID_SLEEP : 0);' \
+	'wake commands without a response asked'
+m rpmh_sleep_test $F 'wait[t] |= 1u << c;' '' \
+	'the wake set'"'"'s BCMs not waited for'
+m rpmh_sleep_test $F 'return asleep ? rank : 2 - rank;' 'return rank;' \
+	'the wake set in the sleep set'"'"'s order (the rails last on waking)'
+m rpmh_sleep_test $F '((control & RH_AMC_EN) && !rh_sync(b + RH_CONTROL, control & ~(RH_TRIGGER | RH_AMC_EN)))) {' '(0)) {' \
+	'a set'"'"'s TCS left in AMC mode'
+m rpmh_sleep_test $F 'if (client == RHC_DISPLAY || client == RHC_ADSP || client == RHC_SLPI) {' 'if (client == RHC_ADSP || client == RHC_SLPI) {' \
+	'the display'"'"'s mmcx dropped asleep while its power switch stays on'
+m rpmh_sleep_test $F 'rh_vote_state(RHC_CAMERA, res, address, mv, true, enable, strcmp(res, "ldoc2") != 0) :' 'rh_vote_state(RHC_CAMERA, res, address, mv, true, enable, true) :' \
+	'L2C (the display'"'"'s DVDD too) off asleep'
+m rpmh_sleep_test $F 'rh_sleep_written = true;' '' \
+	'the way back to the loader leaves the sets'
+m rpmh_sleep_test $F '{ "MC0", RH_BCM, RH_UNSET, RH_UNSET,' '{ "MC0", RH_BCM, 0x60000400u, RH_BCM_NONE,' \
+	'the ownership step guesses a level'
+m rpmh_sleep_test $F 'rh_agg_lost = true;' '' \
+	'a vote the table could not take goes unnoticed'
+m rpmh_sleep_test $F 'thread_call_enter_delayed(rh_sleep_call, mach_absolute_time() + later);' '' \
+	'no flush after a vote changed'

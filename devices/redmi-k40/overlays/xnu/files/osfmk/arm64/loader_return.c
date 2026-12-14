@@ -64,6 +64,7 @@ extern volatile int hakios_cdsp_active;
 extern void hakios_mpss_stop(void);
 extern void hakios_mpss_quiesce(void);
 extern void hakios_ddr_quiesce(void);
+extern void umi_rpmh_sleep_quiesce(void);      /* bsd/dev/umi_rpmh.c (rpmh_sleep=1, the system sleep's stage S1) */
 extern void hakios_haptic_quiesce(void);
 extern void hakios_torch_quiesce(void);
 extern void hakios_camera_quiesce(void);
@@ -457,6 +458,7 @@ loader_return(void)
 	hakios_mpss_quiesce();         /* nor the modem */
 	alioth_mdm_quiesce();          /* nor the K40's own (an SDX55 on PCIe2): held in reset, the SMMU as found */
 	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
+	umi_rpmh_sleep_quiesce();      /* RPMh's sleep and wake sets (TCS 2-7) cleared, if rpmh_sleep=1 wrote them */
 	hakios_haptic_quiesce();       /* the vibration motor's chip back into reset, if it was let out */
 	hakios_torch_quiesce();        /* the flashlight off, if it was lit */
 	hakios_camera_quiesce();       /* the camera powered down, if it was powered up */

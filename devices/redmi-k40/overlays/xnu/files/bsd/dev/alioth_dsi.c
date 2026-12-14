@@ -465,7 +465,7 @@ alioth_panel_check(uint32_t hz)
  * Boot-arg mdp_clk=400 (or 300: as the UEFI left it); default 400 at 120 Hz.
  */
 #define RCG_CMD_UPDATE          (1u << 0)
-extern int umi_rpmh_arc_level(const char *res, unsigned corner);
+extern int umi_rpmh_arc_vote(const char *client, const char *res, unsigned corner);    /* (umi_rpmh_arc_level, as "display") */
 extern int umi_rpmh_bcm_vote(const char *res, unsigned vote_x, unsigned vote_y);
 
 static void
@@ -486,7 +486,7 @@ alioth_mdp_clock(uint32_t hz)
 	want = (cfg & ~0x1fu) | (mhz == 400 ? 2u : 3u);         /* half-integer divider: 2 * 1.5 - 1, 2 * 2 - 1 */
 	if (mhz > 300) {
 		/* (also when an earlier kernel of this loader session left the clock raised: votes are this kernel's to make) */
-		int rc = umi_rpmh_arc_level("mmcx.lvl", 256);   /* NOM */
+		int rc = umi_rpmh_arc_vote("display", "mmcx.lvl", 256);        /* NOM */
 		uint32_t ddr = 1;
 
 		if (rc != 0) {

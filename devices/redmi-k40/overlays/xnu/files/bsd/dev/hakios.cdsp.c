@@ -793,7 +793,7 @@ out:
  * given back below what was there (umi_rpmh.c's arc vote, as the camera's mmcx.lvl). cdsp_cx=N: another corner
  * (256 nominal); cdsp_cx=0: no vote at all (the rail as the system has it).
  */
-extern int umi_rpmh_arc_level(const char *res, unsigned corner);
+extern int umi_rpmh_arc_vote(const char *client, const char *res, unsigned corner);    /* (umi_rpmh_arc_level, as "cdsp") */
 static uint32_t cx_corner = 384;
 static bool cx_voted;
 
@@ -811,7 +811,7 @@ cx_vote(void)
 	printf("cdsp: %u: about to raise cx.lvl to corner %u through RPMh (held until the phone resets)\n", step, cx_corner);
 	snprintf(last_write, sizeof(last_write), "step %u voted cx.lvl %u", step, cx_corner);
 	hold();
-	error = umi_rpmh_arc_level("cx.lvl", cx_corner);
+	error = umi_rpmh_arc_vote("cdsp", "cx.lvl", cx_corner);
 	printf("cdsp: %u: cx.lvl corner %u: %s (%d)\n", step, cx_corner, error == 0 ? "VOTED" : "NOT VOTED", error);
 	cx_voted = error == 0;
 	return cx_voted;

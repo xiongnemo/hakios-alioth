@@ -20,6 +20,9 @@ void psci_idle_start(void) {}
 size_t psci_idle_text(char *buf, size_t size) { (void)buf; (void)size; return 0; }
 size_t hakios_psci_probe_text(char *buf, size_t size) { (void)buf; (void)size; return 0; }
 int umi_rpmh_bcm_vote(const char *res, unsigned vote_x, unsigned vote_y) { (void)res; (void)vote_x; (void)vote_y; return 0; }
+bool umi_rpmh_sleep_enabled(void) { return false; }     /* (rpmh_sleep=1, umi_rpmh.c: rpmh_sleep_test.c's) */
+void umi_rpmh_sleep_note(const char *client, const char *res, uint32_t address, uint32_t value, uint32_t sleep, bool ok)
+{ (void)client; (void)res; (void)address; (void)value; (void)sleep; (void)ok; }
 bool ml_cpu_idle_time(int cpu_id, uint64_t *idle) { (void)cpu_id; *idle = 0; return false; }
 volatile bool hakios_gov_napping;                /* (hakios.input.c's: the governor's, not run here) */
 volatile uint64_t hakios_input_at;
