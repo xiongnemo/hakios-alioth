@@ -1615,9 +1615,10 @@ lc_hooks(void)
  * that sublayer is. In any application, with the boot-arg:
  *  - the session's notifications to a preview layer (the first 24 in the process),
  *  - the slot handed over, with its rotation and size,
- *  - 2 and 8 seconds after it (on the main thread): the layer, its sublayers (bounds, transform, contents rect, what
- *    the contents are) and its superlayers -- where each is on the screen, hidden, opacity, background, filters, mask
- *    -- and the layers drawn after it that cover a third of it or more.
+ *  - 2 and 8 seconds after it (on the main thread): the layer's connection (enabled, active) and session (running,
+ *    interrupted, preset); the layer, its sublayers (bounds, transform, contents rect, what the contents are) and
+ *    its superlayers -- where each is on the screen, hidden, opacity, background, filters, mask -- and the layers
+ *    drawn after it that cover a third of it or more.
  * Camera's lines are the yardstick for Magnifier's. Addresses are 16.5 (20F66) AVFCapture's; a method that is not
  * there is left alone (said).
  */
@@ -1784,6 +1785,11 @@ pl_dump(id layer, unsigned seconds)
 	w.frame = pl_on_screen(layer, w.root);
 	say("cam_layerlog: %u s after the slot, preview layer %p (the root layer: %s):\n", seconds, (void *)layer,
 	    object_getClassName(w.root));
+	id connection = pl_send(layer, "connection"), session = pl_send(layer, "session");
+	say("cam_layerlog:   its connection %p: enabled %d, active %d; its session %p: running %d, interrupted %d, preset %s\n",
+	    (void *)connection, connection != nil && pl_bool(connection, "isEnabled"), connection != nil &&
+	    pl_bool(connection, "isActive"), (void *)session, session != nil && pl_bool(session, "isRunning"), session != nil &&
+	    pl_bool(session, "isInterrupted"), session != nil ? pl_utf8(pl_send(session, "sessionPreset")) : "-");
 	pl_say_layer("  ", layer, w.root);
 	for (unsigned long i = 0, count = pl_count(sublayers); i < count && i < 6; i++) {
 		id s = pl_at(sublayers, i);
