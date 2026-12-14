@@ -467,6 +467,40 @@ image_queue_no_fence(id self, SEL selector, BOOL enabled)
 }
 
 /*
+ * (2026-12-14) boot-arg cam_noprimary=1 (off by default): a preview connection's "primary capture rect" is answered NO
+ * here, so mediaserverd builds Magnifier's preview as it builds Camera's. Magnifier's AVSpatialOverCaptureVideoPreviewLayer
+ * makes AVFoundation set primaryCaptureRectModificationEnabled on the connection's FigCaptureVideoPreviewSinkConfiguration,
+ * and every use of that flag in CMCapture asks this getter (the two direct ivar reads are -description and the XPC
+ * decoder). With it YES (run 11:32, cam_sinklog=1):
+ *  - _captureSession_SetConfiguration (0x1a1ef0838) sizes the preview connection by MGGetSInt32Answer("main-screen-height"
+ *    / "main-screen-width") instead of its previewDimensions;
+ *  - _captureSession_buildGraphWithConfiguration (0x1a1ec3c8c) copies it into the preview sink pipeline's configuration,
+ *    and -[FigCapturePreviewSinkPipeline _buildVideoPreviewSinkPipeline:...] (0x1a1f4b140) then puts a
+ *    BWPreviewStitcherNode (-initWithStitchingDisabled, no over-capture here) between the camera's preview output and
+ *    the scaler, which gets no size of its own -- so the image queue handed to Magnifier is 0x0 (the payload's size is
+ *    the scaler's, 0x1a210551c) and not one frame reached the sink although the camera gave 103. The stitcher renders
+ *    with Core Image, which has no GPU in mediaserverd on this phone (likely why it gives nothing; not traced);
+ *  - _buildImageQueuePreviewSinkPipeline turns it into the sink's fence support (cam_nofence=1 above);
+ *  - _captureSession_setPreviewSinkProperty and _cs_updateConfigurationsWithPreviewSinkProperties take the layer's
+ *    rect (aspect, centre, unique ID) only when it is YES; with NO they skip it, no error.
+ * With NO the preview gets Camera's road: its previewDimensions, a plain scaler, no stitcher, no fence. Magnifier loses
+ * only the primary-capture-rect crop, which the layer's own video gravity makes up for.
+ */
+static BOOL (*original_primary_rect_enabled)(id, SEL);
+
+static BOOL
+no_primary_rect(id self, SEL selector)
+{
+	static unsigned said;
+
+	if (original_primary_rect_enabled(self, selector) && said++ < 4) {
+		say("hakios: mediaserverd: cam_noprimary=1: a preview connection asks for a primary capture rect (a spatial "
+		    "preview layer: Magnifier); answered NO, a plain preview\n");
+	}
+	return NO;
+}
+
+/*
  * (2026-12-14) boot-arg cam_sinklog=1 (off by default): what a camera preview's image queue sink does with its frames,
  * for Magnifier's black viewfinder (work notes magnifier-black-1214). With cam_nofence=1 Magnifier's sink took Camera's
  * road and the viewfinder stayed black, and backboardd still made no texture of its preview's surfaces. This says on
@@ -649,21 +683,24 @@ payload_getter(id self, SEL selector)
 
 		last = payload;
 		if (count > 8) {
-			count = 8;
+			say("hakios: mediaserverd: cam_sinklog: pipeline %p hands over %ld keys\n", (void *)self, (long)count);
+			return payload;
 		}
 		CFDictionaryGetKeysAndValues(d, keys, values);        /* (a payload has 5 or 6 keys) */
 		line[0] = '\0';
 		for (CFIndex i = 0; i < count && k < sizeof(line) - 1; i++) {
-			char key[40] = "?", value[48] = "?";
+			char key[40] = "?", value[64] = "?";
 			double number;
 
 			if (CFGetTypeID(keys[i]) == CFStringGetTypeID()) {
 				CFStringGetCString(keys[i], key, sizeof(key), kCFStringEncodingUTF8);
 			}
 			if (CFGetTypeID(values[i]) == CFNumberGetTypeID() && CFNumberGetValue(values[i], kCFNumberDoubleType, &number)) {
-				snprintf(value, sizeof(value), "%g", number);
+				snprintf(value, sizeof(value), number == (double)(long long)number ? "%.0f" : "%g", number);
 			} else if (CFGetTypeID(values[i]) == CFStringGetTypeID()) {
-				CFStringGetCString(values[i], value, sizeof(value), kCFStringEncodingUTF8);
+				if (!CFStringGetCString(values[i], value, sizeof(value), kCFStringEncodingUTF8)) {
+					snprintf(value, sizeof(value), "(a string of %ld)", (long)CFStringGetLength(values[i]));
+				}
 			} else {
 				snprintf(value, sizeof(value), "(%s)", object_getClassName((id)values[i]));
 			}
@@ -770,6 +807,8 @@ static struct replacement {
 	{ "BWNodeOutput", "emitSampleBuffer:", 0x1a1ea37e0UL, (IMP)emit_sample_buffer, &original_emit_sample_buffer, true, false },
 	{ "BWImageQueueSinkNode", "setFenceSupportEnabled:", 0x1a1f83430UL, (IMP)image_queue_no_fence,
 	  (IMP *)&original_set_fence_support, true, false, "cam_nofence=1" },
+	{ "FigCaptureVideoPreviewSinkConfiguration", "primaryCaptureRectModificationEnabled", 0x1a1e9db20UL,
+	  (IMP)no_primary_rect, (IMP *)&original_primary_rect_enabled, true, false, "cam_noprimary=1" },
 	{ "BWImageQueueSinkNode", "renderSampleBuffer:forInput:", 0x1a1eb16e0UL, (IMP)sink_render,
 	  (IMP *)&original_sink_render, true, false, "cam_sinklog=1" },
 	{ "FigCapturePreviewSinkPipeline", "imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration", 0x1a1f8632cUL,
