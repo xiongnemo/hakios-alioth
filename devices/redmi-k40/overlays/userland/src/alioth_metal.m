@@ -841,8 +841,14 @@ enum { BC_DRAWS, BC_CB, BC_CB_SAME, BC_CB_SKIPPED, BC_COPY_OFFSET, BC_COPY_OFFSE
  * pixels, the processor's time), and the flushes that waited (-commitAndWaitUntilSubmitted: count, time, longest).
  */
 enum { CA_PASS_MRT2, CA_PASS_MRT3, CA_PASS_MEMORYLESS, CA_YCBCR, CA_YCBCR_PIXELS, CA_YCBCR_T, CA_WAITSUB, CA_WAITSUB_T,
-	CA_WAITSUB_MAX, CA_N };
+	CA_WAITSUB_MAX,
+	/* (2026-12-14, ca_metal_async=N) flushes returned once queued; surfaces promised; flushes with none; the promises'
+	 * time; flushes that found the one before not run yet (=1) and their wait; the run's peek + "submitted" time */
+	CA_ASYNC, CA_ASYNC_SURFACES, CA_ASYNC_NONE, CA_ASYNC_PROMISE_T, CA_ASYNC_BEHIND, CA_ASYNC_BEHIND_T, CA_ASYNC_SUBMIT_T,
+	CA_N };
 static uint64_t alioth_ca_counts[CA_N];
+static int alioth_ca_async;             /* (a tentative definition: ca_metal_async=N's, with ca_metal=1's further down) */
+#define ALIOTH_ASYNC_MAX        8       /* IOSurfaces a flush promises at most (CoreAnimation's: one, its framebuffer) */
 static uint64_t alioth_memoryless_bytes;        /* (counted whatever metal_stats says; never zeroed) */
 static unsigned (*alioth_render_kinds)(struct rwa_device *, uint64_t *, unsigned);
 enum { RK_PIPELINES, RK_FBFETCH, RK_FBFETCH_ABOVE0, RK_MRT2, RK_MRT3, RK_N };   /* (air_metal.h's RWA_RK_*) */
@@ -1095,6 +1101,16 @@ alioth_ca_line(double seconds)
 	    c[CA_YCBCR_PIXELS] / seconds / 1e6, c[CA_YCBCR] ? alioth_ms(c[CA_YCBCR_T]) / (double)c[CA_YCBCR] : 0.0,
 	    c[CA_WAITSUB] / seconds, c[CA_WAITSUB] ? alioth_ms(c[CA_WAITSUB_T]) / (double)c[CA_WAITSUB] : 0.0,
 	    alioth_ms(c[CA_WAITSUB_MAX]));
+	if (c[CA_ASYNC] != 0) {
+		/* (2026-12-14, ca_metal_async=N) the display's side: MiniIOMobileFramebuffer's "ca_metal_async=" line */
+		rw_print("stats: ca: ca_metal_async=%d: flushes returned once queued %.1f/s, %.2f surfaces promised each (%llu with "
+		    "none), the promises %.3f ms each; %llu found the flush before not run yet and waited %.3f ms each; the runs' "
+		    "submit-now and \"submitted\" %.3f ms each\n", alioth_ca_async, c[CA_ASYNC] / seconds,
+		    (double)c[CA_ASYNC_SURFACES] / (double)c[CA_ASYNC], (unsigned long long)c[CA_ASYNC_NONE],
+		    alioth_ms(c[CA_ASYNC_PROMISE_T]) / (double)c[CA_ASYNC], (unsigned long long)c[CA_ASYNC_BEHIND],
+		    c[CA_ASYNC_BEHIND] ? alioth_ms(c[CA_ASYNC_BEHIND_T]) / (double)c[CA_ASYNC_BEHIND] : 0.0,
+		    c[CA_ASYNC_SURFACES] ? alioth_ms(c[CA_ASYNC_SUBMIT_T]) / (double)(c[CA_ASYNC] - c[CA_ASYNC_NONE] ?: 1) : 0.0);
+	}
 }
 
 /* at each -commit: the window's line once 2 s have passed (whichever thread sees it first prints it) */
@@ -3670,6 +3686,12 @@ struct gem_close { uint32_t handle, pad; };
 /* (2026-12-10, W11 A1, metal_wait_batch=1) a flushed buffer's wait for the GPU, batched with the others' */
 - (void)aliothAwait:(void *)fence device:(struct rwa_device *)device cut:(BOOL)cut
 	       then:(void (^)(int waited, const char *why, uint64_t end))complete;
+/* (2026-12-14, ca_metal_async=N) a plain -commit's IOSurfaces kept for the next flush that promises (references taken
+ * over); that flush takes them (references given); its run group kept, the one before handed back (the caller's to
+ * release; NULL: none) */
+- (void)aliothAsyncNote:(void **)surfaces count:(unsigned)count;
+- (unsigned)aliothAsyncTake:(void **)surfaces room:(unsigned)room;
+- (dispatch_group_t)aliothAsyncSwapRan:(dispatch_group_t)ran;
 @end
 
 @interface AliothMetalCommandBuffer : _MTLCommandBuffer
@@ -4080,6 +4102,7 @@ alioth_keep_release(struct alioth_keep *k)
 	void *_shadowSurface;                    /* (the K40's) the IOSurface this texture stands in for, retained */
 	NSUInteger _shadowPlane;
 	void *_peekSurface;                      /* (the K40's, 11-16) metal_drawable_peek=1: the IOSurface, retained */
+	void *_asyncSurface;                     /* (2026-12-14) ca_metal_async=N, armed: the IOSurface, retained */
 	/* (2026-12-07, R-9 G3) an RGBA8 copy of a 4:2:0 two-plane IOSurface, asked for as MTLPixelFormatYCBCR8_420_2P:
 	 * the surface (retained), its seed at the last conversion, its matrix (1 BT.601, 2 BT.709, 3 BT.2020, 4 SMPTE 240M)
 	 * and range, and the format -pixelFormat answers (the one asked for) */
@@ -4115,6 +4138,8 @@ alioth_keep_release(struct alioth_keep *k)
 /* (the K40's, 11-16) the same with the surface, kept for metal_drawable_peek=1 (-[AliothMetalCommandBuffer aliothPeekBack]) */
 - (void)aliothSetImportedSurface:(void *)surface;
 - (void *)aliothPeekSurface;
+/* (2026-12-14) ca_metal_async=N in backboardd: the IOSurface it (or the texture it is a view of) is over, else NULL */
+- (void *)aliothAsyncSurface;
 /* (the K40's) what a pass draws into for this texture at an attachment's level and slice */
 - (id)aliothAttachmentLevel:(NSUInteger)level slice:(NSUInteger)slice;
 /* (the K40's) what sampling it reads, channel by channel: MTLTextureDescriptor.swizzle, a view's */
@@ -7537,6 +7562,9 @@ alioth_present_after_gpu(void)
 	if (_peekSurface != NULL) {
 		CFRelease(_peekSurface);
 	}
+	if (_asyncSurface != NULL) {
+		CFRelease(_asyncSurface);
+	}
 	if (_ycbcrSurface != NULL) {
 		CFRelease(_ycbcrSurface);
 		__atomic_fetch_sub(&alioth_ycbcr_live, 1, __ATOMIC_RELAXED);
@@ -7842,6 +7870,10 @@ alioth_tile_depth_on(void)
 	if (surface != NULL && _peekSurface == NULL && alioth_peek_on()) {
 		_peekSurface = (void *)CFRetain(surface);
 	}
+	/* (2026-12-14) ca_metal_async=N: what a flush of the compositor promises the kernel (-aliothCommitAsync) */
+	if (surface != NULL && _asyncSurface == NULL && alioth_ca_async != 0 && alioth_ca_metal_armed) {
+		_asyncSurface = (void *)CFRetain(surface);
+	}
 }
 - (void *)aliothPeekSurface
 {
@@ -7849,6 +7881,13 @@ alioth_tile_depth_on(void)
 		return _peekSurface;
 	}
 	return [_parent isKindOfClass:[AliothMetalTexture class]] ? [(AliothMetalTexture *)_parent aliothPeekSurface] : NULL;
+}
+- (void *)aliothAsyncSurface
+{
+	if (_asyncSurface != NULL) {
+		return _asyncSurface;
+	}
+	return [_parent isKindOfClass:[AliothMetalTexture class]] ? [(AliothMetalTexture *)_parent aliothAsyncSurface] : NULL;
 }
 
 - (struct rwa_texture *)mesaTexture
@@ -9676,6 +9715,11 @@ struct alioth_await {
 	BOOL _draining;                      /* (the K40's) a thread is running them (-aliothCommitInOrder:) */
 	dispatch_queue_t _runQueue;          /* (the K40's, 11-17) metal_run_thread=1: where they run instead */
 	dispatch_queue_t _submissionQueue;   /* (12-06) -setSubmissionQueue:'s, kept and not submitted from */
+	/* (2026-12-14, ca_metal_async=N) the IOSurfaces plain -commits drew into since the last flush that promised (retained;
+	 * the next one promises them too), and that flush's buffer's run group (retained), for the next one's bound */
+	void *_asyncPending[ALIOTH_ASYNC_MAX];
+	unsigned _asyncPendingCount;
+	dispatch_group_t _asyncLastRan;
 }
 
 - (instancetype)initWithAliothDevice:(AliothMetalDevice *)device descriptor:(id)descriptor
@@ -10175,7 +10219,63 @@ alioth_run_thread(void)
 		dispatch_release(_runQueue);
 	}
 	[_order release];
+	for (unsigned i = 0; i < _asyncPendingCount; i++) {
+		CFRelease(_asyncPending[i]);
+	}
+	if (_asyncLastRan != NULL) {
+		dispatch_release(_asyncLastRan);
+	}
 	[super dealloc];
+}
+
+/* (2026-12-14, ca_metal_async=N) -[AliothMetalCommandBuffer aliothCommitAsync] */
+- (void)aliothAsyncNote:(void **)surfaces count:(unsigned)count
+{
+	@synchronized (self) {
+		for (unsigned i = 0; i < count; i++) {
+			BOOL known = NO;
+
+			for (unsigned j = 0; j < _asyncPendingCount && !known; j++) {
+				known = _asyncPending[j] == surfaces[i];
+			}
+			if (known || _asyncPendingCount == ALIOTH_ASYNC_MAX) {
+				CFRelease(surfaces[i]);         /* (one more than room: its next frame's flush names it, as a rule) */
+				continue;
+			}
+			_asyncPending[_asyncPendingCount++] = surfaces[i];
+		}
+	}
+}
+
+- (unsigned)aliothAsyncTake:(void **)surfaces room:(unsigned)room
+{
+	unsigned n = 0;
+
+	@synchronized (self) {
+		for (unsigned i = 0; i < _asyncPendingCount; i++) {
+			if (n < room) {
+				surfaces[n++] = _asyncPending[i];
+			} else {
+				CFRelease(_asyncPending[i]);
+			}
+		}
+		_asyncPendingCount = 0;
+	}
+	return n;
+}
+
+- (dispatch_group_t)aliothAsyncSwapRan:(dispatch_group_t)ran
+{
+	dispatch_group_t before;
+
+	if (ran != NULL) {
+		dispatch_retain(ran);
+	}
+	@synchronized (self) {
+		before = _asyncLastRan;
+		_asyncLastRan = ran;
+	}
+	return before;
 }
 
 @end
@@ -10251,6 +10351,46 @@ enum { CA_DRILL_NONE, CA_DRILL_CRASH, CA_DRILL_HANG, CA_DRILL_WAITHANG };
 static int alioth_ca_metal_drill;
 static int alioth_ca_metal_drill_fired;
 
+/*
+ * (2026-12-14) ca_metal_async=N with ca_metal=1 (0, the default: off; read with ca_metal=1 in backboardd, acts only while
+ * armed): -commitAndWaitUntilSubmitted RETURNS ONCE THE BUFFER IS QUEUED IN ORDER, not once it has run. Its wait for the
+ * run (3.7-4.1 ms a frame while animating, metal_stats' "flushes that waited") existed so that CoreAnimation's next
+ * IOMFB swap could not overtake the frame; the kernel orders that now, as Linux orders a page flip after the dma-buf
+ * fences of the buffer it shows (implicit sync): before the commit the buffer tells the kernel, for each IOSurface it
+ * (or a buffer committed before it since the last such flush) draws into, that GPU work for it is coming
+ * ("HakiosGPUPromise"); its run, once that work is handed to HakiosGPU (the deferred submits sent: rwa_fence_peek), says it
+ * is submitted ("HakiosGPUSubmitted"); the display's presenter waits for that, bounded (kernel ca_metal_async_ms, 50 ms),
+ * and then for the GPU's fence as it always did (MiniIOMobileFramebuffer.cpp ca_metal_async). The kernel needs the same
+ * switch: the boot-arg is read by both.
+ *   1  at most one buffer behind: before returning, the PREVIOUS such buffer's run is waited for (CA_METAL_HANG_S at most,
+ *      then a strike, as before) -- CoreAnimation encodes frame N+1 while frame N is replayed, no further ahead
+ *   2  no bound of its own (only the queue's slots and the display's swap queue hold it back)
+ */
+static int alioth_ca_async;
+static void (*alioth_async_set_value)(void *, CFStringRef, CFTypeRef);
+
+/* the kernel told (MiniIOSurface.cpp methodSetValue): a new number every time, as eagl.c's HakiosGPUDrawn */
+static void
+alioth_async_say(void *surface, CFStringRef what)
+{
+	static dispatch_once_t once;
+	static int32_t said;
+
+	dispatch_once(&once, ^{
+		alioth_async_set_value = (void (*)(void *, CFStringRef, CFTypeRef))dlsym(RTLD_DEFAULT, "IOSurfaceSetValue");
+	});
+	if (alioth_async_set_value == NULL || surface == NULL) {
+		return;
+	}
+	int32_t n = __atomic_add_fetch(&said, 1, __ATOMIC_RELAXED);
+	CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt32Type, &n);
+
+	if (number != NULL) {
+		alioth_async_set_value(surface, what, number);
+		CFRelease(number);
+	}
+}
+
 @implementation AliothMetalCommandBuffer {
 	AliothMetalCommandQueue *_queue;
 	NSMutableArray *_work;
@@ -10292,6 +10432,11 @@ static int alioth_ca_metal_drill_fired;
 	int *_mirrorFamily;
 	unsigned char *_mirrorState;
 	BOOL _mirrorSync, _mirrorStepping;
+	/* (2026-12-14, ca_metal_async=N) the IOSurfaces whose GPU work this buffer promised the kernel (retained), said
+	 * submitted by its run (-aliothDeliverHandlers); a flush that promises does not note its own as a plain -commit */
+	void *_asyncSurfaces[ALIOTH_ASYNC_MAX];
+	unsigned _asyncCount;
+	BOOL _asyncFlush;
 }
 
 - (unsigned)aliothNextPass
@@ -10550,6 +10695,9 @@ static int alioth_ca_metal_drill_fired;
 			dispatch_group_leave(_ranGroup);        /* (never committed: libdispatch wants a group even) */
 		}
 		dispatch_release(_ranGroup);
+	}
+	for (unsigned i = 0; i < _asyncCount; i++) {
+		CFRelease(_asyncSurfaces[i]);   /* (ca_metal_async: never run; the kernel's bound gives the promise up) */
 	}
 	[super dealloc];
 }
@@ -10975,7 +11123,119 @@ alioth_half_texels(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t *
 	if (__atomic_load_n(&alioth_ycbcr_live, __ATOMIC_RELAXED) != 0) {
 		[self aliothYCbCrRefresh];      /* (12-07, R-9 G3: on the committing thread, before the buffer is run) */
 	}
+	if (alioth_ca_async != 0 && alioth_ca_metal_armed && !_asyncFlush) {
+		/* (2026-12-14, ca_metal_async=N) a plain -commit's IOSurfaces: the next flush that promises promises them too */
+		void *drawn[ALIOTH_ASYNC_MAX];
+		unsigned n = [self aliothAsyncCollect:drawn count:0];
+
+		if (n != 0) {
+			[_queue aliothAsyncNote:drawn count:n];
+		}
+	}
 	[_queue aliothCommitInOrder:self];
+}
+
+/*
+ * (2026-12-14, ca_metal_async=N) The IOSurfaces this buffer draws into -- its render passes' colour attachments and its
+ * blits' destinations, over an IOSurface (-aliothAsyncSurface) -- added to `out` (its first `n` kept; each added one
+ * retained), ALIOTH_ASYNC_MAX at most. Walked on the committing thread before the commit; a pass's draws share their
+ * attachments, so each object is looked at once in a row.
+ */
+- (unsigned)aliothAsyncCollect:(void **)out count:(unsigned)n
+{
+	Class work_class = [AliothMetalWork class], blit_class = [AliothMetalBlit class];
+	Class texture_class = [AliothMetalTexture class];
+	id last = nil;
+
+	for (id item in _work) {
+		id targets[8];
+		unsigned t = 0;
+
+		if (object_getClass(item) == work_class) {
+			AliothMetalWork *w = item;
+
+			if (w->pipeline != nil) {
+				continue;               /* (a dispatch: CoreAnimation's write buffers) */
+			}
+			for (unsigned i = 0; i < w->colorCount && i < 8; i++) {
+				targets[t++] = w->color[i];
+			}
+		} else if ([item isKindOfClass:blit_class]) {
+			targets[t++] = ((AliothMetalBlit *)item)->destination;
+		}
+		for (unsigned i = 0; i < t; i++) {
+			id x = targets[i];
+
+			if (x == nil || x == last) {
+				continue;
+			}
+			last = x;
+			void *s = [x isKindOfClass:texture_class] ? [(AliothMetalTexture *)x aliothAsyncSurface] : NULL;
+			BOOL known = s == NULL;
+
+			for (unsigned j = 0; j < n && !known; j++) {
+				known = out[j] == s;
+			}
+			if (!known && n < ALIOTH_ASYNC_MAX) {
+				out[n++] = (void *)CFRetain(s);
+			}
+		}
+	}
+	return n;
+}
+
+/*
+ * (2026-12-14, ca_metal_async=N) -commitAndWaitUntilSubmitted without the wait for this buffer's run: its surfaces (and
+ * those of plain -commits since the last such flush) promised to the kernel BEFORE the commit hands it to the run thread
+ * -- so that the swap CoreAnimation makes next finds the promise there, and the run's "submitted" never comes first --
+ * then the commit; with 1, the run of the flush before this one waited for (CA_METAL_HANG_S at most, then a strike).
+ */
+- (BOOL)aliothCommitAsync
+{
+	uint64_t began = mach_absolute_time();
+	unsigned n = [_queue aliothAsyncTake:_asyncSurfaces room:ALIOTH_ASYNC_MAX];
+
+	n = [self aliothAsyncCollect:_asyncSurfaces count:n];
+	for (unsigned i = 0; i < n; i++) {
+		alioth_async_say(_asyncSurfaces[i], CFSTR("HakiosGPUPromise"));
+	}
+	_asyncCount = n;
+	_asyncFlush = YES;
+	uint64_t said = mach_absolute_time();
+
+	[self commit];
+	uint64_t committed = mach_absolute_time();
+	dispatch_group_t before = [_queue aliothAsyncSwapRan:_ranGroup];
+	BOOL behind = NO;
+
+	if (before != NULL) {
+		if (alioth_ca_async == 1 && dispatch_group_wait(before, DISPATCH_TIME_NOW) != 0) {
+			behind = YES;
+			if (dispatch_group_wait(before, dispatch_time(DISPATCH_TIME_NOW,
+			    (int64_t)CA_METAL_HANG_S * (int64_t)NSEC_PER_SEC)) != 0) {
+				alioth_ca_metal_hung();
+			}
+		}
+		dispatch_release(before);
+	}
+	if (alioth_stats_on) {
+		/* the flushes that waited, as before (now: for the buffer before, if at all), and ca_metal_async's own */
+		uint64_t took = mach_absolute_time() - committed, was = __atomic_load_n(&alioth_ca_counts[CA_WAITSUB_MAX],
+		    __ATOMIC_RELAXED);
+
+		alioth_ca_count(CA_WAITSUB, 1);
+		alioth_ca_count(CA_WAITSUB_T, took);
+		while (took > was && !__atomic_compare_exchange_n(&alioth_ca_counts[CA_WAITSUB_MAX], &was, took, false,
+		    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+		}
+		alioth_ca_count(CA_ASYNC, 1);
+		alioth_ca_count(CA_ASYNC_SURFACES, n);
+		alioth_ca_count(CA_ASYNC_NONE, n == 0);
+		alioth_ca_count(CA_ASYNC_PROMISE_T, said - began);
+		alioth_ca_count(CA_ASYNC_BEHIND, behind);
+		alioth_ca_count(CA_ASYNC_BEHIND_T, behind ? took : 0);
+	}
+	return YES;
 }
 
 /*
@@ -12412,6 +12672,10 @@ alioth_tile_skip_any(void)
 			abort();
 		}
 	}
+	/* (2026-12-14) ca_metal_async=N: queued in order and promised to the kernel, not waited for (-aliothCommitAsync) */
+	if (alioth_ca_async != 0 && alioth_ca_metal_armed && !_committed) {
+		return [self aliothCommitAsync];
+	}
 	[self commit];
 	uint64_t began = alioth_stats_on ? mach_absolute_time() : 0;
 
@@ -12602,6 +12866,26 @@ alioth_tile_skip_any(void)
 		}
 		alioth_stat(ST_FLUSH, flushed);
 		flushed = mach_absolute_time();
+	}
+	if (_asyncCount != 0) {
+		/*
+		 * (2026-12-14, ca_metal_async=N) A buffer that promised the kernel GPU work for its surfaces (-aliothCommitAsync):
+		 * that work handed to HakiosGPU NOW -- freedreno may keep a small submit back to merge it with the next
+		 * (should_defer), and rwa_fence_peek sends what it kept and returns once it is submitted (as metal_submit_now) --
+		 * and then each surface said submitted: the display's presenter, which may hold this frame's swap already, goes on
+		 * to the surface's last submission's fence. Said on a failure too (whatever was done is what there is to show).
+		 */
+		uint64_t saying = mach_absolute_time();
+
+		if (fence != NULL && mesa.fence_peek != NULL) {
+			(void)mesa.fence_peek(device, fence);
+		}
+		for (unsigned i = 0; i < _asyncCount; i++) {
+			alioth_async_say(_asyncSurfaces[i], CFSTR("HakiosGPUSubmitted"));
+			CFRelease(_asyncSurfaces[i]);
+		}
+		_asyncCount = 0;
+		alioth_ca_count(CA_ASYNC_SUBMIT_T, mach_absolute_time() - saying);
 	}
 	_kernelEnd = flushed;
 	/* (metal_present_after_gpu=1: kept for after the fence below) */
@@ -16639,8 +16923,29 @@ alioth_ca_metal_backboardd(void)
 			break;
 		}
 	}
+	/* (2026-12-14) ca_metal_async=1|2: CoreAnimation's flushes return once queued, the kernel orders the swap (above
+	 * -aliothCommitAsync); read before the device is registered, so that the first textures made keep their surfaces */
+	for (at = args; (at = strstr(at, "ca_metal_async=")) != NULL; at++) {
+		if (at == args || at[-1] == ' ') {
+			const char *v = at + strlen("ca_metal_async=");
+
+			alioth_ca_async = (v[0] == '1' || v[0] == '2') && (v[1] == '\0' || v[1] == ' ') ? v[0] - '0' : 0;
+			break;
+		}
+	}
 	@autoreleasepool {
 		alioth_ca_metal_register();
+	}
+	if (alioth_ca_async != 0) {
+		rw_print("ca_metal_async=%d: %s\n", alioth_ca_async, !alioth_ca_metal_armed ?
+		    "not on: the device is not registered in the compositor" : alioth_ca_async == 1 ?
+		    "the compositor's flushes return once queued, the one before run (its surfaces promised to the kernel, which "
+		    "holds the swap until their work is submitted: the kernel reads the same switch)" :
+		    "the compositor's flushes return once queued, no bound of their own (its surfaces promised to the kernel, which "
+		    "holds the swap until their work is submitted: the kernel reads the same switch)");
+		if (!alioth_ca_metal_armed) {
+			alioth_ca_async = 0;
+		}
 	}
 	if (alioth_ca_metal_armed && alioth_ca_metal_drill != CA_DRILL_NONE) {
 		rw_print("ca_metal_drill=%s: this start of the compositor on Metal is to fail on purpose (%s); at %d strikes the "

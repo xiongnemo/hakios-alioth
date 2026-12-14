@@ -365,6 +365,22 @@ public:
 	bool            fAsyncMarked[SWAP_QUEUE];
 	uint32_t        fStatAsync, fStatAsyncNot;
 	uint32_t        fStatAsyncFreed;        /* (fb_swap_async=2) guards given up as the panel had been sent the surface */
+	/*
+	 * (2026-12-14, ca_metal_async=1) each queued swap's layers' surfaces' promised GPU work as SwapEnd found it (MiniIOSurface.h
+	 * promised), and the presenter's copy of the swap it shows; the swaps not yet on the panel, oldest first (their layer-0
+	 * surface and promise: the oldest one's is the word HakiosGPU's guard reads, hakios_fb_async_head()); the counts
+	 */
+	uint32_t        fSwapPromised[SWAP_QUEUE][SWAP_LAYERS];
+	uint32_t        fShowPromised[SWAP_LAYERS];
+	struct { uint32_t id, sid, promised; } fAsyncWay[8];
+	unsigned        fAsyncFirst, fAsyncCount;
+	void asyncPublish(void);                /* (fSwapLock held) */
+	void asyncShown(uint32_t id);           /* (fSwapLock held) swaps up to `id` are on the panel, or done with */
+	uint32_t        fStatPromiseAhead;      /* swaps that came before their frame's work was submitted */
+	uint32_t        fStatPromiseWaits, fStatPromiseGaveUp;
+	uint64_t        fStatPromiseWaiting, fStatPromiseLongest;
+	uint32_t        fStatPromiseGPU;        /* swaps then waited for the GPU (MiniIOSurfaceDrawn), and how long */
+	uint64_t        fStatPromiseGPUWaiting, fStatPromiseGPULongest;
 	bool topHides(const uint8_t * swap, MiniIOSurface * s);
 	uint32_t        fStatHidden;            /* frames whose layers under a whole-display opaque layer 0 were left out */
 	uint32_t        fNoDirectUntil;         /* (the K40's) no direct scan-out before this many frames shown (show()) */
@@ -1003,6 +1019,57 @@ static uint32_t gStatSwapWaitBusy, gStatSwapWaitAsked;
  * more (sent whole), not at the TE (show()). (fb_swap_wait=1 on top, census c20: still two surfaces, 11% late.)
  */
 static TUNABLE(uint32_t, gSwapAsync, "fb_swap_async", 1);      /* (12-02: the daily line's value, now the default) */
+
+/*
+ * ca_metal_async=1 (2026-12-14; 0 the default; with ca_metal=1 -- libhakios.metal reads the same switch in backboardd):
+ * IMPLICIT SYNC FOR THE COMPOSITOR ON METAL. CoreAnimation's flush before a swap, -[MTLCommandBuffer
+ * commitAndWaitUntilSubmitted], waited for its command buffer's run on the Metal driver's run thread -- the recorded draws
+ * replayed into the compiler library and handed to HakiosGPU, 3.7-4.1 ms a frame while animating (metal_stats) -- only so
+ * that the swap CoreAnimation makes next could not reach this driver before the frame's GPU work: show() waits for the
+ * GPU's last submission that names a surface (MiniIOSurfaceDrawn), and one not made yet is no wait at all. Encoding and
+ * that replay came one after the other: Control Center's frames every second refresh, its swaps 5.7-7.6 ms (GL 3.4-4.6).
+ * With the switch the driver says at the commit, before the swap, that GPU work for the surface is on its way
+ * ("HakiosGPUPromise", MiniIOSurface.h promised) and returns at once; its run thread says when that work is submitted
+ * ("HakiosGPUSubmitted"). SwapEnd notes each layer's promise (fSwapPromised) and show() first waits for it to be submitted
+ * -- ca_metal_async_ms at most (default 50; then the frame is shown as it is, counted, and the promise taken as kept) --
+ * then for the GPU as before. HakiosGPU's guard of the surface on the panel (fb_swap_async) lets through the work of the
+ * frame it waits for (hakios_fb_async_head()), which may now come after that frame's SwapEnd. Off: nothing of this runs.
+ */
+static TUNABLE(uint32_t, gCaAsync, "ca_metal_async", 0);
+static TUNABLE(uint32_t, gCaAsyncMs, "ca_metal_async_ms", 50);
+static uint64_t gAsyncHead;             /* the oldest swap not on the panel yet: its layer-0 surface << 32 | its promise */
+
+extern "C" uint64_t
+hakios_fb_async_head(void)
+{
+	return __atomic_load_n(&gAsyncHead, __ATOMIC_ACQUIRE);
+}
+
+void
+IOMobileFramebuffer::asyncPublish(void)
+{
+	uint64_t head = 0;
+
+	if (fAsyncCount != 0) {
+		head = (uint64_t) fAsyncWay[fAsyncFirst].sid << 32 | fAsyncWay[fAsyncFirst].promised;
+	}
+	__atomic_store_n(&gAsyncHead, head, __ATOMIC_RELEASE);
+}
+
+void
+IOMobileFramebuffer::asyncShown(uint32_t id)
+{
+	bool changed = false;
+
+	while (fAsyncCount != 0 && (int32_t) (fAsyncWay[fAsyncFirst].id - id) <= 0) {
+		fAsyncFirst = (fAsyncFirst + 1) % (sizeof(fAsyncWay) / sizeof(fAsyncWay[0]));
+		fAsyncCount--;
+		changed = true;
+	}
+	if (changed) {
+		asyncPublish();
+	}
+}
 
 static void
 swapDone(uint32_t id)
@@ -1801,6 +1868,35 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 
 		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
 	}
+	if (gCaAsync != 0) {
+		/*
+		 * (ca_metal_async=1) the GPU work promised for each layer's surface up to now -- this frame's included: its commit
+		 * said so before this SwapEnd -- for show() to wait for; and the swap on its way to the panel, for HakiosGPU's
+		 * guard (before the guard is named below)
+		 */
+		MiniIOSurface * s0 = fSwapSurfaces[slot][0];
+		const unsigned room = sizeof(fAsyncWay) / sizeof(fAsyncWay[0]);
+
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			fSwapPromised[slot][layer] = MiniIOSurfacePromised(fSwapSurfaces[slot][layer]);
+		}
+		if (s0 != NULL) {
+			if (fAsyncCount == room) {
+				fAsyncFirst = (fAsyncFirst + 1) % room;         /* (never: SWAP_QUEUE swaps wait at most) */
+				fAsyncCount--;
+			}
+			unsigned at = (fAsyncFirst + fAsyncCount) % room;
+
+			fAsyncWay[at].id = swapWord(fSwap[slot], SWAP_ID);
+			fAsyncWay[at].sid = s0->sid;
+			fAsyncWay[at].promised = fSwapPromised[slot][0];
+			fAsyncCount++;
+			asyncPublish();
+			if ((int32_t) (fSwapPromised[slot][0] - __atomic_load_n(&s0->submitted, __ATOMIC_ACQUIRE)) > 0) {
+				__atomic_add_fetch(&fStatPromiseAhead, 1, __ATOMIC_RELAXED);
+			}
+		}
+	}
 	fSwapsWaiting++;
 	uint64_t ticket = ++fNextTicket;
 	IOLockWakeup(fSwapLock, fSwap, true);
@@ -1866,6 +1962,9 @@ IOMobileFramebuffer::presenter(void)
 		}
 		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
 		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
+		if (gCaAsync != 0) {
+			memcpy(fShowPromised, fSwapPromised[fSwapFirst], sizeof(fShowPromised));      /* (one presenter) */
+		}
 		bool marked = fAsyncMarked[fSwapFirst];         /* (fb_swap_async: in use since SwapEnd) */
 
 		fAsyncMarked[fSwapFirst] = false;
@@ -1913,11 +2012,52 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fFlipPending = false;
 	}
 
+	uint64_t gpuAsked = 0;
+
+	if (gCaAsync != 0) {
+		/*
+		 * (ca_metal_async=1) The frame's GPU work SUBMITTED first: promised at its commit, before this swap's SwapEnd, and
+		 * maybe still being replayed on the Metal driver's run thread -- until it is in HakiosGPU the surface's last
+		 * submission (MiniIOSurfaceDrawn below) is an older frame's. ca_metal_async_ms at most: then shown as it is.
+		 */
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			uint64_t asked = mach_absolute_time();
+			int got = surfaces[layer] != NULL ? MiniIOSurfaceAwaitSubmitted(surfaces[layer], fShowPromised[layer], gCaAsyncMs) : 0;
+
+			if (got == 0) {
+				continue;
+			}
+			uint64_t took = mach_absolute_time() - asked;
+
+			fStatPromiseWaits++;
+			fStatPromiseWaiting += took;
+			fStatPromiseLongest = took > fStatPromiseLongest ? took : fStatPromiseLongest;
+			if (got < 0) {
+				static uint32_t said;
+
+				fStatPromiseGaveUp++;
+				if (said < 8) {
+					said++;
+					IOLog("MiniIOMobileFramebuffer: swap %u: the GPU work promised for surface %u was not submitted after %u "
+					    "ms; shown as it is (ca_metal_async)\n", swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)),
+					    gCaAsyncMs);
+				}
+			}
+		}
+		gpuAsked = mach_absolute_time();
+	}
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
 			IOLog("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u ms; shown as it is\n",
 			    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
 		}
+	}
+	if (gpuAsked != 0) {
+		uint64_t took = mach_absolute_time() - gpuAsked;
+
+		fStatPromiseGPU++;
+		fStatPromiseGPUWaiting += took;
+		fStatPromiseGPULongest = took > fStatPromiseGPULongest ? took : fStatPromiseGPULongest;
 	}
 	fStatWaiting += mach_absolute_time() - began;
 	began = ready = mach_absolute_time();
@@ -2074,6 +2214,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			IOLockLock(fSwapLock);
 			fPanelSid = direct->sid;
 			fPanelSwap = swapWord(swap, SWAP_ID);
+			if (gCaAsync != 0) {
+				asyncShown(fPanelSwap);         /* (ca_metal_async: the guard named next waits for the swap after it) */
+			}
 			hakios_gpu_scan_guard(__atomic_load_n(&gSwapMadeID, __ATOMIC_ACQUIRE) != fPanelSwap ? fPanelSid : 0);
 			IOLockUnlock(fSwapLock);
 			fStatAsyncFreed++;
@@ -2098,6 +2241,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 		fDirectHeld = held;
 		fDirectHeldID = swapWord(swap, SWAP_ID);
+		if (gCaAsync != 0) {
+			/* (ca_metal_async) on the panel: the guard named next waits for the swap after it */
+			IOLockLock(fSwapLock);
+			asyncShown(fDirectHeldID);
+			IOLockUnlock(fSwapLock);
+		}
 		if (gSwapAsync != 0) {
 			/* (fb_swap_async) this frame is on the panel: its surface is the one guarded, if a newer frame has come since */
 			IOLockLock(fSwapLock);
@@ -2352,6 +2501,26 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			    fStatAsyncFreed);
 			fStatAsync = fStatAsyncNot = fStatAsyncFreed = 0;
 		}
+		if (gCaAsync != 0) {
+			/* (ca_metal_async=1) what the frames' promises of GPU work came to (the guard's side: HakiosGPU's line) */
+			uint32_t promises, submits, extra, ahead = __atomic_exchange_n(&fStatPromiseAhead, 0, __ATOMIC_RELAXED);
+			uint64_t waitingNs, longestNs, gpuNs, gpuLongestNs;
+
+			MiniIOSurfaceAsyncCounts(&promises, &submits, &extra);
+			absolutetime_to_nanoseconds(fStatPromiseWaiting, &waitingNs);
+			absolutetime_to_nanoseconds(fStatPromiseLongest, &longestNs);
+			absolutetime_to_nanoseconds(fStatPromiseGPUWaiting, &gpuNs);
+			absolutetime_to_nanoseconds(fStatPromiseGPULongest, &gpuLongestNs);
+			IOLog("MiniIOMobileFramebuffer: ca_metal_async=%u: %u promises of GPU work, %u said submitted (%u more said "
+			    "than promised: dropped); %u swaps came before their frame's work was submitted; %u waited for it, %llu us "
+			    "each, the longest %llu us, %u gave up after %u ms (shown as they were); then the GPU: %u swaps, %llu us "
+			    "each, the longest %llu us\n", gCaAsync, promises, submits, extra, ahead, fStatPromiseWaits,
+			    fStatPromiseWaits ? waitingNs / NSEC_PER_USEC / fStatPromiseWaits : 0, longestNs / NSEC_PER_USEC,
+			    fStatPromiseGaveUp, gCaAsyncMs, fStatPromiseGPU, fStatPromiseGPU ? gpuNs / NSEC_PER_USEC / fStatPromiseGPU : 0,
+			    gpuLongestNs / NSEC_PER_USEC);
+			fStatPromiseWaits = fStatPromiseGaveUp = fStatPromiseGPU = 0;
+			fStatPromiseWaiting = fStatPromiseLongest = fStatPromiseGPUWaiting = fStatPromiseGPULongest = 0;
+		}
 		if (fStatEarly != 0 || fStatEarlyRisk != 0 || gSwapWaitTruth != 0) {
 			uint32_t asked = __atomic_exchange_n(&gStatSwapWaitAsked, 0, __ATOMIC_RELAXED);
 			uint32_t busy = __atomic_exchange_n(&gStatSwapWaitBusy, 0, __ATOMIC_RELAXED);
@@ -2405,6 +2574,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	if (fComposeBase != NULL && !stagedReleased) completeSwap();
 	if (direct == NULL) {
 		swapDone(swapWord(swap, SWAP_ID));      /* (drawn here: its surfaces are read no more, fb_swap_wait) */
+	}
+	if (gCaAsync != 0) {
+		IOLockLock(fSwapLock);
+		asyncShown(swapWord(swap, SWAP_ID));    /* (ca_metal_async: a frame copied here, done with; scanned out: already) */
+		IOLockUnlock(fSwapLock);
 	}
 }
 
