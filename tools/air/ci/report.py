@@ -650,7 +650,7 @@ def main():
 
     # --- (2026-12-15, ca-fastdraw) sweep.sh 2b: a CoreAnimation-shaped stream, HAKIOS_METAL_CA_FASTDRAW off and on ----
     if W:
-        p = os.path.join(W, 'cadraws.txt')
+        p = os.path.join(W, 'sweep', 'cadraws.txt')   # (sweep.sh's $O)
         rows = [l.rstrip('\n').split('\t') for l in open(p) if l.strip()] if os.path.exists(p) else []
         bad = [r for r in rows if r[0] != 'PASS']
         R.append('## 7. A CoreAnimation-shaped stream drawn with metal_ca_fastdraw off and on (tools/air/cadraws.c, softpipe)')
