@@ -68,6 +68,7 @@ static unsigned affinity_calls[MAX_CPUS];
 static uint64_t power_from = NEVER, power_until = NEVER, keyfail_from = NEVER, keyfail_until = NEVER;
 static unsigned keyok_every;                            /* within the failure, every so many reads answers */
 static uint64_t vbus_from = NEVER, stop_from = NEVER;
+static uint64_t runover_from = NEVER;                   /* loader_return_wall=1: the run's end by the counter */
 static int otg_vbus;
 static unsigned power_reads;
 
@@ -215,6 +216,8 @@ hakios_sleep_alive(bool feed)
 	}
 	return cnt - t0 >= stop_from;
 }
+
+bool hakios_sleep_run_over(void) { return cnt - t0 >= runover_from; }
 
 void gic_v3_irq_sleep_enter(void) { n_gic_enter++; seq_gic_enter = ++seq; }
 void gic_v3_irq_sleep_exit(void) { n_gic_exit++; seq_gic_exit = ++seq; }
@@ -569,6 +572,16 @@ wake_for_the_loaders_stop(void)
 	check_woken("the host asks for the run to end", 4200, 4301);
 }
 
+/* loader_return_wall=1: the run's end, counted on the counter that runs on asleep, wakes the system for it */
+static void
+wake_for_the_runs_end(void)
+{
+	setup("syssleep=1 sleep_wake_after=60");
+	runover_from = MS(5200);
+	sleep_once();
+	check_woken("the run's end (loader_return_after by the counter, loader_return_wall=1)", 5200, 5301);
+}
+
 /* USB power already there when the sleep began (it came after the gate): no WFI at all, and the hooks still in pairs */
 static void
 refused_late_usb_power(void)
@@ -678,6 +691,7 @@ static const struct fake_scenario scenarios[] = {
 	{ "wake_after_key_misses", wake_after_key_misses },
 	{ "key_misses_reset_by_an_answer", key_misses_reset_by_an_answer },
 	{ "wake_for_the_loaders_stop", wake_for_the_loaders_stop },
+	{ "wake_for_the_runs_end", wake_for_the_runs_end },
 	{ "refused_late_usb_power", refused_late_usb_power },
 	{ "refused_late_otg_vbus", refused_late_otg_vbus },
 	{ "tick_and_watchdog_cadence", tick_and_watchdog_cadence },
