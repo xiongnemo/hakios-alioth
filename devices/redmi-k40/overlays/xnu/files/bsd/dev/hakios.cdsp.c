@@ -2648,7 +2648,6 @@ static bool camera_dsp, camera_parts;
 static uint32_t selftest_mode;
 static volatile bool camera_ready;      /* service mode is up: the camera's calls are taken */
 static volatile bool camera_off;        /* given up for the boot: a call not answered, the DSP's fatal word, the checks failed */
-static uint32_t rpc_thirds = RPC_THIRDS;
 #define RPC_STREAM_BITS         ((uint64_t)(rpc_stream & 0xf) << 32)    /* (fastrpc.c: buf->phys += sid << 32: the context bank) */
 #define RPC_THIRDS              16              /* tables of the third level, 2 MB of addresses each */
 #define RPC_WINDOW              (RPC_THIRDS * 0x200000u)        /* (what the bump allocator gives out of: rpc_space_map()) */
@@ -2658,6 +2657,7 @@ static uint32_t rpc_thirds = RPC_THIRDS;
  * each), twelve of 4 MB for the pictures' surfaces (hakios_cdsp_map_fixed()). Every slot starts on a 2 MB boundary.
  */
 #define RPC_THIRDS_CAMERA       64
+static uint32_t rpc_thirds = RPC_THIRDS;        /* (RPC_THIRDS_CAMERA with camera_dsp=1 / cdsp_selftest) */
 #define RPC_FIXED_BASE          RPC_WINDOW
 #define RPC_RING_SLOTS          HAKIOS_CDSP_RING_SLOTS
 #define RPC_RING_SLOT_BYTES     HAKIOS_CDSP_RING_SLOT_BYTES
