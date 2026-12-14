@@ -253,13 +253,13 @@ Each item has been checked on the phone.
 | Display | 120 Hz (the panel's TE every 8.2 ms); brightness; dark mode; rotation |
 | Accessibility | AssistiveTouch (the button, its menu, Control Center from it); Bold Text; Smart and Classic Invert; Color Filters (grayscale, the colour-blindness filters, tint); Night Shift; Auto-Brightness from the ambient light sensor. The colour effects are made by the display engine's colour correction, as on an iPhone |
 | Graphics | The compositor and applications on the Adreno 650 through Mesa (freedreno): OpenGL ES 1, 2 and 3, GLKit, SceneKit, SpriteKit, Core Image; PVRTC textures decoded on the CPU; a GPU address space per process; a hung GPU is reset after about 2 s |
-| Metal | Installed apps get a Metal device (this port's own driver, on the Adreno 650): Map draws with Metal at about 60 fps; SceneKit, SpriteKit, Core Image and Flutter run on it; System Check passes 98 of its 101 Metal tests (the one failure: no Metal plug-in published on the accelerator service, by design) |
+| Metal | Installed apps get a Metal device (this port's own driver, on the Adreno 650): Map draws with Metal at about 60 fps; SceneKit, SpriteKit, Core Image and Flutter run on it; System Check passes 98 of its 101 Metal tests; with `metal_plugin=1` (off by default) the accelerator also names this driver as its Metal plug-in, so Apple's own device discovery finds it and that test passes too (2026-12-13) |
 | Modem and GPS | The external Snapdragon X55 modem is booted by the kernel over PCIe (MHI, Sahara, QRTR, QMI). GPS, BeiDou, GLONASS, Galileo and QZSS fixes go into iOS's location services, for every app; with assistance (network time, XTRA orbits, a Wi-Fi position) the first fix comes in 41–63 s. About shows the IMEI; Settings has its Cellular row. The cellular code (a community port, above) is merged, off by default; no SIM in our phone |
 | Input | Touch screen with multitouch, power and volume buttons, vibration; Tap to Wake as on an iPhone (off by default here). Replacement (non-original) screens are best effort: one with a FocalTech touch part works with [`touch_crc0=1`](docs/alioth/boot-args.md) |
 | Sound | Speakers (CS35L41), microphone (Voice Memos records) |
 | Wi-Fi | Joins the network configured at build time, 5 GHz preferred; networks can also be chosen and switched in Settings > Wi-Fi (scan, password, switch: [SunStarJ](https://github.com/SunStarJ)'s work), and a package can be built with no network in it (`wifi_file=0`) |
 | Bluetooth | Discoverable, scan, pairing, Bluetooth audio to speakers and headphones; Bluetooth LE keyboards and mice (pairing, typing, the pointer, their battery level) |
-| Cameras | Camera.app preview and photos: the main camera (IMX582, autofocus) and the front one (S5K3T2); the ultra-wide (IMX355) or the macro (S5K5E9) as the back camera instead, chosen at boot |
+| Cameras | Camera.app preview and photos: the main camera (IMX582, autofocus) and the front one (S5K3T2); the ultra-wide (IMX355) or the macro (S5K5E9) as the back camera instead, chosen at boot. Magnifier shows its live picture with `cam_noprimary=1` (off by default, 2026-12-14), about 2 pictures a second for now |
 | Flashlight | From Control Center |
 | Power | Battery level and charging; the cores' and the GPU's speed follow the load; the panel sleeps with the screen off |
 | Sensors | Ambient light, accelerometer, gyroscope, device motion, compass (true north with location) through the sensor DSP |
@@ -269,7 +269,7 @@ Each item has been checked on the phone.
 | Install | The system image on the phone's own storage as an Android DSU image: installed from Android (`gsi_tool`, root), unencrypted on the storage, no repartitioning, nothing of Android's moved, removed again with `gsi_tool wipe`; the loader reads it in 2.3 s instead of the 2.3 GB upload. The boot is still tethered: the loader itself goes in from the computer with `fastboot boot`. On the development phone with its tools; the kit's `start.bat` does not use it yet |
 | Apps | Unsigned, decrypted IPAs install from the PC at boot or with the on-phone installer; an app's data (a login, say) can be saved to the PC and is put back when it is installed at the next boot |
 | Terminal | [Term](https://github.com/xiongnemo/ios-terminal) (ours, Termux-like) or NewTerm, with bash and the Procursus packages in `/var/jb`: `apt update`, `apt install`, the usual command-line tools. With the HFS+ data volume below the prefix and what apt installs stay between boots. In images built with `JB_ROOT=1` (first run 2026-12-03) |
-| Data on the phone | With the DSU install, iOS's data volume (`/private/var`) can be an HFS+ volume on the phone's own storage instead of a RAM disk: about 48 GiB (Settings shows 52 GB), journaled, kept as it is written -- photos, apps and their data are there after a restart, with no save step. Off by default (`var_hfs=`, [boot-args](docs/alioth/boot-args.md#persistence-ios-s-data-on-android-s-dsu)); the first runs were on 2026-12-02, the kit does not use it yet |
+| Data on the phone | With the DSU install, iOS's data volume (`/private/var`) can be an HFS+ volume on the phone's own storage instead of a RAM disk: about 48 GiB (Settings shows 52 GB), journaled, kept as it is written -- photos, apps and their data are there after a restart, with no save step. Off by default (`var_hfs=`, [boot-args](docs/alioth/boot-args.md#persistence-ios-s-data-on-android-s-dsu)); the first runs were on 2026-12-02, the kit does not use it yet. A system container an older build left without its access list is repaired at boot with `var_fix=1` (tried on 2026-12-13 on a container damaged on purpose) |
 
 <p align="center">
   <img src="docs/alioth/screenshots/system/about-data-volume.png" width="420" alt="Settings, About: Capacity 52 GB, Available 50.37 GB, Photos 1 -- the HFS+ data volume after a restart">
@@ -282,12 +282,13 @@ package manager's bash) and [NFC Reader](https://github.com/xiongnemo/ios-nfc-re
 
 ## Not yet
 
-- The system's own programs (the home screen, the compositor) draw with OpenGL ES, not Metal; Apple's Maps and Measure
-  are left out of the system image.
+- The system's own programs (the home screen) draw with OpenGL ES. The compositor can run on Metal (`ca_metal=1`, off by
+  default): the screens tried so far draw right (2026-12-14), but it is not yet as smooth as with OpenGL ES. Apple's Maps
+  and Measure are left out of the system image.
 - **iOS's data on the storage by default**: the HFS+ data volume (What works, "Data on the phone") needs the DSU install and is still switched on by hand (`var_hfs=`); without it the data volume is a RAM disk, empty at every boot. Not yet in the kit.
-- **Starting without a computer** (an untethered boot): not yet. The loader would have to start from the phone's own
-  boot partition, and the one free for it is the other A/B slot's -- but on this phone a switch of slots also moves
-  the boot firmware to the other slot, whose firmware is not installed here.
+- **Starting without a computer** (an untethered boot): not yet. A way that leaves Android, its boot slot and the A/B
+  layout alone is being built: a small selector in front of Android's kernel in `boot_a` would start iOS for one boot
+  after Android's `reboot rtc` (the signal was checked on the phone on 2026-12-15). Nothing is flashed yet.
 - USB disks in the Files app: a disk shows up under Locations as a drive of its own (2026-12-04, `usb_live=1`, started by hand) and "On My iPhone" lists its folders, but a disk's items are not listed: under the reads of Files' extension the drive drops off USB, the blocker now; mounting it by itself when it is plugged in is still to do. Filza browses the disks. Writing to them (`usbmsc_write=1`) not tried. A disk's Location left from an earlier boot is removed at the next start.
 - Cellular with a SIM (calls, SMS, mobile data) on our phone: the code is merged (above), but there is no SIM here to try it. NFC beyond reading cards: card emulation, Apple Pay, NDEF and ISO 15693 in Core NFC. The fingerprint sensor, the proximity sensor.
 - **AirDrop: not supported.** AirDrop's link between two devices is AWDL, Apple's own Wi-Fi peer-to-peer protocol,
@@ -298,7 +299,8 @@ package manager's bash) and [NFC Reader](https://github.com/xiongnemo/ios-nfc-re
   the kit's `apps/` has [LocalSend](https://github.com/localsend/localsend) (Apache-2.0), built from its source by
   [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools); not tried here yet.
 - Power: with the screen off the panel sleeps and the GPU is powered off, but the display engine stays powered and the
-  cores have no deep idle yet: about 450 mA from the battery with the screen off (2026-12-05), about 10 hours from full.
+  chip does not reach its sleep states yet: about 336 mA from the battery with the screen off (2026-12-12), about 13 hours
+  from full. The cores' deep idle (`cpu_suspend=0x7e`, off by default) works; what it saves is not measured yet.
 
 How each part works, what was measured and what comes next: [docs/alioth/status.md](docs/alioth/status.md).
 The boot-args -- which are on by default, which are in the daily line, and the ones that stay off until given: [docs/alioth/boot-args.md](docs/alioth/boot-args.md).
@@ -426,7 +428,7 @@ off by default, `voice_audio`).
 Touch on a replacement screen with a FocalTech part: [@areltiyan](https://github.com/areltiyan), who found that its reports carry 00 00 where the
 CRC belongs and wrote the fix (`touch_crc0`, [issue #4](https://github.com/xiongnemo/hakios-alioth/issues/4)).
 
-The compute DSP's FastRPC caller (`cdsp=1`; checks 1-3 pass on the phone, 2026-12-10): the upstream HakiOS kernel's `drivers/board/fastrpc.c` and `scm.h`
+The compute DSP's FastRPC caller (`cdsp=1`; all six checks pass on the phone, 2026-12-13): the upstream HakiOS kernel's `drivers/board/fastrpc.c` and `scm.h`
 (vcvkk, APSL-2.0), whose file service, apps_mem mapping and TrustZone busy retry it follows.
 
 Wi-Fi networks chosen and switched in Settings: [SunStarJ](https://github.com/SunStarJ).
