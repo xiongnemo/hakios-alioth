@@ -37,6 +37,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
+#include <IOSurface/IOSurfaceRef.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
@@ -465,6 +466,228 @@ image_queue_no_fence(id self, SEL selector, BOOL enabled)
 	original_set_fence_support(self, selector, NO);
 }
 
+/*
+ * (2026-12-14) boot-arg cam_sinklog=1 (off by default): what a camera preview's image queue sink does with its frames,
+ * for Magnifier's black viewfinder (work notes magnifier-black-1214). With cam_nofence=1 Magnifier's sink took Camera's
+ * road and the viewfinder stayed black, and backboardd still made no texture of its preview's surfaces. This says on
+ * which side of the image queue the frames are lost; the applications' side is cam_layerlog=1 (src/inject_ui.c).
+ *  - -[BWImageQueueSinkNode renderSampleBuffer:forInput:] (sent by the graph for every frame): the first 3 frames of
+ *    each sink and every 30th after, with the surface, its time stamp against the host clock now, and what the sink
+ *    holds after it -- its image queue slot; the queue's free slots against those it needs (a queue whose images the
+ *    window server never takes runs out of free slots, and the sink then takes them back unshown, every frame); the
+ *    display time it chose against CACurrentMediaTime(); whether it has seen its first frame shown.
+ *  - the capture session's -imageQueueSinkNode:didAttemptToEnqueuePreviewSampleBuffer:withSuccess: and
+ *    -imageQueueSinkNodeDidDisplayFirstFrame: (see enqueue_attempt below): each frame taken by the queue or not, and
+ *    whether the window server ever reported a frame displayed.
+ *  - -[FigCapturePreviewSinkPipeline imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration]: the slot, rotation
+ *    and size handed to the application, once per payload.
+ *  - -[FigCapturePreviewSinkPipeline setPrimaryCaptureRectAspectRatio:center:fencePortSendRight:uniqueID:]: a spatial
+ *    preview layer's (Magnifier's) primary capture rect reaching the sink.
+ * In 16.5 the sink's _collectUnconsumedBuffersWithReason: and _displayTimeSyncedWithFramePTS:, and the pipeline's
+ * _stashPreviewImageQueueUpdatedNotificationPayload:..., are called directly (bl), not sent, so they cannot be
+ * replaced; the sink's ivars say what they did.
+ */
+struct sl_point {
+	double x, y;                    /* (a CGPoint: passed in d1, d2) */
+};
+
+static void (*original_sink_render)(id, SEL, CMSampleBufferRef, id);
+static id (*original_payload_getter)(id, SEL);
+static void (*original_set_primary_rect)(id, SEL, double, struct sl_point, id, long long);
+static double (*sl_media_time)(void);
+
+static struct {
+	id sink;
+	unsigned long frames;
+} sl_sinks[8];
+static pthread_mutex_t sl_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* an ivar of OBJECT as a number (-1 where there is none, or it is not a number) */
+static long long
+sl_ivar(id object, const char *name)
+{
+	Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
+	const char *type = ivar != NULL ? ivar_getTypeEncoding(ivar) : NULL;
+	const char *at;
+
+	if (type == NULL) {
+		return -1;
+	}
+	at = (const char *)object + ivar_getOffset(ivar);
+	switch (type[0]) {
+	case 'c': case 'C': case 'B': return *(const unsigned char *)at;
+	case 's': return *(const short *)at;
+	case 'S': return *(const unsigned short *)at;
+	case 'i': return *(const int *)at;
+	case 'I': return *(const unsigned int *)at;
+	case 'l': case 'q': case 'L': case 'Q': return *(const long long *)at;
+	default: return -1;
+	}
+}
+
+static double
+sl_ivar_double(id object, const char *name)
+{
+	Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
+	const char *type = ivar != NULL ? ivar_getTypeEncoding(ivar) : NULL;
+
+	return type != NULL && type[0] == 'd' ? *(const double *)((const char *)object + ivar_getOffset(ivar)) : -1;
+}
+
+/* an NSString of OBJECT's (SELECTOR) as C text, "-" where there is none */
+static const char *
+sl_text(id object, const char *selector, char *buffer, size_t size)
+{
+	SEL sel = sel_registerName(selector);
+	CFStringRef s = object != nil && class_respondsToSelector(object_getClass(object), sel) ?
+	    ((CFStringRef (*)(id, SEL))objc_msgSend)(object, sel) : NULL;
+
+	if (s == NULL || CFGetTypeID(s) != CFStringGetTypeID() || !CFStringGetCString(s, buffer, (CFIndex)size,
+	    kCFStringEncodingUTF8)) {
+		snprintf(buffer, size, "-");
+	}
+	return buffer;
+}
+
+static void
+sink_render(id self, SEL selector, CMSampleBufferRef sample_buffer, id input)
+{
+	CVImageBufferRef image = sample_buffer != NULL ? CMSampleBufferGetImageBuffer(sample_buffer) : NULL;
+	IOSurfaceRef surface = image != NULL && CFGetTypeID(image) == CVPixelBufferGetTypeID() ?
+	    CVPixelBufferGetIOSurface(image) : NULL;
+	CMTime pts = sample_buffer != NULL ? CMSampleBufferGetPresentationTimeStamp(sample_buffer) : kCMTimeInvalid;
+	double now = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()));
+	unsigned long n = 0;
+	bool first = false;
+	uint32_t format;
+
+	original_sink_render(self, selector, sample_buffer, input);
+	pthread_mutex_lock(&sl_lock);
+	for (unsigned i = 0; i < sizeof(sl_sinks) / sizeof(sl_sinks[0]); i++) {
+		if (sl_sinks[i].sink == self || sl_sinks[i].sink == nil) {
+			first = sl_sinks[i].sink == nil;
+			sl_sinks[i].sink = self;
+			n = ++sl_sinks[i].frames;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&sl_lock);
+	if (first) {
+		char id_text[64], name[64];
+
+		say("hakios: mediaserverd: cam_sinklog: sink %p is %s, sink ID %s; fence support %lld, sync strategy %lld\n",
+		    (void *)self, sl_text(self, "name", name, sizeof(name)), sl_text(self, "sinkID", id_text, sizeof(id_text)),
+		    sl_ivar(self, "_fenceSupportEnabled"), sl_ivar(self, "_syncStrategy"));
+	}
+	if (n == 0 || (n > 3 && n % 30 != 0)) {
+		return;
+	}
+	format = surface != NULL ? IOSurfaceGetPixelFormat(surface) : 0;
+	say("hakios: mediaserverd: cam_sinklog: sink %p frame %lu: surface %u %zux%zu '%c%c%c%c', pts %+.3f s from now\n",
+	    (void *)self, n, surface != NULL ? IOSurfaceGetID(surface) : 0, surface != NULL ? IOSurfaceGetWidth(surface) : 0,
+	    surface != NULL ? IOSurfaceGetHeight(surface) : 0, format >> 24 & 255, format >> 16 & 255, format >> 8 & 255,
+	    format & 255, CMTIME_IS_NUMERIC(pts) ? CMTimeGetSeconds(pts) - now : 0.0);
+	if (sl_media_time == NULL) {
+		*(void **)&sl_media_time = dlsym(RTLD_DEFAULT, "CACurrentMediaTime");
+	}
+	double display = sl_ivar_double(self, "_lastDisplayTime"), media = sl_media_time != NULL ? sl_media_time() : 0;
+	say("hakios: mediaserverd: cam_sinklog: sink %p frame %lu: slot %lld, free slots %lld (needs more than %lld), "
+	    "frames in %lld, first frame told %lld, shown at %lld (0: never), last display time %+.3f s from now\n", (void *)self,
+	    n, sl_ivar(self, "_imageQueueSlot"), sl_ivar(self, "_imageQueueCurrentFreeSlots"),
+	    sl_ivar(self, "_imageQueueRequiredFreeSlots"), sl_ivar(self, "_numFramesReceived"),
+	    sl_ivar(self, "_didCallFirstFrameCallback"), sl_ivar(self, "_firstFrameHostTime"),
+	    display > 0 ? display - media : 0.0);
+}
+
+/*
+ * The capture session is the sink's preview tap delegate (-[BWFigCaptureSession ...], both sent): whether each frame
+ * went into the image queue (it does not when the queue has no free slot, even after the sink took back the images
+ * the window server left unconsumed), and the first frame told -- "shown" when the queue's release callback gave a
+ * time it was displayed (_firstFrameHostTime), else after the sink stopped waiting (its timeout: so many frames in).
+ */
+static void (*original_enqueue_attempt)(id, SEL, id, CMSampleBufferRef, BOOL);
+static void (*original_first_frame)(id, SEL, id);
+
+static void
+enqueue_attempt(id self, SEL selector, id sink, CMSampleBufferRef sample_buffer, BOOL success)
+{
+	static unsigned long tried, refused;
+	unsigned long t = __atomic_add_fetch(&tried, 1, __ATOMIC_RELAXED);
+	unsigned long r = success ? __atomic_load_n(&refused, __ATOMIC_RELAXED) : __atomic_add_fetch(&refused, 1,
+	    __ATOMIC_RELAXED);
+
+	if (t <= 3 || t % 30 == 0 || (!success && r <= 5)) {
+		say("hakios: mediaserverd: cam_sinklog: sink %p: a frame %s the image queue (%lu tried here, %lu not taken)\n",
+		    (void *)sink, success ? "went into" : "did NOT go into (no free slot)", t, r);
+	}
+	original_enqueue_attempt(self, selector, sink, sample_buffer, success);
+}
+
+static void
+first_frame(id self, SEL selector, id sink)
+{
+	long long shown = sl_ivar(sink, "_firstFrameHostTime");
+
+	say("hakios: mediaserverd: cam_sinklog: sink %p: first frame told: %s (frames in %lld)\n", (void *)sink,
+	    shown > 0 ? "the window server displayed it" : "NOT displayed -- the sink stopped waiting", sl_ivar(sink,
+	    "_numFramesReceived"));
+	original_first_frame(self, selector, sink);
+}
+
+static id
+payload_getter(id self, SEL selector)
+{
+	static const void *last;
+	id payload = original_payload_getter(self, selector);
+
+	if (payload != nil && (const void *)payload != last && CFGetTypeID((CFTypeRef)payload) == CFDictionaryGetTypeID()) {
+		CFDictionaryRef d = (CFDictionaryRef)payload;
+		CFIndex count = CFDictionaryGetCount(d);
+		const void *keys[8], *values[8];
+		char line[176];                 /* (say() takes 256 bytes a line) */
+		size_t k = 0;
+
+		last = payload;
+		if (count > 8) {
+			count = 8;
+		}
+		CFDictionaryGetKeysAndValues(d, keys, values);        /* (a payload has 5 or 6 keys) */
+		line[0] = '\0';
+		for (CFIndex i = 0; i < count && k < sizeof(line) - 1; i++) {
+			char key[40] = "?", value[48] = "?";
+			double number;
+
+			if (CFGetTypeID(keys[i]) == CFStringGetTypeID()) {
+				CFStringGetCString(keys[i], key, sizeof(key), kCFStringEncodingUTF8);
+			}
+			if (CFGetTypeID(values[i]) == CFNumberGetTypeID() && CFNumberGetValue(values[i], kCFNumberDoubleType, &number)) {
+				snprintf(value, sizeof(value), "%g", number);
+			} else if (CFGetTypeID(values[i]) == CFStringGetTypeID()) {
+				CFStringGetCString(values[i], value, sizeof(value), kCFStringEncodingUTF8);
+			} else {
+				snprintf(value, sizeof(value), "(%s)", object_getClassName((id)values[i]));
+			}
+			k += (size_t)snprintf(line + k, sizeof(line) - k, " %s=%s", key, value);
+		}
+		say("hakios: mediaserverd: cam_sinklog: pipeline %p hands over:%s\n", (void *)self, line);
+	}
+	return payload;
+}
+
+static void
+set_primary_rect(id self, SEL selector, double aspect, struct sl_point center, id port, long long unique)
+{
+	static unsigned said;
+
+	if (said++ < 6) {
+		say("hakios: mediaserverd: cam_sinklog: pipeline %p: primary capture rect aspect %.3f centre %.3f,%.3f, fence port "
+		    "%s, ID %lld (sink fence support %lld)\n", (void *)self, aspect, center.x, center.y, port != nil ? "given" : "none",
+		    unique, sl_ivar(((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("imageQueueSinkNode")),
+		    "_fenceSupportEnabled"));
+	}
+	original_set_primary_rect(self, selector, aspect, center, port, unique);
+}
+
 static char bootargs[1024];
 
 /* the boot line has WORD as a word of its own */
@@ -547,6 +770,16 @@ static struct replacement {
 	{ "BWNodeOutput", "emitSampleBuffer:", 0x1a1ea37e0UL, (IMP)emit_sample_buffer, &original_emit_sample_buffer, true, false },
 	{ "BWImageQueueSinkNode", "setFenceSupportEnabled:", 0x1a1f83430UL, (IMP)image_queue_no_fence,
 	  (IMP *)&original_set_fence_support, true, false, "cam_nofence=1" },
+	{ "BWImageQueueSinkNode", "renderSampleBuffer:forInput:", 0x1a1eb16e0UL, (IMP)sink_render,
+	  (IMP *)&original_sink_render, true, false, "cam_sinklog=1" },
+	{ "FigCapturePreviewSinkPipeline", "imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration", 0x1a1f8632cUL,
+	  (IMP)payload_getter, (IMP *)&original_payload_getter, true, false, "cam_sinklog=1" },
+	{ "FigCapturePreviewSinkPipeline", "setPrimaryCaptureRectAspectRatio:center:fencePortSendRight:uniqueID:", 0x1a2105050UL,
+	  (IMP)set_primary_rect, (IMP *)&original_set_primary_rect, true, false, "cam_sinklog=1" },
+	{ "BWFigCaptureSession", "imageQueueSinkNode:didAttemptToEnqueuePreviewSampleBuffer:withSuccess:", 0x1a1ef6d08UL,
+	  (IMP)enqueue_attempt, (IMP *)&original_enqueue_attempt, true, false, "cam_sinklog=1" },
+	{ "BWFigCaptureSession", "imageQueueSinkNodeDidDisplayFirstFrame:", 0x1a1efe224UL,
+	  (IMP)first_frame, (IMP *)&original_first_frame, true, false, "cam_sinklog=1" },
 };
 
 static void

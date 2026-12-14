@@ -1604,6 +1604,293 @@ lc_hooks(void)
 	    lc_set_contents_original ? "hooked" : "MISSING");
 }
 
+/*
+ * (2026-12-14) boot-arg cam_layerlog=1 (off by default): a camera preview layer's side of Magnifier's black viewfinder
+ * (work notes magnifier-black-1214; mediaserverd's side is cam_sinklog=1, src/inject_media.c). Magnifier's viewfinder
+ * is an AVSpatialOverCaptureVideoPreviewLayer and Camera's a plain AVCaptureVideoPreviewLayer; both get their frames
+ * the same way: mediaserverd's image queue sink makes a CAImageQueue in a CAContext of its own, the capture session
+ * tells the layer the queue's slot (-_handleNotification:payload:), and the layer makes that slot -- +[CAContext
+ * objectForSlot:] -- the contents of its sublayer (-didUpdatePreviewImageQueueSlot:imageQueue:rotationDegrees:size:,
+ * which the spatial class overrides only to note the size). The window server then draws the queue's images where
+ * that sublayer is. In any application, with the boot-arg:
+ *  - the session's notifications to a preview layer (the first 24 in the process),
+ *  - the slot handed over, with its rotation and size,
+ *  - 2 and 8 seconds after it (on the main thread): the layer, its sublayers (bounds, transform, contents rect, what
+ *    the contents are) and its superlayers -- where each is on the screen, hidden, opacity, background, filters, mask
+ *    -- and the layers drawn after it that cover a third of it or more.
+ * Camera's lines are the yardstick for Magnifier's. Addresses are 16.5 (20F66) AVFCapture's; a method that is not
+ * there is left alone (said).
+ */
+#define PL_HANDLE_NOTIFICATION  0x19f06d81cUL   /* -[AVCaptureVideoPreviewLayer _handleNotification:payload:] */
+#define PL_DID_UPDATE_SLOT      0x19f0678c4UL   /* -[AVCaptureVideoPreviewLayer didUpdatePreviewImageQueueSlot:...] */
+
+static IMP pl_notification_original, pl_slot_original;
+static unsigned pl_notifications, pl_dumps;
+
+typedef struct {
+	double m[16];                   /* a CATransform3D, m11 m12 m13 m14 m21 ... m44 */
+} pl_transform;
+
+struct pl_walk {
+	id preview, root;
+	CGRect frame;                   /* the preview layer's, in the root layer's space */
+	bool after;                     /* past the preview layer: what is visited now is drawn over it */
+	unsigned visited, said;
+};
+
+static id
+pl_send(id object, const char *selector)
+{
+	return ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName(selector));
+}
+
+static bool
+pl_responds(id object, const char *selector)
+{
+	return object != nil && class_respondsToSelector(object_getClass(object), sel_registerName(selector));
+}
+
+static const char *
+pl_utf8(id string)
+{
+	const char *text = pl_responds(string, "UTF8String") ?
+	    ((const char *(*)(id, SEL))objc_msgSend)(string, sel_registerName("UTF8String")) : NULL;
+
+	return text != NULL ? text : "-";
+}
+
+static unsigned long
+pl_count(id collection)
+{
+	return pl_responds(collection, "count") ? ((unsigned long (*)(id, SEL))objc_msgSend)(collection,
+	    sel_registerName("count")) : 0;
+}
+
+static id
+pl_at(id array, unsigned long i)
+{
+	return ((id (*)(id, SEL, unsigned long))objc_msgSend)(array, sel_registerName("objectAtIndex:"), i);
+}
+
+static CGRect
+pl_rect(id layer, const char *selector)
+{
+	return ((CGRect (*)(id, SEL))objc_msgSend)(layer, sel_registerName(selector));
+}
+
+static CGRect
+pl_on_screen(id layer, id root)
+{
+	return ((CGRect (*)(id, SEL, CGRect, id))objc_msgSend)(layer, sel_registerName("convertRect:toLayer:"),
+	    pl_rect(layer, "bounds"), root);
+}
+
+static bool
+pl_bool(id object, const char *selector)
+{
+	return ((BOOL (*)(id, SEL))objc_msgSend)(object, sel_registerName(selector));
+}
+
+static float
+pl_opacity(id layer)
+{
+	return ((float (*)(id, SEL))objc_msgSend)(layer, sel_registerName("opacity"));
+}
+
+static double
+pl_background_alpha(id layer)
+{
+	static double (*alpha)(const void *);
+	const void *colour = ((const void *(*)(id, SEL))objc_msgSend)(layer, sel_registerName("backgroundColor"));
+
+	if (alpha == NULL) {
+		*(void **)&alpha = dlsym(RTLD_DEFAULT, "CGColorGetAlpha");
+	}
+	return colour != NULL && alpha != NULL ? alpha(colour) : 0;
+}
+
+static double
+pl_overlap(CGRect a, CGRect b)
+{
+	double x0 = fmax(a.origin.x, b.origin.x), y0 = fmax(a.origin.y, b.origin.y);
+	double x1 = fmin(a.origin.x + a.size.width, b.origin.x + b.size.width);
+	double y1 = fmin(a.origin.y + a.size.height, b.origin.y + b.size.height);
+
+	return x1 > x0 && y1 > y0 ? (x1 - x0) * (y1 - y0) : 0;
+}
+
+static void
+pl_say_layer(const char *what, id layer, id root)
+{
+	CGRect f = pl_on_screen(layer, root);
+	id delegate = pl_responds(layer, "delegate") ? pl_send(layer, "delegate") : nil;
+	id filters = pl_send(layer, "filters"), contents = pl_send(layer, "contents");
+	id first = pl_count(filters) > 0 ? pl_at(filters, 0) : nil;
+
+	say("cam_layerlog: %s%s%s%s: %.0f,%.0f %.0fx%.0f%s, opacity %.2f, background alpha %.2f, contents %s, filters %lu%s%s%s, "
+	    "mask %s%s%s\n", what, object_getClassName(layer), delegate != nil ? " of " : "",
+	    delegate != nil ? object_getClassName(delegate) : "", f.origin.x, f.origin.y, f.size.width, f.size.height,
+	    pl_bool(layer, "isHidden") ? " HIDDEN" : "", pl_opacity(layer), pl_background_alpha(layer),
+	    contents != nil ? object_getClassName(contents) : "none", pl_count(filters), first != nil ? " (" : "",
+	    first != nil ? pl_utf8(pl_responds(first, "name") ? pl_send(first, "name") : nil) : "", first != nil ? ")" : "",
+	    pl_send(layer, "mask") != nil ? "yes" : "no", pl_bool(layer, "masksToBounds") ? ", clips" : "",
+	    pl_send(layer, "compositingFilter") != nil ? ", a compositing filter" : "");
+}
+
+/* the layers drawn after the preview layer (a depth-first walk in drawing order, zPosition aside) that cover enough of it */
+static void
+pl_cover_walk(struct pl_walk *w, id layer)
+{
+	bool preview = layer == w->preview;
+	id sublayers;
+
+	if (w->visited++ > 4000 || pl_bool(layer, "isHidden") || pl_opacity(layer) < 0.01f) {
+		return;
+	}
+	if (w->after && w->said < 12) {
+		double area = w->frame.size.width * w->frame.size.height;
+		double part = area > 0 ? pl_overlap(pl_on_screen(layer, w->root), w->frame) / area : 0;
+		bool draws = pl_background_alpha(layer) > 0.01 || pl_send(layer, "contents") != nil ||
+		    pl_count(pl_send(layer, "filters")) > 0 || pl_count(pl_send(layer, "backgroundFilters")) > 0;
+
+		if (part >= 0.33 && draws) {
+			char what[48];
+
+			w->said++;
+			snprintf(what, sizeof(what), "  over it (%.0f %%): ", part * 100);
+			pl_say_layer(what, layer, w->root);
+		}
+	}
+	sublayers = pl_send(layer, "sublayers");
+	for (unsigned long i = 0, n = pl_count(sublayers); i < n; i++) {
+		pl_cover_walk(w, pl_at(sublayers, i));
+	}
+	if (preview) {
+		w->after = true;
+	}
+}
+
+/* (on the main thread) */
+static void
+pl_dump(id layer, unsigned seconds)
+{
+	struct pl_walk w = { layer, layer, { { 0, 0 }, { 0, 0 } }, false, 0, 0 };
+	id up, sublayers = pl_send(layer, "sublayers");
+	unsigned n = 0;
+
+	while ((up = pl_send(w.root, "superlayer")) != nil) {
+		w.root = up;
+	}
+	w.frame = pl_on_screen(layer, w.root);
+	say("cam_layerlog: %u s after the slot, preview layer %p (the root layer: %s):\n", seconds, (void *)layer,
+	    object_getClassName(w.root));
+	pl_say_layer("  ", layer, w.root);
+	for (unsigned long i = 0, count = pl_count(sublayers); i < count && i < 6; i++) {
+		id s = pl_at(sublayers, i);
+		pl_transform t = ((pl_transform (*)(id, SEL))objc_msgSend)(s, sel_registerName("transform"));
+		CGRect b = pl_rect(s, "bounds"), cr = pl_rect(s, "contentsRect");
+
+		pl_say_layer("  sublayer ", s, w.root);
+		say("cam_layerlog:     bounds %.1fx%.1f, transform [%.3f %.3f %.3f %.3f, %.1f %.1f], contents rect %.2f,%.2f "
+		    "%.2fx%.2f, gravity %s\n", b.size.width, b.size.height, t.m[0], t.m[1], t.m[4], t.m[5], t.m[12], t.m[13],
+		    cr.origin.x, cr.origin.y, cr.size.width, cr.size.height, pl_utf8(pl_send(s, "contentsGravity")));
+	}
+	for (up = pl_send(layer, "superlayer"); up != nil && n < 16; up = pl_send(up, "superlayer"), n++) {
+		pl_say_layer("  under ", up, w.root);
+	}
+	pl_cover_walk(&w, w.root);
+	say("cam_layerlog: %u layers drawn over it that cover a third of it or more (of %u looked at)\n", w.said, w.visited);
+}
+
+static void
+pl_slot(id self, SEL c, uint32_t slot, id queue, double rotation, CGSize size)
+{
+	((void (*)(id, SEL, uint32_t, id, double, CGSize))pl_slot_original)(self, c, slot, queue, rotation, size);
+	say("cam_layerlog: preview layer %p (%s): image queue slot %u, contents %p (%s), rotation %.0f, size %.0fx%.0f\n",
+	    (void *)self, object_getClassName(self), slot, (void *)queue, queue != nil ? object_getClassName(queue) : "nil",
+	    rotation, size.width, size.height);
+	if (queue == nil || pl_dumps >= 4) {
+		return;
+	}
+	pl_dumps++;
+	pl_send(self, "retain");
+	pl_send(self, "retain");
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		pl_dump(self, 2);
+		pl_send(self, "release");
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		pl_dump(self, 8);
+		pl_send(self, "release");
+	});
+}
+
+static void
+pl_notification(id self, SEL c, id name, id payload)
+{
+	if (pl_notifications++ < 24) {
+		say("cam_layerlog: preview layer %p (%s) told %s (%lu keys)\n", (void *)self, object_getClassName(self),
+		    pl_utf8(name), pl_count(payload));
+	}
+	((void (*)(id, SEL, id, id))pl_notification_original)(self, c, name, payload);
+}
+
+/* the method's own code replaced, if it is the one expected (an inherited one is not touched) */
+static IMP
+pl_replace(Class cls, const char *name, uintptr_t expected, IMP imp)
+{
+	unsigned count = 0;
+	Method *methods = class_copyMethodList(cls, &count), found = NULL;
+	SEL selector = sel_registerName(name);
+	IMP original = NULL;
+
+	for (unsigned i = 0; i < count; i++) {
+		if (method_getName(methods[i]) == selector) {
+			found = methods[i];
+		}
+	}
+	free(methods);
+	if (found != NULL && (uintptr_t)method_getImplementation(found) == expected) {
+		original = method_setImplementation(found, imp);
+	}
+	return original;
+}
+
+static void
+pl_hooks(void)
+{
+	static bool done, checked, wanted;
+	Class layer;
+	size_t length = 0;
+	uintptr_t cache_slide;
+
+	if (!checked) {
+		char args[1024] = "";
+		size_t len = sizeof(args) - 1;
+
+		checked = true;
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
+			for (const char *at = args; (at = strstr(at, "cam_layerlog=1")) != NULL; at += 14) {
+				if ((at == args || at[-1] == ' ') && (at[14] == '\0' || at[14] == ' ')) {
+					wanted = true;
+				}
+			}
+		}
+	}
+	if (done || !wanted || (layer = objc_getClass("AVCaptureVideoPreviewLayer")) == Nil) {
+		return;
+	}
+	done = true;
+	cache_slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
+	pl_notification_original = pl_replace(layer, "_handleNotification:payload:", PL_HANDLE_NOTIFICATION + cache_slide,
+	    (IMP)pl_notification);
+	pl_slot_original = pl_replace(layer, "didUpdatePreviewImageQueueSlot:imageQueue:rotationDegrees:size:",
+	    PL_DID_UPDATE_SLOT + cache_slide, (IMP)pl_slot);
+	say("cam_layerlog: %s: AVCaptureVideoPreviewLayer's notifications %s, its image queue slot %s\n", getprogname(),
+	    pl_notification_original != NULL ? "hooked" : "not as expected (left alone)",
+	    pl_slot_original != NULL ? "hooked" : "not as expected (left alone)");
+}
+
 /* (once, when QuartzCore's classes are there) */
 static void
 fr_hooks(void)
@@ -1656,6 +1943,7 @@ compass_hooks(const struct mach_header *header, intptr_t image_slide)
 	(void)image_slide;
 	fr_hooks();
 	lc_hooks();
+	pl_hooks();
 	gl_lazy_hooks();
 	if (!notify_checked) {
 		char args[1024] = "";
