@@ -1,6 +1,6 @@
 /*
  * Just enough of a C runtime for a static Hexagon Linux program under qemu-hexagon (no C library for Hexagon is
- * needed or fetched): _start, write and exit through Linux's system calls (asm-generic numbers, the number in r6,
+ * needed or fetched): _start, read, write and exit through Linux's system calls (asm-generic numbers, the number in r6,
  * trap0(#1)), and the memory functions the compiler may call.
  */
 #include <stddef.h>
@@ -44,6 +44,24 @@ hk_write(int fd, const void *p, size_t n)
 			return -1;
 		}
 		done += (size_t)w;
+	}
+	return (long)done;
+}
+
+/* up to n bytes from fd, until its end: how many */
+long
+hk_read_all(int fd, void *p, size_t n)
+{
+	uint8_t *b = p;
+	size_t done = 0;
+
+	while (done < n) {
+		long r = sys3(63 /* read */, fd, (long)(b + done), (long)(n - done));
+
+		if (r <= 0) {
+			break;
+		}
+		done += (size_t)r;
 	}
 	return (long)done;
 }

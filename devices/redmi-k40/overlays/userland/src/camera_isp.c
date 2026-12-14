@@ -1613,3 +1613,80 @@ isp_tune(struct isp *isp, float lux_index, float cct)
 	}
 	isp->lsc.on = true;
 }
+
+#ifdef HKDSP_ABI_H
+/*
+ * (P6.4 S0) The compute DSP's PREVIEW2 (devices/redmi-k40/dsp/hkdsp_abi.h, isp2_hvx.c) of the picture isp_render_nv12()
+ * makes by cells -- preview_setup()'s road: the same crop, each pixel's cell by the same column and row maps (the half
+ * turn in them), pipe_init()'s matrix in 1/65536ths (column 1 halved: the DSP takes G0 + G1), the lens shading grid in
+ * 1/2^20ths. colmap: room for width entries, rowmap for height. All rows, strides = width: the caller sets its own.
+ * false when the picture is not one of the cells' road (render_line()'s) or not one PREVIEW2 can do -- an odd width,
+ * over 4096 pixels across, a gain or matrix out of its range: the CPU renders that one. Compiled only where the DSP's
+ * ABI is included first (dsp/test/isp_ref.c now; the camera's DSP road, camera_dsp=1, from S0's second half).
+ */
+bool
+isp_dsp_preview2(const struct isp *isp, const struct hakios_camera_frame *f, uint32_t width, uint32_t height,
+    bool video_range, struct hkdsp_isp2 *p, uint16_t *colmap, uint16_t *rowmap)
+{
+	uint32_t x0, y0, cw, ch, cells_w = f->width / 2, cells_h = f->height / 2;
+	struct pipe pp;
+
+	if (isp->plain_preview || f->format != 1 || width < 2 || (width & 1) != 0 || width > 4096 || height == 0 ||
+	    height > 8192 || cells_w < 32 || cells_h < 32 || f->width > 16384 || f->height > 16384 || (f->width & 3) != 0) {
+		return false;
+	}
+	crop(isp, f, width, height, &x0, &y0, &cw, &ch);
+	/* (preview_setup()'s choice) */
+	if (cw < width || ch < height || cw > PV_CELLS || (uint64_t)cw * 2 > (uint64_t)width * (isp->gather >= 2 ? 8 : 3)) {
+		return false;
+	}
+	memset(p, 0, sizeof(*p));
+	p->size = sizeof(*p);
+	p->width = f->width, p->height = f->height, p->stride = f->stride, p->bayer = f->bayer;
+	p->black = 64;                  /* (the cells' road's own: unpack_raw10()) */
+	p->out_width = width, p->out_height = height;
+	p->first_row = 0, p->end_row = height;
+	p->y_stride = p->uv_stride = width;
+	p->flags = video_range ? HKDSP_ISP_VIDEO_RANGE : 0;
+	pipe_init(isp, &pp);
+	for (int c = 0; c < 3; c++) {
+		for (int j = 0; j < 3; j++) {
+			double m = rint((double)pp.m[c][j] * (j == 1 ? 0.5 : 1) * 65536), lim = (j == 1 ? 64 : 128) * 65536.0;
+
+			if (!(m > -lim && m < lim)) {
+				return false;
+			}
+			p->m[c][j] = (int32_t)m;
+		}
+	}
+	if (isp->lsc.on) {
+		p->flags |= HKDSP_ISP2_LSC;
+		for (int c = 0; c < 3; c++) {
+			for (int gy = 0; gy < LSC_H; gy++) {
+				for (int gx = 0; gx < LSC_W; gx++) {
+					double g = rint((double)isp->lsc.gain[c][gy][gx] * 1048576);
+
+					if (!(g >= 0 && g < 16 * 1048576.0)) {
+						return false;
+					}
+					p->lsc[c][gy][gx] = (uint32_t)g;
+				}
+			}
+		}
+	}
+	p->lsc_dx = (uint32_t)rint(4294967296.0 * (LSC_W - 1) / (cells_w - 1));
+	p->lsc_dy = (uint32_t)rint(4294967296.0 * (LSC_H - 1) / (cells_h - 1));
+	/* (preview_setup()'s map and preview_row()'s cell row, the turn included) */
+	uint64_t step = ((uint64_t)cw << 16) / width, at = (uint64_t)x0 << 16;
+
+	for (uint32_t x = 0; x < width; x++, at += step) {
+		colmap[isp->turned ? width - 1 - x : x] = (uint16_t)(at >> 16);
+	}
+	for (uint32_t r = 0; r < height; r++) {
+		uint32_t row = isp->turned ? height - 1 - r : r;
+
+		rowmap[r] = (uint16_t)(y0 + (uint32_t)((uint64_t)row * ch / height));
+	}
+	return true;
+}
+#endif

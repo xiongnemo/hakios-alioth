@@ -391,6 +391,28 @@ hkisp_unpack_raw10(const uint8_t *line, const uint8_t *end, uint32_t first, uint
 }
 
 void
+hkisp_cell_sites(uint32_t bayer, int site[4])
+{
+	cell_sites(bayer, site);
+}
+
+void
+hkisp_nv12(const uint8_t *const p0[3], const uint8_t *const p1[3], uint32_t n, uint8_t *y0, uint8_t *y1, uint8_t *uv,
+    int video, int scalar)
+{
+	uint32_t x = 0;
+
+#if HKISP_HVX
+	if (!scalar) {
+		x = nv12_hvx(p0, p1, n, y0, y1, uv, video);
+	}
+#else
+	(void)scalar;
+#endif
+	nv12_scalar(p0, p1, x, n, y0, y1, uv, video);
+}
+
+void
 hkisp_add_u8(const uint8_t *a, const uint8_t *b, uint8_t *out, uint32_t n, int scalar)
 {
 	uint32_t i = 0;

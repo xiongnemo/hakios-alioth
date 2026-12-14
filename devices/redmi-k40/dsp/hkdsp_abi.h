@@ -40,6 +40,7 @@ enum {
 	HKDSP_M_ADD_U8 = 3,             /* in: a, b (same length); out: a + b saturated, per byte (HVX) */
 	HKDSP_M_RAW10_UNPACK = 4,       /* in: struct hkdsp_isp, the frame; out: lines first_row..end_row as uint16 */
 	HKDSP_M_PREVIEW_NV12 = 5,       /* in: struct hkdsp_isp, the frame, gamma[4096]; out: Y, CbCr of the rows */
+	HKDSP_M_PREVIEW2 = 6,           /* in: struct hkdsp_isp2 + its maps, the frame, gamma[4096]; out: Y, CbCr (skel v2) */
 	HKDSP_M_COUNT
 };
 
@@ -48,9 +49,10 @@ enum {
 #define HKDSP_SC_ADD_U8         HKDSP_SCALARS(0, HKDSP_M_ADD_U8, 2, 1, 0, 0)
 #define HKDSP_SC_RAW10_UNPACK   HKDSP_SCALARS(0, HKDSP_M_RAW10_UNPACK, 2, 1, 0, 0)
 #define HKDSP_SC_PREVIEW_NV12   HKDSP_SCALARS(0, HKDSP_M_PREVIEW_NV12, 3, 2, 0, 0)
+#define HKDSP_SC_PREVIEW2       HKDSP_SCALARS(0, HKDSP_M_PREVIEW2, 3, 2, 0, 0)
 
 #define HKDSP_MAGIC             0x534b4448u     /* "HDKS" */
-#define HKDSP_VERSION           1
+#define HKDSP_VERSION           2               /* 2: PREVIEW2 */
 
 /* errors of ours (the FastRPC answer's value; 0 is success) */
 enum {
@@ -98,5 +100,41 @@ struct hkdsp_isp {
 #define HKDSP_ISP_VIDEO_RANGE   0x1     /* 420v (16-235) rather than 420f */
 #define HKDSP_ISP_SCALAR        0x2     /* the plain C road, to compare */
 #define HKDSP_ISP_GATHER        0x4     /* the gamma table by vgather (needs it in VTCM on the DSP) */
+
+/*
+ * PREVIEW2 (P6.4): camera_isp.c's whole preview road by cells (preview_setup / preview_row / nv12_planes), which the
+ * CPU fills in from its own state (camera_isp.c isp_dsp_preview2()): each picture pixel takes the nearest cell by the
+ * column and row maps (the crop, the scaling and the half turn are in them), each cell's R, G0 + G1, B lens-shaded
+ * (a 17x13 grid per colour, bilinear between its points), then the colour matrix with the white balance's, AE's
+ * digital and the saturation's gains folded in (all 3x3), the gamma table's step (+ 0.5, 0..4095), the table, BT.601
+ * NV12. Fixed point (the DSP has no float vectors): its pictures are within a step of the gamma table of
+ * camera_isp.c's float road (1-2 codes: dsp/test/compare.py measures it on every change).
+ *   in0  struct hkdsp_isp2, then uint16_t colmap[out_width] and uint16_t rowmap[out_height] (from byte `size' on):
+ *        picture pixel x of row r is cell colmap[x] (0 .. width / 2 - 1) of cell row rowmap[r] (0 .. height / 2 - 1)
+ *   in1  the frame (RAW10)          in2  the gamma table, 4096 bytes
+ *   out0 Y                          out1 CbCr (the rows first_row .. end_row of the picture's planes)
+ */
+struct hkdsp_isp2 {
+	uint32_t        size;           /* sizeof(struct hkdsp_isp2): where the maps start */
+	uint32_t        width, height;  /* the frame, in pixels */
+	uint32_t        stride;         /* bytes from one RAW10 line to the next */
+	uint32_t        bayer;          /* 0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR */
+	uint32_t        black;          /* the black level, 10-bit steps */
+	uint32_t        out_width, out_height;  /* the picture (an even width, at most 4096) */
+	uint32_t        first_row, end_row;     /* the rows asked for: an even first_row, end_row even or out_height */
+	uint32_t        y_stride, uv_stride;    /* bytes per line of the two planes in the output buffers */
+	uint32_t        flags;          /* HKDSP_ISP_VIDEO_RANGE, HKDSP_ISP_SCALAR, HKDSP_ISP2_* */
+	uint32_t        vtcm_bytes;     /* VTCM to ask for (0: 16 KB, what an unsigned process was given on 12-13) */
+	/*
+	 * The gamma table's steps per 10-bit step above black, 1/65536ths: m[c][j] = camera_isp.c's pipe m[c][j], halved
+	 * in column 1 (it takes G0 + G1, not their mean). |m| below 128 (column 1: 64) times 65536.
+	 */
+	int32_t         m[3][3];
+	/* the lens shading grid's columns per cell, 16 / (cells across - 1), and rows per cell row, 12 / (cells down - 1), Q32 */
+	uint32_t        lsc_dx, lsc_dy;
+	uint32_t        lsc[3][13][17]; /* R, G, B gains at the grid's points (corners on the frame's corners), Q20, below 16 */
+};
+#define HKDSP_ISP2_LSC          0x100   /* lens shading by lsc[] (else none) */
+#define HKDSP_ISP2_NO_VTCM      0x200   /* gather cells and gamma by plain loads, VTCM or not (to compare) */
 
 #endif

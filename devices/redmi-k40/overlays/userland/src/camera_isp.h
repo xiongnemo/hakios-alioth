@@ -151,5 +151,13 @@ bool isp_load_tuning(struct isp *isp, const char *path);
 void isp_tune(struct isp *isp, float lux_index, float cct);
 /* the colour temperature the white balance is at, by the tuning's reference lights (0: there are none) */
 float isp_cct(const struct isp *isp);
+#ifdef HKDSP_ABI_H
+/*
+ * (P6.4) the compute DSP's PREVIEW2 parameters for the picture isp_render_nv12() makes (its maps in colmap[width],
+ * rowmap[height]): false when the CPU must render it -- devices/redmi-k40/dsp/hkdsp_abi.h included first
+ */
+bool isp_dsp_preview2(const struct isp *isp, const struct hakios_camera_frame *f, uint32_t width, uint32_t height,
+    bool video_range, struct hkdsp_isp2 *p, uint16_t *colmap, uint16_t *rowmap);
+#endif
 
 #endif

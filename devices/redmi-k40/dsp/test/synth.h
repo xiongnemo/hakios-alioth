@@ -55,6 +55,57 @@ synth_frame(uint8_t *raw, uint32_t width, uint32_t height, uint32_t stride, uint
 	}
 }
 
+/*
+ * (P6.4) A 4000x3000 RGGB scene as the wide camera sees one: near AE's level (green ~150 above black in the middle),
+ * 48 patches of colour (greys the white balance makes grey: red ~1/1.9 and blue ~1/1.6 of green; reds, greens, blues,
+ * skin, a bright one clipping), gradients, hard edges every 128 pixels, noise, a few clipped and black values, and the
+ * lens's fall-off to ~30 % in the corners (what lens shading puts back). Every byte written.
+ */
+static const uint8_t synth_patch[32][3] = {     /* R, G, B in 1/128 of the level */
+	{ 69, 128, 80 }, { 160, 60, 40 }, { 40, 140, 50 }, { 30, 70, 150 }, { 120, 110, 70 }, { 69, 128, 80 },
+	{ 150, 150, 40 }, { 30, 120, 120 }, { 130, 50, 120 }, { 35, 64, 40 }, { 69, 128, 80 }, { 100, 128, 60 },
+	{ 60, 128, 100 }, { 255, 255, 255 }, { 90, 100, 110 }, { 69, 128, 80 }, { 140, 90, 60 }, { 50, 90, 140 },
+	{ 20, 40, 25 }, { 69, 128, 80 }, { 110, 140, 30 }, { 200, 120, 90 }, { 69, 128, 80 }, { 45, 80, 160 },
+	{ 69, 128, 80 }, { 128, 128, 128 }, { 90, 160, 100 }, { 150, 70, 90 }, { 69, 128, 80 }, { 80, 128, 70 },
+	{ 100, 100, 100 }, { 69, 128, 80 },
+};
+
+static inline void
+synth_scene(uint8_t *raw, uint32_t seed)
+{
+	const uint32_t width = 4000, height = 3000, stride = 5000;
+	uint32_t s = seed | 1;
+
+	for (uint32_t y = 0; y < height; y++) {
+		uint8_t *line = raw + y * stride;
+		int32_t dy = (int32_t)y - 1500;
+
+		for (uint32_t i = 0; i < stride; i++) {
+			line[i] = (uint8_t)synth_rand(&s);
+		}
+		for (uint32_t x = 0; x < width; x++) {
+			uint32_t r = synth_rand(&s), colour = (y & 1) + (x & 1);       /* RGGB: 0 R, 1 G, 2 B */
+			int32_t dx = (int32_t)x - 2000, r2 = ((dx * dx) >> 10) + ((dy * dy) >> 10);    /* corners 6103 */
+			int32_t fall = 4096 - ((r2 * 1950) >> 12);
+			uint32_t patch = ((x >> 9) + (y >> 9) * 8) & 31;
+			int32_t level = 60 + (int32_t)((x * 3 + y * 2) >> 5 & 127) + (((x >> 7) ^ (y >> 7)) & 1) * 40;
+			int32_t v = level * synth_patch[patch][colour] >> 7;
+
+			if (patch == 13) {
+				v *= 3;                 /* (the bright patch: its middle clips) */
+			}
+			v = (v * fall >> 12) + (int32_t)(r & 15) - 8;
+			if ((r >> 8 & 1023) == 7) {
+				v = 1023;               /* clipped */
+			} else if ((r >> 8 & 1023) == 9) {
+				v = (int32_t)(r >> 16 & 63) - 64;       /* under the black level */
+			}
+			v += 64;
+			synth_put(line, x, (uint32_t)(v < 0 ? 0 : v > 1023 ? 1023 : v));
+		}
+	}
+}
+
 /* a monotone 8-bit curve over 4096 steps (not sRGB's: any table goes; integer square root of i * 16) */
 static inline void
 synth_gamma(uint8_t *g)

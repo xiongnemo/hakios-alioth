@@ -4,6 +4,10 @@
  * (hakios_hvx_skel_handle_invoke) called with argument arrays laid out as the DSP's FastRPC lays them -- the method
  * table of ../hkdsp_abi.h tested without a phone. Writes synth.h's sections to stdout (test/compare.py reads them
  * beside isp_ref's); messages on stderr. Exit 0 when everything ran (the comparison is compare.py's).
+ * (P6.4) PREVIEW2: isp_ref's cases come on stdin (each one's parameters as camera_isp.c makes them, its gamma table
+ * and frame); each is rendered by the vector road (16 KB of "VTCM"), and by every other road -- plain gathers, plain
+ * C, the skel's entry, four lanes on four bands of rows with 2 KB of VTCM each, 256 KB of VTCM, four calls of rows --
+ * which must give the same bytes: "X.p2check" counts the bytes that differ, "X.y.p2" / "X.uv.p2" are the picture.
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -13,13 +17,14 @@
 #include "synth.h"
 
 long hk_write(int fd, const void *p, size_t n);
+long hk_read_all(int fd, void *p, size_t n);
 void hk_say(const char *s);
 void hk_say_hex(const char *label, uint32_t v);
 void hk_exit(int code) __attribute__((noreturn));
 int hakios_hvx_skel_handle_invoke(uint64_t handle, uint32_t sc, hkdsp_remote_arg *a);
 
 /* the DSP process's functions, stood in for: qemu's linux-user has HVX without asking, and VTCM is plain memory */
-static uint8_t fake_vtcm[16384] __attribute__((aligned(2048)));
+static uint8_t fake_vtcm[256 << 10] __attribute__((aligned(2048)));
 
 int qurt_hvx_lock(int mode) { return mode == QURT_HVX_MODE_128B ? 0 : -1; }
 int qurt_hvx_unlock(void) { return 0; }
@@ -39,6 +44,16 @@ static uint8_t uvbuf[2000 * 750] __attribute__((aligned(128)));
 static uint16_t lines[72 * 4000] __attribute__((aligned(128)));
 static struct hkisp_scratch scratch;
 static int failures;
+
+static uint8_t frame2[F0_BYTES + 256] __attribute__((aligned(128)));       /* synth_scene() */
+static uint8_t inbuf[1 << 20] __attribute__((aligned(128)));               /* isp_ref's parameters */
+static uint32_t in_len;
+static uint8_t pbuf[sizeof(struct hkdsp_isp2) + 2 * (HKISP2_MAX_WIDTH + HKISP2_MAX_HEIGHT)] __attribute__((aligned(128)));
+static uint8_t gbuf[4096] __attribute__((aligned(128)));
+static uint8_t y0buf[2000 * 1500] __attribute__((aligned(128)));          /* the vector road's picture */
+static uint8_t uv0buf[2000 * 750] __attribute__((aligned(128)));
+static struct hkisp2_call call2;
+static struct hkisp2_lane lanes2[4];
 
 static void
 section(const char *name, const void *data, uint32_t length)
@@ -130,6 +145,235 @@ skel_preview(const struct hkdsp_isp *p, const uint8_t *raw, uint32_t raw_len, ui
 	a[3].buf.pv = ybuf, a[3].buf.len = y_len;
 	a[4].buf.pv = uvbuf, a[4].buf.len = uv_len;
 	return hakios_hvx_skel_handle_invoke(0x484b0001, HKDSP_SC_PREVIEW_NV12, a);
+}
+
+/* ---- PREVIEW2 ------------------------------------------------------------------------------------------------ */
+
+static int
+same(const char *a, const char *b)
+{
+	while (*a != 0 && *a == *b) {
+		a++, b++;
+	}
+	return *a == *b;
+}
+
+/* the stdin section at byte i: its name (NULL: none there), its length */
+static const char *
+section_at(uint32_t i, uint32_t *length)
+{
+	const uint8_t *h = inbuf + i;
+
+	if (i + sizeof(struct synth_section) > in_len || h[0] != 'H' || h[4] != 'C') {
+		return 0;
+	}
+	*length = (uint32_t)h[28] | (uint32_t)h[29] << 8 | (uint32_t)h[30] << 16 | (uint32_t)h[31] << 24;
+	return (const char *)h + 8;
+}
+
+/* isp_ref's section `case'.`what' (NULL: none) */
+static const uint8_t *
+param(char c, const char *what, uint32_t *length)
+{
+	char name[20] = { c, '.' };
+	const char *at;
+
+	for (int i = 0; what[i] != 0 && i < 16; i++) {
+		name[2 + i] = what[i];
+	}
+	for (uint32_t i = 0; (at = section_at(i, length)) != 0; i += (uint32_t)sizeof(struct synth_section) + *length) {
+		if (same(at, name)) {
+			return inbuf + i + sizeof(struct synth_section);
+		}
+	}
+	return 0;
+}
+
+static int
+skel_preview2(uint32_t params_len, const uint8_t *raw, uint32_t raw_len, uint32_t y_len, uint32_t uv_len)
+{
+	hkdsp_remote_arg a[5];
+
+	a[0].buf.pv = pbuf, a[0].buf.len = params_len;
+	a[1].buf.pv = (void *)raw, a[1].buf.len = raw_len;
+	a[2].buf.pv = gbuf, a[2].buf.len = sizeof(gbuf);
+	a[3].buf.pv = ybuf, a[3].buf.len = y_len;
+	a[4].buf.pv = uvbuf, a[4].buf.len = uv_len;
+	return hakios_hvx_skel_handle_invoke(0x484b0001, HKDSP_SC_PREVIEW2, a);
+}
+
+enum { V_HVX, V_PLAIN, V_SCALAR, V_SKEL, V_LANES, V_BIG, V_PIECES, V_COUNT };
+
+/* the picture by road v into ybuf / uvbuf (the parameters in pbuf, as isp_ref made them): 0 or an HKDSP_E_* */
+static int
+p2_road(int v, uint32_t params_len, const uint8_t *raw, uint32_t raw_len, uint32_t y_len, uint32_t uv_len)
+{
+	struct hkdsp_isp2 *p = (struct hkdsp_isp2 *)pbuf;
+	uint32_t h = p->out_height, cut[5] = { 0, (h / 4) & ~1u, (h / 2) & ~1u, (3 * h / 4) & ~1u, h }, first = p->first_row;
+	uint32_t end = p->end_row, flags = p->flags;
+	int rc = 0;
+
+	clear_out();
+	p->flags |= v == V_PLAIN ? HKDSP_ISP2_NO_VTCM : v == V_SCALAR ? HKDSP_ISP_SCALAR : 0;
+	if (v == V_SKEL) {
+		rc = skel_preview2(params_len, raw, raw_len, y_len, uv_len);
+	} else if (v == V_PIECES) {
+		for (int k = 0; k < 4 && rc == 0; k++) {
+			p->first_row = cut[k], p->end_row = cut[k + 1];
+			rc = skel_preview2(params_len, raw, raw_len, y_len, uv_len);
+		}
+	} else {
+		rc = hkisp2_prepare(&call2, pbuf, params_len, gbuf, raw_len, y_len, uv_len, (uint16_t *)fake_vtcm, 0);
+		if (rc == 0 && v == V_LANES) {
+			/* (four lanes, as S3's four HVX threads will have them: 16 KB of VTCM, 2 KB each after the gamma table) */
+			for (int l = 0; l < 4; l++) {
+				hkisp2_lane_vtcm(&lanes2[l], fake_vtcm + HKISP2_VTCM_GAMMA + 2048 * l, 2048);
+			}
+			for (int l = 0; l < 4; l++) {
+				hkisp2_rows(&call2, &lanes2[l], raw, ybuf, uvbuf, cut[l], cut[l + 1]);
+			}
+		} else if (rc == 0) {
+			uint32_t vt = v == V_BIG ? sizeof(fake_vtcm) : 16384;
+
+			hkisp2_lane_vtcm(&lanes2[0], fake_vtcm + HKISP2_VTCM_GAMMA, vt - HKISP2_VTCM_GAMMA);
+			hkisp2_rows(&call2, &lanes2[0], raw, ybuf, uvbuf, first, end);
+		}
+	}
+	p->flags = flags, p->first_row = first, p->end_row = end;
+	return rc;
+}
+
+/* bytes of the picture in ybuf / uvbuf that differ from the vector road's (y0buf / uv0buf, packed) */
+static uint32_t
+p2_differ(const struct hkdsp_isp2 *p)
+{
+	uint32_t n = 0, w = p->out_width;
+
+	for (uint32_t r = 0; r < p->out_height; r++) {
+		for (uint32_t x = 0; x < w; x++) {
+			n += ybuf[r * p->y_stride + x] != y0buf[r * w + x];
+			n += r % 2 == 0 && uvbuf[r / 2 * p->uv_stride + x] != uv0buf[r / 2 * w + x];
+		}
+	}
+	return n;
+}
+
+static void
+p2_case(char c)
+{
+	static const char *const road_name[V_COUNT] = { "hvx", "plain", "scalar", "skel", "4 lanes", "256K VTCM", "4 calls" };
+	uint32_t params_len, glen, flen, check[8] = { 0 }, frame;
+	const uint8_t *params = param(c, "p2", &params_len), *gamma = param(c, "gamma", &glen), *f = param(c, "f", &flen);
+	struct hkdsp_isp2 *p = (struct hkdsp_isp2 *)pbuf;
+
+	if (params == 0 || gamma == 0 || f == 0 || glen != 4096 || flen != 4 || params_len > sizeof(pbuf)) {
+		hk_say("PREVIEW2: a case's parameters missing\n");
+		failures++;
+		return;
+	}
+	for (uint32_t i = 0; i < params_len; i++) {
+		pbuf[i] = params[i];
+	}
+	for (uint32_t i = 0; i < 4096; i++) {
+		gbuf[i] = gamma[i];
+	}
+	frame = (uint32_t)f[0] | (uint32_t)f[1] << 8;
+	const uint8_t *raw = frame == 0 ? frame0 : frame == 1 ? frame1 : frame2;
+	uint32_t raw_len = frame == 1 ? F1_BYTES : F0_BYTES, w = p->out_width, h = p->out_height;
+	uint32_t y_len = (h - 1) * p->y_stride + w, uv_len = ((h - 1) >> 1) * p->uv_stride + w;
+
+	hk_say("PREVIEW2 case ");
+	hk_write(2, &c, 1);
+	hk_say("\n");
+	for (int v = 0; v < V_COUNT; v++) {
+		int rc = p2_road(v, params_len, raw, raw_len, y_len, uv_len);
+
+		if (rc != 0) {
+			hk_say(road_name[v]);
+			hk_say_hex(": rc ", (uint32_t)rc);
+			check[7]++;
+			continue;
+		}
+		if (v == V_HVX) {
+			/* the picture, packed; and nothing written beyond its lines (the padding, the bytes after) */
+			for (uint32_t r = 0; r < h; r++) {
+				for (uint32_t x = 0; x < p->y_stride; x++) {
+					if (x < w) {
+						y0buf[r * w + x] = ybuf[r * p->y_stride + x];
+					} else {
+						check[6] += ybuf[r * p->y_stride + x] != 0xa5;
+					}
+					if (r % 2 == 0 && x < w) {
+						uv0buf[r / 2 * w + x] = uvbuf[r / 2 * p->uv_stride + x];
+					} else if (r % 2 == 0) {
+						check[6] += uvbuf[r / 2 * p->uv_stride + x] != 0x5a;
+					}
+				}
+			}
+			for (uint32_t i = y_len; i < y_len + 256 && i < sizeof(ybuf); i++) {
+				check[6] += ybuf[i] != 0xa5;
+			}
+			for (uint32_t i = uv_len; i < uv_len + 256 && i < sizeof(uvbuf); i++) {
+				check[6] += uvbuf[i] != 0x5a;
+			}
+			continue;
+		}
+		check[v - 1] = p2_differ(p);
+		if (check[v - 1] != 0) {
+			hk_say(road_name[v]);
+			hk_say_hex(": bytes not the vector road's ", check[v - 1]);
+		}
+	}
+	char name[20] = { c, '.', 'y', '.', 'p', '2' };
+
+	section(name, y0buf, w * h);
+	name[2] = 'u', name[3] = 'v', name[4] = '.', name[5] = 'p', name[6] = '2';
+	section(name, uv0buf, w * (h >> 1));
+	char cname[20] = { c, '.', 'p', '2', 'c', 'h', 'e', 'c', 'k' };
+
+	section(cname, check, sizeof(check));
+	for (int i = 0; i < 8; i++) {
+		failures += check[i] != 0;
+	}
+}
+
+/* parameters PREVIEW2 must refuse (on case c's): each an HKDSP_E_*, nothing written */
+static void
+p2_refusals(char c)
+{
+	uint32_t params_len, glen;
+	const uint8_t *params = param(c, "p2", &params_len), *gamma = param(c, "gamma", &glen);
+	struct hkdsp_isp2 *p = (struct hkdsp_isp2 *)pbuf;
+	uint16_t *colmap = (uint16_t *)(pbuf + sizeof(*p));
+	int bad = 0;
+
+	if (params == 0 || gamma == 0) {
+		return;
+	}
+	for (int t = 0; t < 7; t++) {
+		uint32_t len = params_len, w, h, y_len, uv_len, want = HKDSP_E_PARAM;
+
+		for (uint32_t i = 0; i < params_len; i++) {
+			pbuf[i] = params[i];
+		}
+		w = p->out_width, h = p->out_height;
+		y_len = (h - 1) * p->y_stride + w, uv_len = ((h - 1) >> 1) * p->uv_stride + w;
+		switch (t) {
+		case 0: p->out_width = w + 1; break;                    /* odd */
+		case 1: colmap[w / 2] = (uint16_t)(p->width / 2); break;        /* a cell past the frame */
+		case 2: p->m[0][0] = 128 << 16; break;                  /* the matrix out of range */
+		case 3: p->first_row = 1; break;                        /* odd */
+		case 4: y_len--, want = HKDSP_E_SIZE; break;            /* the Y buffer a byte short */
+		case 5: len--, want = HKDSP_E_SIZE; break;              /* the maps a byte short */
+		case 6: p->lsc[2][12][16] = 16u << 20, p->flags |= HKDSP_ISP2_LSC; break;     /* a gain of 16 */
+		}
+		clear_out();
+		if (skel_preview2(len, frame2, F0_BYTES, y_len, uv_len) != (int)want || ybuf[0] != 0xa5 || uvbuf[0] != 0x5a) {
+			hk_say_hex("PREVIEW2: not refused: test ", (uint32_t)t);
+			bad++;
+		}
+	}
+	failures += bad;
 }
 
 int
@@ -282,6 +526,26 @@ main(int argc, char **argv)
 		if (skel_preview(&p, frame0, F0_BYTES - 1, sizeof(ybuf), sizeof(uvbuf)) != HKDSP_E_SIZE ||
 		    skel_preview(&p, frame0, F0_BYTES, sizeof(ybuf) - 1, sizeof(uvbuf)) != HKDSP_E_SIZE) {
 			hk_say("too small: not refused\n");
+			failures++;
+		}
+	}
+	/* PREVIEW2: isp_ref's cases, from stdin */
+	{
+		uint32_t n = 0, length;
+		const char *at;
+
+		in_len = (uint32_t)hk_read_all(0, inbuf, sizeof(inbuf));
+		synth_scene(frame2, SYNTH_SEED(2));
+		for (uint32_t i = 0; (at = section_at(i, &length)) != 0; i += (uint32_t)sizeof(struct synth_section) + length) {
+			if (at[1] == '.' && at[2] == 'p' && at[3] == '2' && at[4] == 0) {
+				p2_case(at[0]);
+				n++;
+			}
+		}
+		p2_refusals('F');
+		hk_say_hex("PREVIEW2 cases ", n);
+		if (n == 0) {
+			hk_say("PREVIEW2: no parameters on stdin\n");
 			failures++;
 		}
 	}

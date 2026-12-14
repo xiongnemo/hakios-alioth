@@ -6,7 +6,8 @@
  *
  * Methods: the module table's open/close, INFO (the "hello": a constant, the HVX lock in 128-byte mode, the DSP's
  * counters), ADD_U8 (two buffers added with HVX: the round trip with data), RAW10_UNPACK and PREVIEW_NV12
- * (../isp_hvx.c: camera_isp.c's preview road). One call at a time (static scratch): the kernel sends them so.
+ * (../isp_hvx.c: camera_isp.c's preview road, one pixel per cell), PREVIEW2 (../isp2_hvx.c: that road whole -- maps,
+ * lens shading, the full colour matrix; P6.4). One call at a time (static scratch): the kernel sends them so.
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -15,9 +16,11 @@
 #include "../isp_hvx.h"
 
 static struct hkisp_scratch scratch;
+static struct hkisp2_call call2;        /* PREVIEW2's: the call, and its one lane (S3: one per HVX thread) */
+static struct hkisp2_lane lane2;
 static uint32_t calls, opens;
-static uint8_t *vtcm;                   /* 16 KB of VTCM: the gamma table as halfwords (8 KB) + vgather's room */
-static uint32_t vtcm_bytes;
+static uint8_t *vtcm;                   /* VTCM (16 KB unless PREVIEW2 asks for more): the gamma table as halfwords */
+static uint32_t vtcm_bytes;             /* (8 KB), then vgather's room (PREVIEW2: its lane's windows of cells) */
 
 static int
 hvx_begin(void)
@@ -82,14 +85,41 @@ info(hkdsp_remote_arg *out)
 	return 0;
 }
 
-/* the gamma table in VTCM for vgather (once; false when there is no VTCM for us) */
+/*
+ * VTCM of `want' bytes (16 KB .. 256 KB, the cDSP's whole), held until the last close: asked for again only when a call
+ * wants another size; 16 KB when the size wanted is refused (what an unsigned process was given on 12-13)
+ */
+static void
+vtcm_hold(uint32_t want)
+{
+	want = want < 16384 ? 16384 : want > (256u << 10) ? 256u << 10 : (want + 4095) & ~4095u;
+	if (vtcm != NULL && vtcm_bytes == want) {
+		return;
+	}
+	if (vtcm != NULL && HAP_release_VTCM != 0) {
+		HAP_release_VTCM(vtcm);
+		vtcm = NULL;
+		vtcm_bytes = 0;
+		scratch.gamma16 = NULL;
+		scratch.gather16 = NULL;
+	}
+	if (vtcm == NULL && HAP_request_VTCM != 0) {
+		vtcm = HAP_request_VTCM(want, 1);
+		vtcm_bytes = vtcm != NULL ? want : 0;
+		if (vtcm == NULL && want != 16384) {
+			vtcm = HAP_request_VTCM(16384, 1);
+			vtcm_bytes = vtcm != NULL ? 16384 : 0;
+		}
+		HKDSP_LOG("hakios_hvx: VTCM %p, %u bytes", (void *)vtcm, (unsigned)vtcm_bytes);
+	}
+}
+
+/* the gamma table in VTCM for vgather (false when there is no VTCM for us) */
 static int
 gather_table(const uint8_t *gamma)
 {
-	if (vtcm == NULL && HAP_request_VTCM != 0) {
-		vtcm = HAP_request_VTCM(16384, 1);
-		vtcm_bytes = vtcm != NULL ? 16384 : 0;
-		HKDSP_LOG("hakios_hvx: VTCM %p", (void *)vtcm);
+	if (vtcm == NULL) {
+		vtcm_hold(16384);
 	}
 	if (vtcm == NULL) {
 		return 0;
@@ -126,6 +156,36 @@ preview(uint32_t sc, hkdsp_remote_arg *a)
 	}
 	rc = hkisp_preview_nv12(&p, a[1].buf.pv, a[1].buf.len, a[2].buf.pv, a[3].buf.pv, a[3].buf.len, a[4].buf.pv,
 	    a[4].buf.len, &scratch);
+	hvx_end(locked);
+	return rc;
+}
+
+/* PREVIEW2: in struct hkdsp_isp2 + maps, the frame, gamma[4096]; out Y, CbCr (isp2_hvx.c) */
+static int
+preview2(uint32_t sc, hkdsp_remote_arg *a)
+{
+	struct hkdsp_isp2 head;
+	int locked, rc;
+
+	if (HKDSP_SC_IN(sc) != 3 || HKDSP_SC_OUT(sc) != 2) {
+		return HKDSP_E_SCALARS;
+	}
+	if (a[0].buf.len < sizeof(head) || a[2].buf.len < 4096) {
+		return HKDSP_E_SIZE;
+	}
+	copy(&head, a[0].buf.pv, sizeof(head));
+	if ((head.flags & (HKDSP_ISP2_NO_VTCM | HKDSP_ISP_SCALAR)) == 0) {
+		vtcm_hold(head.vtcm_bytes);
+	}
+	locked = hvx_begin();
+	rc = hkisp2_prepare(&call2, a[0].buf.pv, a[0].buf.len, a[2].buf.pv, a[1].buf.len, a[3].buf.len, a[4].buf.len,
+	    vtcm != NULL && vtcm_bytes >= HKISP2_VTCM_GAMMA ? (uint16_t *)vtcm : NULL, locked != 0);
+	if (rc == 0) {
+		/* (the lane's VTCM: what the gamma table leaves; S3 splits it between the lanes) */
+		hkisp2_lane_vtcm(&lane2, vtcm != NULL && vtcm_bytes > HKISP2_VTCM_GAMMA ? vtcm + HKISP2_VTCM_GAMMA : NULL,
+		    vtcm != NULL && vtcm_bytes > HKISP2_VTCM_GAMMA ? vtcm_bytes - HKISP2_VTCM_GAMMA : 0);
+		hkisp2_rows(&call2, &lane2, a[1].buf.pv, a[3].buf.pv, a[4].buf.pv, call2.p.first_row, call2.p.end_row);
+	}
 	hvx_end(locked);
 	return rc;
 }
@@ -213,6 +273,8 @@ hakios_hvx_skel_handle_invoke(uint64_t handle, uint32_t sc, hkdsp_remote_arg *a)
 		return unpack(sc, a);
 	case HKDSP_M_PREVIEW_NV12:
 		return preview(sc, a);
+	case HKDSP_M_PREVIEW2:
+		return preview2(sc, a);
 	default:
 		return HKDSP_E_METHOD;
 	}
