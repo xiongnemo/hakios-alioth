@@ -14,14 +14,17 @@ COUNT then COUNT u32 offsets relative to the table start --
   0x107d50 1079 pipeline descriptors        vertex/fragment function names + colour attachments
 a descriptor object is a u8 FIELD COUNT then fields (u8 tag, u8 length, value), a string or sub-table at the offset
 some field names. The modules of default.pipelinelib/functions are the specialised functions in table 0 order.
-usage: ca.py PIPELINELIB_DIR OUTDIR"""
+usage: ca.py PIPELINELIB_DIR OUTDIR
+       ca.py PIPELINELIB_DIR OUTDIR PIPELINE...   the modules written as above, then one line a named pipeline
+                                                  (e.g. PBGRABsovXm_TimgA2Xhf_Isrc): tools/air/cadraws.c's
+                                                  VERTEX.bc:ENTRY:FRAGMENT.bc:ENTRY"""
 import collections
 import os
 import re
 import struct
 import sys
 
-PL, OUT = sys.argv[1], sys.argv[2]
+PL, OUT, PIPES = sys.argv[1], sys.argv[2], sys.argv[3:]
 data = open(os.path.join(PL, 'pipelines.desc'), 'rb').read()
 
 
@@ -102,10 +105,25 @@ while (i := blob.find(magic, pos)) >= 0:
 if len(mods) != len(fn_names):
     sys.exit('ca.py: %d modules in functions, %d function names in pipelines.desc' % (len(mods), len(fn_names)))
 os.makedirs(OUT, exist_ok=True)
+for i in range(len(fn_names)):
+    with open(os.path.join(OUT, 'fn%03d.bc' % i), 'wb') as fp:
+        fp.write(mods[i])
+if PIPES:
+    # (2026-12-15, ca-fastdraw) the named precompiled pipelines as tools/air/cadraws.c's specs, one a line:
+    # VERTEX.bc:ENTRY:FRAGMENT.bc:ENTRY (the modules just written, each with its module's entry point)
+    pnames = [name_entry(at) for at in table(0x7ab8)]
+    for want in PIPES:
+        if want not in pnames:
+            sys.exit('ca.py: no pipeline %s' % want)
+        f = fields(table(0x107d50)[pnames.index(want)])
+        spec = []
+        for tag in (1, 2):
+            fi = fn_names.index(name_entry(table(0x107d50)[pnames.index(want)] + u32(f[tag])))
+            spec += [os.path.join(OUT, 'fn%03d.bc' % fi), functions[fi][0]]
+        print(':'.join(spec))
+    sys.exit(0)
 for i, name in enumerate(fn_names):
     path = os.path.join(OUT, 'fn%03d.bc' % i)
-    with open(path, 'wb') as fp:
-        fp.write(mods[i])
     base, consts = functions[i]
     stage = 'vertex' if '.vert.' in name else 'fragment' if '.frag.' in name else 'kernel'
     m = re.match(r'\d+', consts.get('fc_attachment_count', ''))

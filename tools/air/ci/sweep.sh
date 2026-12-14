@@ -56,6 +56,41 @@ DETAIL="$O/ca.tsv" bash "$MC_ROOT/tools/air/softpipesweep.sh" "$S/ca.tsv" ca 2>&
 t2=$(date +%s)
 echo "sweep.sh: sweep of $(cat "$O"/[0-9]*.tsv "$O/ca.tsv" | wc -l) functions in $((t2 - t1)) s"
 
+# 2b. (2026-12-15, ca-fastdraw) a CoreAnimation-shaped stream of CoreAnimation's own pipelines (tools/air/cadraws.c:
+#     passes alternating between two targets, each sampling the one before, vertices and constants at new offsets every
+#     draw) drawn on softpipe with HAKIOS_METAL_CA_FASTDRAW off and on, with the phone's default switches: every
+#     target's checksum must be the same -- the fast path's folded vertex offsets, shared vertex elements and kept
+#     framebuffer draw what the plain path draws. Indexed quads, then strips (the first vertex's road) with every
+#     third constant buffer at an offset that is a copy. -> cadraws.txt: PASS|FAIL <tab> arguments <tab> what
+CAP="PBGRABsovXm_A2Xhf PBGRABsovXm_TlrpA2Xhf_Iclr_Iclr PBGRABsovXm_TimgA2Xhf_Isrc PBGRABsovXm_TmuaA2Xhf_Igrn_Isup"
+LIB=$SPBUILD/src/gallium/drivers/freedreno
+: > "$O/cadraws.txt"
+if python3 -I "$HERE/ca.py" "$MC_CORPUS/rootfs/System/Library/Frameworks/QuartzCore.framework/default.pipelinelib" \
+		"$S/cad" $CAP > "$S/cad.txt" &&
+	cc -O1 -g -I"$MC_ROOT/tools/mesa/metal/air" -o "$S/cadraws" "$MC_ROOT/tools/air/cadraws.c" -L"$LIB" \
+		-l:libhakios.air.so -Wl,-rpath,"$LIB"; then
+	for args in "-r 2" "-x -r 1 -u 3"; do
+		sums=()
+		fastline=
+		for fast in 0 1; do
+			out=$(env RWA_SOFTWARE=1 GALLIUM_DRIVER=softpipe HAKIOS_METAL_CA_FASTDRAW=$fast HAKIOS_METAL_UBO_ALIGN=16 \
+				HAKIOS_METAL_UBO_RANGE=1 HAKIOS_AIR_PTR_SLOTS=1 HAKIOS_AIR_OUT_ONCE=1 HAKIOS_AIR_VS_OUT32=1 \
+				HAKIOS_AIR_QUAD_HELPERS=1 HAKIOS_METAL_MIXED_SIZES=1 timeout 600 "$S/cadraws" -W 120 -H 240 -w 1 -f 3 \
+				-c $args $(cat "$S/cad.txt") 2>&1) || true
+			sums+=("$(echo "$out" | grep '^cadraws: checksum' | cut -d' ' -f3- || true)")
+			[ "$fast" = 1 ] && fastline=$(echo "$out" | grep '^cadraws: fast:' | cut -d' ' -f3- || true)
+		done
+		if [ -n "${sums[0]}" ] && [ "${sums[0]}" = "${sums[1]}" ] && echo "${sums[0]}" | grep -q '/[1-9]'; then
+			printf 'PASS\t%s\tthe same pixels off and on (%s); fast: %s\n' "$args" "${sums[0]}" "$fastline"
+		else
+			printf 'FAIL\t%s\toff [%s] on [%s] (fast: %s)\n' "$args" "${sums[0]}" "${sums[1]}" "$fastline"
+		fi
+	done >> "$O/cadraws.txt"
+else
+	printf 'FAIL\t-\tno stream: ca.py or cadraws.c did not build\n' >> "$O/cadraws.txt"
+fi
+cut -c1-200 "$O/cadraws.txt"
+
 # 3. kernelref: the suite, then every kernel of the corpus (and CoreAnimation has none)
 ALIOTH_TESTS=$MC_CORPUS/public/alioth-tests.metallib python3 -I "$MC_ROOT/tools/air/kernelref.py" --suite \
 	> "$MC_OUT/kernelref-suite.txt" 2>&1 || true

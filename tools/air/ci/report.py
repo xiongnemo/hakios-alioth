@@ -648,6 +648,19 @@ def main():
                           sum(1 for r in checked if r[0] == 'PASS'), len(varies), kcount['FAIL'], len(kfail_listed),
                           len(kdied), len(kdied) - len(kdied_other))))
 
+    # --- (2026-12-15, ca-fastdraw) sweep.sh 2b: a CoreAnimation-shaped stream, HAKIOS_METAL_CA_FASTDRAW off and on ----
+    if W:
+        p = os.path.join(W, 'cadraws.txt')
+        rows = [l.rstrip('\n').split('\t') for l in open(p) if l.strip()] if os.path.exists(p) else []
+        bad = [r for r in rows if r[0] != 'PASS']
+        R.append('## 7. A CoreAnimation-shaped stream drawn with metal_ca_fastdraw off and on (tools/air/cadraws.c, softpipe)')
+        R.append('')
+        R += ['- %s' % ' | '.join(r) for r in rows] or ['- no cadraws.txt']
+        R.append('')
+        gates.append((bool(rows) and not bad, 'cadraws',
+                      '%d streams, %d with the same pixels off and on' % (len(rows), len(rows) - len(bad))
+                      if rows else 'no cadraws.txt'))
+
     # --- gates -----------------------------------------------------------------------------------------------------
     S.append('## Metal front-end host check: %s' % ('PASS' if all(g[0] for g in gates) else 'FAIL'))
     S.append('')
