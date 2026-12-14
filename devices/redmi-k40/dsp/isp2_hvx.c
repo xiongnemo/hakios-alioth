@@ -347,21 +347,32 @@ vload(const void *p)
 	return *(const HVX_UVector *)p;
 }
 
-/* the cells w0 .. w1 - 1 of the row into the lane's VTCM windows, 64 at a time: R, G0 + G1, B */
+/* R, G0 + G1, B of the 64 cells from cell c, from the unpacked lines (ordinary memory: unaligned loads) */
+static inline void
+cells64(const struct hkisp2_call *k, const struct hkisp2_lane *lane, uint32_t c, HVX_Vector V[3])
+{
+	const int *site = k->site;
+	const uint16_t *a = lane->l0 + 2 * (c - k->xa), *b = lane->l1 + 2 * (c - k->xa);
+	HVX_Vector a0 = vload(a), a1 = vload(a + 64), b0 = vload(b), b1 = vload(b + 64);
+	HVX_Vector v[4] = { Q6_Vh_vpacke_VwVw(a1, a0), Q6_Vh_vpacko_VwVw(a1, a0), Q6_Vh_vpacke_VwVw(b1, b0),
+		            Q6_Vh_vpacko_VwVw(b1, b0) };
+
+	V[0] = v[site[0]];
+	V[1] = Q6_Vh_vadd_VhVh(v[site[1]], v[site[2]]);
+	V[2] = v[site[3]];
+}
+
+/* the cells w0 .. w1 - 1 of the row into the lane's VTCM windows (aligned stores only), 64 at a time */
 static void
 form_window(const struct hkisp2_call *k, struct hkisp2_lane *lane, uint32_t w0, uint32_t w1)
 {
-	const int *site = k->site;
-
 	for (uint32_t c = w0; c < w1; c += 64) {
-		const uint16_t *a = lane->l0 + 2 * (c - k->xa), *b = lane->l1 + 2 * (c - k->xa);
-		HVX_Vector a0 = vload(a), a1 = vload(a + 64), b0 = vload(b), b1 = vload(b + 64);
-		HVX_Vector v[4] = { Q6_Vh_vpacke_VwVw(a1, a0), Q6_Vh_vpacko_VwVw(a1, a0), Q6_Vh_vpacke_VwVw(b1, b0),
-			            Q6_Vh_vpacko_VwVw(b1, b0) };
+		HVX_Vector V[3];
 
-		*(HVX_Vector *)(lane->win[0] + (c - w0)) = v[site[0]];
-		*(HVX_Vector *)(lane->win[1] + (c - w0)) = Q6_Vh_vadd_VhVh(v[site[1]], v[site[2]]);
-		*(HVX_Vector *)(lane->win[2] + (c - w0)) = v[site[3]];
+		cells64(k, lane, c, V);
+		for (int j = 0; j < 3; j++) {
+			*(HVX_Vector *)(lane->win[j] + (c - w0)) = V[j];
+		}
 	}
 	lane->w0 = w0, lane->w1 = w1;
 }
@@ -443,20 +454,18 @@ row_hvx(const struct hkisp2_call *k, struct hkisp2_lane *lane, uint32_t fy, uint
 	lane->w0 = lane->w1 = 0;                /* (a new row: the windows hold nothing of it) */
 	for (uint32_t s = 0; s < k->strips; s++) {
 		uint32_t x = s * STRIP;
-		int win = strip_window(k, lane, s);
+		int direct = k->direct[s], win = !direct && strip_window(k, lane, s);
 		HVX_Vector g[3][2];
 
-		if (!win) {
+		if (!direct && !win) {
 			plain_cells(k, lane, x);
 		}
 		for (int hh = 0; hh < 2; hh++) {
 			uint32_t xh = x + 64 * hh;
 			HVX_Vector V[3], st[3];
 
-			if (win && k->direct[s]) {
-				for (int j = 0; j < 3; j++) {
-					V[j] = vload(lane->win[j] + (k->smin[s] - lane->w0) + 64 * hh);
-				}
+			if (direct) {
+				cells64(k, lane, k->smin[s] + 64 * hh, V);      /* (consecutive cells: no gather) */
 			} else if (win) {
 				HVX_Vector off = Q6_Vh_vasl_VhR(Q6_Vh_vsub_VhVh(*(const HVX_Vector *)(k->col + xh),
 				    Q6_Vh_vsplat_R((int)lane->w0)), 1);
