@@ -13,6 +13,7 @@ What runs, with screenshots: the [top README](../../README.md). How each part wo
 | `overlays/wifi/` | The Wi-Fi driver's layer for this phone. |
 | `loader/` | The boot loader (an EFI application): fastboot over USB, the system image and the payload into RAM, the kernel started on the other cores. |
 | `prebuilt/` | The UEFI stage (Project Silicium), its boot shim, the device tree. |
+| `dualboot/`, `tools/mkdualboot.py` | Dual boot from `boot_a` (not tried on the phone yet): [docs/alioth/dualboot.md](../../docs/alioth/dualboot.md). |
 | `boot.args` | The kernel arguments verified together on the phone. |
 | `system-apps-removed.txt` | Stock apps left out of the system image, with why. |
 | `prepare.py`, `upstream-templates.sha256` | Keep upstream's shared sources unchanged: everything of this phone is an overlay (`prepare.py verify`). |
@@ -61,6 +62,13 @@ fastboot oem run
 While a run lasts, the loader still answers on its own core: `fastboot getvar result` (has it ended), `fastboot oem log`
 then `fastboot get_staged FILE` (the kernel's log), `fastboot oem screenshot` then `get_staged` (the screen),
 `fastboot oem stop` (end it). `fastboot reboot` goes back to Android. Nothing is ever written to the phone's storage.
+
+## Dual boot from boot_a (designed and host-tested, not tried on the phone)
+
+Android's own boot image in `boot_a` with a small selector at 0x40 of its kernel, the UEFI and the loader appended:
+every ordinary start is Android as before, and `su -c 'svc power reboot rtc'` starts iOS once, with no computer.
+How it works, how to build and test it in RAM first, how to undo it (`fastboot flash boot_a <the boot_a read just
+before>`): [docs/alioth/dualboot.md](../../docs/alioth/dualboot.md). Nothing is flashed without the phone owner's decision.
 
 ## Microphone
 
