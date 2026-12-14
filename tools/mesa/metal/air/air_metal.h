@@ -710,9 +710,20 @@ enum {
    RWA_BC_FD_DESC_SETS,       /* descriptor-set BOs made (always) */
    RWA_BC_FD_DESC_KEPT,       /* ... slots bound as they were, their descriptors kept (HAKIOS_FD_KEEP_DESC=1,
                                * tools/mesa/metal/fd6-keep-desc.patch) */
+   /* (2026-12-15, ca-fastdraw) HAKIOS_METAL_CA_FASTDRAW=1 (rwa_device.ca_fastdraw), the library's own again: */
+   RWA_BC_FAST_DRAWS,         /* draws made the fast way */
+   RWA_BC_FAST_FOLDED,        /* ... whose vertex streams were not bound: their offsets folded into the first vertex */
+   RWA_BC_FAST_FB_KEPT,       /* ... whose framebuffer was the one set, so not set again */
+   RWA_BC_FAST_VELEM_SHARED,  /* ... whose vertex elements were not bound: the bound ones have the same contents */
    RWA_BIND_COUNTS
 };
 unsigned rwa_device_bind_counts(struct rwa_device *device, uint64_t *out, unsigned n);
+
+/* (2026-12-15, ca-fastdraw) The calls freedreno made to the kernel's GPU driver since the last call, every thread of the
+ * process: count[i] and their time ns[i] for the call of number i (the low byte of its request: DRM_COMMAND_BASE 0x40
+ * + an msm request, 0x09 a buffer closed, ...), zeroed; up to n (256) of them. The first call only starts the counting
+ * (nothing is counted before anyone asks). 0: none counted here (no GPU, or not the Darwin libdrm). */
+unsigned rwa_kernel_calls(uint64_t *count, uint64_t *ns, unsigned n);
 
 /* (2026-12-10, W10 P7.1) What this library refused or served short so far in this process, counted whatever any
  * switch says; the K40's metal_stats=1 says them on its "stats: refused:" line (looked up, not required). Fills up to
