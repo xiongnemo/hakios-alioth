@@ -58,6 +58,7 @@
 #include <sys/hakios.board.h>
 #include <sys/hakios.input.h>
 #include <sys/hakios.cdsp_abi.h>        /* (= devices/redmi-k40/dsp/hkdsp_abi.h, byte for byte: dsp/build.sh checks it) */
+#include <sys/hakios.cdsp.h>            /* (P6.4: what the camera asks of this file) */
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
@@ -2636,14 +2637,39 @@ qrtr_input(const uint8_t *data, uint32_t length)
 #define RPC_MASK_DEFAULT        0x0460u
 #define RPC_ADDRESSES           0x80000000ull   /* its qcom,iommu-dma-addr-pool <0x80000000 0x78000000> */
 static uint32_t rpc_stream = RPC_STREAM_DEFAULT, rpc_mask = RPC_MASK_DEFAULT;    /* cdsp_cb_sid=, cdsp_cb_mask= */
+/*
+ * (P6.4, notes/cdsp-camera-p64-design.md) camera_dsp=1: the camera's pictures on the DSP -- the 128 MB window and its
+ * fixed slots, the camera's slot of calls, and after check 6 the DSP, our process and our skel stay up for the rest of
+ * the run ("service mode"; the stop and panic paths are as before). cdsp_selftest=1: after check 6, PREVIEW2 at the
+ * camera's real size through the camera's slot, timed (S1); then service mode with camera_dsp=1, else the orderly end.
+ * Neither: nothing of this (the window 32 MB, two slots, the end after the checks).
+ */
+static bool camera_dsp, camera_parts;
+static uint32_t selftest_mode;
+static volatile bool camera_ready;      /* service mode is up: the camera's calls are taken */
+static volatile bool camera_off;        /* given up for the boot: a call not answered, the DSP's fatal word, the checks failed */
+static uint32_t rpc_thirds = RPC_THIRDS;
 #define RPC_STREAM_BITS         ((uint64_t)(rpc_stream & 0xf) << 32)    /* (fastrpc.c: buf->phys += sid << 32: the context bank) */
 #define RPC_THIRDS              16              /* tables of the third level, 2 MB of addresses each */
-#define RPC_WINDOW              (RPC_THIRDS * 0x200000u)
-#define RPC_SLOTS               2               /* 0: the run's own calls; 1: the listener's thread (next2, INIT_MMAP) */
-#define RPC_SLOT_MAIN           0
+#define RPC_WINDOW              (RPC_THIRDS * 0x200000u)        /* (what the bump allocator gives out of: rpc_space_map()) */
+/*
+ * (P6.4) camera_dsp=1 or cdsp_selftest=N: the window grows to 128 MB -- the first 32 MB as before, then fixed slots,
+ * written and rewritten in place, never given out by the bump allocator: three of 16 MB for the camera's ring (a frame
+ * each), twelve of 4 MB for the pictures' surfaces (hakios_cdsp_map_fixed()). Every slot starts on a 2 MB boundary.
+ */
+#define RPC_THIRDS_CAMERA       64
+#define RPC_FIXED_BASE          RPC_WINDOW
+#define RPC_RING_SLOTS          HAKIOS_CDSP_RING_SLOTS
+#define RPC_RING_SLOT_BYTES     HAKIOS_CDSP_RING_SLOT_BYTES
+#define RPC_SURFACE_SLOTS       HAKIOS_CDSP_SURFACE_SLOTS
+#define RPC_SURFACE_SLOT_BYTES  HAKIOS_CDSP_SURFACE_SLOT_BYTES
+#define RPC_SLOTS               3               /* 0: the run's own calls; 1: the listener's thread (next2, INIT_MMAP); */
+#define RPC_SLOT_MAIN           0               /* 2: the camera's (P6.4: only with camera_dsp=1 or cdsp_selftest) */
 #define RPC_SLOT_LISTENER       1
+#define RPC_SLOT_CAMERA         2
 #define RPC_MAIN_BYTES          (2u << 20)      /* slot 0's buffer: INIT_CREATE carries the shell (891,616 bytes) in it */
 #define RPC_LISTENER_BYTES      (512u << 10)    /* slot 1's: next2's answer (up to RPC_REPLY_BYTES) and the next call */
+#define RPC_CAMERA_BYTES        (64u << 10)     /* slot 2's: PREVIEW2's parameters and maps (at most 27,328 B) and gamma table */
 #define RPC_REQUEST_BYTES       4096u           /* a reverse call's inputs, as next2 hands them over */
 #define RPC_REPLY_BYTES         (256u << 10)    /* its outputs, as the next next2 takes them */
 #define RPC_INIT_MEMORY         (4u << 20)      /* the new process's memory: ALIGN(max(2 MB, 4 x the shell), 1 MB), as Linux */
@@ -2881,19 +2907,19 @@ rpc_space_on(void)
 	uint32_t smr = SMMU_SMR(rpc_space.match), s2cr = SMMU_S2CR(rpc_space.match);
 	uint32_t sees = 1u << 31 | (rpc_mask & 0x7fff) << 16 | (rpc_stream & 0x7fff);
 
-	if (rpc_space.tables == 0 && kmem_alloc(kernel_map, &rpc_space.tables, (2 + RPC_THIRDS) * 4096, KMA_KOBJECT | KMA_ZERO |
+	if (rpc_space.tables == 0 && kmem_alloc(kernel_map, &rpc_space.tables, (2 + rpc_thirds) * 4096, KMA_KOBJECT | KMA_ZERO |
 	    KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		rpc_space.tables = 0;
 		return false;
 	}
-	bzero((void *)rpc_space.tables, (2 + RPC_THIRDS) * 4096);
+	bzero((void *)rpc_space.tables, (2 + rpc_thirds) * 4096);
 	root = (uint64_t *)rpc_space.tables;
 	second = (uint64_t *)(rpc_space.tables + 4096);
 	root[RPC_ADDRESSES >> 30 & 0x1ff] = kvtophys((vm_offset_t)second) | 3;
-	for (unsigned t = 0; t < RPC_THIRDS; t++) {
+	for (unsigned t = 0; t < rpc_thirds; t++) {
 		second[(RPC_ADDRESSES >> 21 & 0x1ff) + t] = kvtophys(rpc_space.tables + 8192 + 4096 * t) | 3;
 	}
-	for (vm_offset_t line = rpc_space.tables; line < rpc_space.tables + (2 + RPC_THIRDS) * 4096; line += 64) {
+	for (vm_offset_t line = rpc_space.tables; line < rpc_space.tables + (2 + rpc_thirds) * 4096; line += 64) {
 		__asm__ volatile ("dc civac, %0" : : "r" (line));
 	}
 	__asm__ volatile ("dsb sy");
@@ -2901,7 +2927,7 @@ rpc_space_on(void)
 	table_root = kvtophys(rpc_space.tables) | (uint64_t)rpc_space.context << 48;
 	printf("cdsp: rpc: THE SMMU IS ABOUT TO BE WRITTEN: context %u gets page tables of ours (root %#llx) for %u MB of addresses at "
 	    "%#llx, and match register %u sends stream %#x (mask %#x) through it\n", rpc_space.context, kvtophys(rpc_space.tables),
-	    RPC_WINDOW >> 20, RPC_ADDRESSES, rpc_space.match, rpc_stream, rpc_mask);
+	    rpc_thirds * 2, RPC_ADDRESSES, rpc_space.match, rpc_stream, rpc_mask);
 	hold();
 	rpc_space.on = true;            /* (even a setup that fails is undone) */
 	put(&apps_smmu_context, "sctlr", SMMU_CB_SCTLR, 0);
@@ -2935,8 +2961,8 @@ rpc_space_on(void)
 		}
 	}
 	printf("cdsp: rpc: THE cDSP's COMPUTE STREAM GOES THROUGH CONTEXT %u of the SMMU, with our tables\n", rpc_space.context);
-	tell("cdsp: smmu SMR %u = %#x -> CB %u, read back ok, window %#llx + %u MB\n", rpc_space.match, sees, rpc_space.context,
-	    RPC_ADDRESSES | RPC_STREAM_BITS, RPC_WINDOW >> 20);
+	tell("cdsp: smmu SMR %u = %#x -> CB %u, read back ok, window %#llx + %u MB%s\n", rpc_space.match, sees, rpc_space.context,
+	    RPC_ADDRESSES | RPC_STREAM_BITS, rpc_thirds * 2, rpc_thirds > RPC_THIRDS ? " (32 MB given out, then the fixed slots)" : "");
 	return true;
 }
 
@@ -2994,6 +3020,69 @@ rpc_space_map(vm_offset_t memory, uint32_t bytes, uint64_t attributes, bool alig
 	address = RPC_ADDRESSES + start;
 	rpc_space.given = start + 4096 * pages;
 	return address | RPC_STREAM_BITS;
+}
+
+/*
+ * (P6.4) The fixed slots above the first 32 MB (camera_dsp=1, cdsp_selftest): slot n's place in the window and size.
+ * Mapped and unmapped in place -- each of its 4 KB entries written, the rest of the slot's zeroed, the table's lines
+ * pushed out and the SMMU's translations forgotten -- by whoever holds the memory (the camera, the self-test), only
+ * while no call that uses the slot is out.
+ */
+static uint32_t
+fixed_place(unsigned n, uint32_t *room)
+{
+	if (n < RPC_RING_SLOTS) {
+		*room = RPC_RING_SLOT_BYTES;
+		return RPC_FIXED_BASE + n * RPC_RING_SLOT_BYTES;
+	}
+	*room = RPC_SURFACE_SLOT_BYTES;
+	return RPC_FIXED_BASE + RPC_RING_SLOTS * RPC_RING_SLOT_BYTES + (n - RPC_RING_SLOTS) * RPC_SURFACE_SLOT_BYTES;
+}
+
+static uint64_t
+fixed_write(unsigned n, vm_offset_t memory, uint64_t bytes)
+{
+	uint32_t room, at, pages, entries;
+	uint64_t *third;
+	bool synced;
+
+	if (n >= RPC_RING_SLOTS + RPC_SURFACE_SLOTS || rpc_thirds < RPC_THIRDS_CAMERA) {
+		return 0;
+	}
+	at = fixed_place(n, &room);
+	if (bytes > room || (memory & 4095) != 0) {
+		return 0;
+	}
+	pages = (uint32_t)((bytes + 4095) / 4096);
+	entries = room / 4096;
+	lck_mtx_lock(&hakios_smmu_lock);
+	if (!rpc_space.on || rpc_space.tables == 0) {
+		lck_mtx_unlock(&hakios_smmu_lock);
+		return 0;
+	}
+	third = (uint64_t *)(rpc_space.tables + 8192) + at / 4096;
+	for (uint32_t p = 0; p < entries; p++) {
+		third[p] = p < pages ? kvtophys(memory + 4096ul * p) | RPC_PTE : 0;
+	}
+	for (vm_offset_t line = (vm_offset_t)third & ~63ul; line < (vm_offset_t)&third[entries]; line += 64) {
+		__asm__ volatile ("dc civac, %0" : : "r" (line));
+	}
+	__asm__ volatile ("dsb sy");
+	synced = rpc_tlb_sync();
+	lck_mtx_unlock(&hakios_smmu_lock);
+	return synced && pages != 0 ? (RPC_ADDRESSES + at) | RPC_STREAM_BITS : 0;
+}
+
+uint64_t
+hakios_cdsp_map_fixed(unsigned n, vm_offset_t memory, uint64_t bytes)
+{
+	return bytes == 0 ? 0 : fixed_write(n, memory, bytes);
+}
+
+void
+hakios_cdsp_unmap_fixed(unsigned n)
+{
+	(void)fixed_write(n, 0, 0);
 }
 
 /* What the SMMU refused the DSP, said (the context's fault status and address, the SMMU's global one). */
@@ -3076,6 +3165,11 @@ struct rpc_arg {
 	void *data;                     /* an input's bytes are taken from here, an output's put here; a mapped one's: ours */
 	uint32_t length;
 	uint64_t mapped;                /* not 0: the buffer is mapped already (rpc_memory()), at this address to the DSP */
+	/*
+	 * (P6.4) a mapped input the processors never wrote -- the camera's frame, written by the IFE, only read here: no
+	 * cache upkeep for it, which over 15 MB is 0.4-1.7 ms a call (the lines a read() brought in are clean)
+	 */
+	bool untouched;
 };
 
 /*
@@ -3146,6 +3240,7 @@ static uint64_t rpc_init_at;
 
 static LCK_MTX_DECLARE(rpc_lock_main, &cdsp_lock_group);
 static LCK_MTX_DECLARE(rpc_lock_listener, &cdsp_lock_group);
+static LCK_MTX_DECLARE(rpc_lock_camera, &cdsp_lock_group);
 static struct rpc_slot {
 	lck_mtx_t *lock;                /* one call at a time in a slot */
 	vm_offset_t buffer;             /* where a call's arguments are put */
@@ -3159,6 +3254,7 @@ static struct rpc_slot {
 } rpc_slots[RPC_SLOTS] = {
 	[RPC_SLOT_MAIN] = { .lock = &rpc_lock_main },
 	[RPC_SLOT_LISTENER] = { .lock = &rpc_lock_listener },
+	[RPC_SLOT_CAMERA] = { .lock = &rpc_lock_camera },       /* (its buffer only with camera_dsp=1 / cdsp_selftest) */
 };
 static volatile bool rpc_gone;
 static uint32_t rpc_strays;
@@ -3177,7 +3273,7 @@ rpc_input(const uint8_t *data, uint32_t length)
 		return;
 	}
 	memcpy(&answer, data, sizeof(answer));
-	/* (fastrpc.c matches the context's ctxid bits only: here bits 4-11, the slot in bit 4) */
+	/* (fastrpc.c matches the context's ctxid bits only: here bits 4-11, the slot in bits 4-5, rpc_call()'s serial above) */
 	for (unsigned s = 0; s < RPC_SLOTS; s++) {
 		struct rpc_slot *slot = &rpc_slots[s];
 
@@ -3249,9 +3345,13 @@ link_look(void)
 	}
 }
 
-/* Until the call in `slot` is answered, the DSP goes, or `timeout_ms` (0: no end) is over. True: answered. */
+/*
+ * Until the call in `slot` is answered, the DSP goes, or `timeout_ms` (0: no end) is over. True: answered. block: a
+ * call known to be long (the camera's, P6.4) waits blocked from the start -- looked at every millisecond -- instead
+ * of looking every ~20 us for its first 3 ms.
+ */
 static bool
-rpc_wait(struct rpc_slot *slot, uint32_t timeout_ms)
+rpc_wait(struct rpc_slot *slot, uint32_t timeout_ms, bool block)
 {
 	uint64_t began = now_us();
 
@@ -3261,7 +3361,7 @@ rpc_wait(struct rpc_slot *slot, uint32_t timeout_ms)
 		if (timeout_ms != 0 && waited >= timeout_ms * 1000ull) {
 			break;
 		}
-		if (waited < 3000 && timeout_ms != 0) {
+		if (waited < 3000 && timeout_ms != 0 && !block) {
 			link_look();            /* (the first 3 ms: looked at every ~20 us by the caller itself) */
 			if (!slot->answered) {
 				sleep_us(20);
@@ -3302,8 +3402,8 @@ static uint32_t rpc_init_memory = RPC_INIT_MEMORY;
 static uint32_t rpc_vapps_ours;
 
 static int
-rpc_call(unsigned which, uint32_t handle, uint32_t scalars, struct rpc_arg *args, bool kernel, uint32_t timeout_ms,
-    int32_t *result)
+rpc_call_ex(unsigned which, uint32_t handle, uint32_t scalars, struct rpc_arg *args, bool kernel, uint32_t timeout_ms,
+    bool block, int32_t *result)
 {
 	struct rpc_slot *slot = &rpc_slots[which];
 	unsigned n = RPC_INBUFS(scalars) + RPC_OUTBUFS(scalars), in = RPC_INBUFS(scalars);
@@ -3356,9 +3456,9 @@ rpc_call(unsigned which, uint32_t handle, uint32_t scalars, struct rpc_arg *args
 		if (args[i].length != 0) {
 			pages[i].address = first;
 			pages[i].size = last - first + 4096;
-			if (args[i].mapped != 0) {
+			if (args[i].mapped != 0 && !args[i].untouched) {
 				rpc_discard((vm_offset_t)args[i].data, args[i].length);    /* (in: written out; out: nothing of ours to fall on it) */
-			} else if (i < in) {
+			} else if (args[i].mapped == 0 && i < in) {
 				memcpy((void *)(slot->buffer + offset[i]), args[i].data, args[i].length);
 			}
 		}
@@ -3367,8 +3467,8 @@ rpc_call(unsigned which, uint32_t handle, uint32_t scalars, struct rpc_arg *args
 	bzero(&message, sizeof(message));
 	message.pid = kernel ? 0 : RPC_PID;
 	message.tid = RPC_PID + 1 + (int32_t)which;     /* (a thread of ours per slot: the DSP serves each on its own) */
-	slot->serial = slot->serial % 127 + 1;
-	message.context = (uint64_t)(slot->serial << 1 | which) << 4 | RPC_USER_PD;
+	slot->serial = slot->serial % 63 + 1;
+	message.context = (uint64_t)(slot->serial << 2 | which) << 4 | RPC_USER_PD;
 	message.handle = handle;
 	message.scalars = scalars;
 	message.address = n ? slot->address : 0;
@@ -3377,7 +3477,7 @@ rpc_call(unsigned which, uint32_t handle, uint32_t scalars, struct rpc_arg *args
 	slot->waiting_for = message.context;
 	rpc_count.calls++;
 	error = glink_send(&glink.channel[CHANNEL_FASTRPC], &message, sizeof(message));
-	if (error == 0 && !rpc_wait(slot, timeout_ms)) {
+	if (error == 0 && !rpc_wait(slot, timeout_ms, block)) {
 		error = rpc_gone ? ENOTCONN : ETIMEDOUT;
 		if (error == ETIMEDOUT) {
 			slot->poisoned = true;
@@ -3404,6 +3504,13 @@ rpc_call(unsigned which, uint32_t handle, uint32_t scalars, struct rpc_arg *args
 	}
 	lck_mtx_unlock(slot->lock);
 	return error;
+}
+
+static int
+rpc_call(unsigned which, uint32_t handle, uint32_t scalars, struct rpc_arg *args, bool kernel, uint32_t timeout_ms,
+    int32_t *result)
+{
+	return rpc_call_ex(which, handle, scalars, args, kernel, timeout_ms, false, result);
 }
 
 /* -- the files the DSP reads: fw/cdsp/ (our skel; the shell's loader asks for it by name) -- */
@@ -4375,6 +4482,8 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			dsp_listen(&words);
 			if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
 				gave_up = true;
+				camera_ready = false;   /* (P6.4: the camera's road given up for the boot) */
+				camera_off = true;
 				printf("cdsp: link: THE COMPUTE DSP SAYS IT HAS GIVEN UP (\"slave-kernel\" = %#x)\n", dsp_state(&words));
 				show_crash_reason();
 			}
@@ -4741,11 +4850,16 @@ step_pd(void)
 	}
 	lck_mtx_unlock(&hakios_smmu_lock);
 	{
-		static const uint32_t bytes[RPC_SLOTS] = { RPC_MAIN_BYTES, RPC_LISTENER_BYTES };
+		static const uint32_t bytes[RPC_SLOTS] = { RPC_MAIN_BYTES, RPC_LISTENER_BYTES, RPC_CAMERA_BYTES };
 
 		for (unsigned s = 0; s < RPC_SLOTS; s++) {
 			uint64_t at = 0;
-			void *buffer = rpc_memory(bytes[s], &at);
+			void *buffer;
+
+			if (s == RPC_SLOT_CAMERA && !camera_parts) {
+				continue;               /* (no camera slot without camera_dsp=1 / cdsp_selftest: as before) */
+			}
+			buffer = rpc_memory(bytes[s], &at);
 
 			if (buffer == NULL) {
 				printf("cdsp: %u: no memory, or no room in the window, for slot %u's buffer\n", step, s);
@@ -5385,6 +5499,248 @@ step_buffers(void)
 	return ys + uvs + ysg + uvsg == 0 && smmu_faults == 0;
 }
 
+/* ---- (P6.4) the camera's service: PREVIEW2 through the camera's slot, the S1 self-test --------------------------- */
+
+/*
+ * One PREVIEW2 (devices/redmi-k40/dsp/isp2_hvx.c) through the camera's slot, for the camera and the self-test: the
+ * parameters and the gamma table copied into the slot's buffer, the frame and the two planes in fixed slots already --
+ * the frame untouched by the processors (no cache upkeep), the planes cleaned and invalidated around the call by
+ * rpc_call_ex(). The call blocks at once (it takes tens of milliseconds). Not answered in timeout_ms: the slot is
+ * poisoned (rpc_call_ex()) and the camera's road given up for the boot -- the DSP may still read the frame's place and
+ * write the surface, which therefore stay mapped and are never given back (the camera's side keeps them).
+ */
+static int
+camera_call(const void *params, uint32_t params_bytes, const uint8_t *gamma, vm_offset_t frame, uint64_t frame_at,
+    uint32_t frame_bytes, vm_offset_t y, uint64_t y_at, uint32_t y_bytes, vm_offset_t uv, uint64_t uv_at, uint32_t uv_bytes,
+    uint32_t timeout_ms, int32_t *result)
+{
+	struct rpc_arg args[5] = {
+		{ (void *)(uintptr_t)params, params_bytes, 0, false },
+		{ (void *)(uintptr_t)frame, frame_bytes, frame_at, true },
+		{ (void *)(uintptr_t)gamma, 4096, 0, false },
+		{ (void *)(uintptr_t)y, y_bytes, y_at, false },
+		{ (void *)(uintptr_t)uv, uv_bytes, uv_at, false },
+	};
+	int error;
+
+	if (!skel_open || camera_off || rpc_gone || stopping) {
+		return ENXIO;
+	}
+	error = rpc_call_ex(RPC_SLOT_CAMERA, skel_handle, HKDSP_SC_PREVIEW2, args, false, timeout_ms, true, result);
+	if (error == ETIMEDOUT) {
+		camera_off = true;
+		camera_ready = false;
+		tell("cdsp: camera: PREVIEW2 NOT ANSWERED within %u ms: the DSP's road is given up for this boot (the slot, the "
+		    "frame's place and the picture's surface are never used or given back again)\n", timeout_ms);
+	}
+	return error;
+}
+
+int
+hakios_cdsp_camera_state(void)
+{
+	if (!camera_dsp || !hakios_cdsp_active) {
+		return HAKIOS_CDSP_CAMERA_OFF;
+	}
+	if (camera_off || stopping) {
+		return HAKIOS_CDSP_CAMERA_GONE;
+	}
+	return camera_ready ? HAKIOS_CDSP_CAMERA_READY : HAKIOS_CDSP_CAMERA_STARTING;
+}
+
+int
+hakios_cdsp_camera_render(const void *params, uint32_t params_bytes, const uint8_t *gamma, vm_offset_t frame,
+    uint64_t frame_at, uint32_t frame_bytes, vm_offset_t y, uint64_t y_at, uint32_t y_bytes, vm_offset_t uv, uint64_t uv_at,
+    uint32_t uv_bytes, uint32_t timeout_ms, int32_t *result)
+{
+	if (!camera_ready) {
+		return ENXIO;
+	}
+	return camera_call(params, params_bytes, gamma, frame, frame_at, frame_bytes, y, y_at, y_bytes, uv, uv_at, uv_bytes,
+	           timeout_ms, result);
+}
+
+/*
+ * cdsp_selftest=1 (S1, after check 6): PREVIEW2 at the camera's real size through the camera's slot and the fixed
+ * slots, as the camera will call it -- hkdsp_abi.h's self-test picture: a made-up 4000x3000 RAW10 frame (15 MB, in
+ * the first ring slot) to a 1504x1128 420f picture (the first surface slot), turned, lens-shaded, through a colour
+ * matrix; timed with 16, 64 and 128 KB of VTCM asked for (INFO says what was given), by plain gathers and by the
+ * plain road; every road's bytes compared with the first's and their checksum with dsp-check's (HKDSP_SELFTEST_SUM,
+ * what qemu-hexagon computes); the DSP's clock read inside one busy call (CLOCK).
+ */
+#define SELFTEST_FRAME_BYTES    (5000u * 3000u)
+#define SELFTEST_Y_BYTES        (HKDSP_SELFTEST_W * HKDSP_SELFTEST_H)
+#define SELFTEST_PICTURE_BYTES  (SELFTEST_Y_BYTES + SELFTEST_Y_BYTES / 2)
+#define SELFTEST_RUNS           5
+
+static void
+selftest_clock(void)
+{
+	struct hkdsp_clock_ask ask = { 192000, ~0u };   /* (10 ms of the 19.2 MHz timer) */
+	struct hkdsp_clock c;
+	struct rpc_arg args[2] = { { &ask, sizeof(ask), 0, false }, { &c, sizeof(c), 0, false } };
+	int32_t result = -1;
+	int error;
+
+	bzero(&c, sizeof(c));
+	error = rpc_call(RPC_SLOT_MAIN, skel_handle, HKDSP_SC_CLOCK, args, false, rpc_call_ms, &result);
+	if (error != 0 || result != 0) {
+		tell("cdsp: self-test: CLOCK: %d (%#x)\n", error != 0 ? error : result, (uint32_t)(error != 0 ? error : result));
+	} else if (c.ticks == 0) {
+		tell("cdsp: self-test: CLOCK: the DSP's timer did not move in %u turns\n", c.loops);
+	} else {
+		tell("cdsp: self-test: DSP clock ~%llu MHz inside one busy call (%llu pcycles in %llu ticks of its 19.2 MHz timer; "
+		    "%u turns of a loop, %llu a microsecond)\n", c.pcycles * 192 / c.ticks / 10, c.pcycles, c.ticks, c.loops,
+		    (uint64_t)c.loops * 192 / c.ticks / 10);
+	}
+}
+
+static void
+selftest(void)
+{
+	static const struct {
+		const char *name;
+		uint32_t vtcm, flags, runs, timeout_ms;
+	} roads[] = {
+		{ "HVX, 16 KB of VTCM asked for", 16384, 0, SELFTEST_RUNS, 2000 },
+		{ "HVX, 64 KB of VTCM asked for", 65536, 0, SELFTEST_RUNS, 2000 },
+		{ "HVX, 128 KB of VTCM asked for", 131072, 0, SELFTEST_RUNS, 2000 },
+		{ "HVX, plain gathers (no VTCM)", 16384, HKDSP_ISP2_NO_VTCM, 3, 2000 },
+		{ "the plain road (no HVX)", 16384, HKDSP_ISP_SCALAR, 1, 10000 },
+	};
+	vm_offset_t frame = 0, picture = 0;
+	uint64_t frame_alloc = round_page(SELFTEST_FRAME_BYTES), picture_alloc = round_page(SELFTEST_PICTURE_BYTES);
+	uint64_t frame_at = 0, picture_at = 0;
+	uint8_t *params = NULL, *first = NULL, *gamma = NULL;
+	uint32_t best_us = ~0u, differ_total = 0, sums_bad = 0, faults_before = smmu_faults;
+	bool failed = false, hung = false;
+
+	announce("(cdsp_selftest) PREVIEW2 at the camera's real size through the camera's slot: a made-up 4000x3000 RAW10 frame "
+	    "(15 MB, the first ring slot) to a 1504x1128 420f picture (the first surface slot), timed with 16, 64 and 128 KB of "
+	    "VTCM asked for, by plain gathers and by the plain road, each picture compared; the DSP's clock in one busy call");
+	if (kmem_alloc(kernel_map, &frame, frame_alloc, KMA_KOBJECT | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		frame = 0;
+	}
+	if (kmem_alloc(kernel_map, &picture, picture_alloc, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
+	    KERN_SUCCESS) {
+		picture = 0;
+	}
+	params = kalloc_data(HKDSP_SELFTEST_PARAMS, Z_WAITOK | Z_ZERO);
+	first = kalloc_data(SELFTEST_PICTURE_BYTES, Z_WAITOK);
+	gamma = kalloc_data(4096, Z_WAITOK);
+	if (frame == 0 || picture == 0 || params == NULL || first == NULL || gamma == NULL) {
+		tell("cdsp: self-test: no memory for it: not done\n");
+		failed = true;
+		goto out;
+	}
+	synth_frame((uint8_t *)frame, 4000, 3000, 5000, 0x9e3779b9u);         /* (synth.h's SYNTH_SEED(0): frame 0) */
+	rpc_clean(frame, SELFTEST_FRAME_BYTES);         /* (written by a processor once; then untouched, as the camera's) */
+	synth_gamma(gamma);
+	hkdsp_selftest_params(params);
+	frame_at = hakios_cdsp_map_fixed(0, frame, frame_alloc);
+	picture_at = hakios_cdsp_map_fixed(RPC_RING_SLOTS, picture, picture_alloc);
+	if (frame_at == 0 || picture_at == 0) {
+		tell("cdsp: self-test: the fixed slots could not be written (window %u MB): not done\n", rpc_thirds * 2);
+		failed = true;
+		goto out;
+	}
+	tell("cdsp: self-test: the frame, %u B, at %#llx (ring slot 0); the picture, %u B, at %#llx (surface slot 0)\n",
+	    SELFTEST_FRAME_BYTES, frame_at, SELFTEST_PICTURE_BYTES, picture_at);
+	selftest_clock();
+	for (unsigned r = 0; r < sizeof(roads) / sizeof(roads[0]) && !failed && !stopping; r++) {
+		struct hkdsp_isp2 *p = (struct hkdsp_isp2 *)(void *)params;
+		struct hkdsp_info info;
+		uint32_t us[SELFTEST_RUNS] = { 0 }, n = 0, sum, differ = 0;
+
+		p->vtcm_bytes = roads[r].vtcm;
+		p->flags = HKDSP_ISP2_LSC | roads[r].flags;
+		for (; n < roads[r].runs; n++) {
+			int32_t result = -1;
+			uint64_t began;
+			int error;
+
+			memset((void *)picture, 0xa5, SELFTEST_PICTURE_BYTES);
+			began = now_us();
+			error = camera_call(params, HKDSP_SELFTEST_PARAMS, gamma, frame, frame_at, SELFTEST_FRAME_BYTES, picture,
+			    picture_at, SELFTEST_Y_BYTES, picture + SELFTEST_Y_BYTES, picture_at + SELFTEST_Y_BYTES, SELFTEST_Y_BYTES / 2,
+			    roads[r].timeout_ms, &result);
+			us[n] = (uint32_t)(now_us() - began);
+			if (error != 0 || result != 0) {
+				tell("cdsp: self-test: %s: %s %d (%#x) after %u us\n", roads[r].name, error != 0 ? "the call failed," :
+				    "the skel answered", error != 0 ? error : result, (uint32_t)(error != 0 ? error : result), us[n]);
+				failed = true;
+				hung = error == ETIMEDOUT;
+				break;
+			}
+		}
+		if (failed) {
+			break;
+		}
+		for (uint32_t i = 1; i < n; i++) {
+			uint32_t t = us[i], j = i;
+
+			for (; j > 0 && us[j - 1] > t; j--) {
+				us[j] = us[j - 1];
+			}
+			us[j] = t;
+		}
+		sum = hkdsp_fnv1a(HKDSP_FNV1A_START, (const uint8_t *)picture, SELFTEST_PICTURE_BYTES);
+		if (r == 0) {
+			memcpy(first, (const void *)picture, SELFTEST_PICTURE_BYTES);
+		} else {
+			for (uint32_t i = 0; i < SELFTEST_PICTURE_BYTES; i++) {
+				differ += first[i] != ((const uint8_t *)picture)[i];
+			}
+		}
+		differ_total += differ;
+		sums_bad += sum != HKDSP_SELFTEST_SUM;
+		if (roads[r].flags == 0 && us[0] < best_us) {
+			best_us = us[0];
+		}
+		bzero(&info, sizeof(info));
+		(void)skel_info(&info);
+		tell("cdsp: self-test: %s: %u B of VTCM given; %u calls: min %u, median %u, max %u us; checksum %#x (%s)%s\n",
+		    roads[r].name, info.vtcm_bytes, n, us[0], us[n / 2], us[n - 1], sum, sum == HKDSP_SELFTEST_SUM ?
+		    "= dsp-check's" : "NOT dsp-check's", r == 0 ? "" : differ == 0 ? ", the first road's bytes" :
+		    ", BYTES DIFFER FROM THE FIRST ROAD'S");
+	}
+	lck_mtx_lock(&hakios_smmu_lock);
+	rpc_space_faults();
+	lck_mtx_unlock(&hakios_smmu_lock);
+	failed = failed || differ_total != 0 || sums_bad != 0 || smmu_faults != faults_before;
+	tell("cdsp: self-test %s: the fastest picture %u.%03u ms by HVX (%u a second from the DSP alone; 30 a second needs "
+	    "under 33 ms), %u bytes differ between the roads, %u checksums not dsp-check's (%#x), SMMU %s\n",
+	    failed ? "FAILED" : "PASSED", best_us == ~0u ? 0 : best_us / 1000, best_us == ~0u ? 0 : best_us % 1000,
+	    best_us == ~0u || best_us == 0 ? 0 : 1000000 / best_us, differ_total, sums_bad, HKDSP_SELFTEST_SUM,
+	    smmu_faults != faults_before ? "FAULTS (above)" : "no faults");
+out:
+	if (hung) {
+		tell("cdsp: self-test: a call not answered: its frame and picture stay mapped and are never given back\n");
+	} else {
+		if (frame_at != 0) {
+			hakios_cdsp_unmap_fixed(0);
+		}
+		if (picture_at != 0) {
+			hakios_cdsp_unmap_fixed(RPC_RING_SLOTS);
+		}
+		if (frame != 0) {
+			kmem_free(kernel_map, frame, frame_alloc);
+		}
+		if (picture != 0) {
+			kmem_free(kernel_map, picture, picture_alloc);
+		}
+	}
+	if (params != NULL) {
+		kfree_data(params, HKDSP_SELFTEST_PARAMS);
+	}
+	if (first != NULL) {
+		kfree_data(first, SELFTEST_PICTURE_BYTES);
+	}
+	if (gamma != NULL) {
+		kfree_data(gamma, 4096);
+	}
+}
+
 /* ---- the steps, and their end -------------------------------------------------------------------------- */
 
 static bool (*const steps[STEPS])(void) = {
@@ -5491,6 +5847,28 @@ cdsp_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	step = done;
 	new_from = STEPS + 1;
+	if (done == STEPS && selftest_mode != 0 && !stopping) {
+		selftest();
+	}
+	if (done == STEPS && camera_dsp && !stopping && !camera_off) {
+		/*
+		 * (P6.4) service mode: no cdsp_end() -- the DSP, our process, our skel, the listener and the link stay up for the
+		 * camera's pictures until the run ends (hakios_cdsp_stop(), or the panic's hakios_cdsp_quiesce(), as before)
+		 */
+		camera_ready = true;
+		tell("cdsp: service mode (camera_dsp=1): READY -- the DSP, our process and skel stay up for the camera's pictures "
+		    "until the run ends; the camera's calls in slot %u, %u MB of addresses (3 ring slots of 16 MB, 12 surface "
+		    "slots of 4 MB); %llu ms after the start\n", RPC_SLOT_CAMERA, rpc_thirds * 2, (now_us() - began) / 1000);
+		run_alive = false;
+		thread_terminate(current_thread());
+		return;
+	}
+	if (camera_dsp) {
+		camera_off = true;
+		tell("cdsp: camera_dsp=1: no service mode (%s): the camera's pictures stay on the CPU for this boot\n",
+		    stopping ? "the run is ending" : done != STEPS ? "the checks did not all pass, or cdsp_stage cut them short" :
+		    "the self-test's call was not answered");
+	}
 	cdsp_end(done == last_step ? "the checks are over" : "a check failed");
 	tell("cdsp: over after step %u of %u, %llu ms; %s\n", done, last_step, (now_us() - began) / 1000, last_write);
 	run_alive = false;
@@ -5502,6 +5880,7 @@ void
 hakios_cdsp_stop(void)
 {
 	stopping = true;
+	camera_ready = false;                   /* (P6.4: the camera's calls end here; service mode's DSP goes down below) */
 	rpc_end();                              /* (a call that waits gives up: the run's thread does its own end) */
 	for (unsigned ms = 0; ms < 8000 && run_alive; ms++) {
 		sleep_ms(1);
@@ -5551,6 +5930,8 @@ hakios_cdsp_quiesce(void)
  * Check 4's suspects (12-12; off, but cdsp_map_align is on since 12-13): cdsp_initmem_mb=N cdsp_vapps=1 (rpc_call()'s comment), cdsp_map_align cdsp_cached=1
  * (rpc_space_map()'s), cdsp_fd100=1 (rpc_fd_base), cdsp_uri=calc (the SDK's calculator skel: a transport check, CALC_SKEL_URI).
  * When remotectl open fails, rpc_open_failed_look() says what our side can see, always.
+ * (P6.4) camera_dsp=1: the camera's pictures on the DSP -- service mode after check 6 (bsd/dev/hakios.camera.c asks);
+ * cdsp_selftest=1: S1's self-test after check 6 (selftest()), then service mode with camera_dsp=1, else the orderly end.
  */
 void
 hakios_cdsp_init(void)
@@ -5610,6 +5991,14 @@ hakios_cdsp_init(void)
 		}
 	}
 	quiet = option("cdsp_quiet");
+	camera_dsp = option("camera_dsp");
+	(void)PE_parse_boot_argn("cdsp_selftest", &selftest_mode, sizeof(selftest_mode));
+	camera_parts = camera_dsp || selftest_mode != 0;
+	rpc_thirds = camera_parts ? RPC_THIRDS_CAMERA : RPC_THIRDS;
+	if (camera_parts && last_step != STEPS) {
+		tell("cdsp: camera_dsp / cdsp_selftest want all six checks: cdsp_stage=%u leaves no service mode and no self-test\n",
+		    stage);
+	}
 	cdsp_history = kalloc_data(CDSP_HISTORY, Z_WAITOK | Z_ZERO);
 	hakios_cdsp_active = 1;
 	run_alive = true;
@@ -5626,6 +6015,11 @@ hakios_cdsp_init(void)
 	tell("cdsp: the compute DSP's checks start once the root is mounted (cdsp=1%s%s): region %#x+%#x, cx %u, stream %#x mask "
 	    "%#x, INIT_CREATE with %u inputs -- not run on the phone before: the owner watches\n", stage_text, msgd_text, cdsp_memory,
 	    cdsp_memory_size, cx_corner, rpc_stream, rpc_mask, create_inputs);
+	if (camera_parts) {
+		tell("cdsp: P6.4: %s%s -- a 128 MB window with fixed slots, a third slot of calls for the camera; then %s\n",
+		    camera_dsp ? "camera_dsp=1" : "", selftest_mode != 0 ? (camera_dsp ? ", cdsp_selftest" : "cdsp_selftest") : "",
+		    camera_dsp ? "service mode for the camera after check 6" : "the self-test after check 6, then the orderly end");
+	}
 	if (rpc_map_align || rpc_cached || rpc_fd_base != 0 || uri_text[0] != 0) {
 		tell("cdsp: check 4's switches: cdsp_map_align %u, cdsp_cached %u, cdsp_fd100 %u, cdsp_uri %s%s\n",
 		    (unsigned)rpc_map_align, (unsigned)rpc_cached, (unsigned)(rpc_fd_base != 0), uri_text[0] != 0 ? uri_text : "(ours)",

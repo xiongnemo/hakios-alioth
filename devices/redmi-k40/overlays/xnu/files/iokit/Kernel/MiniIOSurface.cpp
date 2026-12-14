@@ -981,6 +981,40 @@ MiniIOSurfaceDrop(MiniIOSurface * s)
 	IOLockUnlock(gSurfaceLock);
 }
 
+/* (P6.4, MiniIOSurface.h) a surface for a device to write: the camera's pictures by the compute DSP */
+extern "C" void *
+hakios_surface_for_device(uint32_t sid, uint8_t ** pixels, uint32_t * bytes, uint32_t * format, uint32_t offset[2],
+    uint32_t row[2], uint32_t size[2], uint32_t width[2], uint32_t height[2])
+{
+	MiniIOSurface * s = MiniIOSurfaceCopy(sid);
+
+	if (s == NULL) {
+		return NULL;
+	}
+	if (s->client != NULL || s->scanPhys != 0 || s->info.planeCount != 2 || s->info.allocSize == 0 ||
+	    ((uintptr_t) s->kpixels & PAGE_MASK) != 0) {
+		MiniIOSurfaceDrop(s);
+		return NULL;
+	}
+	*pixels = s->kpixels;
+	*bytes = s->info.allocSize;
+	*format = s->info.pixelFormat;
+	for (unsigned p = 0; p < 2; p++) {
+		offset[p] = s->info.offset + s->planes[p].offset;
+		row[p] = s->planes[p].bytesPerRow;
+		size[p] = s->planes[p].size;
+		width[p] = s->planes[p].width;
+		height[p] = s->planes[p].height;
+	}
+	return s;
+}
+
+extern "C" void
+hakios_surface_let_go(void * surface)
+{
+	MiniIOSurfaceDrop((MiniIOSurface *) surface);
+}
+
 /*
  * The display's use of a surface, in the first category with its users' (useCountCommon below): a surface the engine
  * scans out reads as in use for as long as it does, as an iPhone's display says of its own -- so that whoever draws

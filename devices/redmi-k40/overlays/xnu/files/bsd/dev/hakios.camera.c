@@ -80,6 +80,19 @@
 #include <sys/hakios.audio.h>
 #include <sys/hakios.camera.h>
 #include <sys/hakios.input.h>
+/* (P6.4, camera_dsp=1: the pictures on the compute DSP) */
+#include <kern/kalloc.h>
+#include <kern/task.h>
+#include <sys/proc.h>
+#include <vm/pmap.h>
+#include <sys/hakios.cdsp.h>
+#include <sys/hakios.cdsp_abi.h>
+
+extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+/* (iokit/Kernel/MiniIOSurface.cpp; declared there the same way) */
+extern void *hakios_surface_for_device(uint32_t sid, uint8_t **pixels, uint32_t *bytes, uint32_t *format, uint32_t offset[2],
+    uint32_t row[2], uint32_t size[2], uint32_t width[2], uint32_t height[2]);
+extern void hakios_surface_let_go(void *surface);
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
@@ -3287,6 +3300,50 @@ static int ios_source = SOURCE_SENSOR;
 static volatile unsigned ios_switch_to;         /* 1 + the sensor's index; 0: none asked for */
 static uint32_t ios_switch_mode;
 
+/*
+ * (P6.4; notes/cdsp-camera-p64-design.md) camera_dsp=1, with cdsp=1: the pictures made by the compute DSP
+ * (HAKIOS_CAMERA_DSP_RENDER, bsd/dev/hakios.cdsp.c's service mode), straight from the ring into the program's
+ * surfaces, without a copy -- the CPU's (camera_isp.c) whenever the DSP cannot. Without camera_dsp=1 nothing here runs.
+ *   - one ring for the whole boot (the owner's choice, 12-14): places of 16 MB, the DSP's ring slots, made at the
+ *     first session and mapped into the DSP at the first picture, kept for good -- any sensor's frame up to 16 MB;
+ *   - the pin: the place the last read() gave stays PLACE_READING (the IFE leaves it alone) until the next read(),
+ *     the last close or the session's end, so that a picture can be made of it after the read;
+ *   - the surfaces: up to 12 held and mapped (the DSP's surface slots), the least used out first, all let go at the
+ *     session's end -- but one a call was not answered for: kept, never unmapped (the DSP may still write it);
+ *   - camera_dsp_ms=N (200): a call's time limit -- not answered: the road is given up for the boot;
+ *     camera_dsp_vtcm=N: N KB of VTCM asked for (0: the skel's 16 KB).
+ */
+#define DSP_PLACE_BYTES         HAKIOS_CDSP_RING_SLOT_BYTES
+#define DSP_SURFACES            HAKIOS_CDSP_SURFACE_SLOTS
+#define DSP_SURFACE_BYTES       HAKIOS_CDSP_SURFACE_SLOT_BYTES
+#define DSP_PAYLOAD_MAX         (64u << 10)
+#define PF_420F                 0x34323066u     /* '420f' */
+#define PF_420V                 0x34323076u     /* '420v' */
+
+static uint32_t camera_dsp, camera_dsp_ms = 200, camera_dsp_vtcm;
+static LCK_MTX_DECLARE(dsp_lock, &ios_lck_grp);        /* one picture at a time; taken before ios_lock */
+static int dsp_pin = -1;                                /* the pinned place (ios_lock) */
+static uint64_t dsp_pin_sequence, dsp_pin_reader;       /* its frame, and the reader's process (unique id) */
+static vm_offset_t ring_kept;                           /* the boot's ring (camera_dsp) */
+static bool ring_is_kept;                               /* the session's ring is it */
+static bool dsp_ring_mapped, dsp_gone;                  /* in the DSP's ring slots; the road given up for the boot */
+static uint64_t dsp_ring_at[RING];
+struct dsp_surface_info {              /* hakios_surface_for_device()'s answer */
+	void            *surface;       /* held */
+	uint8_t         *pixels;        /* its pixel memory (page-aligned) ... */
+	uint32_t        bytes, format;  /* ... and size; its pixel format */
+	uint32_t        offset[2], row[2], size[2], width[2], height[2];        /* its two planes */
+};
+static struct dsp_surface {
+	struct dsp_surface_info info;
+	void            *surface;       /* (info.surface: NULL, the slot is free) */
+	uint32_t        sid;
+	uint64_t        at, used;       /* the DSP's address of the pixels; when last used */
+	bool            stuck;          /* a call that used it was not answered: kept for good */
+} dsp_surface[DSP_SURFACES];
+static uint64_t dsp_tick;
+static struct { uint32_t made, failed; uint64_t us; uint32_t us_max; } dsp_count;
+
 static uint64_t
 ios_ms(void)
 {
@@ -3338,10 +3395,10 @@ ring_free(void)
 		kmem_free(kernel_map, page_tables, ring_tables_bytes);
 		page_tables = 0;
 	}
-	if (ring != 0) {
+	if (ring != 0 && !ring_is_kept) {
 		kmem_free(kernel_map, ring, ring_bytes);
-		ring = 0;
 	}
+	ring = 0;
 	frames = 0;
 	frames_bytes = 0;
 }
@@ -3350,6 +3407,39 @@ static bool
 ring_alloc(uint32_t frame_bytes)
 {
 	ring_frame_bytes = frame_bytes;
+	ring_is_kept = false;
+	if (camera_dsp && hakios_cdsp_camera_state() == HAKIOS_CDSP_CAMERA_OFF) {
+		say("camera: camera_dsp=1 needs cdsp=1 (the compute DSP): the pictures stay on the CPU\n");
+		camera_dsp = 0;
+	}
+	/* (camera_dsp=1: the boot's ring, places of the DSP's ring slots' 16 MB, made once and kept) */
+	if (camera_dsp && round_page(frame_bytes) + PLACE_SPARE <= DSP_PLACE_BYTES) {
+		if (ring_kept == 0) {
+			if (kmem_alloc(kernel_map, &ring_kept, (vm_size_t)RING * DSP_PLACE_BYTES, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+			    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+				ring_kept = 0;
+				say("camera: camera_dsp=1: no memory for the boot's ring (%u x %u MB): this session's own, the CPU's pictures\n",
+				    RING, DSP_PLACE_BYTES >> 20);
+			} else {
+				for (vm_offset_t line = ring_kept; line < ring_kept + (vm_size_t)RING * DSP_PLACE_BYTES; line += 64) {
+					__asm__ volatile ("dc civac, %0" : : "r" (line));
+				}
+				__asm__ volatile ("dsb sy");
+				say("camera: camera_dsp=1: the frames' ring (%u places of %u MB) is made once and kept for the boot\n", RING,
+				    DSP_PLACE_BYTES >> 20);
+			}
+		}
+		if (ring_kept != 0) {
+			ring = ring_kept;
+			ring_place_bytes = DSP_PLACE_BYTES;
+			ring_bytes = (uint64_t)RING * DSP_PLACE_BYTES;
+			ring_is_kept = true;
+			frames = ring;
+			frames_bytes = ring_bytes;
+			ring_tables_bytes = (2 + ((ring_bytes + 0x1fffff) >> 21)) * 4096;
+			return true;
+		}
+	}
 	ring_place_bytes = round_page(frame_bytes) + PLACE_SPARE;
 	ring_bytes = RING * ring_place_bytes;
 	if (kmem_alloc(kernel_map, &ring, ring_bytes, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
@@ -3367,6 +3457,263 @@ ring_alloc(uint32_t frame_bytes)
 	return true;
 }
 
+/* ---- (P6.4) camera_dsp=1: the pin, the surfaces, a picture by the compute DSP ------------------------------------- */
+
+/* (ios_lock held) the pinned place back among the ready ones, if it still holds the pinned frame */
+static void
+dsp_unpin(void)
+{
+	if (dsp_pin >= 0 && place[dsp_pin].state == PLACE_READING && place[dsp_pin].sequence == dsp_pin_sequence) {
+		place[dsp_pin].state = PLACE_READY;
+	}
+	dsp_pin = -1;
+}
+
+/* camera_dsp=1 and the DSP up or coming: a read pins its place */
+static bool
+dsp_pins(void)
+{
+	int state;
+
+	if (!camera_dsp || !ring_is_kept || dsp_gone) {
+		return false;
+	}
+	state = hakios_cdsp_camera_state();
+	return state == HAKIOS_CDSP_CAMERA_READY || state == HAKIOS_CDSP_CAMERA_STARTING;
+}
+
+/* (dsp_lock held) every surface let go and unmapped -- but one a call was not answered for -- at the session's end */
+static void
+dsp_surfaces_drop(void)
+{
+	for (unsigned i = 0; i < DSP_SURFACES; i++) {
+		struct dsp_surface *d = &dsp_surface[i];
+
+		if (d->surface == NULL || d->stuck) {
+			continue;
+		}
+		hakios_cdsp_unmap_fixed(HAKIOS_CDSP_RING_SLOTS + i);
+		hakios_surface_let_go(d->surface);
+		bzero(d, sizeof(*d));
+	}
+}
+
+/*
+ * The caller has the surface's plane 0 mapped at `base' (its lock's address): the DSP writes nothing the caller could
+ * not write itself. (A surface is mapped read and write into every program that holds it: MiniIOSurface.cpp addRef.)
+ */
+static bool
+dsp_mapped_here(const struct dsp_surface_info *s, uint64_t base)
+{
+	vm_offset_t plane = (vm_offset_t)s->pixels + s->offset[0];
+	ppnum_t page = pmap_find_phys(get_task_pmap(current_task()), (addr64_t)base);
+
+	return page != 0 && (((uint64_t)page << PAGE_SHIFT) | (base & PAGE_MASK)) == kvtophys(plane);
+}
+
+/*
+ * (dsp_lock held) the surface `sid' in a surface slot -- held and mapped into the DSP, or found there already -- once it
+ * is known to be mapped in the caller at `base'. 0 or an errno.
+ */
+static int
+dsp_surface_take(uint32_t sid, uint64_t base, struct dsp_surface **out)
+{
+	struct dsp_surface *d = NULL, *slot = NULL;
+	struct dsp_surface_info n;
+	unsigned index = 0;
+
+	for (unsigned i = 0; i < DSP_SURFACES; i++) {
+		if (dsp_surface[i].surface != NULL && dsp_surface[i].sid == sid) {
+			d = &dsp_surface[i];
+		}
+	}
+	if (d != NULL) {
+		if (!dsp_mapped_here(&d->info, base)) {
+			return EPERM;
+		}
+		d->used = ++dsp_tick;
+		*out = d;
+		return 0;
+	}
+	bzero(&n, sizeof(n));
+	n.surface = hakios_surface_for_device(sid, &n.pixels, &n.bytes, &n.format, n.offset, n.row, n.size, n.width, n.height);
+	if (n.surface == NULL) {
+		return EOPNOTSUPP;
+	}
+	if ((n.format != PF_420F && n.format != PF_420V) || n.bytes > DSP_SURFACE_BYTES ||
+	    (uint64_t)n.offset[0] + n.size[0] > n.bytes || (uint64_t)n.offset[1] + n.size[1] > n.bytes) {
+		hakios_surface_let_go(n.surface);
+		return EOPNOTSUPP;
+	}
+	if (!dsp_mapped_here(&n, base)) {
+		hakios_surface_let_go(n.surface);
+		return EPERM;
+	}
+	/* a free slot, else the one used longest ago (never a stuck one) */
+	for (unsigned i = 0; i < DSP_SURFACES; i++) {
+		struct dsp_surface *t = &dsp_surface[i];
+
+		if (t->stuck) {
+			continue;
+		}
+		if (t->surface == NULL) {
+			slot = t;
+			index = i;
+			break;
+		}
+		if (slot == NULL || t->used < slot->used) {
+			slot = t;
+			index = i;
+		}
+	}
+	if (slot == NULL) {
+		hakios_surface_let_go(n.surface);
+		return EBUSY;
+	}
+	if (slot->surface != NULL) {
+		hakios_cdsp_unmap_fixed(HAKIOS_CDSP_RING_SLOTS + index);
+		hakios_surface_let_go(slot->surface);
+		bzero(slot, sizeof(*slot));
+	}
+	slot->at = hakios_cdsp_map_fixed(HAKIOS_CDSP_RING_SLOTS + index, (vm_offset_t)n.pixels, n.bytes);
+	if (slot->at == 0) {
+		hakios_surface_let_go(n.surface);
+		return EIO;
+	}
+	slot->info = n;
+	slot->surface = n.surface;
+	slot->sid = sid;
+	slot->used = ++dsp_tick;
+	*out = slot;
+	return 0;
+}
+
+/*
+ * HAKIOS_CAMERA_DSP_RENDER (sys/hakios.camera.h): the pinned frame made into the caller's surface by the DSP. The
+ * caller must be the process that read the frame, and the frame still the pinned one. The frame's size is the
+ * kernel's (the parameters' is replaced), the planes' rows the surface's; the rest the skel checks against the
+ * buffers it is given -- the planes' own sizes -- so that nothing outside them is written whatever the parameters say.
+ */
+static int
+dsp_render(const struct hakios_camera_command *c, struct uio *uio)
+{
+	struct hakios_camera_dsp r;
+	struct hkdsp_isp2 *p;
+	struct dsp_surface *d = NULL;
+	uint8_t *payload = NULL;
+	const uint8_t *gamma;
+	uint32_t frame_bytes, us;
+	uint64_t began, ns;
+	int32_t result = -1;
+	int error = 0, state, at = -1;
+	static uint32_t refused_said;
+
+	if (camera_dsp == 0) {
+		return ENODEV;
+	}
+	state = hakios_cdsp_camera_state();
+	if (dsp_gone || state == HAKIOS_CDSP_CAMERA_GONE || state == HAKIOS_CDSP_CAMERA_OFF) {
+		return ENXIO;
+	}
+	if (state != HAKIOS_CDSP_CAMERA_READY) {
+		return ENODEV;
+	}
+	if (c->bytes < sizeof(r) + sizeof(*p) + 4096 || c->bytes > DSP_PAYLOAD_MAX || uio_resid(uio) < (user_ssize_t)c->bytes) {
+		return EINVAL;
+	}
+	if ((payload = kalloc_data(c->bytes, Z_WAITOK)) == NULL) {
+		return ENOMEM;
+	}
+	if ((error = uiomove((caddr_t)payload, (int)c->bytes, uio)) != 0) {
+		goto out;
+	}
+	memcpy(&r, payload, sizeof(r));
+	if (r.params_bytes < sizeof(*p) || (uint64_t)sizeof(r) + r.params_bytes + 4096 != c->bytes) {
+		error = EINVAL;
+		goto out;
+	}
+	p = (struct hkdsp_isp2 *)(void *)(payload + sizeof(r));
+	gamma = payload + sizeof(r) + r.params_bytes;
+	lck_mtx_lock(&dsp_lock);
+	lck_mtx_lock(&ios_lock);
+	if (dsp_pin >= 0 && place[dsp_pin].state == PLACE_READING && place[dsp_pin].sequence == r.sequence &&
+	    dsp_pin_reader == proc_uniqueid(current_proc()) && ring_is_kept && ios_streaming && ios_mode != NULL) {
+		at = dsp_pin;
+		p->width = ios_mode->width;
+		p->height = ios_mode->height;
+		p->stride = RAW10_STRIDE(ios_mode->width);
+	}
+	frame_bytes = ring_frame_bytes;
+	lck_mtx_unlock(&ios_lock);
+	if (at < 0) {
+		error = ESTALE;
+		goto unlock;
+	}
+	if (!dsp_ring_mapped) {
+		for (int i = 0; i < RING; i++) {
+			dsp_ring_at[i] = hakios_cdsp_map_fixed((unsigned)i, ring_kept + (vm_offset_t)i * DSP_PLACE_BYTES, DSP_PLACE_BYTES);
+			if (dsp_ring_at[i] == 0) {
+				dsp_gone = true;
+			}
+		}
+		if (dsp_gone) {
+			say("camera: the ring could not be put into the DSP's ring slots: the pictures stay on the CPU for this boot\n");
+			error = ENXIO;
+			goto unlock;
+		}
+		dsp_ring_mapped = true;
+		say("camera: the ring is in the DSP's ring slots for the boot (%#llx, %#llx, %#llx)\n", dsp_ring_at[0], dsp_ring_at[1],
+		    dsp_ring_at[2]);
+	}
+	if ((error = dsp_surface_take(r.surface, r.base, &d)) != 0) {
+		goto unlock;
+	}
+	p->y_stride = d->info.row[0];
+	p->uv_stride = d->info.row[1];
+	if (camera_dsp_vtcm != 0) {
+		p->vtcm_bytes = camera_dsp_vtcm << 10;
+	}
+	if (p->out_width > d->info.width[0] || p->out_height > d->info.height[0]) {
+		error = EINVAL;
+		goto unlock;
+	}
+	began = mach_absolute_time();
+	error = hakios_cdsp_camera_render(p, r.params_bytes, gamma, ring_kept + (vm_offset_t)at * DSP_PLACE_BYTES, dsp_ring_at[at],
+	    frame_bytes, (vm_offset_t)d->info.pixels + d->info.offset[0], d->at + d->info.offset[0], d->info.size[0],
+	    (vm_offset_t)d->info.pixels + d->info.offset[1], d->at + d->info.offset[1], d->info.size[1], camera_dsp_ms, &result);
+	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+	us = (uint32_t)(ns / 1000);
+	if (error == ETIMEDOUT) {
+		d->stuck = true;        /* (the DSP may still write it: never unmapped, never let go) */
+		dsp_gone = true;
+		say("camera: the DSP did not answer within %u ms (camera_dsp_ms): its pictures are given up for this boot\n",
+		    camera_dsp_ms);
+	} else if (error == ENXIO) {
+		dsp_gone = hakios_cdsp_camera_state() == HAKIOS_CDSP_CAMERA_GONE;
+	} else if (error == 0 && result != 0) {
+		error = EIO;
+		if (refused_said++ < 8) {
+			say("camera: the DSP refused a picture: %d (%#x)\n", result, (uint32_t)result);
+		}
+	}
+	if (error == 0) {
+		dsp_count.made++;
+		dsp_count.us += us;
+		dsp_count.us_max = us > dsp_count.us_max ? us : dsp_count.us_max;
+		if (dsp_count.made == 1) {
+			say("camera: the DSP's first picture: %ux%u %s, %u us\n", p->out_width, p->out_height,
+			    (p->flags & HKDSP_ISP_VIDEO_RANGE) != 0 ? "420v" : "420f", us);
+		}
+	} else {
+		dsp_count.failed++;
+	}
+unlock:
+	lck_mtx_unlock(&dsp_lock);
+out:
+	kfree_data(payload, c->bytes);
+	return error;
+}
+
 /* The session's end, whatever ended it: the sensor's "off", the blocks, the supplies, the memory. */
 static void
 ios_stop(const char *why)
@@ -3376,7 +3723,18 @@ ios_stop(const char *why)
 	for (int i = 0; i < RING; i++) {
 		place[i].state = PLACE_FREE;
 	}
+	dsp_pin = -1;
 	lck_mtx_unlock(&ios_lock);
+	if (camera_dsp) {
+		lck_mtx_lock(&dsp_lock);
+		dsp_surfaces_drop();
+		if (dsp_count.made + dsp_count.failed != 0) {
+			say("camera: the DSP made %u pictures this session (%llu us each on average, the longest %u us), %u not\n",
+			    dsp_count.made, dsp_count.made ? dsp_count.us / dsp_count.made : 0, dsp_count.us_max, dsp_count.failed);
+		}
+		bzero(&dsp_count, sizeof(dsp_count));
+		lck_mtx_unlock(&dsp_lock);
+	}
 	wakeup(&ios_frames_done);
 	if (!broken && ios_source != SOURCE_CSID_TPG) {
 		(void)sensor_table("off");
@@ -3760,6 +4118,13 @@ camdev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused 
 static int
 camdev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
+	if (camera_dsp) {
+		lck_mtx_lock(&dsp_lock);
+		lck_mtx_lock(&ios_lock);
+		dsp_unpin();
+		lck_mtx_unlock(&ios_lock);
+		lck_mtx_unlock(&dsp_lock);
+	}
 	ios_open = false;
 	ios_wanted = false;
 	wakeup(&ios_open);
@@ -3773,6 +4138,14 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	uint64_t since = ios_ms();
 	int b = -1, error = 0;
 
+	if (camera_dsp) {
+		/* (P6.4) the last frame's pin let go -- after a picture of it the DSP may be making (dsp_lock) */
+		lck_mtx_lock(&dsp_lock);
+		lck_mtx_lock(&ios_lock);
+		dsp_unpin();
+		lck_mtx_unlock(&ios_lock);
+		lck_mtx_unlock(&dsp_lock);
+	}
 	lck_mtx_lock(&ios_lock);
 	ios_last_read = ios_ms();
 	if (!ios_streaming && !ios_wanted) {
@@ -3863,7 +4236,14 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	}
 	lck_mtx_lock(&ios_lock);
 	if (place[b].state == PLACE_READING) {
-		place[b].state = PLACE_READY;
+		if (error == 0 && dsp_pins()) {
+			/* (P6.4) pinned: the DSP may make a picture of it until the next read or the last close */
+			dsp_pin = b;
+			dsp_pin_sequence = place[b].sequence;
+			dsp_pin_reader = proc_uniqueid(current_proc());
+		} else {
+			place[b].state = PLACE_READY;
+		}
 	}
 	ios_last_read = ios_ms();
 	lck_mtx_unlock(&ios_lock);
@@ -3945,6 +4325,9 @@ camdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		lck_mtx_unlock(&ios_lock);
 		wakeup(&ios_open);
 		return 0;
+	}
+	if (c.command == HAKIOS_CAMERA_DSP_RENDER) {
+		return dsp_render(&c, uio);
 	}
 	return EINVAL;
 }
@@ -4236,6 +4619,15 @@ hakios_camera_init(void)
 	uint32_t fake_n = 0;
 
 	fake = level == 5 && PE_parse_boot_argn("cam_fake", &fake_n, sizeof(fake_n)) && fake_n != 0;
+	/* (P6.4) camera_dsp=1: the pictures on the compute DSP (needs cdsp=1); its call's time limit; VTCM for it */
+	if (level == 5 && PE_parse_boot_argn("camera_dsp", &camera_dsp, sizeof(camera_dsp)) && camera_dsp == 1) {
+		(void)PE_parse_boot_argn("camera_dsp_ms", &camera_dsp_ms, sizeof(camera_dsp_ms));
+		(void)PE_parse_boot_argn("camera_dsp_vtcm", &camera_dsp_vtcm, sizeof(camera_dsp_vtcm));
+		camera_dsp_ms = camera_dsp_ms < 20 ? 20 : camera_dsp_ms > 5000 ? 5000 : camera_dsp_ms;
+		camera_dsp_vtcm = camera_dsp_vtcm > 256 ? 256 : camera_dsp_vtcm;
+	} else {
+		camera_dsp = 0;
+	}
 	if (level >= 3) {
 		/*
 		 * Memory in one piece for the host (cam_keep_mb, default 24: a 12-megapixel NV12 picture of cam=5;

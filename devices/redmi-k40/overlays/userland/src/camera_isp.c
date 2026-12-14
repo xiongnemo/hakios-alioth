@@ -12,6 +12,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include "hkdsp_abi.h"          /* (P6.4: = devices/redmi-k40/dsp/hkdsp_abi.h, byte for byte: dsp/build.sh checks it) */
 #include "camera_isp.h"
 
 #define WHITE           959             /* 1023 less the black level of 64 */
@@ -1614,15 +1615,14 @@ isp_tune(struct isp *isp, float lux_index, float cct)
 	isp->lsc.on = true;
 }
 
-#ifdef HKDSP_ABI_H
 /*
  * (P6.4 S0) The compute DSP's PREVIEW2 (devices/redmi-k40/dsp/hkdsp_abi.h, isp2_hvx.c) of the picture isp_render_nv12()
  * makes by cells -- preview_setup()'s road: the same crop, each pixel's cell by the same column and row maps (the half
  * turn in them), pipe_init()'s matrix in 1/65536ths (column 1 halved: the DSP takes G0 + G1), the lens shading grid in
  * 1/2^20ths. colmap: room for width entries, rowmap for height. All rows, strides = width: the caller sets its own.
  * false when the picture is not one of the cells' road (render_line()'s) or not one PREVIEW2 can do -- an odd width,
- * over 4096 pixels across, a gain or matrix out of its range: the CPU renders that one. Compiled only where the DSP's
- * ABI is included first (dsp/test/isp_ref.c now; the camera's DSP road, camera_dsp=1, from S0's second half).
+ * over 4096 pixels across, a gain or matrix out of its range: the CPU renders that one. (camera_device.c's road with
+ * camera_dsp=1; dsp/test/isp_ref.c checks it against the DSP's pictures in dsp-check.)
  */
 bool
 isp_dsp_preview2(const struct isp *isp, const struct hakios_camera_frame *f, uint32_t width, uint32_t height,
@@ -1689,4 +1689,3 @@ isp_dsp_preview2(const struct isp *isp, const struct hakios_camera_frame *f, uin
 	}
 	return true;
 }
-#endif

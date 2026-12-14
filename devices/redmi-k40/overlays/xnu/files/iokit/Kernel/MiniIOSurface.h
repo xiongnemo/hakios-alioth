@@ -221,5 +221,15 @@ void            MiniIOSurfaceUse(MiniIOSurface * surface, int delta);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */
 mach_port_name_t MiniIOSurfaceMakeSendRight(task_t task, MiniIOSurface * surface);
 
+/*
+ * (P6.4) A surface for a device to write its pixels -- the compute DSP, the camera's pictures (bsd/dev/hakios.camera.c,
+ * camera_dsp=1), which declares these the same way: only one whose pixels are the kernel's own memory (not a program's,
+ * not a scan-out slot) and has two planes. Held until hakios_surface_let_go(); its pixel memory (page-aligned) and
+ * size; each plane's offset from it (the surface's offset included), bytes a row, size, width and height. NULL: not one.
+ */
+extern "C" void * hakios_surface_for_device(uint32_t sid, uint8_t ** pixels, uint32_t * bytes, uint32_t * format,
+    uint32_t offset[2], uint32_t row[2], uint32_t size[2], uint32_t width[2], uint32_t height[2]);
+extern "C" void hakios_surface_let_go(void * surface);
+
 
 #endif /* _IOKIT_MINIIOSURFACE_H */

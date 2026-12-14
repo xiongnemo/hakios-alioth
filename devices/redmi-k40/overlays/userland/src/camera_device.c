@@ -48,6 +48,7 @@
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
+#include "hkdsp_abi.h"
 #include "camera_isp.h"
 
 /* boot-arg NAME=N (N at the start of the words or after a space), or otherwise */
@@ -1294,9 +1295,155 @@ static qos_class_t render_qos = QOS_CLASS_USER_INITIATED;
  */
 static uint32_t render_pieces = 8;
 
+/* ---- (P6.4) the pictures by the compute DSP: boot-arg camera_dsp=1 ------------------------------------------------- */
+
+/*
+ * camera_dsp=1 (with the kernel's cdsp=1; notes/cdsp-camera-p64-design.md): a moving picture (420f or 420v: not the
+ * photograph, not BGRA) made by the compute DSP of the frame the kernel pinned at the read, straight into the graph's
+ * buffer (HAKIOS_CAMERA_DSP_RENDER, with camera_isp.c's isp_dsp_preview2() parameters) -- the CPU's whenever the DSP
+ * cannot: a picture isp_dsp_preview2() turns down (zoomed past 1:1 cells, a narrow one), the DSP not up yet (asked
+ * again 300 frames later), an error (three in a row: the CPU for the rest of the session), the road gone for the
+ * boot (ENXIO, ETIMEDOUT). Counted, and said with "time a frame". camera_dsp_cmp=N: every Nth DSP picture of an output
+ * made by the CPU too and compared -- the most they differ per plane (Y, Cb, Cr), and in how many bytes, said.
+ */
+static bool camera_dsp, dsp_boot_off;
+static unsigned camera_dsp_cmp;
+
+#define DSP_MSG_BYTES   (sizeof(struct hakios_camera_command) + sizeof(struct hakios_camera_dsp) + sizeof(struct hkdsp_isp2) + \
+	                 2 * (4096 + 8192) + 4096)
+
+struct dsp_road {
+	uint8_t         *msg;           /* the command, its parameters and maps, the gamma table */
+	bool            off;            /* for the rest of the session */
+	bool            said_waiting;
+	uint32_t        in_row;         /* errors in a row */
+	uint64_t        retry_at;       /* (the DSP not up yet) asked again from this frame on */
+	uint32_t        made, cpu, refused, failed, waiting;    /* since the last "time a frame" */
+	uint64_t        ticks, ticks_max;                       /* the write()s', those made */
+	uint64_t        made_all;
+};
+
+static bool
+dsp_picture(struct dsp_road *d, int device, const struct isp *isp, const struct hakios_camera_frame *f, CVPixelBufferRef pb,
+    uint32_t pf, uint32_t width, uint32_t height, const char *name)
+{
+	struct hakios_camera_command *c;
+	struct hakios_camera_dsp *r;
+	struct hkdsp_isp2 *p;
+	uint16_t *colmap, *rowmap;
+	uint32_t params_bytes;
+	IOSurfaceRef surface;
+	uint64_t t;
+	ssize_t n;
+	int e;
+
+	if (d->off || dsp_boot_off || f->sequence < d->retry_at || width > 4096 || height > 8192) {
+		return false;
+	}
+	if (d->msg == NULL && (d->msg = malloc(DSP_MSG_BYTES)) == NULL) {
+		return false;
+	}
+	if ((surface = CVPixelBufferGetIOSurface(pb)) == NULL) {
+		d->refused++;
+		return false;
+	}
+	c = (struct hakios_camera_command *)(void *)d->msg;
+	r = (struct hakios_camera_dsp *)(void *)(c + 1);
+	p = (struct hkdsp_isp2 *)(void *)(r + 1);
+	colmap = (uint16_t *)(void *)(p + 1);
+	rowmap = colmap + width;
+	if (!isp_dsp_preview2(isp, f, width, height, pf == PF_420V, p, colmap, rowmap)) {
+		d->refused++;
+		return false;
+	}
+	p->y_stride = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+	p->uv_stride = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+	params_bytes = (uint32_t)sizeof(*p) + 2 * (width + height);
+	memcpy((uint8_t *)p + params_bytes, isp->gamma, 4096);
+	memset(c, 0, sizeof(*c));
+	c->command = HAKIOS_CAMERA_DSP_RENDER;
+	c->bytes = (uint32_t)sizeof(*r) + params_bytes + 4096;
+	r->sequence = f->sequence;
+	r->base = (uint64_t)(uintptr_t)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+	r->surface = IOSurfaceGetID(surface);
+	r->params_bytes = params_bytes;
+	t = mach_absolute_time();
+	n = write(device, d->msg, sizeof(*c) + c->bytes);
+	t = mach_absolute_time() - t;
+	if (n == (ssize_t)(sizeof(*c) + c->bytes)) {
+		d->made++;
+		d->made_all++;
+		d->ticks += t;
+		d->ticks_max = t > d->ticks_max ? t : d->ticks_max;
+		d->in_row = 0;
+		if (d->made_all == 1) {
+			say("%s: the DSP's first picture (%ux%u %c%c%c%c)", name, width, height, pf >> 24, pf >> 16 & 255, pf >> 8 & 255,
+			    pf & 255);
+		}
+		return true;
+	}
+	e = errno;
+	if (e == ENODEV) {
+		d->waiting++;
+		d->retry_at = f->sequence + 300;
+		if (!d->said_waiting) {
+			d->said_waiting = true;
+			say("%s: the DSP is not up yet: the CPU's pictures, the DSP asked again every 300 frames", name);
+		}
+		return false;
+	}
+	d->failed++;
+	if (e == ENXIO || e == ETIMEDOUT) {
+		dsp_boot_off = true;
+		say("%s: the DSP's pictures are gone for this boot (%s): the CPU's", name, strerror(e));
+	} else if (++d->in_row >= 3) {
+		d->off = true;
+		say("%s: three DSP pictures in a row failed (the last: %s): the CPU's for the rest of this session", name, strerror(e));
+	} else if (d->failed <= 8) {
+		say("%s: a DSP picture failed (%s): the CPU's for it", name, strerror(e));
+	}
+	return false;
+}
+
+/* camera_dsp_cmp: the CPU's picture of the same frame, compared with the DSP's in the buffer (locked) */
+static void
+dsp_compare(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, CVPixelBufferRef pb, uint32_t pf,
+    uint32_t width, uint32_t height, const char *name)
+{
+	size_t ys = (size_t)width * height, uvs = (size_t)width * ((height + 1) / 2);
+	uint8_t *y = malloc(ys), *uv = malloc(uvs);
+	const uint8_t *dy = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *duv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+	size_t ry = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), ruv = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+	unsigned most[3] = { 0, 0, 0 }, differ[3] = { 0, 0, 0 };
+
+	if (y != NULL && uv != NULL && dy != NULL && duv != NULL) {
+		isp_render_nv12(isp, f, raw, y, width, uv, width, width, height, 0, height, pf == PF_420V);
+		for (uint32_t row = 0; row < height; row++) {
+			for (uint32_t x = 0; x < width; x++) {
+				int d = abs((int)dy[row * ry + x] - (int)y[row * width + x]);
+
+				most[0] = (unsigned)d > most[0] ? (unsigned)d : most[0];
+				differ[0] += d != 0;
+				if (row % 2 == 0) {
+					unsigned k = 1 + (x & 1);
+
+					d = abs((int)duv[row / 2 * ruv + x] - (int)uv[row / 2 * width + x]);
+					most[k] = (unsigned)d > most[k] ? (unsigned)d : most[k];
+					differ[k] += d != 0;
+				}
+			}
+		}
+		say("%s: frame %llu, the DSP's picture vs the CPU's (camera_dsp_cmp): Y at most %u apart (%u of %zu bytes differ), "
+		    "Cb %u (%u), Cr %u (%u)%s", name, (unsigned long long)f->sequence, most[0], differ[0], ys, most[1], differ[1],
+		    most[2], differ[2], most[0] > 2 || most[1] > 2 || most[2] > 2 ? " -- MORE THAN 2 CODES" : "");
+	}
+	free(y);
+	free(uv);
+}
+
 static void
 deliver(struct stream *s, struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
-    CFDictionaryRef metadata)
+    CFDictionaryRef metadata, int device, struct dsp_road *dsp)
 {
 	CVPixelBufferRef pb = output_buffer(out);
 	uint32_t pf, width, height;
@@ -1322,8 +1469,18 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	struct render_job job = { isp, f, raw, pb, pf, width, height, render_pieces,
 		strcmp(out->name, "StillImage") == 0 && pf != PF_BGRA };
 	uint64_t began = mach_absolute_time();
+	bool dsp_road = dsp != NULL && !job.still && pf != PF_BGRA;
 
-	dispatch_apply_f(job.pieces, dispatch_get_global_queue(render_qos, 0), &job, render_piece);
+	if (dsp_road && dsp_picture(dsp, device, isp, f, pb, pf, width, height, out->name)) {
+		if (camera_dsp_cmp != 0 && dsp->made_all % camera_dsp_cmp == 0) {
+			dsp_compare(isp, f, raw, pb, pf, width, height, out->name);
+		}
+	} else {
+		if (dsp_road) {
+			dsp->cpu++;
+		}
+		dispatch_apply_f(job.pieces, dispatch_get_global_queue(render_qos, 0), &job, render_piece);
+	}
 	if (job.still) {
 		static mach_timebase_info_data_t tb;
 
@@ -1766,12 +1923,20 @@ worker(void *context)
 	 */
 	struct { uint64_t read, stats, focus, give, began; uint32_t frames, given; } took = { 0 };
 	mach_timebase_info_data_t tb;
+	struct dsp_road road = { 0 };
 
 	mach_timebase_info(&tb);
 	pthread_setname_np("hakios-camera");
 	if (device < 0) {
 		say("no %s (%s): no frames", HAKIOS_CAMERA_DEVICE, strerror(errno));
 		return NULL;
+	}
+	/* (P6.4) boot-args camera_dsp=1 (the pictures by the compute DSP: the kernel's cdsp=1 too) and camera_dsp_cmp=N */
+	camera_dsp = boot_arg_number("camera_dsp", 0) == 1;
+	camera_dsp_cmp = boot_arg_number("camera_dsp_cmp", 0);
+	if (camera_dsp) {
+		say("the moving pictures by the compute DSP where it can (camera_dsp=1)%s", camera_dsp_cmp ?
+		    ", every Nth also by the CPU and compared (camera_dsp_cmp)" : "");
 	}
 	isp_init(&isp);
 	/* boot-arg cam_stats=N: the exposure's and white balance's statistics from every Nth cell each way (4, the old
@@ -1979,7 +2144,7 @@ worker(void *context)
 			if (still && s->stills_wanted == 0) {
 				continue;
 			}
-			deliver(s, out, &isp, f, raw, metadata);
+			deliver(s, out, &isp, f, raw, metadata, device, camera_dsp ? &road : NULL);
 			if (still) {
 				s->stills_wanted--;
 				say("the photograph is given (%llu so far)", (unsigned long long)++s->stills_given);
@@ -1998,6 +2163,14 @@ worker(void *context)
 			say("time a frame (last %u, %.1f a second, %u given to the graph): read %.2f ms, statistics %.2f, focus "
 			    "%.2f, pictures %.2f", took.frames, wall > 0 ? n300 * 1000 / wall : 0, took.given, took.read * ms / n300,
 			    took.stats * ms / n300, took.focus * ms / n300, took.give * ms / n300);
+			if (camera_dsp) {
+				say("  ... pictures by the DSP %u, by the CPU %u (turned down %u, DSP not up %u, failed %u%s); the DSP's call "
+				    "%.2f ms on average, %.2f at the longest", road.made, road.cpu, road.refused, road.waiting, road.failed,
+				    dsp_boot_off ? ", gone for this boot" : road.off ? ", off for this session" : "",
+				    road.made ? road.ticks * ms / road.made : 0, road.ticks_max * ms);
+				road.made = road.cpu = road.refused = road.waiting = road.failed = 0;
+				road.ticks = road.ticks_max = 0;
+			}
 			memset(&took, 0, sizeof(took));
 		}
 		if (s->frames == 1 || s->frames % 300 == 0) {
@@ -2015,6 +2188,10 @@ worker(void *context)
 		    "pictures %.2f", took.frames, wall > 0 ? nf * 1000 / wall : 0, took.given, took.read * ms / nf,
 		    took.stats * ms / nf, took.focus * ms / nf, took.give * ms / nf);
 	}
+	if (camera_dsp && road.made_all != 0) {
+		say("the DSP made %llu pictures in this session", (unsigned long long)road.made_all);
+	}
+	free(road.msg);
 	free(buffer);
 	close(device);
 	say("the frames stopped (%llu)", s->frames);
