@@ -352,6 +352,11 @@ public:
 	uint32_t        fStatEarlySent, fStatEarlyTaken, fStatSentMax;  /* (fb_swap_early=3) over as the send ended / the flip
 	                                                 * was taken; the highest write pointer seen */
 	bool swapEarly(uint32_t sid);
+	int sentOrTaken(void);                  /* (fb_swap_early=3, fb_triple=2) the surface shown until now read no more? */
+	uint32_t        fTriPrev[2];            /* (fb_triple) the surfaces of the two scanned-out frames before this one */
+	uint32_t        fStatTriFrames, fStatTriThird;  /* ... scanned-out frames; of them in a surface neither of those two */
+	uint32_t        fStatTriEarly, fStatTriAtFlip, fStatTriLate;    /* swaps retired as nothing read their surface again
+	                                                 * (=2), at the next flip taken, =2's test not in time */
 	IOMemoryMap *   fMoreMap;               /* (fb_slots=3/4) the slots the loader took from the firmware's memory */
 	bool aliothDirectTest(void);
 	void aliothMoreSlots(void);
@@ -1003,6 +1008,34 @@ static uint32_t gSwapDoneID, gSwapMadeID;      /* the newest swap done, the newe
 static uint32_t gStatSwapWaitBusy, gStatSwapWaitAsked;
 
 /*
+ * fb_triple (2026-12-15; 0 the default until the owner has looked at it: a display-path change, its first boot with the
+ * owner there). WHY COREANIMATION TURNS TWO SURFACES, from iOS 16.5's QuartzCore (work/notes/ca-triple-1215.md):
+ * IOMFBDisplay keeps three pages (AppleDisplay's constructor: +0x360 = 3) and draws into them in turn, but a page's surface
+ * comes from a pool of buffers (allocate_buffer(), the list at +0x4a0): of those no page holds, the one with the least to
+ * repair -- the one shown last. can_update_() frees at most the next two pages, each once SwapWait(its own swap,
+ * 0x80000000) says that swap is retired (its first such question polled every 100 us for 1 ms, swap_wait_timeout(); the
+ * others asked once); the page of the newest swap it never looks at. Answered "done" at once (fb_triple=0), the page of
+ * the swap before the newest is free at every frame, and its buffer -- the one on the panel while the newest swap waits for
+ * its flip -- is drawn into again: two buffers, and HakiosGPU's guard holds the frame's GPU work until that flip. A third
+ * buffer is made, and then kept in the pool, only when every buffer is held: when the swap before the newest is busy.
+ * SwapWait's flags, as QuartzCore sends them (kern_SwapWait: {swap, flags, 0}): bit 31 a question (clear: a wait that
+ * blocks, whose answer CoreAnimation does not look at); bit 0 complete -- on the panel -- instead of retired (0x80000001:
+ * the newest swap's, for finished_update()'s seed); bit 1 all swaps (swap 0: 0x80000003 in is_ready()).
+ * 1: answered by those flags: retired when the flip of a newer swap is taken (or once the frame was copied here: its
+ * surfaces read no more); complete when its own flip is taken; a blocking wait at once, as before. (fb_swap_wait=1, which
+ * answered every question as "retired", gave three surfaces in turn and no held GPU work in census c20 -- logs/153508 --
+ * and 30-60 % more swaps a refresh late in Control Center.)
+ * 2: 1, and a swap scanned out is retired as soon as nothing reads its surface again: the flip after it issued and the
+ * panel sent the surface whole, or that flip taken (fb_swap_early=3's test, now for every frame) -- HakiosGPU's guard
+ * given up at that moment (as fb_swap_async=2). CoreAnimation then draws into the surface shown last whenever that is
+ * safe, and into a third one only when the frame before has not been flipped to yet as it begins the next: the frames the
+ * guard holds today. With fb_triple, fb_swap_wait is not read.
+ */
+static TUNABLE(uint32_t, gTriple, "fb_triple", 0);
+static uint32_t gSwapShownID;           /* (fb_triple) the newest swap whose frame is on the panel (its flip taken) */
+static uint32_t gStatTriAsk[4], gStatTriBusy[4];        /* (fb_triple) SwapWait: retired? complete? all? blocking */
+
+/*
  * fb_swap_async=1 (2026-11-19; 0 the default until the owner has looked at it): CoreAnimation's own frames (one layer of
  * the display's size, in a surface with a scan-out slot) are over in SwapEnd once they are queued here, not once the GPU
  * has drawn them and their flip is issued. Measured before (census c16, Control Center): its display thread waited in
@@ -1090,6 +1123,60 @@ swapPending(uint32_t id)
 	       (int32_t) (made - id) >= 0;
 }
 
+/* (fb_triple) a swap's frame is on the panel (frameInfoPresented(); a flip not seen taken in time counts too) */
+static void
+swapShown(uint32_t id)
+{
+	uint32_t was = __atomic_load_n(&gSwapShownID, __ATOMIC_RELAXED);
+
+	if (id != 0 && (was == 0 || (int32_t) (id - was) > 0)) {
+		__atomic_store_n(&gSwapShownID, id, __ATOMIC_RELEASE);
+	}
+}
+
+/*
+ * (fb_triple) SwapWait(id, flags): busy? Only one of the last 8 swaps made and not yet retired / complete is busy:
+ * anything else (begun and not made, cancelled, a count gone wrong) is done, so that nothing can hold CoreAnimation.
+ */
+static bool
+swapBusyTriple(IOMobileFramebuffer * fb, uint32_t id, uint32_t flags)
+{
+	uint32_t made = __atomic_load_n(&gSwapMadeID, __ATOMIC_ACQUIRE);
+	uint32_t done = __atomic_load_n(&gSwapDoneID, __ATOMIC_ACQUIRE);
+	uint32_t shown = __atomic_load_n(&gSwapShownID, __ATOMIC_ACQUIRE);
+	unsigned kind = !(flags & 0x80000000u) ? 3 : (flags & 2) ? 2 : (flags & 1) ? 1 : 0;
+	uint32_t ref = 0;
+	bool busy = false;
+
+	if (kind == 2) {
+		id = made;                      /* all of them: the newest made, complete (it is never retired while the newest) */
+	}
+	if (kind != 3 && id != 0 && made != 0 && (int32_t) (made - id) >= 0) {
+		if (kind == 0) {
+			ref = done;
+		} else {
+			/* complete: on the panel, or retired (a frame never shown, or one before a frame shown); a frame copied here is
+			 * done with its surfaces before its flip is taken: that one by its flip alone */
+			bool pending = fb->fFlipPending && id == fb->fPendingSwapID;
+
+			ref = shown;
+			if (!pending && done != 0 && (ref == 0 || (int32_t) (done - ref) > 0)) {
+				ref = done;
+			}
+			if (pending && (ref == 0 || (int32_t) (id - ref) > 0) && alioth_flip_taken()) {
+				swapShown(id);
+				ref = id;
+			}
+		}
+		busy = ref != 0 && (int32_t) (id - ref) > 0 && (int32_t) (id - ref) <= 8;
+	}
+	__atomic_add_fetch(&gStatTriAsk[kind], 1, __ATOMIC_RELAXED);
+	if (busy) {
+		__atomic_add_fetch(&gStatTriBusy[kind], 1, __ATOMIC_RELAXED);
+	}
+	return busy;
+}
+
 bool
 IOMobileFramebuffer::swapEarly(uint32_t sid)
 {
@@ -1098,6 +1185,36 @@ IOMobileFramebuffer::swapEarly(uint32_t sid)
 	fEarlyPrev[1] = fEarlyPrev[0];
 	fEarlyPrev[0] = sid;
 	return gSwapEarly == 2 || ((gSwapEarly == 1 || gSwapEarly == 3) && turn);
+}
+
+/*
+ * (fb_swap_early=3, fb_triple=2; right after a flip is issued) Is the surface shown until now read no more? The panel is in
+ * command mode: at a TE the engine sends it the surface it has, and is idle after until the next TE, at which it takes the
+ * flip just issued -- so that surface is free as soon as the send is over (the write pointer at the panel's height), or
+ * once the flip is taken, whichever comes first; a frame at most (a still panel with refresh_idle sends nothing: free at
+ * once). 2: the flip taken, 1: the send over, 0: neither within 10 ms.
+ */
+int
+IOMobileFramebuffer::sentOrTaken(void)
+{
+	uint64_t asked = mach_absolute_time(), limit;
+
+	nanoseconds_to_absolutetime(10 * NSEC_PER_MSEC, &limit);
+	for (;;) {
+		uint32_t line = alioth_panel_line();
+
+		fStatSentMax = line > fStatSentMax ? line : fStatSentMax;
+		if (alioth_flip_taken()) {
+			return 2;
+		}
+		if (line >= fPanelHeight) {
+			return 1;
+		}
+		if (mach_absolute_time() - asked >= limit) {
+			return 0;
+		}
+		delay_for_interval(100, NSEC_PER_USEC);
+	}
 }
 
 void
@@ -2008,6 +2125,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		} else {
 			fFlipMissed++;
 			fStatScanMissed++;
+			if (gTriple != 0) {
+				swapShown(fPendingSwapID);      /* (fb_triple: not held "not complete" for good) */
+			}
 		}
 		fFlipPending = false;
 	}
@@ -2168,33 +2288,25 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		MiniIOSurface * held = MiniIOSurfaceCopy(direct->sid);
 		fStatEarlyRisk += fEarlyShown != 0 && direct->sid == fEarlyShown;
 		fEarlyShown = 0;
+		if (gTriple != 0) {
+			/* (fb_triple) a frame in a third surface: neither of the two before's, and those two different */
+			fStatTriFrames++;
+			fStatTriThird += direct->sid != fTriPrev[0] && direct->sid != fTriPrev[1] && fTriPrev[0] != fTriPrev[1] &&
+			    fTriPrev[1] != 0;
+			fTriPrev[1] = fTriPrev[0];
+			fTriPrev[0] = direct->sid;
+		}
 		bool early = swapEarly(direct->sid);
-		bool freed = false;             /* (the loop below saw the surface shown until now read no more) */
+		bool freed = false;             /* (the test below saw the surface shown until now read no more) */
+		bool retiredEarly = false;      /* (fb_triple=2: its swap retired then) */
 		if (!early && gSwapEarly == 3 && fDirectHeld != NULL) {
 			/* fb_swap_early=3: the surface shown until now is free once the panel has been sent all of it, or the
 			 * flip is taken -- a frame at most (a still panel with refresh_idle sends nothing: free at once) */
-			uint64_t asked = mach_absolute_time(), limit;
+			int got = sentOrTaken();
 
-			nanoseconds_to_absolutetime(10 * NSEC_PER_MSEC, &limit);
-			for (;;) {
-				uint32_t line = alioth_panel_line();
-
-				fStatSentMax = line > fStatSentMax ? line : fStatSentMax;
-				if (alioth_flip_taken()) {
-					fStatEarlyTaken++;
-					freed = true;
-					break;
-				}
-				if (line >= fPanelHeight) {
-					fStatEarlySent++;
-					freed = true;
-					break;
-				}
-				if (mach_absolute_time() - asked >= limit) {
-					break;
-				}
-				delay_for_interval(100, NSEC_PER_USEC);
-			}
+			fStatEarlyTaken += got == 2;
+			fStatEarlySent += got == 1;
+			freed = got != 0;
 			early = true;
 		}
 		if (early) {
@@ -2203,13 +2315,22 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			stagedReleased = true;
 			fStatEarly++;
 		}
-		if (gSwapAsync >= 2 && freed) {
+		if (gTriple >= 2 && !freed && fDirectHeld != NULL) {
+			/*
+			 * fb_triple=2: the same test for a frame whose swap was over at once (three surfaces in turn, or another
+			 * fb_swap_early), so that the surface shown until now is retired as soon as nothing reads it again. (Its
+			 * swap already over: CoreAnimation does not wait for this, the presenter would wait for the flip anyway.)
+			 */
+			freed = sentOrTaken() != 0;
+		}
+		if ((gSwapAsync >= 2 || (gTriple >= 2 && gSwapAsync != 0)) && freed) {
 			/*
 			 * fb_swap_async=2: the surface shown until now is read no more -- fb_swap_early=3's own test above: the panel
 			 * has been sent all of it (the engine takes this flip at the next TE), or the flip is taken -- so it is not
 			 * guarded any longer, and this frame's is from now if a newer frame has come. With two surfaces in turn,
 			 * the next frame's GPU work then starts as soon as this one's is done, not at the TE that takes it.
 			 * (Only when the test said so: frames in three in turn and the test's timeout keep =1's road below.)
+			 * (fb_triple=2: with any fb_swap_async, frames in three in turn too: the guard goes as the swap is retired.)
 			 */
 			IOLockLock(fSwapLock);
 			fPanelSid = direct->sid;
@@ -2220,6 +2341,17 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			hakios_gpu_scan_guard(__atomic_load_n(&gSwapMadeID, __ATOMIC_ACQUIRE) != fPanelSwap ? fPanelSid : 0);
 			IOLockUnlock(fSwapLock);
 			fStatAsyncFreed++;
+		}
+		if (gTriple >= 2 && fDirectHeld != NULL) {
+			if (freed) {
+				/* fb_triple=2: the swap shown until now is retired -- after its guard went, above: CoreAnimation may draw
+				 * into its surface again at once */
+				swapDone(fDirectHeldID);
+				retiredEarly = true;
+				fStatTriEarly++;
+			} else {
+				fStatTriLate++;         /* (retired at the flip taken, below, as with 1) */
+			}
 		}
 		shown = mach_absolute_time();
 		if (alioth_flip_wait(40000)) {
@@ -2233,11 +2365,15 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		} else {
 			fFlipMissed++;
 			fStatScanMissed++;
+			if (gTriple != 0) {
+				swapShown(swapWord(swap, SWAP_ID));     /* (fb_triple: not held "not complete" for good) */
+			}
 		}
 		if (fDirectHeld != NULL) {
 			MiniIOSurfaceUse(fDirectHeld, -1);
 			MiniIOSurfaceDrop(fDirectHeld);
 			swapDone(fDirectHeldID);        /* (its surface read no more: the flip after it is taken) */
+			fStatTriAtFlip += gTriple != 0 && !retiredEarly;
 		}
 		fDirectHeld = held;
 		fDirectHeldID = swapWord(swap, SWAP_ID);
@@ -2397,6 +2533,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				fDirectOn = false;
 				(void) alioth_flip_wait(40000);
 				fEarlyPrev[0] = fEarlyPrev[1] = fEarlyShown = 0;
+				fTriPrev[0] = fTriPrev[1] = 0;
 				if (fDirectHeld != NULL) {
 					MiniIOSurfaceUse(fDirectHeld, -1);
 					MiniIOSurfaceDrop(fDirectHeld);
@@ -2500,6 +2637,25 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			    "(=2) (the GPU's held submissions: HakiosGPU's line)\n", gSwapAsync, fStatAsync, fStatAsyncNot, turned,
 			    fStatAsyncFreed);
 			fStatAsync = fStatAsyncNot = fStatAsyncFreed = 0;
+		}
+		if (gTriple != 0) {
+			/* (fb_triple) how many surfaces CoreAnimation turned, how often a third one, and what SwapWait answered */
+			unsigned turned = 0;
+			uint32_t ask[4], busy[4];
+
+			while (turned < 8 && fStatSurfaces[turned] != 0) {
+				turned++;
+			}
+			for (unsigned i = 0; i < 4; i++) {
+				ask[i] = __atomic_exchange_n(&gStatTriAsk[i], 0, __ATOMIC_RELAXED);
+				busy[i] = __atomic_exchange_n(&gStatTriBusy[i], 0, __ATOMIC_RELAXED);
+			}
+			IOLog("MiniIOMobileFramebuffer: fb_triple=%u: CoreAnimation's frames in %u surfaces in turn, %u of %u scanned out "
+			    "in a third one (neither of the two before's); SwapWait asked retired %u times (%u busy), complete %u (%u busy), "
+			    "all %u (%u busy), %u blocking waits answered at once; %u swaps retired as nothing read their surface again "
+			    "(=2), %u at the next flip, %u of =2's tests not in time\n", gTriple, turned, fStatTriThird, fStatTriFrames,
+			    ask[0], busy[0], ask[1], busy[1], ask[2], busy[2], ask[3], fStatTriEarly, fStatTriAtFlip, fStatTriLate);
+			fStatTriFrames = fStatTriThird = fStatTriEarly = fStatTriAtFlip = fStatTriLate = 0;
 		}
 		if (gCaAsync != 0) {
 			/* (ca_metal_async=1) what the frames' promises of GPU work came to (the guard's side: HakiosGPU's line) */
@@ -2656,6 +2812,9 @@ frameInfoPresented(uint32_t swapID, uint64_t when)
 	IOMobileFramebufferUserClient * client;
 	uint64_t delta = gFrameInfoLast != 0 && when > gFrameInfoLast ? when - gFrameInfoLast : 0;
 
+	if (gTriple != 0) {
+		swapShown(swapID);              /* (fb_triple: complete, for SwapWait) */
+	}
 	if (gPresentLead != 0) {
 		uint64_t lead;
 
@@ -3266,9 +3425,10 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		fOwner->present((const uint8_t *) args->structureInput);
 		return kIOReturnSuccess;
 
-	case kFBMethodSwapWait:                         /* {swap, flags, timeout}: is that swap done? (fb_swap_wait; else: yes, at once) */
+	case kFBMethodSwapWait:                         /* {swap, flags, timeout}: is that swap done? (fb_triple, fb_swap_wait; else: yes, at once) */
 	{
-		bool busy = args->scalarInputCount > 0 && swapPending((uint32_t) in[0]);
+		bool busy = args->scalarInputCount > 0 && (gTriple != 0 ? swapBusyTriple(fOwner, (uint32_t) in[0],
+		    args->scalarInputCount > 1 ? (uint32_t) in[1] : 0x80000000u) : swapPending((uint32_t) in[0]));
 
 		if (gTouchLat) {
 			hakios_tl("tl: w %llu %#llx %#llx at %llu%s\n", args->scalarInputCount > 0 ? in[0] : 0,
