@@ -791,6 +791,7 @@ enum { ST_ENCODE, ST_RUN, ST_DRAW, ST_FLUSH, ST_GPU, ST_FINISH, ST_WAIT, ST_LOCK
 	 * this one reads what it drew */
 	ST_DRAW_FIRST, ST_N };
 static bool alioth_stats_on;
+static bool alioth_census_on;          /* (2026-12-15) metal_census=1 beside metal_stats=1: the S2.1 census lines */
 /* (the K40's, 11-16) and the longest of each in the window: a pipeline made, or a first draw compiling its shader
  * variant, mid-animation is one long stall, not a higher average */
 static uint64_t alioth_stats_t[ST_N], alioth_stats_n[ST_N], alioth_stats_max[ST_N], alioth_stats_buffers,
@@ -1566,7 +1567,7 @@ alioth_census_made(id texture, MTLTextureDescriptor *d, BOOL lazy)
 	char key[160], line[320];
 	size_t k = 0, used = 0;
 
-	if (!alioth_stats_on || texture == nil) {
+	if (!alioth_census_on || texture == nil) {
 		return;
 	}
 	alioth_census_add(key, sizeof(key), &k, "%lu %lu %d ", (unsigned long)[d textureType], (unsigned long)[d usage],
@@ -1590,7 +1591,7 @@ alioth_census_upload(id texture, MTLRegion region, NSUInteger level, const void 
 	char key[96], line[400];
 	size_t k = 0, used = 0;
 
-	if (!alioth_stats_on || t == nil || bytes == NULL) {
+	if (!alioth_census_on || t == nil || bytes == NULL) {
 		return;
 	}
 	NSUInteger format = [t pixelFormat], texel = alioth_texel_bytes(format);
@@ -1643,7 +1644,7 @@ alioth_census_draw(id pipeline, NSUInteger primitive, const id *textures, unsign
 	char key[600], line[900];
 	size_t k = 0, used = 0;
 
-	if (!alioth_stats_on) {
+	if (!alioth_census_on) {
 		return;
 	}
 	NSString *label = [pipeline respondsToSelector:@selector(label)] ? [pipeline label] : nil;
@@ -2421,6 +2422,9 @@ alioth_stats_setup(void)
 			alioth_next_drawable_imp = (id (*)(id, SEL))method_setImplementation(m, (IMP)alioth_next_drawable);
 		}
 		alioth_stats_on = true;
+		/* (2026-12-15) the census formatted a key for every draw and texture to find shapes not said yet: ~8 % of
+		 * CoreAnimation's display thread (psample), inside the very encode time these lines report -- on request now */
+		alioth_census_on = strstr(args, "metal_census=1") != NULL;
 		rw_print("metal_stats=1: where command buffers' time goes, a line every 2 s (-nextDrawable %s)\n",
 		         m != NULL ? "timed too" : "not found, not timed");
 		alioth_time_functions(YES);     /* (2026-12-13, S2.4) */
