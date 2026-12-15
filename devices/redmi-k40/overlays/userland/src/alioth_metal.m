@@ -4783,6 +4783,32 @@ alioth_metal_plugin_strict_once(void)
  * raster order groups: not here either); 6 + Apple5 Common3; 7 + Apple6 Metal3; 8 + Apple7; 9 + Apple8.
  */
 /*
+ * (2026-12-15) Is the code at `ret` in MPSCore? dladdr() walks the image's symbols (dyld's findClosestSymbol), and
+ * -supportsFamily: is asked many times a frame for CoreAnimation (Metal's MTLPixelFormatGetInfoForFeatureSetQuery):
+ * that walk was ~6 % of backboardd's display thread in home flicks on the Metal compositor (psample, 12-15). The
+ * answer depends only on the image the address lies in, so it is kept per return address -- 32 slots, the address
+ * and the answer in one word (an instruction address is 4-byte aligned: bit 0 is free), so a reader never pairs one
+ * address with another's answer; a slot taken over by another address is only asked again.
+ */
+static BOOL
+alioth_caller_is_mps(const void *ret)
+{
+	static uintptr_t kept[32];
+	uintptr_t a = (uintptr_t)ret & ~(uintptr_t)1;
+	unsigned slot = (unsigned)((a >> 2) ^ (a >> 9)) & 31;
+	uintptr_t k = __atomic_load_n(&kept[slot], __ATOMIC_RELAXED);
+	Dl_info info;
+
+	if (k != 0 && (k & ~(uintptr_t)1) == a) {
+		return (k & 1) != 0;
+	}
+	BOOL mps = dladdr(ret, &info) != 0 && info.dli_fname != NULL && strstr(info.dli_fname, "/MPSCore.framework/") != NULL;
+
+	__atomic_store_n(&kept[slot], a | (mps ? 1 : 0), __ATOMIC_RELAXED);
+	return mps;
+}
+
+/*
  * (the K40's) MPS asks the device's families through this -- MPSDevice::GetMPSDevice, Apple8 down to Apple2 -- and is
  * told none. MPSImage's and MPSNeuralNetwork's kernels are not in the system as AIR (iOS 16.5's IPSW has a metallib for
  * MPSFunctions, MPSMatrix and MPSRayIntersector only; an AGX device's driver supplies the rest), so with Apple2
@@ -4792,10 +4818,7 @@ alioth_metal_plugin_strict_once(void)
  */
 - (BOOL)supportsFamily:(MTLGPUFamily)family
 {
-	Dl_info info;
-
-	if (dladdr(__builtin_return_address(0), &info) != 0 && info.dli_fname != NULL &&
-	    strstr(info.dli_fname, "/MPSCore.framework/") != NULL) {
+	if (alioth_caller_is_mps(__builtin_return_address(0))) {
 		return NO;
 	}
 	/*
