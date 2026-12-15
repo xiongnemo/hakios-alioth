@@ -24,6 +24,9 @@ bool ml_cpu_idle_time(int cpu_id, uint64_t *idle) { (void)cpu_id; *idle = 0; ret
 volatile bool hakios_gov_napping;                /* (hakios.input.c's: the governor's, not run here) */
 volatile uint64_t hakios_input_at;
 
+typedef int lck_mtx_t;
+lck_mtx_t hakios_rsc_lock;                      /* (hakios.wifi.c's: ddr_demand's votes, ddr_demand_test.c's) */
+
 /* the cores the kernel has, as the device tree lists them (the K40's: the prime core 7 first, then 1..6) */
 typedef struct { uint32_t phys_id, l2_access_penalty; } ml_topology_cpu_t;
 typedef struct { unsigned int num_cpus; ml_topology_cpu_t cpus[MAX_CPUS]; } ml_topology_info_t;

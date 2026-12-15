@@ -4652,6 +4652,13 @@ hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
 #define GPU_GOV_DOWN_MS         150
 #define GPU_GOV_IDLE_MS         100
 #define GPU_GOV_TOUCH_MS        500
+/*
+ * (2026-12-16, boot-arg ddr_demand=1, hakios.cpufreq.c; after lingchenma/hackios-xnu-kernel-umi 32ca205, Mi 10) a look
+ * that finds the GPU above its lowest level, or GPU_GOV_DDR_BUSY percent busy or more, is a reason for the memory's full
+ * vote: hakios_ddr_busy() raises it at once if it was low, and holds it for ddr_hold_ms. Without the boot-arg it returns.
+ */
+#define GPU_GOV_DDR_BUSY        15
+extern void hakios_ddr_busy(void);
 
 extern volatile uint64_t hakios_input_at;       /* hakios.input.c: the last touch or button */
 /*
@@ -4783,6 +4790,9 @@ gpu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 				    gov_khz[gov_level] / 1000);
 				gov_running = false;
 			}
+		}
+		if (gov_level > 1 || pct >= GPU_GOV_DDR_BUSY) {
+			hakios_ddr_busy();              /* (ddr_demand=1: the memory's full vote while the GPU works) */
 		}
 		nap_next = gov_idle_on && gov_level == 1 && now - idle_since >= idle_window &&
 		    !(input_at != 0 && now - input_at < touch_window);

@@ -19,6 +19,7 @@ HT_IOKIT_STUBS="IOKit/IOLib.h IOKit/IOPlatformExpert.h IOKit/pwr_mgt/IOPM.h IOKi
 HT_CC=${CC:-cc}
 HT_CXX=${CXX:-c++}
 HT_NICE="nice -n 19"            # (the owner's rule: keep this computer's CPU light)
+HT_TESTS="$HT_TESTS ddr_demand_test"    # (2026-12-16: ddr_demand=1, the memory's vote by demand in hakios.cpufreq.c)
 
 # ht_sources DIR WHAT: the overlay's files under DIR/src; WHAT is "worktree" or a revision (HEAD, a hash ...)
 ht_sources() {

@@ -134,6 +134,41 @@ m cpufreq_sleep_test $F 'if (sleep_on && clock_on) {' 'if (sleep_on) {' \
 	'the hook given with sleep_clock=0'
 m cpufreq_sleep_test $F '*(volatile uint32_t *)(epss_base[domain] + EPSS_PERF_STATE + 4 * i) = sleep_saved[i];' 'epss_write(domain, epss_top[domain]);' \
 	'on waking the group put at its top, the thermal cap and the governor overruled'
+# (2026-12-16) ddr_demand=1
+m ddr_demand_test $F 'if (!ddr_on_demand || hakios_screen_off) {' 'if (!ddr_on_demand) {' \
+	'the GPU counted busy with the display off'
+m ddr_demand_test $F 'busy = busy || (epss_top[d] >= 0 && busy_pct[d] >= ddr_cpu_pct);' 'busy = busy || (epss_top[d] >= 0 && busy_pct[d] > ddr_cpu_pct);' \
+	'a core at exactly ddr_cpu_pct not busy'
+m ddr_demand_test $F 'busy = busy || (epss_top[d] >= 0 && busy_pct[d] >= ddr_cpu_pct);' 'busy = busy || busy_pct[d] >= ddr_cpu_pct;' \
+	'the load of a group not raised counted'
+m ddr_demand_test $F 'if (!hakios_screen_off && (busy || touched)) {' 'if (!hakios_screen_off && busy) {' \
+	'a touch does not raise the vote'
+m ddr_demand_test $F 'want == ddr_on_vote || ddr_failures < 3' 'want == ddr_on_vote || ddr_failures < 30' \
+	'lowering tried again after three failures'
+m ddr_demand_test $F 'want == ddr_on_vote || ddr_failures < 3' 'ddr_failures < 3' \
+	'the full vote not put back after three failures'
+m ddr_demand_test $F 'ddr_failures == 10 && ddr_on_demand' 'ddr_failures == 11 && ddr_on_demand' \
+	'not off after ten failures'
+m ddr_demand_test $F 'done = ddr_voted && ddr_rpmh_write(address, data, 2);' 'done = ddr_voted && ddr_rpmh_write(address, data, 3);' \
+	'three commands sent where there are two (a read past the arrays)'
+m ddr_demand_test $F 'ddr_hold_ms = MIN(MAX(hold_ms, DDR_HOLD_MS_LEAST), DDR_HOLD_MS_MOST);' 'ddr_hold_ms = MIN(hold_ms, DDR_HOLD_MS_MOST);' \
+	'a hold under 250 ms taken'
+m ddr_demand_test $F 'os_atomic_store(&ddr_busy_until, now + ddr_hold, relaxed);' ';' \
+	'the display coming on not busy: the vote lowered at once'
+m ddr_demand_test $F 'ddr_books(error == 0 ? vote : 0, now);' 'ddr_books(vote, now);' \
+	'a failed vote of the display taken as in force'
+m ddr_demand_test $F 'ddr_books(at_boot && !hakios_screen_off ? ddr_on_vote : 0, now);' 'ddr_books(ddr_on_vote, now);' \
+	'switched on at run time, the vote in force taken to be the full one'
+m ddr_demand_test $F 'if (!hakios_screen_off && ddr_voted && ddr_current != ddr_on_vote) {' 'if (0) {' \
+	'switched off at run time, the full vote not put back'
+m ddr_demand_test $F 'if (ddr_switch_lines < DDR_SWITCH_LINES) {' 'if (1) {' \
+	'a line for every switch'
+m ddr_demand_test $F 'ddr_full_from = vote == ddr_on_vote ? now : 0;' 'ddr_full_from = now;' \
+	'the time at the low vote counted as the full vote'
+m ddr_demand_test $F '} else if (ddr_low_vote == 0 || ddr_low_vote >= ddr_on_vote) {' '} else if (ddr_low_vote == 0) {' \
+	'a ddr_low over the full vote taken'
+m ddr_demand_test $F '} else if (!ddr_gov) {' '} else if (0) {' \
+	'taken without the CPU governor (nothing would ever lower it)'
 
 F=iokit/Kernel/hakios.battery.cpp
 m battery_time_test $F 'now_ns - time_began_ns >= 30ull * NSEC_PER_SEC' 'now_ns - time_began_ns >= 10ull * NSEC_PER_SEC' \
