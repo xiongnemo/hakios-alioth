@@ -2298,6 +2298,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 		bool early = swapEarly(direct->sid);
 		bool freed = false;             /* (the test below saw the surface shown until now read no more) */
+		bool tested = false;            /* (... made it: once a frame) */
 		bool retiredEarly = false;      /* (fb_triple=2: its swap retired then) */
 		if (!early && gSwapEarly == 3 && fDirectHeld != NULL) {
 			/* fb_swap_early=3: the surface shown until now is free once the panel has been sent all of it, or the
@@ -2307,6 +2308,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fStatEarlyTaken += got == 2;
 			fStatEarlySent += got == 1;
 			freed = got != 0;
+			tested = true;
 			early = true;
 		}
 		if (early) {
@@ -2315,7 +2317,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			stagedReleased = true;
 			fStatEarly++;
 		}
-		if (gTriple >= 2 && !freed && fDirectHeld != NULL) {
+		if (gTriple >= 2 && !tested && fDirectHeld != NULL) {
 			/*
 			 * fb_triple=2: the same test for a frame whose swap was over at once (three surfaces in turn, or another
 			 * fb_swap_early), so that the surface shown until now is retired as soon as nothing reads it again. (Its
