@@ -385,6 +385,9 @@ FFT-infra 的 QcomXnuUsbDebug（USB 设备驱动）和 [Mesa](https://mesa3d.org
 
 在「设置」里选择和切换 Wi-Fi 网络：[SunStarJ](https://github.com/SunStarJ)。
 
+亮屏时内存带宽按需投票（`ddr_demand`，默认关，2026-12-16）：参照 [lingchenma/hackios-xnu-kernel-umi](https://github.com/lingchenma/hackios-xnu-kernel-umi)
+里小米 10 移植的待机改动（32ca205）。
+
 碎片化安装下的 DSU 数据区：[@jiesenx](https://github.com/jiesenx)（[issue #8](https://github.com/xiongnemo/hakios-alioth/issues/8)）。他发现 MIUI 的 gsi_tool 会把 48 GiB 的 `userdata_gsi` 分成 7692 个 extent，超过了 loader 的上限，并测试了提高后的上限。
 
 推动了这个移植的报告：[@Potato4096](https://github.com/Potato4096)（[issue #1](https://github.com/xiongnemo/hakios-alioth/issues/1)：USB 主机模式，起因是一台触摸屏坏了的手机）、[@Sucharek233](https://github.com/Sucharek233)（[issue #2](https://github.com/xiongnemo/hakios-alioth/issues/2)：一个基带能用的主线 Linux 移植，蜂窝网络的线索）、[@jiesenx](https://github.com/jiesenx)（[issue #3](https://github.com/xiongnemo/hakios-alioth/issues/3)：第一块换过的 FocalTech 屏，靠他的日志让触摸能用了）。

@@ -431,6 +431,9 @@ The compute DSP's FastRPC caller (`cdsp=1`; checks 1-3 pass on the phone, 2026-1
 
 Wi-Fi networks chosen and switched in Settings: [SunStarJ](https://github.com/SunStarJ).
 
+The memory's vote by demand with the display on (`ddr_demand`, off by default, 2026-12-16): after the Mi 10 port's standby
+work in [lingchenma/hackios-xnu-kernel-umi](https://github.com/lingchenma/hackios-xnu-kernel-umi) (32ca205).
+
 The DSU data area on a fragmented install: [@jiesenx](https://github.com/jiesenx) ([issue #8](https://github.com/xiongnemo/hakios-alioth/issues/8)),
 who found that MIUI's gsi_tool can lay a 48 GiB `userdata_gsi` out in 7692 extents, more than the loader kept, and tested the
 higher limit.
