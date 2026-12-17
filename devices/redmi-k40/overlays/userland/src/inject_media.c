@@ -472,7 +472,8 @@ image_queue_no_fence(id self, SEL selector, BOOL enabled)
 }
 
 /*
- * (2026-12-14) boot-arg cam_noprimary=1 (off by default): a preview connection's "primary capture rect" is answered NO
+ * (2026-12-14) boot-arg cam_noprimary (ON by default since 2026-12-17, the owner's word; `cam_noprimary=0` turns it off;
+ * until then cam_noprimary=1, off): a preview connection's "primary capture rect" is answered NO
  * here, so mediaserverd builds Magnifier's preview as it builds Camera's. Magnifier's AVSpatialOverCaptureVideoPreviewLayer
  * makes AVFoundation set primaryCaptureRectModificationEnabled on the connection's FigCaptureVideoPreviewSinkConfiguration,
  * and every use of that flag in CMCapture asks this getter (the two direct ivar reads are -description and the XPC
@@ -871,6 +872,7 @@ static struct replacement {
 	bool instance;                  /* an instance method, not a class method */
 	bool done;
 	const char *only_with;          /* (12-14) replaced only with this boot-arg; NULL: always */
+	const char *off_with;           /* (12-17) on by default: NOT replaced when this word is on the boot line */
 } replacements[] = {
 	{ "BWCoreImageFilterRenderer", "prewarmPortraitFilterVersion:semanticStyleFilters:", 0x1a2115c0cUL,
 	  (IMP)prewarm_portrait_filter, NULL, false, false },
@@ -888,7 +890,7 @@ static struct replacement {
 	{ "BWImageQueueSinkNode", "setFenceSupportEnabled:", 0x1a1f83430UL, (IMP)image_queue_no_fence,
 	  (IMP *)&original_set_fence_support, true, false, "cam_nofence=1" },
 	{ "FigCaptureVideoPreviewSinkConfiguration", "primaryCaptureRectModificationEnabled", 0x1a1e9db20UL,
-	  (IMP)no_primary_rect, (IMP *)&original_primary_rect_enabled, true, false, "cam_noprimary=1" },
+	  (IMP)no_primary_rect, (IMP *)&original_primary_rect_enabled, true, false, NULL, "cam_noprimary=0" },
 	{ "BWImageQueueSinkNode", "renderSampleBuffer:forInput:", 0x1a1eb16e0UL, (IMP)sink_render,
 	  (IMP *)&original_sink_render, true, false, "cam_sinklog=1" },
 	{ "FigCapturePreviewSinkPipeline", "imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration", 0x1a1f8632cUL,
@@ -916,6 +918,9 @@ image_added(__unused const struct mach_header *header, __unused intptr_t image_s
 		r->done = true;
 		if (r->only_with != NULL && !boot_word(r->only_with)) {
 			continue;               /* (off: its boot-arg is not given) */
+		}
+		if (r->off_with != NULL && boot_word(r->off_with)) {
+			continue;               /* (12-17: on by default, its =0 given) */
 		}
 		method = r->instance ? class_getInstanceMethod(cls, sel_registerName(r->selector)) :
 		    class_getClassMethod(cls, sel_registerName(r->selector));
