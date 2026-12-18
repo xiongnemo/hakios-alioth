@@ -157,7 +157,7 @@ done
 
 # --keep-data, in Android: root; gsi_tool status installed + disabled (enabled: turned off first); both image files
 # there; the package's CRC-32 to check the loader's read against. Anything wrong: a RAM boot, said why.
-USE_DSU=0 DSU_DATA=0 VOLUME=none SYSLEN=$(stat -f %z "$SYSTEM" 2> /dev/null || stat -c %s "$SYSTEM")
+USE_DSU=0 DSU_DATA=0 VOLUME=none SYSLEN=$(stat -c %s "$SYSTEM" 2> /dev/null || stat -f %z "$SYSTEM")
 if [ $KEEP = 1 ]; then
 	say "the DSU (keep-data)"
 	VOLUME=strip

@@ -159,7 +159,7 @@ confirm() {
 pkg_crc() { [ -f "$CRC" ] && awk '{print tolower($1); exit}' "$CRC" | sed 's/^crc32//'; }
 
 show_package() {
-	[ -f "$SYSTEM" ] && echo "  this package's system.apfs: $(gib "$(stat -f %z "$SYSTEM" 2> /dev/null || stat -c %s "$SYSTEM")"), CRC-32 $(pkg_crc || echo '(no system.apfs.crc32)')"
+	[ -f "$SYSTEM" ] && echo "  this package's system.apfs: $(gib "$(stat -c %s "$SYSTEM" 2> /dev/null || stat -f %z "$SYSTEM")"), CRC-32 $(pkg_crc || echo '(no system.apfs.crc32)')"
 	[ -f "$JSON" ] && echo "  boot/dsu.json: $(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print("installed %s, data area %s GiB, system.apfs CRC-32 %s, new volume pending: %s" % (r["installed"], r["data_gib"], r["system_apfs_crc32"], r.get("new_volume_pending")))' "$JSON")"
 	true
 }
@@ -173,7 +173,7 @@ do_status() {
 	running) warn "Android is running a DSU right now: restart the phone into its normal Android first." ;;
 	none)
 		local size gsi
-		size=$( [ -f "$SYSTEM" ] && (stat -f %z "$SYSTEM" 2> /dev/null || stat -c %s "$SYSTEM") || echo 2600000000)
+		size=$( [ -f "$SYSTEM" ] && (stat -c %s "$SYSTEM" 2> /dev/null || stat -f %z "$SYSTEM") || echo 2600000000)
 		gsi=$PAD_BYTES; [ "$size" -gt $PAD_BYTES ] && gsi=$(( (size + GIB - 1) / GIB * GIB ))
 		echo "No DSU installed. ./dsu.sh install can install one; the free space each data area size needs:"
 		size_choices "$size" "$gsi" ;;
@@ -190,7 +190,7 @@ do_status() {
 do_install() {
 	[ -f "$SYSTEM" ] || die "the system image is missing: $SYSTEM"
 	local size gsi ud need sha psha st i log rc g t0
-	size=$(stat -f %z "$SYSTEM" 2> /dev/null || stat -c %s "$SYSTEM")
+	size=$(stat -c %s "$SYSTEM" 2> /dev/null || stat -f %z "$SYSTEM")
 	gsi=$PAD_BYTES; [ "$size" -gt $PAD_BYTES ] && gsi=$(( (size + GIB - 1) / GIB * GIB ))
 	say "the phone"; facts; show_facts
 	case $(state) in
