@@ -9,6 +9,10 @@
  *                                     PATH's texels, tightly packed; back into PATH.sp
  *       g:INDEX:BYTES                 [[threadgroup(INDEX)]] of BYTES
  *       s:INDEX                       a sampler (nearest, clamp to edge, normalised)
+ *       z:INDEX:VIEW:W:H:SLICE:S0[,S1...]  (12-18) a Depth32Float_Stencil8 2D array of W x H, one slice per S, slice i
+ *                                     cleared to depth 0.25 and stencil Si (rwa_render_clear through a view of that
+ *                                     slice; both read back with rwa_depth_read, or "failed"), bound as a 2D view of
+ *                                     slice SLICE in MTLPixelFormat VIEW (261: X32_Stencil8, its stencil aspect)
  * Prints "ok", or "refused: why" (rwa_compute_create) / "failed: why" (anything after), and exits 0 for all
  * three; a crash is a process that dies.
  */
@@ -126,6 +130,50 @@ int main(int argc, char **argv)
 			if (rwa_compute_set_threadgroup_bytes_at(c, idx, bytes, why, sizeof(why)) != 0) {
 				printf("failed: %s\n", why); return 0;
 			}
+		} else if (kind == 'z') {
+			unsigned vf, w, h, slice, st[16], ns = 0;
+			char list[256];
+			if (sscanf(argv[i], "z:%u:%u:%u:%u:%u:%255s", &idx, &vf, &w, &h, &slice, list) != 6 || idx >= MAXR ||
+			    !w || !h || w > 4096 || h > 4096)
+				return 2;
+			for (char *s = strtok(list, ","); s != NULL && ns < 16; s = strtok(NULL, ","))
+				st[ns++] = (unsigned)strtoul(s, NULL, 0) & 0xff;
+			if (ns == 0 || slice >= ns)
+				return 2;
+			const struct rwa_texture_shape zs = { .pixel_format = 260, .type = 3, .width = w, .height = h,
+							      .depth = 1, .array_length = ns, .mip_levels = 1,
+							      .sample_count = 1, .usage = 1 | 4 };
+			struct rwa_texture *z = rwa_texture_create(d, &zs, why, sizeof(why));
+			if (!z) { printf("failed: the Depth32Float_Stencil8 texture: %s\n", why); return 0; }
+			float *dv = calloc((size_t)w * h, sizeof(float));
+			uint8_t *sv = calloc((size_t)w * h, 1);
+			const unsigned origin[3] = { 0, 0, 0 }, size[3] = { w, h, 1 };
+			const float depth = 0.25f;
+			for (unsigned s = 0; s < ns; s++) {
+				const struct rwa_texture_shape one = { .pixel_format = 260, .type = 2 };
+				struct rwa_texture *v = rwa_texture_subview(z, &one, 0, 1, s, 1, why, sizeof(why));
+				if (!v || rwa_render_clear(d, NULL, 0, NULL, v, &depth, &st[s], why, sizeof(why)) != 0) {
+					printf("failed: clearing slice %u: %s\n", s, why); return 0;
+				}
+				rwa_texture_destroy(v);
+				if (rwa_depth_read(z, 0, s, origin, size, dv, sv, why, sizeof(why)) != 0) {
+					printf("failed: reading slice %u back: %s\n", s, why); return 0;
+				}
+				for (unsigned k = 0; k < w * h; k++)
+					if (dv[k] != depth || sv[k] != st[s]) {
+						printf("failed: slice %u texel %u holds depth %g, stencil %u after its clear to %g, %u\n",
+						       s, k, dv[k], sv[k], depth, st[s]);
+						return 0;
+					}
+			}
+			free(dv);
+			free(sv);
+			const struct rwa_texture_shape view = { .pixel_format = vf, .type = 2 };
+			if (!(tex[idx] = rwa_texture_subview(z, &view, 0, 1, slice, 1, why, sizeof(why)))) {
+				printf("failed: the view of slice %u as MTLPixelFormat %u: %s\n", slice, vf, why); return 0;
+			}
+			rwa_texture_destroy(z);   /* (the view keeps the resource: either order, air_metal.h) */
+			if (idx + 1 > ntex) ntex = idx + 1;
 		} else if (kind == 's') {
 			if (sscanf(argv[i], "s:%u", &idx) != 1 || idx >= MAXR) return 2;
 			const struct rwa_sampler_state st = { .max_anisotropy = 1, .normalized_coordinates = 1,

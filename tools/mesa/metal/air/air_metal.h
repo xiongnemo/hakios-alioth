@@ -1677,7 +1677,9 @@ int rwa_fence_wait(struct rwa_device *device, void *fence, char *why, size_t why
 int rwa_fence_peek(struct rwa_device *device, void *fence);
 
 /* (the K40's) A texture view over the whole of `texture`: a second texture sharing its
- * memory, in shape->pixel_format (one of the same texel size and kind) and shape->type (one
+ * memory, in shape->pixel_format (one of the same texel size and kind -- or, since 12-18, a
+ * stencil-only one, X32_Stencil8 / X24_Stencil8 / Stencil8, over a texture with a stencil
+ * aspect: that aspect, sampled as texture2d<uint> with the value in .r) and shape->type (one
  * Metal allows, rwa_texture_subview); the rest of `shape` is ignored. Destroyed with
  * rwa_texture_destroy, in either order with the texture. NULL and why. */
 struct rwa_texture *rwa_texture_view(struct rwa_texture *texture,
