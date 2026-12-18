@@ -8,6 +8,8 @@
 #   kernelref-suite.txt               kernelref.py --suite (alioth-tests kernels + the fixtures, their own inputs)
 #   kernelref-corpus.tsv/.txt         kernelref.py --corpus over every kernel of the corpus, the defaults (the kernels
 #                                     tools/air/kernelchecks.py lists: its realistic inputs, dispatch and checks)
+#   vertex-formats.txt                (2026-12-19) air_metal_test --vertex-formats: integer vertex formats into float
+#                                     members as Metal converts them, over tools/air/vfmt_*.ll (report.py: vfmt)
 # usage: sweep.sh            env: TIMEOUT (60 s a function), JOBS
 set -euo pipefail
 . "$(dirname "$(readlink -f "$0")")/env.sh"
@@ -69,4 +71,16 @@ python3 -I "$MC_ROOT/tools/air/kernelref.py" --corpus "$S/kernels.tsv" --jobs "$
 	> "$MC_OUT/kernelref-corpus.txt" 2>&1 || true
 tail -1 "$MC_OUT/kernelref-corpus.txt"
 echo "sweep.sh: kernelref in $(( $(date +%s) - t2 )) s"
+
+# 4. (2026-12-19, issue #11) integer vertex formats into floating-point members, as Metal converts them (UChar2 into a
+#    float2 is 0..255), and the pairs Metal refuses still refused: air_metal_test --vertex-formats over the hand-written
+#    tools/air/vfmt_*.ll, drawn on softpipe and read back (report.py's vfmt gate)
+mkdir -p "$S/vfmt"
+for f in vfmt_vf vfmt_vu vfmt_vi vfmt_fs; do
+	"$LLVM_BIN/llvm-as" -o "$S/vfmt/$f.bc" "$MC_ROOT/tools/air/$f.ll"
+done
+RWA_SOFTWARE=1 GALLIUM_DRIVER=softpipe timeout 600 "$SPBUILD/src/gallium/drivers/freedreno/air_metal_test" --vertex-formats \
+	"$S/vfmt/vfmt_vf.bc" "$S/vfmt/vfmt_vu.bc" "$S/vfmt/vfmt_vi.bc" "$S/vfmt/vfmt_fs.bc" > "$MC_OUT/vertex-formats.txt" 2>&1 ||
+	echo "air_metal_test rc $?" >> "$MC_OUT/vertex-formats.txt"
+tail -1 "$MC_OUT/vertex-formats.txt"
 rm -rf "$S"

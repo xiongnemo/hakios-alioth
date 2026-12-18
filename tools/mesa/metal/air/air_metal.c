@@ -7350,10 +7350,26 @@ depth_stencil_for(struct rwa_depth_stencil *ds, bool has_depth, bool has_stencil
  *
  * `delivers` is what the shader's register holds afterwards, and it is here because that
  * is what has to match the member's declared type: a _UINT format delivers an integer,
- * a _UNORM one delivers a float in [0, 1]. Gallium's _USCALED/_SSCALED -- an integer in
- * memory widened to a float without normalising -- has no Metal counterpart and is
- * deliberately absent; Metal's plain integer formats feed an integer member, which is
- * what this check is for.
+ * a _UNORM one delivers a float in [0, 1].
+ *
+ * (the K40's, 2026-12-19, issue #11) `as_float` is the same bytes for a FLOATING-POINT
+ * member: Gallium's _USCALED/_SSCALED, the integer widened to a float without normalising
+ * -- MTLVertexFormatUChar2 read as a float2 is (0..255, 0..255). Metal does that for its
+ * 8- and 16-bit integer formats and for no other, which is not written in the Metal
+ * Shading Language specification but is Metal.framework's own pipeline check, read out
+ * of this device's iOS 16.5 (20F66) build: the refusal "Vertex attribute %@(%d) of type
+ * %s cannot be read using %@" is made for a floating-point member (half, float) only when
+ * the format is a non-normalised integer format of 32-bit components (Int, UInt and
+ * their vectors), and for an integer member whenever the format is not a non-normalised
+ * integer format of the member's own signedness (its width is not checked) -- the
+ * classifier at 0x181b1ef94 sorts the formats into exactly those groups, the member
+ * types' table at 0x1dcf10508 carries integer and signed bits. MoltenVK maps Vulkan's
+ * R8/R16 _USCALED and _SSCALED vertex formats onto these same Metal formats, which is
+ * the same rule from the other side. VectorKit relies on it: Maps' transit pipelines
+ * read UChar2 into a float2 (TransitNodeColorized, TransitNodeRGB). a6xx fetches every
+ * one of these (fd6_format_table.c's V__ rows, VFD_DECODE_INSTR.FLOAT set because a
+ * scaled format is not a pure integer one), and the screen is asked below anyway. The
+ * 32-bit integer formats keep PIPE_FORMAT_NONE there, refused as Metal refuses them.
  *
  * `bytes` is one element's size in memory, which no pipe_format query gives for a
  * three-component vertex format the way the fetch sees it (util_format_get_blocksize of
@@ -7366,27 +7382,40 @@ struct rwa_vertex_format {
    enum pipe_format pipe;
    enum air_attribute_base_type delivers;
    unsigned bytes;
+   enum pipe_format as_float;   /* (the K40's) for a half/float member; NONE: refused */
 };
 
 static const struct rwa_vertex_format rwa_vertex_formats[] = {
-   {  1, "MTLVertexFormatUChar2", PIPE_FORMAT_R8G8_UINT, AIR_ATTRIB_UINT, 2 },
-   {  2, "MTLVertexFormatUChar3", PIPE_FORMAT_R8G8B8_UINT, AIR_ATTRIB_UINT, 3 },
-   {  3, "MTLVertexFormatUChar4", PIPE_FORMAT_R8G8B8A8_UINT, AIR_ATTRIB_UINT, 4 },
-   {  4, "MTLVertexFormatChar2", PIPE_FORMAT_R8G8_SINT, AIR_ATTRIB_INT, 2 },
-   {  5, "MTLVertexFormatChar3", PIPE_FORMAT_R8G8B8_SINT, AIR_ATTRIB_INT, 3 },
-   {  6, "MTLVertexFormatChar4", PIPE_FORMAT_R8G8B8A8_SINT, AIR_ATTRIB_INT, 4 },
+   {  1, "MTLVertexFormatUChar2", PIPE_FORMAT_R8G8_UINT, AIR_ATTRIB_UINT, 2,
+         PIPE_FORMAT_R8G8_USCALED },
+   {  2, "MTLVertexFormatUChar3", PIPE_FORMAT_R8G8B8_UINT, AIR_ATTRIB_UINT, 3,
+         PIPE_FORMAT_R8G8B8_USCALED },
+   {  3, "MTLVertexFormatUChar4", PIPE_FORMAT_R8G8B8A8_UINT, AIR_ATTRIB_UINT, 4,
+         PIPE_FORMAT_R8G8B8A8_USCALED },
+   {  4, "MTLVertexFormatChar2", PIPE_FORMAT_R8G8_SINT, AIR_ATTRIB_INT, 2,
+         PIPE_FORMAT_R8G8_SSCALED },
+   {  5, "MTLVertexFormatChar3", PIPE_FORMAT_R8G8B8_SINT, AIR_ATTRIB_INT, 3,
+         PIPE_FORMAT_R8G8B8_SSCALED },
+   {  6, "MTLVertexFormatChar4", PIPE_FORMAT_R8G8B8A8_SINT, AIR_ATTRIB_INT, 4,
+         PIPE_FORMAT_R8G8B8A8_SSCALED },
    {  7, "MTLVertexFormatUChar2Normalized", PIPE_FORMAT_R8G8_UNORM, AIR_ATTRIB_FLOAT, 2 },
    {  8, "MTLVertexFormatUChar3Normalized", PIPE_FORMAT_R8G8B8_UNORM, AIR_ATTRIB_FLOAT, 3 },
    {  9, "MTLVertexFormatUChar4Normalized", PIPE_FORMAT_R8G8B8A8_UNORM, AIR_ATTRIB_FLOAT, 4 },
    { 10, "MTLVertexFormatChar2Normalized", PIPE_FORMAT_R8G8_SNORM, AIR_ATTRIB_FLOAT, 2 },
    { 11, "MTLVertexFormatChar3Normalized", PIPE_FORMAT_R8G8B8_SNORM, AIR_ATTRIB_FLOAT, 3 },
    { 12, "MTLVertexFormatChar4Normalized", PIPE_FORMAT_R8G8B8A8_SNORM, AIR_ATTRIB_FLOAT, 4 },
-   { 13, "MTLVertexFormatUShort2", PIPE_FORMAT_R16G16_UINT, AIR_ATTRIB_UINT, 4 },
-   { 14, "MTLVertexFormatUShort3", PIPE_FORMAT_R16G16B16_UINT, AIR_ATTRIB_UINT, 6 },
-   { 15, "MTLVertexFormatUShort4", PIPE_FORMAT_R16G16B16A16_UINT, AIR_ATTRIB_UINT, 8 },
-   { 16, "MTLVertexFormatShort2", PIPE_FORMAT_R16G16_SINT, AIR_ATTRIB_INT, 4 },
-   { 17, "MTLVertexFormatShort3", PIPE_FORMAT_R16G16B16_SINT, AIR_ATTRIB_INT, 6 },
-   { 18, "MTLVertexFormatShort4", PIPE_FORMAT_R16G16B16A16_SINT, AIR_ATTRIB_INT, 8 },
+   { 13, "MTLVertexFormatUShort2", PIPE_FORMAT_R16G16_UINT, AIR_ATTRIB_UINT, 4,
+         PIPE_FORMAT_R16G16_USCALED },
+   { 14, "MTLVertexFormatUShort3", PIPE_FORMAT_R16G16B16_UINT, AIR_ATTRIB_UINT, 6,
+         PIPE_FORMAT_R16G16B16_USCALED },
+   { 15, "MTLVertexFormatUShort4", PIPE_FORMAT_R16G16B16A16_UINT, AIR_ATTRIB_UINT, 8,
+         PIPE_FORMAT_R16G16B16A16_USCALED },
+   { 16, "MTLVertexFormatShort2", PIPE_FORMAT_R16G16_SINT, AIR_ATTRIB_INT, 4,
+         PIPE_FORMAT_R16G16_SSCALED },
+   { 17, "MTLVertexFormatShort3", PIPE_FORMAT_R16G16B16_SINT, AIR_ATTRIB_INT, 6,
+         PIPE_FORMAT_R16G16B16_SSCALED },
+   { 18, "MTLVertexFormatShort4", PIPE_FORMAT_R16G16B16A16_SINT, AIR_ATTRIB_INT, 8,
+         PIPE_FORMAT_R16G16B16A16_SSCALED },
    { 19, "MTLVertexFormatUShort2Normalized", PIPE_FORMAT_R16G16_UNORM, AIR_ATTRIB_FLOAT, 4 },
    { 20, "MTLVertexFormatUShort3Normalized", PIPE_FORMAT_R16G16B16_UNORM, AIR_ATTRIB_FLOAT, 6 },
    { 21, "MTLVertexFormatUShort4Normalized", PIPE_FORMAT_R16G16B16A16_UNORM, AIR_ATTRIB_FLOAT, 8 },
@@ -7410,12 +7439,16 @@ static const struct rwa_vertex_format rwa_vertex_formats[] = {
    { 39, "MTLVertexFormatUInt4", PIPE_FORMAT_R32G32B32A32_UINT, AIR_ATTRIB_UINT, 16 },
    { 42, "MTLVertexFormatUChar4Normalized_BGRA", PIPE_FORMAT_B8G8R8A8_UNORM,
          AIR_ATTRIB_FLOAT, 4 },
-   { 45, "MTLVertexFormatUChar", PIPE_FORMAT_R8_UINT, AIR_ATTRIB_UINT, 1 },
-   { 46, "MTLVertexFormatChar", PIPE_FORMAT_R8_SINT, AIR_ATTRIB_INT, 1 },
+   { 45, "MTLVertexFormatUChar", PIPE_FORMAT_R8_UINT, AIR_ATTRIB_UINT, 1,
+         PIPE_FORMAT_R8_USCALED },
+   { 46, "MTLVertexFormatChar", PIPE_FORMAT_R8_SINT, AIR_ATTRIB_INT, 1,
+         PIPE_FORMAT_R8_SSCALED },
    { 47, "MTLVertexFormatUCharNormalized", PIPE_FORMAT_R8_UNORM, AIR_ATTRIB_FLOAT, 1 },
    { 48, "MTLVertexFormatCharNormalized", PIPE_FORMAT_R8_SNORM, AIR_ATTRIB_FLOAT, 1 },
-   { 49, "MTLVertexFormatUShort", PIPE_FORMAT_R16_UINT, AIR_ATTRIB_UINT, 2 },
-   { 50, "MTLVertexFormatShort", PIPE_FORMAT_R16_SINT, AIR_ATTRIB_INT, 2 },
+   { 49, "MTLVertexFormatUShort", PIPE_FORMAT_R16_UINT, AIR_ATTRIB_UINT, 2,
+         PIPE_FORMAT_R16_USCALED },
+   { 50, "MTLVertexFormatShort", PIPE_FORMAT_R16_SINT, AIR_ATTRIB_INT, 2,
+         PIPE_FORMAT_R16_SSCALED },
    { 51, "MTLVertexFormatUShortNormalized", PIPE_FORMAT_R16_UNORM, AIR_ATTRIB_FLOAT, 2 },
    { 52, "MTLVertexFormatShortNormalized", PIPE_FORMAT_R16_SNORM, AIR_ATTRIB_FLOAT, 2 },
    { 53, "MTLVertexFormatHalf", PIPE_FORMAT_R16_FLOAT, AIR_ATTRIB_FLOAT, 2 },
@@ -7595,13 +7628,29 @@ build_vertex_state(const struct air_shader_info *vinfo,
              d->format, vertex_format_refusal(d->format));
          return false;
       }
+      /* (the K40's, 2026-12-19) the fetched format: the table's, or for a floating-point
+       * member an 8- or 16-bit integer format widened to a float unnormalised, as Metal
+       * converts it (the table's paragraph says where that rule was read) */
+      enum pipe_format fetch = f->pipe;
       if (f->delivers != a->base_type) {
-         say(why, why_size, "vertex attribute %u of %s is %s, which wants %s components, "
-                            "and %s delivers %s ones", a->index, vname,
-             a->type_name ? a->type_name : (a->name ? a->name : "unnamed"),
-             attribute_type_name(a->base_type), f->name,
-             attribute_type_name(f->delivers));
-         return false;
+         if (a->base_type == AIR_ATTRIB_FLOAT && f->as_float != PIPE_FORMAT_NONE) {
+            fetch = f->as_float;
+         } else {
+            say(why, why_size, "vertex attribute %u of %s is %s, which wants %s components, "
+                               "and %s delivers %s ones%s", a->index, vname,
+                a->type_name ? a->type_name : (a->name ? a->name : "unnamed"),
+                attribute_type_name(a->base_type), f->name,
+                attribute_type_name(f->delivers),
+                a->base_type == AIR_ATTRIB_FLOAT
+                   ? " (Metal converts an 8- or 16-bit integer format for a floating-point "
+                     "member, and refuses a 32-bit one as this does)"
+                   : f->delivers == AIR_ATTRIB_FLOAT
+                        ? " (Metal feeds an integer member from an integer format of its "
+                          "own signedness only)"
+                        : " (Metal feeds an integer member from an integer format of its "
+                          "own signedness only, whatever the widths)");
+            return false;
+         }
       }
       /* The polite question, asked of the screen rather than assumed: fd6_screen.cc
        * answers it from fd6_vertex_format() != FMT6_NONE, which is the same test
@@ -7609,10 +7658,10 @@ build_vertex_state(const struct air_shader_info *vinfo,
        * maps but that hardware cannot fetch is a sentence here instead of an assertion
        * there.
        */
-      if (!screen->is_format_supported(screen, f->pipe, PIPE_BUFFER, 0, 0,
+      if (!screen->is_format_supported(screen, fetch, PIPE_BUFFER, 0, 0,
                                        PIPE_BIND_VERTEX_BUFFER)) {
          say(why, why_size, "%s cannot fetch %s (%s) as a vertex attribute",
-             screen->get_name(screen), f->name, util_format_short_name(f->pipe));
+             screen->get_name(screen), f->name, util_format_short_name(fetch));
          return false;
       }
       if (d->buffer_index >= RWA_MAX_VERTEX_BUFFERS) {
@@ -7697,7 +7746,7 @@ build_vertex_state(const struct air_shader_info *vinfo,
       }
 
       out->element[loc] = (struct pipe_vertex_element){
-         .src_format = f->pipe,
+         .src_format = fetch,
          .src_offset = (uint16_t)d->offset,
          .src_stride = stride,
          .vertex_buffer_index = d->buffer_index,

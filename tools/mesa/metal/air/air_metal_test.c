@@ -56,11 +56,13 @@
  *   air_metal_test --draw-attrib VERTEXLIB VERTEXFUNCTION FRAGMENTLIB FRAGMENTFUNCTION
  *                  [GATEDVERTEXFUNCTION]
  *   air_metal_test --attrib-sweep VERTEXLIB FRAGMENTLIB FRAGMENTFUNCTION
+ *   air_metal_test --vertex-formats VF.bc VU.bc VI.bc FS.bc   (tools/air/vfmt_*.ll)
  *   air_metal_test --argbufs FILE[.metallib|.bc] [FUNCTION]
  *   air_metal_test --draw-argbuf SETMODULE DIRECTMODULE
  */
 
 #include <errno.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -6337,6 +6339,183 @@ run_blend(const char *path, const char *func)
    return (wrong || refused_wrong || thin || !served) ? 1 : 0;
 }
 
+/*
+ * (the K40's, 2026-12-19, issue #11) --vertex-formats: what an integer MTLVertexFormat delivers to a
+ * floating-point [[attribute(n)]] member, and that the pairs Metal itself refuses are still refused.
+ *
+ * Maps' transit pipelines (VectorKit's TransitNodeColorized and TransitNodeRGB) read MTLVertexFormatUChar2 into
+ * a float2 and were refused here ("wants floating-point components, and MTLVertexFormatUChar2 delivers unsigned
+ * integer ones"); Metal converts it, 0..255 and not 0..1 (air_metal.c's vertex format table says where that rule
+ * was read). This draws one quad per case with the same attribute value at all four vertices, through
+ * tools/air/vfmt_v*.ll (the attribute handed on as a flat varying) and vfmt_fs.ll (written out into an RGBA32Float
+ * attachment), and reads all sixteen pixels back: each must be the value Metal's rule gives, to the bit. A
+ * normalised format beside them stays normalised, and an integer member keeps its integer road.
+ *
+ *   air_metal_test --vertex-formats VF.bc VU.bc VI.bc FS.bc     (llvm-as of tools/air/vfmt_{vf,vu,vi,fs}.ll)
+ */
+enum {
+   VF_UCHAR2 = 1, VF_UCHAR4 = 3, VF_CHAR2 = 4, VF_UCHAR2_NORM = 7, VF_USHORT2 = 13, VF_SHORT2 = 16,
+   VF_FLOAT2 = 29, VF_FLOAT4 = 31, VF_INT2 = 33, VF_UINT2 = 37, VF_UCHAR = 45, VF_SHORT = 50,
+};
+
+static int
+run_vertex_formats(const char *vf_path, const char *vu_path, const char *vi_path, const char *fs_path)
+{
+   const char *paths[4] = { vf_path, vu_path, vi_path, fs_path };
+   const char *entries[4] = { "vfmt_float2", "vfmt_uint2", "vfmt_int2", "vfmt_frag" };
+   struct metallib lib[4];
+   const uint8_t *bc[4];
+   size_t bc_size[4];
+   char name[256], why[WHY] = "";
+
+   memset(lib, 0, sizeof(lib));
+   for (unsigned i = 0; i < 4; i++)
+      if (!load_metallib(paths[i], &lib[i]) ||
+          !find_function(&lib[i], entries[i], name, sizeof(name), &bc[i], &bc_size[i]))
+         return 1;
+
+   setenv("RWA_SOFTWARE", "1", 0);
+   struct rwa_device *device = rwa_device_open(why, sizeof(why));
+   if (!device) {
+      printf("air_metal_test: rwa_device_open: %s\n", why);
+      return 1;
+   }
+   printf("air_metal_test: --vertex-formats on \"%s\"\n", rwa_device_name(device));
+
+   const struct rwa_texture_shape ts = {
+      .pixel_format = MTL_RGBA32_FLOAT, .type = MTL_TEXTURE_TYPE_2D, .width = TEX, .height = TEX,
+      .depth = 1, .array_length = 1, .mip_levels = 1, .sample_count = 1,
+      .usage = MTL_USAGE_SHADER_READ | MTL_USAGE_RENDER_TARGET,
+   };
+   struct rwa_texture *color[1] = { rwa_texture_create(device, &ts, why, sizeof(why)) };
+   if (!color[0]) {
+      printf("air_metal_test: rwa_texture_create (the attachment): %s\n", why);
+      return 1;
+   }
+
+   /* One element: the position, Float4 at offset 0, and the value under test at offset 16 of a 32-byte element,
+    * fetched from buffer index 2 (a stream at an index other than 0, as Maps' are). */
+   enum { STRIDE = 32, VALUE_AT = 16, STREAM = 2 };
+   struct rwa_buffer *stream = rwa_buffer_create(device, 4 * STRIDE, why, sizeof(why));
+   if (!stream) {
+      printf("air_metal_test: rwa_buffer_create (the stream): %s\n", why);
+      return 1;
+   }
+
+   static const struct {
+      const char *what;
+      unsigned module;              /* 0 float2, 1 uint2, 2 int2 */
+      unsigned format;              /* MTLVertexFormat */
+      uint8_t bytes[8];             /* the attribute's bytes, the same at every vertex */
+      float want[2];                /* what the shader must get; NAN: refused */
+   } cases[] = {
+      { "UChar2 (255, 7) into a float2", 0, VF_UCHAR2, { 255, 7 }, { 255.0f, 7.0f } },
+      { "UChar2 (0, 128) into a float2", 0, VF_UCHAR2, { 0, 128 }, { 0.0f, 128.0f } },
+      { "UChar4 (200, 1, 9, 9) into a float2", 0, VF_UCHAR4, { 200, 1, 9, 9 }, { 200.0f, 1.0f } },
+      { "UChar 77 into a float2 (y is Metal's 0)", 0, VF_UCHAR, { 77 }, { 77.0f, 0.0f } },
+      { "Char2 (-128, 127) into a float2", 0, VF_CHAR2, { 0x80, 0x7f }, { -128.0f, 127.0f } },
+      { "UShort2 (65535, 300) into a float2", 0, VF_USHORT2, { 0xff, 0xff, 0x2c, 0x01 }, { 65535.0f, 300.0f } },
+      { "Short2 (-32768, 32767) into a float2", 0, VF_SHORT2, { 0x00, 0x80, 0xff, 0x7f }, { -32768.0f, 32767.0f } },
+      { "Short -2 into a float2", 0, VF_SHORT, { 0xfe, 0xff }, { -2.0f, 0.0f } },
+      { "UChar2Normalized (255, 0) into a float2 (still normalised)", 0, VF_UCHAR2_NORM, { 255, 0 },
+        { 1.0f, 0.0f } },
+      { "UChar2 (255, 7) into a uint2 (the integer road)", 1, VF_UCHAR2, { 255, 7 }, { 255.0f, 7.0f } },
+      { "Char2 (-128, 127) into an int2 (the integer road)", 2, VF_CHAR2, { 0x80, 0x7f }, { -128.0f, 127.0f } },
+      /* and what Metal.framework refuses itself, refused here */
+      { "UInt2 into a float2", 0, VF_UINT2, { 1 }, { NAN, NAN } },
+      { "Int2 into a float2", 0, VF_INT2, { 1 }, { NAN, NAN } },
+      { "Char2 into a uint2", 1, VF_CHAR2, { 1 }, { NAN, NAN } },
+      { "UChar2Normalized into a uint2", 1, VF_UCHAR2_NORM, { 1 }, { NAN, NAN } },
+      { "UChar2 into an int2", 2, VF_UCHAR2, { 1 }, { NAN, NAN } },
+      { "Float2 into an int2", 2, VF_FLOAT2, { 1 }, { NAN, NAN } },
+   };
+   static const float corner[4][4] = {
+      { -1, -1, 0, 1 }, { 1, -1, 0, 1 }, { -1, 1, 0, 1 }, { 1, 1, 0, 1 },
+   };
+   unsigned right = 0, served = 0, refused_right = 0, refusals = 0;
+
+   for (unsigned c = 0; c < COUNT_OF(cases); c++) {
+      bool refuse = isnan(cases[c].want[0]);
+      struct rwa_render_shape shape = { .color_count = 1, .sample_count = 1 };
+
+      shape.color_format[0] = MTL_RGBA32_FLOAT;
+      shape.vertex_attribute[0] = (struct rwa_vertex_attribute){
+         .format = VF_FLOAT4, .offset = 0, .buffer_index = STREAM };
+      shape.vertex_attribute[1] = (struct rwa_vertex_attribute){
+         .format = cases[c].format, .offset = VALUE_AT, .buffer_index = STREAM };
+      shape.vertex_layout[STREAM] = (struct rwa_vertex_layout){
+         .stride = STRIDE, .step_function = MTL_STEP_PER_VERTEX, .step_rate = 1 };
+
+      unsigned m = cases[c].module;
+      why[0] = '\0';
+      struct rwa_render *render = rwa_render_create(device, bc[m], bc_size[m], entries[m], bc[3], bc_size[3],
+                                                    entries[3], &shape, NULL, why, sizeof(why));
+      if (refuse) {
+         refusals++;
+         if (render) {
+            printf("air_metal_test:   %s: BUILT, and Metal refuses it\n", cases[c].what);
+            rwa_render_destroy(render);
+         } else if (!strstr(why, "vertex attribute 1")) {
+            printf("air_metal_test:   %s: refused, but not for the attribute -- %s\n", cases[c].what, why);
+         } else {
+            printf("air_metal_test:   %s: refused -- %s\n", cases[c].what, why);
+            refused_right++;
+         }
+         continue;
+      }
+      served++;
+      if (!render) {
+         printf("air_metal_test:   %s: REFUSED -- %s\n", cases[c].what, why);
+         continue;
+      }
+
+      uint8_t *mem = rwa_buffer_map(stream);
+      memset(mem, 0, 4 * STRIDE);
+      for (unsigned v = 0; v < 4; v++) {
+         memcpy(mem + v * STRIDE, corner[v], sizeof(corner[v]));
+         memcpy(mem + v * STRIDE + VALUE_AT, cases[c].bytes, sizeof(cases[c].bytes));
+      }
+      struct rwa_vertex_stream streams[STREAM + 1] = { 0 };
+      streams[STREAM] = (struct rwa_vertex_stream){ .buffer = stream, .offset = 0 };
+      struct rwa_draw d = {
+         .color = color, .color_count = 1, .primitive = 4 /* MTLPrimitiveTypeTriangleStrip */,
+         .vertex_count = 4, .vertex_streams = streams, .vertex_stream_count = STREAM + 1,
+      };
+      struct index_picture p;
+      if (!index_draw(render, &d, color, 1, &p, cases[c].what)) {
+         rwa_render_destroy(render);
+         continue;
+      }
+      rwa_finish(device, why, sizeof(why));
+
+      unsigned exact = 0;
+      float got[4];
+      for (unsigned i = 0; i < TEX * TEX; i++) {
+         float px[4];
+         memcpy(px, p.word[i], sizeof(px));
+         if (i == 0)
+            memcpy(got, px, sizeof(got));
+         exact += px[0] == cases[c].want[0] && px[1] == cases[c].want[1] && px[2] == 0.0f && px[3] == 1.0f;
+      }
+      bool ok = exact == TEX * TEX;
+      right += ok;
+      printf("air_metal_test:   %s: %s -- the shader got (%.9g, %.9g), %u of 16 pixels (%g, %g, 0, 1)%s\n",
+             cases[c].what, ok ? "right" : "WRONG", (double)got[0], (double)got[1], exact,
+             (double)cases[c].want[0], (double)cases[c].want[1],
+             ok || got[0] == 0.0f || got[0] > 1.0f ? ""
+                : ": a value in [0, 1] is the format read NORMALISED, which Metal does only for the "
+                  "...Normalized formats");
+      rwa_render_destroy(render);
+   }
+   bool all = right == served && refused_right == refusals;
+   printf("air_metal_test: vertex-formats: %u of %u served cases right, %u of %u refused by name: %s\n", right,
+          served, refused_right, refusals,
+          all ? "PASS -- an 8- or 16-bit integer format reaches a floating-point member widened as Metal widens "
+                "it (UChar2 into a float2 is 0..255), and the pairs Metal refuses are refused"
+              : "FAIL");
+   return all ? 0 : 1;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -6385,6 +6564,16 @@ main(int argc, char **argv)
    /* --upload neither (11-21): rwa_texture_write against its three halves */
    if (argc >= 2 && !strcmp(argv[1], "--upload"))
       return run_upload();
+
+   /* --vertex-formats (2026-12-19, issue #11): integer vertex formats into floating-point members, hand-written
+    * modules (tools/air/vfmt_*.ll) */
+   if (argc >= 2 && !strcmp(argv[1], "--vertex-formats")) {
+      if (argc < 6) {
+         fprintf(stderr, "usage: air_metal_test --vertex-formats VF.bc VU.bc VI.bc FS.bc\n");
+         return 2;
+      }
+      return run_vertex_formats(argv[2], argv[3], argv[4], argv[5]);
+   }
 
    /* --surface takes no .metallib at all: it is about memory, not about a shader. */
    if (argc >= 2 && !strcmp(argv[1], "--surface")) {
