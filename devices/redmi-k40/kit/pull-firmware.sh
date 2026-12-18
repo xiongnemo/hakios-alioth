@@ -58,6 +58,39 @@ grab "$OUT/fw-bluetooth" "find /vendor/bt_firmware /bt_firmware /vendor/firmware
 bd=$("${A[@]}" shell settings get secure bluetooth_address | tr -d '\r')
 [[ "$bd" == *:* ]] || bd=$("${A[@]}" shell getprop ro.boot.btmacaddr | tr -d '\r')
 [[ "$bd" == *:* ]] || bd=$("${A[@]}" shell getprop persist.vendor.service.bdroid.bdaddr | tr -d '\r')
+# (2026-12-19, issue #12 by @kobe-koto) Some phones' Android reports an address beginning with ff: bit 0 of its first
+# byte set (a group address), which the kernel's Bluetooth driver refuses (umi_bluetooth.c: EINVAL, no Bluetooth). Such
+# an address, or all zeros / all ff, is not used: the factory Wi-Fi address + 1 instead (persist's wlan_mac.bin), and
+# without that a locally administered one made from a hash of this phone's serial number (it stays on this computer).
+wlan=$(run "cat /mnt/vendor/persist/wlan_mac.bin 2>/dev/null" | head -n 4)
+serial=$("${A[@]}" shell getprop ro.serialno | tr -d '\r')
+bd=$(python3 - "$bd" "$wlan" "$serial" <<'EOF'
+import hashlib, re, sys
+bd, wlan, serial = sys.argv[1:]
+def usable(a):
+    if not re.fullmatch(r'([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}', a or ''):
+        return False
+    b = bytes.fromhex(a.replace(':', ''))
+    return not (b[0] & 1) and b != bytes(6) and b != b'\xff' * 6
+if usable(bd):
+    print(bd); sys.exit(0)
+why = ('"%s" is a group address (bit 0 of its first byte set), which the Bluetooth driver refuses' % bd
+       if re.fullmatch(r'([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}', bd or '') else 'Android gave no Bluetooth address')
+m = re.search(r'([0-9A-Fa-f]{2}(?::?[0-9A-Fa-f]{2}){5})', wlan or '')
+if m:
+    n = (int(m.group(1).replace(':', ''), 16) + 1) & 0xFFFFFFFFFFFF
+    a = ':'.join('%02x' % b for b in n.to_bytes(6, 'big'))
+    if usable(a):
+        print('  %s: the factory Wi-Fi address + 1 is used instead' % why, file=sys.stderr)
+        print(a); sys.exit(0)
+if serial:
+    h = bytearray(hashlib.sha256(('hakios-bt:' + serial).encode()).digest()[:6])
+    h[0] = (h[0] & 0xfc) | 0x02                  # locally administered, not a group address
+    print('  %s: a locally administered address made from this phone is used instead' % why, file=sys.stderr)
+    print(':'.join('%02x' % b for b in h)); sys.exit(0)
+print(bd)
+EOF
+)
 python3 - "$OUT/fw-bluetooth/htnv20.bin" "$bd" <<'EOF' || need "this phone's Bluetooth address (turn Bluetooth on once in Android)"
 import re, struct, sys
 path, bd = sys.argv[1:]
