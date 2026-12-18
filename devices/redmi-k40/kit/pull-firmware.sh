@@ -74,8 +74,12 @@ def usable(a):
     return not (b[0] & 1) and b != bytes(6) and b != b'\xff' * 6
 if usable(bd):
     print(bd); sys.exit(0)
-why = ('"%s" is a group address (bit 0 of its first byte set), which the Bluetooth driver refuses' % bd
-       if re.fullmatch(r'([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}', bd or '') else 'Android gave no Bluetooth address')
+if not re.fullmatch(r'([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}', bd or ''):
+    why = 'Android gave no Bluetooth address'
+elif bytes.fromhex(bd.replace(':', '')) in (bytes(6), b'\xff' * 6):
+    why = '"%s" is no address of a phone' % bd
+else:
+    why = '"%s" is a group address (bit 0 of its first byte set), which the Bluetooth driver refuses' % bd
 m = re.search(r'([0-9A-Fa-f]{2}(?::?[0-9A-Fa-f]{2}){5})', wlan or '')
 if m:
     n = (int(m.group(1).replace(':', ''), 16) + 1) & 0xFFFFFFFFFFFF
