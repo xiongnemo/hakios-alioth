@@ -65,6 +65,8 @@
 #define PSCI_CPU_ON             0xC4000003u
 #define PSCI_AFFINITY_INFO      0xC4000004u
 #define PSCI_AFFINITY_OFF       1
+#define PSCI_SYSTEM_OFF         0x84000008u
+#define PSCI_SYSTEM_RESET       0x84000009u
 
 #define PSCI_SMP_START_SECONDS  5       /* how long a started core is waited for */
 #define PSCI_SMP_STOP_SECONDS   3       /* ... and the cores that were told to stop */
@@ -292,6 +294,24 @@ void
 psci_smp_cpu_off(void)
 {
 	psci_smp_switch_off(true);
+}
+
+/*
+ * (12-18, branch w18-lowbatt) The whole system off (PSCI SYSTEM_OFF) or reset (SYSTEM_RESET), through the same door as
+ * CPU_ON, CPU_OFF and CPU_SUSPEND. Neither comes back when the firmware does it; when it refuses, its status does
+ * (NOT_SUPPORTED -1, DENIED -3 ...). For loader_return()'s end of a low-battery shutdown (bsd/dev/hakios.lowbatt.c),
+ * made on the boot processor alone, the others off, interrupts off.
+ */
+int64_t
+psci_smp_system_off(void)
+{
+	return psci_call(PSCI_SYSTEM_OFF, 0, 0, 0);
+}
+
+int64_t
+psci_smp_system_reset(void)
+{
+	return psci_call(PSCI_SYSTEM_RESET, 0, 0, 0);
 }
 
 static void

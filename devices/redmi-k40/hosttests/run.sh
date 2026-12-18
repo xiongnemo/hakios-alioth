@@ -9,7 +9,8 @@
 #   --worktree   the files as they are in the working tree (a change checked before it is committed)
 #   --rev REV    as committed at REV
 #   --mutations  instead of the tests: every deliberate break of mutations.sh, each of which a test must catch
-#   TEST         only these (psci_sleep_test gic_v3_irq_test umi_keys_test cpufreq_sleep_test battery_time_test)
+#   TEST         only these (psci_sleep_test gic_v3_irq_test umi_keys_test cpufreq_sleep_test battery_time_test
+#                lowbatt_test)
 #
 # CC / CXX choose the compilers (cc, c++); HOSTTESTS_LOG=1 prints the kernel's log after a failed scenario.
 set -uo pipefail

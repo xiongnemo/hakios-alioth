@@ -5,7 +5,7 @@
 #
 #   bash devices/redmi-k40/hosttests/mutate.sh [--worktree | --rev REV] TEST FILE OLD NEW
 #
-#   TEST     psci_sleep_test, gic_v3_irq_test, umi_keys_test, cpufreq_sleep_test, battery_time_test
+#   TEST     psci_sleep_test, gic_v3_irq_test, umi_keys_test, cpufreq_sleep_test, battery_time_test, lowbatt_test
 #   FILE     the file to break, under the overlay (devices/redmi-k40/overlays/xnu/files): osfmk/arm64/psci_smp.c ...
 #   OLD NEW  the text to replace (its first occurrence) and what to put there
 #

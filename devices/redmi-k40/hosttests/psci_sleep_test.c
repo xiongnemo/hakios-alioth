@@ -254,6 +254,8 @@ arm_init_cpu(cpu_data_t *cpu_data_ptr)
 /* ---- the firmware ------------------------------------------------------------------------------------------------- */
 
 static jmp_buf core_gone;
+static uint64_t system_call[4][4];              /* SYSTEM_OFF / SYSTEM_RESET: function, x1, x2, x3 */
+static unsigned nsystem;
 static unsigned off_calls, off_token[MAX_CPUS], off_stage[MAX_CPUS], off_shutdowns[MAX_CPUS], off_quiesces[MAX_CPUS];
 static bool off_daif[MAX_CPUS], off_timer_masked[MAX_CPUS];
 
@@ -273,6 +275,16 @@ firmware(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
 		off_daif[cpu] = fake_written("DAIFSet", DAIFSC_ALL);
 		off_timer_masked[cpu] = fake_reg("CNTV_CTL_EL0") == CNTV_CTL_EL0_IMASKED;
 		longjmp(core_gone, 1);
+	}
+	/* (w18-lowbatt) SYSTEM_OFF and SYSTEM_RESET, by their numbers: noted, and refused (DENIED, NOT_SUPPORTED) */
+	if (function == 0x84000008u || function == 0x84000009u) {
+		if (nsystem < 4) {
+			system_call[nsystem][0] = function;
+			system_call[nsystem][1] = arg1;
+			system_call[nsystem][2] = arg2;
+			system_call[nsystem++][3] = arg3;
+		}
+		return function == 0x84000008u ? (uint64_t)-3 : (uint64_t)-1;
 	}
 	if (function == PSCI_AFFINITY_INFO) {
 		for (int cpu = 0; cpu < fake_ncpus; cpu++) {
@@ -675,7 +687,29 @@ wake_bookkeeping(void)
 	CHECK(n_clock_true == 0 && n_clock_false == 0, "no hook, no call");
 }
 
+/* ---- the whole system's off and reset (w18-lowbatt: the end of a low-battery shutdown, loader_return.c) ----------- */
+
+/* SYSTEM_OFF asks the firmware for 0x84000008 and SYSTEM_RESET for 0x84000009, nothing in x1..x3; a refusal comes back */
+static void
+system_off_and_reset_calls(void)
+{
+	int64_t off, reset;
+
+	setup("");
+	off = psci_smp_system_off();
+	reset = psci_smp_system_reset();
+	CHECK(nsystem == 2, "%u system calls, not 2", nsystem);
+	CHECK(system_call[0][0] == 0x84000008u && system_call[0][1] == 0 && system_call[0][2] == 0 && system_call[0][3] == 0,
+	    "SYSTEM_OFF asked as %#llx (%#llx %#llx %#llx)", (unsigned long long)system_call[0][0],
+	    (unsigned long long)system_call[0][1], (unsigned long long)system_call[0][2], (unsigned long long)system_call[0][3]);
+	CHECK(system_call[1][0] == 0x84000009u && system_call[1][1] == 0 && system_call[1][2] == 0 && system_call[1][3] == 0,
+	    "SYSTEM_RESET asked as %#llx", (unsigned long long)system_call[1][0]);
+	CHECK(off == -3 && reset == -1, "the refusals came back as %lld and %lld, not -3 and -1", (long long)off,
+	    (long long)reset);
+}
+
 static const struct fake_scenario scenarios[] = {
+	{ "system_off_and_reset_calls", system_off_and_reset_calls },
 	{ "every_core_says_it_goes_before_off", every_core_says_it_goes_before_off },
 	{ "system_end_still_quiesces", system_end_still_quiesces },
 	{ "waits_for_slow_cores", waits_for_slow_cores },

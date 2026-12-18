@@ -295,6 +295,19 @@ BTLEServer；`BTLE=0` 不放进去，见 `devices/redmi-k40/overlays/userland/bu
 | `sleep_census=1` | 1（关） | 只读，给 SoC 自己的睡眠做的普查：常开处理器里 XO 关断（`aosd`）、CX 塌缩（`cxsd`）和 DDR（`ddr`）的记录，共享内存里各子系统（ADSP、SLPI、GPU、显示……）的睡眠记录，APSS master 统计（只在 `sleep_census_apss=1` 时读：在手机上读它引发了总线错误 SError，内核 panic），应用处理器的投票者（DRV 2）和显示 RSC（先查它的时钟）的 RPMh 命令组，GCC 里 PCIe 0 和 2、UFS、USB 的电源开关，时钟和 PLL 的投票、各个 GPLL，以及 UFS 自动休眠。启动 30 秒后一次，之后每 60 秒一次，屏幕每次灭/亮后 1 秒再一次，在内核和 loader 的日志里写几行 `sleep_census:`；`sysctl kern.hakios.sleep_counters`（一行：名字=次数/毫秒）、`kern.hakios.sleep_soc`、`kern.hakios.sleep_rpmh`、`kern.hakios.sleep_clocks`（全部内容，读的时候现读）。第一次查看时，每读一组之前先在日志里写出它的名字。不往任何硬件写东西 | 2026-12-13 第一次在手机上跑：第一次查看时读 APSS master 统计让内核 panic（SError）；之后只在 `sleep_census_apss=1` 时读它。不读它的那次还没跑 |
 | `sleep_census_apss=1` | 0（关） | 配合 `sleep_census=1`：也读 APSS master 统计（qcom,rpmh-master-stats-v1，0xb221200，在 PDC 里）。在我们的手机上读它引发了总线错误（SError），内核 panic：除非要查的就是它，否则别开 | 2026-12-13：第一次查看时 panic |
 
+## 电池耗尽
+
+用电池时，电量计显示 0 % 之后手机还一直开着（2026-12-18：3.61 V 时显示 0 %，又过了 80 分钟才到 PMIC 自己的断电点 2.89 V）：没有任何东西让它关机。加 `lowbatt=1` 后，内核会先把它干净地关掉（`bsd/dev/hakios.lowbatt.c`）。`sysctl kern.hakios.lowbatt`：0 关，1 已就绪，2 正在关机。
+
+| 参数 | 取值（默认关） | 作用 | 实测 |
+|---|---|---|---|
+| `lowbatt=1` | 1（关） | 没有充电器时（读到 PMIC 的 USB 输入，而且是空的），电量计每分钟一次的读数连续 2 次是 0 %，或者电压连续 `lowbatt_reads` 次低于 `lowbatt_mv`，就开始干净关机：先写一行说明原因；关掉屏幕；结束所有进程，同步并卸载文件系统（保留的 HFS+ 数据卷正常关闭，闪存的缓存写回）——也就是内核的 `reboot_kernel(RB_HALT)`，「滑动来关机」最后也走到这里；然后走每次运行结束都走的退出路径让硬件安静下来，但不再把手机交回 loader，而是请固件执行 PSCI SYSTEM_OFF（被拒绝就用 SYSTEM_RESET；两个都被拒绝就像以前一样回 loader）。插着充电器、或者读不到充电器时都不计数，计数从头开始，所以插着线永远不会触发；只要有一次读数不低，那个计数就从头开始。开始后过了 `lowbatt_force_s` 秒系统还在：同步数据卷（最多 `var_save_ms`），强制走退出路径。在这台手机上 SYSTEM_OFF 可能变成重启（另一个高通移植，SM8450，见过：PMIC 保持着 bootloader 留下的复位方式，Android 关机前会先把它设成「关机」）；那样手机会启动 Android，Android 在 0 % 时会自己关机 | 2026-12-18 写（分支 w18-lowbatt）；还没在手机上跑过 |
+| `lowbatt_mv=N` | mV，3000–3800（3400），配合 `lowbatt=1` | 读数低于这个电压就算「低」 | 2026-12-18 写（分支 w18-lowbatt）；还没在手机上跑过。12-18 那次放电在断电前约 16 分钟过了 3.40 V |
+| `lowbatt_reads=N` | 1–30（3），配合 `lowbatt=1` | 每分钟一次的读数要连续多少次低于 `lowbatt_mv` 才开始关机 | 2026-12-18 写（分支 w18-lowbatt）；还没在手机上跑过 |
+| `lowbatt_force_s=S` | 秒，10–600（60），配合 `lowbatt=1` | 上限：关机开始 S 秒后系统还在，就强制走退出路径（光是内核自己等进程结束就可能要 26 秒） | 2026-12-18 写（分支 w18-lowbatt）；还没在手机上跑过 |
+| `lowbatt_off=0` | 0（默认 1），配合 `lowbatt=1` | 同样的关机，只是最后像以前一样回到 loader，不断电：重新插上线后可以取回完整的日志。头几次启动用 | 2026-12-18 写（分支 w18-lowbatt）；还没在手机上跑过 |
+| `lowbatt_test=1` | 1，或 N ≥ 2 秒（关），配合 `lowbatt=1` | 测试用：开机 60 秒后（或 N 秒后）每次读数都当作 0 %、比 `lowbatt_mv` 低 100 mV，所以拔线后第二次（每分钟一次的）读数就开始关机。充电器照实际读：插着线什么也不会发生。用来在充满电的手机上把整条路试一遍 | 2026-12-18 写（分支 w18-lowbatt）；还没在手机上跑过 |
+
 ## 定位
 
 | 参数 | 取值（默认关） | 作用 | 实测 |

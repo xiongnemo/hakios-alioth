@@ -66,6 +66,10 @@ m psci_sleep_test $F 'psci_sleep_count++;' '' \
 	'the sleeps not counted'
 m psci_sleep_test $F 'wake_abstime = ml_get_timebase();' '' \
 	'mach time on waking not the entry s (and the wake asked for measured from 0)'
+m psci_sleep_test $F '#define PSCI_SYSTEM_OFF         0x84000008u' '#define PSCI_SYSTEM_OFF         0x84000009u' \
+	'the power off (w18-lowbatt) asked of the firmware as a reset'
+m psci_sleep_test $F 'return psci_call(PSCI_SYSTEM_RESET, 0, 0, 0);' 'return psci_call(PSCI_SYSTEM_OFF, 0, 0, 0);' \
+	'the reset asked as a power off'
 
 F=osfmk/arm64/gic_v3_irq.c
 m gic_v3_irq_test $F 'gic_cpu_up[cpu] = false;' 'gic_cpu_up[cpu] = false; gic_v3_irq_quiesce();' \
@@ -166,3 +170,47 @@ m battery_time_test $F 'battery_time = on != 0;' 'battery_time = 1;' \
 	'on without the boot-arg'
 m battery_time_test $F '} else if (!b->external) {' '} else {' \
 	'a time to empty said on the charger, full'
+
+F=bsd/dev/hakios.lowbatt.c
+m lowbatt_test $F 'if (!PE_parse_boot_argn("lowbatt", &on, sizeof(on)) || on == 0) {' 'if (0) {' \
+	'on without the boot-arg'
+m lowbatt_test $F 'if (charger != 0 || !present) {' 'if (charger > 0 || !present) {' \
+	'a charger that was not read counted as no charger'
+m lowbatt_test $F 'if (charger != 0 || !present) {' 'if (charger != 0) {' \
+	'a battery the gauge says is missing counted (its 0 %)'
+m lowbatt_test $F 'lowbatt_soc_zero = lowbatt_volt_low = 0;' 'lowbatt_volt_low = 0;' \
+	'a charger does not start the 0 % count again'
+m lowbatt_test $F 'lowbatt_soc_zero = soc == 0 ? lowbatt_soc_zero + 1 : 0;' 'lowbatt_soc_zero = soc == 0 ? lowbatt_soc_zero + 1 : lowbatt_soc_zero;' \
+	'readings at 0 % between good ones add up'
+m lowbatt_test $F 'lowbatt_soc_zero >= LOWBATT_SOC_READS' 'lowbatt_soc_zero >= 1' \
+	'one reading at 0 % fires'
+m lowbatt_test $F 'mv >= LOWBATT_MV_SANE && mv < lowbatt_mv' 'mv < lowbatt_mv' \
+	'a voltage that was not read (0) counted as low'
+m lowbatt_test $F 'mv >= LOWBATT_MV_SANE && mv < lowbatt_mv' 'mv >= LOWBATT_MV_SANE && mv <= lowbatt_mv' \
+	'the threshold itself counted as under it'
+m lowbatt_test $F '? lowbatt_volt_low + 1 : 0;' '? lowbatt_volt_low + 1 : lowbatt_volt_low;' \
+	'low voltages between good ones add up'
+m lowbatt_test $F 'if (lowbatt_volt_low >= lowbatt_reads) {' 'if (lowbatt_volt_low >= LOWBATT_READS) {' \
+	'lowbatt_reads= ignored'
+m lowbatt_test $F 'lowbatt_mv = (int)value;' '' \
+	'lowbatt_mv= ignored'
+m lowbatt_test $F 'lowbatt_test_s = value == 1 ? LOWBATT_TEST_S :' 'lowbatt_test_s = value == 1 ? 6 :' \
+	'the test switch from 6 s after boot, not a minute'
+m lowbatt_test $F $'\t\t\tsoc = 0;' $'\t\t\tsoc = 0;\n\t\t\tcharger = 0;' \
+	'the test switch pretends the cable out as well (it would fire with the cable in)'
+m lowbatt_test $F 'if (!os_atomic_cmpxchg(&lowbatt_state, LOWBATT_ARMED, LOWBATT_SHUTTING, relaxed)) {' 'if (0) {' \
+	'the shutdown started again at every low reading'
+m lowbatt_test $F 'hakios_lowbatt_off = 1;' '' \
+	'the power off never asked of loader_return()'
+m lowbatt_test $F 'if (lowbatt_power_off) {' 'if (1) {' \
+	'lowbatt_off=0 powers off all the same'
+m lowbatt_test $F 'answer = alioth_panel_power(false);' 'answer = 0;' \
+	'the panel left on'
+m lowbatt_test $F 'answer = reboot_kernel(RB_HALT, message);' 'answer = reboot_kernel(0, message);' \
+	'a restart asked of the system instead of the halt'
+m lowbatt_test $F 'delay_for_interval(lowbatt_force_s * 1000, NSEC_PER_MSEC);' 'delay_for_interval(lowbatt_force_s * 500, NSEC_PER_MSEC);' \
+	'the way out forced after half the time'
+m lowbatt_test $F 'lowbatt_force_s = value;' '' \
+	'lowbatt_force_s= ignored'
+m lowbatt_test $F $'\thakios_var_save_on_return();' '' \
+	'the way out forced without the data volume synced'

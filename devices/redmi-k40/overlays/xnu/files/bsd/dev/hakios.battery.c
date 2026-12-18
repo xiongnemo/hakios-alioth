@@ -82,6 +82,7 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, battery_from_dsp, CTLFLAG_RD | CTLFLAG_LOCKED
     &battery_source_dsp, 0, "1 when the values come from the audio DSP's battery manager");
 
 extern void HakiosBatteryReport(const void *state, unsigned size);     /* iokit/Kernel/hakios.battery.cpp */
+extern void hakios_lowbatt_reading(int soc, int mv, int present, int charger);  /* bsd/dev/hakios.lowbatt.c (lowbatt=1) */
 extern void thread_set_thread_name(thread_t thread, const char *name);
 
 void
@@ -233,7 +234,7 @@ battery_gauge_poll(bool say)
 {
 	uint8_t soc[2], voltage[2], current[2], info[1], chgr[1], usb[1];
 	struct hakios_battery_state b;
-	int percent, uv = 0, ua = 0, present = 1, external = 0, status = 2;
+	int percent, uv = 0, ua = 0, present = 1, external = 0, status = 2, charger_read = 0;
 
 	if (!batt_spmi(fg_soc_channel, 0x09, soc, 2)) {
 		battery_failures++;
@@ -263,6 +264,7 @@ battery_gauge_poll(bool say)
 	}
 	if (smb_usb_channel != 0xffff && batt_spmi(smb_usb_channel, 0x10, usb, 1)) {
 		external = (usb[0] & 0x10) != 0;        /* USBIN_PLUGIN, bit 4 */
+		charger_read = 1;
 	}
 	if (external && smb_chgr_channel != 0xffff && batt_spmi(smb_chgr_channel, 0x06, chgr, 1)) {
 		int state = chgr[0] & 0x07;             /* 1 to 4 trickle, pre, fast, taper; 5 terminated */
@@ -283,6 +285,11 @@ battery_gauge_poll(bool say)
 	if (say) {
 		printf("battery: PM8150B fg-gen4: %d%% (raw %#x, shadow %#x), %d mV, %d mA, battery %d, charger %d, status %d\n",
 		    percent, soc[0], soc[1], uv / 1000, ua / 1000, present, external, status);
+		/*
+		 * (12-18, w18-lowbatt) The low-battery shutdown (lowbatt=1) looks at these readings, a minute apart; the charger
+		 * only as read: a failed read of it is "not known", never "no charger".
+		 */
+		hakios_lowbatt_reading(percent, uv / 1000, present, charger_read ? external : -1);
 	}
 	/*
 	 * While the panel sleeps with the display (the side button), each reading into the loader's log too: the

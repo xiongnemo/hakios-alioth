@@ -75,6 +75,7 @@ extern void hakios_otg_quiesce(void);          /* bsd/dev/hakios.otg.c (Redmi K4
 extern void hakios_nfc_quiesce(void);          /* bsd/dev/hakios.nfc.c (Redmi K40 overlay) */
 extern void hakios_usb_quiesce(void);          /* bsd/dev/hakios.usb.c (Redmi K40 overlay) */
 extern void hakios_var_save_on_return(void);   /* bsd/dev/hakios.ufs.c: the data volume into the flash */
+extern volatile int hakios_lowbatt_off;        /* bsd/dev/hakios.lowbatt.c: 1 = a low-battery shutdown ends powered off */
 void loader_checkpoint(uint64_t n);
 
 /*
@@ -435,6 +436,29 @@ loader_log_append_msgbuf(void)
 	}
 }
 
+#if defined(GENERIC_PSCI_SMP)
+/*
+ * (12-18, branch w18-lowbatt) The end of a low-battery shutdown (lowbatt=1, bsd/dev/hakios.lowbatt.c): everything quiet
+ * as at every run's end, then the system off -- PSCI SYSTEM_OFF -- instead of the jump back to the loader; SYSTEM_RESET
+ * if the firmware refuses that. Comes back only if it refuses both: the loader then, as before. One processor, interrupts
+ * off: the lines go to the loader's log only.
+ */
+static void
+loader_return_power_off(void)
+{
+	char line[160];
+	int64_t status;
+
+	loader_log_puts("\nlowbatt: everything quiet: the system off (PSCI SYSTEM_OFF)\n");
+	status = psci_smp_system_off();
+	snprintf(line, sizeof(line), "lowbatt: SYSTEM_OFF refused (%lld): a reset instead (PSCI SYSTEM_RESET)\n", (long long)status);
+	loader_log_puts(line);
+	status = psci_smp_system_reset();
+	snprintf(line, sizeof(line), "lowbatt: SYSTEM_RESET refused too (%lld): back to the loader\n", (long long)status);
+	loader_log_puts(line);
+}
+#endif
+
 void
 loader_return(void)
 {
@@ -464,6 +488,11 @@ loader_return(void)
 	hakios_otg_quiesce();          /* USB host mode (otg=N): what the port did, said again */
 	hakios_nfc_quiesce();          /* the NFC chip off (VEN low), if nfc=N switched it on */
 	hakios_usb_quiesce();          /* the USB controller stopped, if this kernel drove it (usb=2): the loader restarts its link */
+#if defined(GENERIC_PSCI_SMP)
+	if (hakios_lowbatt_off) {
+		loader_return_power_off();      /* (the panel is left as it is: dark since the shutdown began) */
+	}
+#endif
 	alioth_display_quiesce();     /* the display engine on the UEFI's framebuffer again, unscaled, for the loader's picture */
 	/*
 	 * A panic's text is first collected in the panic buffer and only later
