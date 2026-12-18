@@ -876,10 +876,34 @@ surfaceOpaque(MiniIOSurface * s)
  * this driver knows of that says it -- a grid of 32 x 48 of them, every one of alpha 255; one see-through point and
  * the layers are blended as before.
  */
+/*
+ * (the K40's, 2026-12-19, issue #11) fb_layers_up=1 (off by default): the layers of a swap the other way up -- layer 0
+ * at the bottom, each higher number blended over the ones below (premultiplied source over, pixel_over()) -- and a swap
+ * of more than one layer never scanned out of one of them nor any layer left out under an opaque layer 0 (topHides()
+ * answers no). Apple Maps over a full-screen CAMetalLayer (metal_procs=Maps): its buttons and search sheet flickered,
+ * jumped and went away on the panel, in Driving and Satellite they showed under the map, and a screenshot -- which is
+ * CoreAnimation's own composition of the whole tree, made without these layers -- had them right. That is what this
+ * order gives when CoreAnimation's frame, with the application's controls in it and a transparent hole where the Metal
+ * layer shows through, is meant to go OVER layer 0: under an opaque layer 0 the frame is not drawn at all (topHides(),
+ * a flicker wherever CoreAnimation goes between two layers and one), and otherwise it is drawn under it. Both readings
+ * of 2026-11-08 are in this file: 66f8652 found CoreAnimation's frame above the Metal layer with a transparent hole
+ * for it, and 0e0abe72 turned the order round an hour later on a black square -- before the "kept layers" fix of that
+ * afternoon (a frame-only swap had left layer 0 empty, which also gives a black square). The layout of these swaps is
+ * the one Asahi Linux's DCP driver uses on the Mac (surface ids at 0x54, source rectangles at 0x64, per-surface flags
+ * at 0xa4, destinations at 0xc4), and there the upper surfaces go over the lower. Which is Apple's on this phone is
+ * not decided by anything in this tree: this switch is one boot's question. The cost: two layers composed by the
+ * processors every frame (14 to 20 ms, cdd509b9), as before topHides().
+ */
+static TUNABLE(uint32_t, gLayersUp, "fb_layers_up", 0);
+
 bool
 IOMobileFramebuffer::topHides(const uint8_t * swap, MiniIOSurface * s)
 {
 	bool others = false;
+
+	if (gLayersUp != 0) {
+		return false;           /* (fb_layers_up: layer 0 is the bottom one, nothing is under it) */
+	}
 
 	for (unsigned layer = 1; layer < SWAP_LAYERS; layer++) {
 		others = others || swapWord(swap, SWAP_SURFACE(layer)) != 0;
@@ -2179,11 +2203,13 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	 * drawn into it, the view's black background included -- to layer 1 (logs/052440, 2026-11-08); drawn from layer 0
 	 * on, the frame covered the Metal layer and the square was black.
 	 * (The K40's) Under a layer 0 that hides them (topHides()), they are not drawn at all: one copy, no blending.
+	 * (2026-12-19) fb_layers_up=1: the other way up, layer 0 first and at the bottom (see gLayersUp).
 	 */
 	bool hides = direct == NULL && topHides(swap, surfaces[0]);
 
 	fStatHidden += hides;
-	for (int layer = SWAP_LAYERS - 1; direct == NULL && layer >= 0; layer--) {
+	for (int turn = 0; direct == NULL && turn < SWAP_LAYERS; turn++) {
+		int layer = gLayersUp != 0 ? turn : SWAP_LAYERS - 1 - turn;
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
 		int32_t src[4], dst[4];
 		MiniIOSurface * s;
