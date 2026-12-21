@@ -385,7 +385,9 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 			-o obj/libhakios.app.dylib src/inject_app.c
 		# ... and inside every application and app extension, to keep CoreImage off an OpenGL ES that does
 		# not work there (src/inject_ui.c)
-		$DYN -dynamiclib -install_name /redwood/lib/libhakios.ui.dylib -lobjc -weak_framework CoreVideo \
+		# (CoreFoundation since 2026-12-22: OpenGLES's bundle lookups watched, #16)
+		$DYN -dynamiclib -install_name /redwood/lib/libhakios.ui.dylib -lobjc -framework CoreFoundation \
+			-weak_framework CoreVideo \
 			-o obj/libhakios.ui.dylib src/inject_ui.c
 		# ... and inside assistivetouchd, so that AssistiveTouch's Home presses the home button: iOS presses it
 		# through an IOHIDUserDevice this kernel cannot make (src/inject_at.c; boot-arg at_home, on by default since 2026-11-26; =0 off)
