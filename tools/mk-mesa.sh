@@ -56,8 +56,10 @@ PATCHES=$(cat "$ROOT"/tools/mesa/*.patch | sha256sum | cut -d' ' -f1)
 if [ ! -d mesa-$VERSION ] || [ "$(cat mesa-$VERSION/.hakios-patches 2>/dev/null)" != "$PATCHES" ]; then
 	# (2026-12-22: retried, and said when it fails -- CI keeps no copy of this archive, so every run downloads it,
 	# and a failed download ended the build without a word under set -e: the kit's "the user space did not build"
-	# with an empty log, on branches w22-toon, w22-flathalf and w22-oldmeta)
+	# with an empty log, on branches w22-toon, w22-flathalf and w22-oldmeta. CI now keeps it in its download cache
+	# and says where with MESA_ARCHIVE_DIR)
 	[ -f mesa-$VERSION.tar.xz ] ||
+		{ [ -n "$MESA_ARCHIVE_DIR" ] && cp "$MESA_ARCHIVE_DIR/mesa-$VERSION.tar.xz" . 2>/dev/null; } ||
 		curl -sSL --fail --retry 5 --retry-delay 15 --retry-all-errors -o mesa-$VERSION.tar.xz \
 			https://archive.mesa3d.org/mesa-$VERSION.tar.xz ||
 		{ echo "mk-mesa.sh: mesa-$VERSION.tar.xz could not be downloaded"; exit 1; }

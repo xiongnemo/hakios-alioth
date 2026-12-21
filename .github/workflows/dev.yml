@@ -32,7 +32,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/dl
-          key: dl-7z2501-iostc210562a-ath11k7014-fbsd151-v1
+          key: dl-7z2501-iostc210562a-ath11k7014-fbsd151-mesa2507-v1
       - name: Packages
         run: |
           sudo apt-get update -qq
@@ -82,12 +82,24 @@ jobs:
         run: |
           bash devices/redmi-k40/kit/fetch-ath11k-sources.sh ~/dl/ath11k
           echo "ATH11K_CACHE=$HOME/dl/ath11k" >> "$GITHUB_ENV"
+      # (2026-12-22) the Mesa archive too: every run downloaded it from archive.mesa3d.org, and a failed download ended
+      # the build without a word (w22-toon, w22-flathalf, w22-oldmeta); MESA_ARCHIVE_DIR hands it to tools/mk-mesa.sh
+      - name: The Mesa archive
+        run: |
+          v=$(sed -n 's/^VERSION=//p' tools/mk-mesa.sh)
+          s=$(sed -n 's/^SHA256=//p' tools/mk-mesa.sh)
+          f=$HOME/dl/mesa-$v.tar.xz
+          if ! { [ -s "$f" ] && echo "$s  $f" | sha256sum -c --quiet; }; then
+            curl -fsSL --retry 5 --retry-delay 15 --retry-all-errors -o "$f" https://archive.mesa3d.org/mesa-$v.tar.xz
+            echo "$s  $f" | sha256sum -c --quiet
+          fi
+          echo "MESA_ARCHIVE_DIR=$HOME/dl" >> "$GITHUB_ENV"
       - name: Downloads, into the cache
         if: steps.dl.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/dl
-          key: dl-7z2501-iostc210562a-ath11k7014-fbsd151-v1
+          key: dl-7z2501-iostc210562a-ath11k7014-fbsd151-mesa2507-v1
       - name: The kernel and the programs (METAL=1)
         env:
           METAL: '1'
