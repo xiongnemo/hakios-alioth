@@ -1,0 +1,42 @@
+ir3: NSAMP counts the samplers the shader names, not only its textures (hakios, 2026-12-22)
+
+ir3 sets a variant's num_samp -- SP_xS_CONFIG's NTEX and NSAMP both -- from the last texture it uses
+(BITSET_LAST_BIT(textures_used)). GL never notices: its sampler and texture indices are one. Metal's are not, and a
+sampler above the last texture was past NSAMP, where the hardware reads a zeroed state: a repeat, nearest. System
+Check's metal.sampler.index (1.8) on the K40, at a computed coordinate (no pre-fetch): texture 0 by sampler 1,
+texture 0 by sampler 2, texture 0 by sampler 3 and texture 2 by sampler 3 each read the repeat's texel where the
+bound clamp's was wanted; texture 0 by sampler 15 passed only because sampler 15 was a repeat. On the PC's
+ir3_compiler, texture 0 with sampler 1, 3 or 15 and texture 2 with sampler 3 had NSAMP 1, 1, 1 and 3; now 2, 4, 16
+and 4. Counted here from the shader's tex instructions that take a sampler by index (info.samplers_used is set by
+nothing on this path).
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -5391,8 +5391,26 @@
+     * it is write-only we don't have to count it, but after lowering derefs
+     * is too late to compact indices for that.
+     */
+-   ctx->so->num_samp =
+-      BITSET_LAST_BIT(ctx->s->info.textures_used) + ctx->s->info.num_images;
++   unsigned num_samp = BITSET_LAST_BIT(ctx->s->info.textures_used);
++
++   /* (hakios) and every sampler an instruction names: NSAMP bounds the
++    * sampler index as NTEX the texture index, and Metal's sampler indices are
++    * not its texture indices (a texture at 0 through the sampler at 1).
++    * GL's are one, so this changes nothing there.
++    */
++   nir_foreach_function_impl (impl, ctx->s) {
++      nir_foreach_block (block, impl) {
++         nir_foreach_instr (instr, block) {
++            if (instr->type != nir_instr_type_tex)
++               continue;
++            nir_tex_instr *tex = nir_instr_as_tex(instr);
++            if (nir_tex_instr_need_sampler(tex) &&
++                nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) < 0)
++               num_samp = MAX2(num_samp, tex->sampler_index + 1);
++         }
++      }
++   }
++   ctx->so->num_samp = num_samp + ctx->s->info.num_images;
+
+    /* Save off clip+cull information. Note that in OpenGL clip planes may
+     * be individually enabled/disabled, and some gens handle lowering in
