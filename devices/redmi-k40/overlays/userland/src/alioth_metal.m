@@ -2793,6 +2793,16 @@ mesa_available(void)
 			setenv("HAKIOS_AIR_SPLIT_LOCALS", "1", 0);
 			rw_print("metal_split_locals=1: locals used as 32-bit words are arrays of their own, not scratch\n");
 		}
+		/* (2026-12-22) metal_fp_contract=1: a float add / subtract / multiply / divide Metal compiled in its fast mode
+		 * (nnan ninf nsz, no contract) is not `exact` in NIR, so a multiply is fused into the add after it and
+		 * constants are gathered (air_to_nir.c fp_contract_licensed, HAKIOS_AIR_FP_CONTRACT) -- a different last bit,
+		 * so off by default; Yamanote Rush's YR/Toon -3.3 % instructions, its 67 modules -3.4 %. Part of the
+		 * translation cache's key */
+		if ((at = strstr(args, "metal_fp_contract=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_AIR_FP_CONTRACT") == NULL) {
+			setenv("HAKIOS_AIR_FP_CONTRACT", "1", 0);
+			rw_print("metal_fp_contract=1: fast-math float operators may be fused and reassociated\n");
+		}
 		/* (11-18) metal_air_disk=0: no translation cache on disk (air_metal.c translate_disk, HAKIOS_AIR_DISK) --
 		 * every launch translates its pipelines' AIR again, as before */
 		if (strstr(args, "metal_air_disk=0") != NULL && getenv("HAKIOS_AIR_DISK") == NULL) {
