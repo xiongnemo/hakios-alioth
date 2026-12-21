@@ -506,6 +506,13 @@ bool air_fc_locations_enabled(void);
  * 4 to 16 lanes). Read once a process; part of the translation cache's key (air_metal.c translate_disk). */
 unsigned air_simd32_width(void);
 
+/* (2026-12-21) boot-arg metal_split_locals=1 (HAKIOS_AIR_SPLIT_LOCALS=1 in a host build): an alloca that is only
+ * loaded and stored as 32-bit words through its own getelementptrs is a local array of its own (air_to_nir.c
+ * split_locals), not bytes of the one scratch block -- ir3 keeps such an array in registers when it is at most 256
+ * bytes, where scratch is private memory (ldp/stp) for every pixel. Read once a process; part of the translation
+ * cache's key (air_metal.c translate_disk). */
+bool air_split_locals_enabled(void);
+
 #ifdef __cplusplus
 }
 #endif
