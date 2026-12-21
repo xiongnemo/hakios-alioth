@@ -240,7 +240,8 @@ env_on(const char *name)
  * blocks of foreign colours on the 288x112 bins of its 1125x2436 pass. Mesa's own front-ends never make such an
  * output (turnip has storageInputOutput16 = false; GL keeps vertex outputs highp and lowers only fragment inputs
  * to mediump), so the value is converted to 32 bits before the store, as they would have it; the fragment stage
- * may keep reading 16 bits -- ir3 interpolates in 32 and converts (vertices_uber's v_color is that pair already).
+ * may keep reading 16 bits where it interpolates -- ir3 interpolates in 32 and converts (vertices_uber's v_color is
+ * that pair already) -- but not where it reads the input flat (widen_fs_flat_inputs16 below, 2026-12-22).
  * HAKIOS_AIR_VS_OUT32=1 (boot-arg metal_vs_out32=1); after nir_lower_io, on the store_output intrinsics.
  */
 static bool
@@ -258,6 +259,18 @@ widen_store_output16(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* a 16-bit vector or scalar variable's type made its 32-bit kind (float16 -> float, int16 -> int, uint16 -> uint) */
+static void
+widen_var_type16(nir_variable *var)
+{
+   const struct glsl_type *t = var->type;
+   if (!glsl_type_is_vector_or_scalar(t) || !glsl_type_is_16bit(t))
+      return;
+   enum glsl_base_type bt = glsl_get_base_type(t);
+   bt = bt == GLSL_TYPE_FLOAT16 ? GLSL_TYPE_FLOAT : bt == GLSL_TYPE_INT16 ? GLSL_TYPE_INT : GLSL_TYPE_UINT;
+   var->type = glsl_vector_type(bt, glsl_get_vector_elements(t));
+}
+
 static void
 widen_vs_outputs16(nir_shader *nir)
 {
@@ -265,14 +278,53 @@ widen_vs_outputs16(nir_shader *nir)
       return;
    if (!nir_shader_intrinsics_pass(nir, widen_store_output16, nir_metadata_control_flow, NULL))
       return;
+   /* (2026-12-22) the derefs nir_lower_io left behind, dead, out first: they keep the 16-bit type, and ir3's
+    * nir_lower_io_to_temporaries retargets every deref of an output to a copy of the (widened) variable --
+    * nir_validate's "instr->type == instr->var->type" after it, in the PC's debug ir3, for 12 of Yamanote Rush's
+    * vertex stages (a release build does not validate, and the dead derefs went with the next DCE) */
+   nir_remove_dead_derefs(nir);
    /* and the variables' types, for whatever in ir3 still walks them */
-   nir_foreach_shader_out_variable(var, nir) {
-      const struct glsl_type *t = var->type;
-      if (!glsl_type_is_vector_or_scalar(t) || !glsl_type_is_16bit(t))
-         continue;
-      enum glsl_base_type bt = glsl_get_base_type(t);
-      bt = bt == GLSL_TYPE_FLOAT16 ? GLSL_TYPE_FLOAT : bt == GLSL_TYPE_INT16 ? GLSL_TYPE_INT : GLSL_TYPE_UINT;
-      var->type = glsl_vector_type(bt, glsl_get_vector_elements(t));
+   nir_foreach_shader_out_variable(var, nir)
+      widen_var_type16(var);
+}
+
+/*
+ * (2026-12-22) A FRAGMENT STAGE'S 16-BIT FLAT INPUTS READ AS 32 BITS -- the other side of widen_vs_outputs16. An
+ * interpolated input is read by bary.f, which interpolates the 32 bits the vertex stage stored and converts on the
+ * way into a half register, so it may stay 16 bits. A flat one is read by flat.b, and flat.b into a half register
+ * takes the varying's storage as halves: component 0 the low half of the first 32-bit value, component 1 its high
+ * half. System Check's Scene test: a [[flat]] half4 colour of (0.5, 0.25, 0.125) arrived as (0, 1.75, 0), the two
+ * halves of 0.5's 0x3F000000. So such an input is loaded as the 32 bits the vertex stage stored and narrowed in the
+ * shader -- f2f16 of the f2f32 of a half is that half exactly, and an integer's low 16 bits are what i2i32 / u2u32
+ * extended -- and its variable says 32 bits too. Under the same switch as widen_vs_outputs16, so that the two sides
+ * always agree; the library's own vertex stage (RWA_TEX_*) stores 32 bits as well. After nir_lower_io: a flat input
+ * is a load_input there, an interpolated one a load_interpolated_input.
+ */
+static bool
+widen_load_input16(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_input || intr->def.bit_size != 16)
+      return false;
+   nir_alu_type base = nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr));
+   intr->def.bit_size = 32;
+   nir_intrinsic_set_dest_type(intr, (nir_alu_type)(base | 32));
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *narrow = base == nir_type_float ? nir_f2f16(b, &intr->def) : nir_u2u16(b, &intr->def);
+   nir_def_rewrite_uses_after(&intr->def, narrow, narrow->parent_instr);
+   return true;
+}
+
+static void
+widen_fs_flat_inputs16(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT)
+      return;
+   if (!nir_shader_intrinsics_pass(nir, widen_load_input16, nir_metadata_control_flow, NULL))
+      return;
+   nir_remove_dead_derefs(nir);   /* (as widen_vs_outputs16, before a type changes) */
+   nir_foreach_shader_in_variable(var, nir) {
+      if (var->data.interpolation == INTERP_MODE_FLAT)
+         widen_var_type16(var);
    }
 }
 
@@ -425,8 +477,10 @@ air_finalize_for_gallium_io(nir_shader *nir, bool fs_position_is_sysval, bool ba
       NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
                type_size_vec4, nir_lower_io_use_interpolated_input_intrinsics);
    /* (W11) both above their definitions: off unless the runtime sets the variable */
-   if (lower_io && env_on("HAKIOS_AIR_VS_OUT32"))
+   if (lower_io && env_on("HAKIOS_AIR_VS_OUT32")) {
       widen_vs_outputs16(nir);
+      widen_fs_flat_inputs16(nir);   /* (2026-12-22: the fragment side of the same widening) */
+   }
    if (nir->info.stage == MESA_SHADER_FRAGMENT && env_on("HAKIOS_AIR_QUAD_HELPERS") && fs_takes_derivatives(nir))
       nir->info.fs.needs_quad_helper_invocations = true;
 }
