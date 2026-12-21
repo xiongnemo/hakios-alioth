@@ -58,7 +58,15 @@ struct air_ptr {
    bool is_image;                    /* a texture the shader writes: an image, not a view */
    nir_def *offset;                  /* bytes, 32-bit; NULL means zero */
    const struct air_type *pointee;   /* for sizes, and for loads without a type */
+   /* (2026-12-21, HAKIOS_AIR_SPLIT_LOCALS=1) an AIR_PTR_SCRATCH pointer into an alloca that is a local of its own
+    * (air_to_nir.c split_locals): the uint[] its bytes are in, word (offset - local_base) / 4 on. NULL: scratch. */
+   nir_variable *local;
+   unsigned local_base;
 };
+
+/* (2026-12-21) where the addresses of the allocas that are locals of their own begin: far above any scratch (an alloca
+ * of such a local is at most 1 MiB, split_look), so that such an address is never mistaken for a place in scratch */
+#define AIR_SPLIT_BASE 0x40000000u
 
 enum air_val_kind {
    AIR_VAL_NONE,
@@ -229,6 +237,13 @@ struct air_ctx {
 
    unsigned scratch_size;
    unsigned shared_size;
+
+   /* (2026-12-21, HAKIOS_AIR_SPLIT_LOCALS=1) allocas that are locals of their own (air_to_nir.c split_locals): the
+    * functions looked at, the allocas found fit (const struct air_inst *), how many were made, and the next address
+    * in their own range (AIR_SPLIT_BASE on: none of them takes scratch) */
+   struct set *split_looked, *split_fit;
+   unsigned split_made;
+   unsigned split_next;
 
    /* (11-27, HAKIOS_AIR_PTR_SLOTS=1) pointers kept in locals: the place in scratch, and where they point */
    struct air_ptr_slot {
