@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""oldmeta.py IN.bc OUT.bc -- a bitcode module's metadata rewritten the way LLVM wrote it before 3.6 (issue #17).
+"""oldmeta.py [--typed AS,...] [--insts] IN.bc OUT.bc -- a bitcode module's metadata rewritten the way LLVM wrote it
+before 3.6 (issue #17); with --insts its GEPs, loads and stores too, the way LLVM wrote them before 3.7.
 
 LLVM 3.5 and the Apple metal compilers of its time had no METADATA_VALUE and no METADATA_STRINGS: a node was
 METADATA_NODE (code 8, now METADATA_OLD_NODE) of (type, value) pairs -- a metadata-typed pair naming metadata by its
@@ -16,6 +17,13 @@ A metadata type and a void type are added to the type table when it has none. Th
 module-level symbol table (offsets into the old layout) are dropped; everything else is copied, written unabbreviated
 (the records with a blob through an abbreviation of their own). The translation of IN and OUT must be the same
 (tools/air/oldmeta.sh).
+
+The records older than LLVM 3.7 have no explicit types: their element types come from typed pointers, which no
+LLVM here writes either. So, for a module whose pointers all point to an i32 (tools/air/oldinst.ll):
+  --typed AS,...  the opaque pointer types of those address spaces become pointers to the module's i32 (it has to
+                  come first in the type table)
+  --insts         in each function: GEP -> GEP_OLD or INBOUNDS_GEP_OLD (no flags, no source type), LOAD without
+                  its explicit type, STORE -> STORE_OLD (a forward-referenced value without its type)
 """
 import sys
 
@@ -306,7 +314,60 @@ def rewrite_metadata(items, void_ty, md_ty, local):
     return out
 
 
+FWD = 1 << 31   # a relative operand this large is a forward reference (InstID - ValID wrapped), whose type follows it
+
+
+def make_typed(types, spaces):
+    """--typed: the opaque pointers of those address spaces made pointers to the module's i32 (defined before them)"""
+    n, i32 = 0, None
+    for i, it in enumerate(types):
+        if it[0] != "rec" or it[1] not in TYPE_DEFINES:
+            continue
+        if it[1] == 7 and it[2] == [32]:            # INTEGER [32]
+            i32 = n if i32 is None else i32
+        if it[1] == 25 and it[2][0] in spaces:      # OPAQUE_POINTER [as]
+            if i32 is None:
+                raise SystemExit("oldmeta.py: --typed: no i32 before the pointer of address space %d" % it[2][0])
+            types[i] = ("rec", 8, [i32, it[2][0]], None)   # POINTER [pointee, as]
+        n += 1
+
+
+def old_insts(items):
+    """--insts: GEP, LOAD and STORE in a function block as LLVM wrote them before 3.7"""
+    out = []
+    for it in items:
+        if it[0] == "rec" and it[1] == 43:          # GEP [flags, srcty, (val, ty if fwd)*]
+            it = ("rec", 30 if it[2][0] & 1 else 4, it[2][2:], None)   # INBOUNDS_GEP_OLD, GEP_OLD [(val, ty if fwd)*]
+        elif it[0] == "rec" and it[1] == 20:        # LOAD [op, ty if fwd, retty, align, vol]
+            ops = list(it[2])
+            k = 2 if ops[0] >= FWD else 1
+            if len(ops) == k + 3:                   # (the explicit result type: dropped, as before 3.7)
+                del ops[k]
+            it = ("rec", 20, ops, None)
+        elif it[0] == "rec" and it[1] == 44:        # STORE [ptr, ty if fwd, val, ty if fwd, align, vol]
+            ops = list(it[2])
+            k = 2 if ops[0] >= FWD else 1
+            if ops[k] >= FWD:                       # STORE_OLD gives a forward value no type
+                del ops[k + 1]
+            it = ("rec", 24, ops, None)
+        out.append(it)
+    return out
+
+
 def main():
+    args = sys.argv[1:]
+    typed, insts = set(), False
+    while args and args[0].startswith("--"):
+        if args[0] == "--typed":
+            typed = {int(a) for a in args[1].split(",")}
+            args = args[2:]
+        elif args[0] == "--insts":
+            insts, args = True, args[1:]
+        else:
+            raise SystemExit("usage: oldmeta.py [--typed AS,...] [--insts] IN.bc OUT.bc")
+    if len(args) != 2:
+        raise SystemExit("usage: oldmeta.py [--typed AS,...] [--insts] IN.bc OUT.bc")
+    sys.argv[1:] = args
     data = open(sys.argv[1], "rb").read()
     wrapper = None
     if data[:4] == b"\xde\xc0\x17\x0b":   # the Darwin wrapper (llvm-as writes it for air64-apple-*): kept as it was
@@ -331,6 +392,8 @@ def main():
         if bid != MODULE:
             continue
         ids = type_ids(types_of(body), [2, 16])
+        if typed:
+            make_typed(types_of(body), typed)
         new = []
         for it in body:
             if it[0] == "rec" and it[1] == 13:          # MODULE_CODE_VSTOFFSET
@@ -342,7 +405,7 @@ def main():
             if it[0] == "block" and it[1] == FUNCTION:
                 fn = [("block", METADATA, rewrite_metadata(s[2], ids[2], ids[16], True))
                       if s[0] == "block" and s[1] == METADATA else s for s in it[2]]
-                it = ("block", FUNCTION, fn)
+                it = ("block", FUNCTION, old_insts(fn) if insts else fn)
             new.append(it)
         body[:] = new
     w = Writer()

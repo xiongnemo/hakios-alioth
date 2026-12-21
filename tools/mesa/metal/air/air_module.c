@@ -11,6 +11,9 @@
  * Apple's compiler still writes for old deployment targets (air64-apple-ios11,
  * Flutter's Impeller shaders), is the same but for names: no string table,
  * names in the symbol tables (record_base, read_module_vst).
+ * (2026-12-22, issue #17) And the records of LLVM 3.5's time that an older
+ * metal compiler writes: METADATA_OLD_NODE and OLD_FN_NODE (read_md_old_node),
+ * GEP_OLD, INBOUNDS_GEP_OLD and STORE_OLD (typed pointers giving the types).
  *
  * (12-06) The bounds -- every count against the bits left to read, forward
  * references, metadata ids and kinds, string-table and blob lengths, alignments,
@@ -126,6 +129,7 @@ enum {
    FUNC_CODE_DECLAREBLOCKS = 1,
    FUNC_CODE_INST_BINOP = 2,
    FUNC_CODE_INST_CAST = 3,
+   FUNC_CODE_INST_GEP_OLD = 4,            /* (these _OLDs: LLVM's before 3.7, issue #17) */
    FUNC_CODE_INST_SELECT = 5,
    FUNC_CODE_INST_EXTRACTELT = 6,
    FUNC_CODE_INST_INSERTELT = 7,
@@ -138,10 +142,12 @@ enum {
    FUNC_CODE_INST_PHI = 16,
    FUNC_CODE_INST_ALLOCA = 19,
    FUNC_CODE_INST_LOAD = 20,
+   FUNC_CODE_INST_STORE_OLD = 24,
    FUNC_CODE_INST_EXTRACTVAL = 26,
    FUNC_CODE_INST_INSERTVAL = 27,
    FUNC_CODE_INST_CMP2 = 28,
    FUNC_CODE_INST_VSELECT = 29,
+   FUNC_CODE_INST_INBOUNDS_GEP_OLD = 30,
    FUNC_CODE_DEBUG_LOC_AGAIN = 33,
    FUNC_CODE_INST_CALL = 34,
    FUNC_CODE_DEBUG_LOC = 35,
@@ -1574,17 +1580,24 @@ read_instruction(struct reader *r, const struct air_bs_entry *e, struct air_bloc
          in->flags = take(&rc);
       break;
    }
-   case FUNC_CODE_INST_GEP: {
-      bool inbounds = take(&rc) & 1;
-      const struct air_type *src = type_by_id(r, take(&rc));
+   case FUNC_CODE_INST_GEP:
+   case FUNC_CODE_INST_GEP_OLD:
+   case FUNC_CODE_INST_INBOUNDS_GEP_OLD: {
+      /* (2026-12-22, issue #17) the _OLDs, LLVM's before 3.7: no flags, inbounds in the code, and no source element
+       * type -- the base pointer's pointee (LLVM's reader: getContainedTypeID of the base), pointers being typed */
+      const bool old = e->id != FUNC_CODE_INST_GEP;
+      bool inbounds = old ? e->id == FUNC_CODE_INST_INBOUNDS_GEP_OLD : take(&rc) & 1;
+      const struct air_type *src = old ? NULL : type_by_id(r, take(&rc));
       unsigned ids[64], n = 0;
       while (more(&rc) && n < ARRAY_SIZE(ids))
          ids[n++] = take_value_type(r, &rc);
-      if (!src || n == 0 || more(&rc))
+      if ((!old && !src) || n == 0 || more(&rc))
          return fail(r, "GEP of %u operands", n);
       const struct air_type *pt = type_of_id(r, ids[0]);
       if (!pt)
          return false;
+      if (old && !(src = pt->kind == AIR_TYPE_POINTER ? pt->elem : NULL))
+         return fail(r, "an old GEP whose base is no typed pointer");
       in = new_inst(r, AIR_OP_GEP, NULL, n);
       if (!in)
          return false;
@@ -1857,9 +1870,12 @@ read_instruction(struct reader *r, const struct air_bs_entry *e, struct air_bloc
       in->is_volatile = take(&rc);
       break;
    }
-   case FUNC_CODE_INST_STORE: {
+   case FUNC_CODE_INST_STORE:
+   case FUNC_CODE_INST_STORE_OLD: {
       a = take_value_type(r, &rc); /* the pointer */
-      b = take_value_type(r, &rc); /* the value */
+      /* the value; (2026-12-22, issue #17) STORE_OLD, LLVM's before 3.7, gives it no type even when it is a forward
+       * reference (it is the pointer's pointee) */
+      b = e->id == FUNC_CODE_INST_STORE ? take_value_type(r, &rc) : take_value(r, &rc);
       in = new_inst(r, AIR_OP_STORE, NULL, 2);
       if (!in)
          return false;
