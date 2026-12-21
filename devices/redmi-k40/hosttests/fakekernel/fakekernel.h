@@ -256,6 +256,9 @@ int sysctl_handle_int(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysc
 #define CTLFLAG_KERN            0x01000000
 #define CTLFLAG_NOAUTO          0x20000000
 
+/* ---- sys/reboot.h: the halt's flag (reboot_kernel() itself is the test's) ------------------------------------ */
+#define RB_HALT                 0x08
+
 /* ---- what the kernel says ------------------------------------------------------------------------------ */
 void loader_log_line(const char *line);
 void loader_log_putc(char c);

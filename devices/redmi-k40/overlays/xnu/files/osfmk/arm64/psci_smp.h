@@ -23,6 +23,9 @@ extern void             psci_smp_cpu_off(void) __dead2;
 
 extern void             psci_smp_stop_others(void);
 extern void             psci_smp_stop_here(void);
+/* PSCI SYSTEM_OFF / SYSTEM_RESET: no return when the firmware does it, its status when it refuses (w18-lowbatt) */
+extern int64_t          psci_smp_system_off(void);
+extern int64_t          psci_smp_system_reset(void);
 
 /*
  * CPU idle states (11-22). With boot-arg cpu_suspend=MASK (not 0) every core is registered with
