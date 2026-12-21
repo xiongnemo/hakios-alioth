@@ -1154,10 +1154,16 @@ void rwa_depth_stencil_destroy(struct rwa_depth_stencil *state);
  *     is legal and is the one exception, because the parameter exists whatever the
  *     predicate says and a pipeline whose constants make it false may configure nothing
  *     there (docs/air.md 3.1, and six of QuartzCore's 46 attributes are such).
- *   - a format whose converted type is not the type the shader declared: an integer
- *     format for a `float` member or a normalised one for a `uint` member. This is what
- *     air_vertex_attribute.base_type is for, and why the frontend keeps INT and UINT
- *     apart although `int4` and `uint4` are the same <4 x i32>.
+ *   - a format whose converted type is not the type the shader declared, by Metal's own
+ *     rule: a 32-bit integer format (Int, UInt and their vectors) for a `float` or
+ *     `half` member, and for an integer member anything but an integer format of its
+ *     own signedness (a normalised or floating-point one, or `char` into a `uint`). This
+ *     is what air_vertex_attribute.base_type is for, and why the frontend keeps INT and
+ *     UINT apart although `int4` and `uint4` are the same <4 x i32>. (The K40's,
+ *     2026-12-19, issue #11: an 8- or 16-bit integer format for a floating-point member
+ *     is SERVED, widened to a float without normalising -- UChar2 into a float2 is
+ *     0..255 -- as Metal.framework's pipeline check allows and VectorKit's transit
+ *     pipelines need; air_metal.c's vertex format table says where that was read.)
  *   - MTLVertexFormatInt1010102Normalized, UInt1010102Normalized, and the two formats
  *     the iOS 16.5 SDK has not got at all (FloatRG11B10 = 54 and FloatRGB9E5 = 55):
  *     every one of those is several channels packed into one word, and the pixel format

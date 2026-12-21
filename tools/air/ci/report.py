@@ -23,6 +23,8 @@ The gates (.github/workflows/metal-check.yml):
              answer of kernelref's 16 schedules and from the range they span; for kernelchecks.py's kernels, beyond
              fast math or from what their math says -- and none died but of a listed limit, or is listed so
              (known-failures.tsv, an allowlist that takes a new line only with the owner's OK)
+  vfmt       (2026-12-19) air_metal_test --vertex-formats passes: 8- and 16-bit integer vertex formats reach a float
+             member widened as Metal widens them (UChar2 into a float2 is 0..255), the pairs Metal refuses are refused
 usage: report.py [--check DIR] [--sweep DIR] --out DIR [--require check,sweep] [--gate]"""
 import argparse
 import collections
@@ -647,6 +649,18 @@ def main():
                           ks[-1] if ks else 'no result', kcount['PASS'],
                           sum(1 for r in checked if r[0] == 'PASS'), len(varies), kcount['FAIL'], len(kfail_listed),
                           len(kdied), len(kdied) - len(kdied_other))))
+
+        # (2026-12-19, issue #11) integer vertex formats into floating-point members (air_metal_test --vertex-formats)
+        R.append('## 7. Vertex formats: integer formats into floating-point members, as Metal converts them')
+        R.append('')
+        vf = lines(os.path.join(W, 'vertex-formats.txt')) or []
+        R += ['    ' + l for l in vf[-24:]]
+        R.append('')
+        vline = next((l for l in reversed(vf) if 'vertex-formats: ' in l), '')
+        vm = re.search(r'vertex-formats: (\d+) of (\d+) served cases right, (\d+) of (\d+) refused by name: PASS', vline)
+        gates.append((bool(vm) and vm.group(1) == vm.group(2) and vm.group(3) == vm.group(4), 'vfmt',
+                      vline.split('air_metal_test: ', 1)[-1][:160] if vline else
+                      (vf[-1][:160] if vf else 'no vertex-formats.txt')))
 
     # --- gates -----------------------------------------------------------------------------------------------------
     S.append('## Metal front-end host check: %s' % ('PASS' if all(g[0] for g in gates) else 'FAIL'))
