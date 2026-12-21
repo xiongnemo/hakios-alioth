@@ -11,6 +11,9 @@
  * Apple's compiler still writes for old deployment targets (air64-apple-ios11,
  * Flutter's Impeller shaders), is the same but for names: no string table,
  * names in the symbol tables (record_base, read_module_vst).
+ * (2026-12-22, issue #17) And the records of LLVM 3.5's time that an older
+ * metal compiler writes: METADATA_OLD_NODE and OLD_FN_NODE (read_md_old_node),
+ * GEP_OLD, INBOUNDS_GEP_OLD and STORE_OLD (typed pointers giving the types).
  *
  * (12-06) The bounds -- every count against the bits left to read, forward
  * references, metadata ids and kinds, string-table and blob lengths, alignments,
@@ -126,6 +129,7 @@ enum {
    FUNC_CODE_DECLAREBLOCKS = 1,
    FUNC_CODE_INST_BINOP = 2,
    FUNC_CODE_INST_CAST = 3,
+   FUNC_CODE_INST_GEP_OLD = 4,            /* (these _OLDs: LLVM's before 3.7, issue #17) */
    FUNC_CODE_INST_SELECT = 5,
    FUNC_CODE_INST_EXTRACTELT = 6,
    FUNC_CODE_INST_INSERTELT = 7,
@@ -138,10 +142,12 @@ enum {
    FUNC_CODE_INST_PHI = 16,
    FUNC_CODE_INST_ALLOCA = 19,
    FUNC_CODE_INST_LOAD = 20,
+   FUNC_CODE_INST_STORE_OLD = 24,
    FUNC_CODE_INST_EXTRACTVAL = 26,
    FUNC_CODE_INST_INSERTVAL = 27,
    FUNC_CODE_INST_CMP2 = 28,
    FUNC_CODE_INST_VSELECT = 29,
+   FUNC_CODE_INST_INBOUNDS_GEP_OLD = 30,
    FUNC_CODE_DEBUG_LOC_AGAIN = 33,
    FUNC_CODE_INST_CALL = 34,
    FUNC_CODE_DEBUG_LOC = 35,
@@ -202,6 +208,10 @@ struct reader {
    /* metadata ids: the module's, then the current function's */
    unsigned num_md, cap_md;
    struct air_md **md;
+   /* (2026-12-22, issue #17) the value operands of METADATA_OLD_NODE records: metadata of their own, as LLVM makes
+    * them (ValueAsMetadata), but without an id of their own, so kept apart from md[] for resolve_md_values */
+   unsigned num_md_unlisted, cap_md_unlisted;
+   struct air_md **md_unlisted;
 
    const uint8_t *strtab;
    size_t strtab_size;
@@ -870,6 +880,104 @@ new_md(struct reader *r, enum air_md_kind k)
    return md;
 }
 
+/* (2026-12-22, issue #17) a value operand of a METADATA_OLD_NODE: a VALUE node like METADATA_VALUE's, with no metadata
+ * id of its own (LLVM's ValueAsMetadata::get, numbered nowhere), resolved with the listed ones (resolve_md_values) */
+static struct air_md *
+new_unlisted_value_md(struct reader *r, const struct air_type *type, uint64_t value_id)
+{
+   struct air_md *md = lin_zalloc(r, sizeof(struct air_md), 1);
+   if (!md) {
+      fail(r, "no memory for metadata");
+      return NULL;
+   }
+   if (value_id > UINT32_MAX) {
+      fail(r, "metadata names value %" PRIu64, value_id);
+      return NULL;
+   }
+   md->mem_ctx = r->m;
+   md->kind = AIR_MD_VALUE;
+   md->id = ~0u;
+   md->function_local = r->cur_fn != NULL;
+   md->value_type = type;
+   md->value_id = (unsigned)value_id;
+   if (r->num_md_unlisted == r->cap_md_unlisted) {
+      unsigned cap = r->cap_md_unlisted < UINT32_MAX / 2 ? MAX2(64, r->cap_md_unlisted * 2) : 0;
+      struct air_md **mds = cap ? reralloc(r->m, r->md_unlisted, struct air_md *, cap) : NULL;
+      if (!mds) {
+         fail(r, "no memory for %u metadata values", r->num_md_unlisted + 1);
+         return NULL;
+      }
+      r->md_unlisted = mds;
+      r->cap_md_unlisted = cap;
+   }
+   r->md_unlisted[r->num_md_unlisted++] = md;
+   return md;
+}
+
+/*
+ * (2026-12-22, issue #17: TikTok) METADATA_OLD_NODE [ty, val]* and METADATA_OLD_FN_NODE [ty, val]: metadata as LLVM
+ * wrote it before 3.6 split metadata from values, which an older Apple metal compiler still emits -- TikTok's render
+ * pipeline was refused at "unsupported metadata record 8", and the app used the nil it got back. Read as LLVM's own
+ * MetadataLoader reads them (parseOneMetadata):
+ *
+ *   OLD_NODE     a node, its operands in (type, value) pairs: a metadata-typed pair names metadata by its id (plain,
+ *                not +1 as METADATA_NODE's), a void-typed one is null, any other a value -- a module-level one,
+ *                function-local values being OLD_FN_NODE's -- which becomes a VALUE (new_unlisted_value_md);
+ *   OLD_FN_NODE  one function-local value (LocalAsMetadata) as a VALUE node; anything else in it LLVM drops to an
+ *                empty node, which it still numbers.
+ */
+static bool
+read_md_old_node(struct reader *r, const struct air_bs_entry *e)
+{
+   if (e->num_ops % 2)
+      return fail(r, "METADATA_OLD_%sNODE of %u operands", e->id == METADATA_OLD_FN_NODE ? "FN_" : "", e->num_ops);
+
+   if (e->id == METADATA_OLD_FN_NODE) {
+      const struct air_type *t = e->num_ops == 2 ? type_by_id(r, e->ops[0]) : NULL;
+      if (e->num_ops == 2 && !t)
+         return false;
+      if (!t || t->kind == AIR_TYPE_METADATA || t->kind == AIR_TYPE_VOID) {
+         struct air_md *md = new_md(r, AIR_MD_NODE);   /* (LLVM's dropRecord: an empty node, numbered) */
+         return md != NULL;
+      }
+      if (e->ops[1] > UINT32_MAX)
+         return fail(r, "METADATA_OLD_FN_NODE names value %" PRIu64, e->ops[1]);
+      struct air_md *md = new_md(r, AIR_MD_VALUE);
+      if (!md)
+         return false;
+      md->value_type = t;
+      md->value_id = (unsigned)e->ops[1];
+      return true;
+   }
+
+   unsigned n = e->num_ops / 2;
+   struct air_md *md = new_md(r, AIR_MD_NODE);
+   if (!md)
+      return false;
+   md->ops = lin_zalloc(r, sizeof(struct air_md *), MAX2(n, 1));
+   md->pending = lin_zalloc(r, sizeof(unsigned), MAX2(n, 1));
+   if (!md->ops || !md->pending) {
+      md->pending = NULL;
+      return fail(r, "no memory for a metadata node of %u operands", n);
+   }
+   md->num_ops = n;
+   for (unsigned i = 0; i < n; i++) {
+      const struct air_type *t = type_by_id(r, e->ops[2 * i]);
+      uint64_t v = e->ops[2 * i + 1];
+      if (!t)
+         return false;
+      if (t->kind == AIR_TYPE_METADATA) {
+         if (v >= UINT32_MAX)
+            return fail(r, "METADATA_OLD_NODE names !%" PRIu64, v);
+         md->pending[i] = (unsigned)v + 1;   /* (read_metadata_block's id + 1, 0 for null) */
+      } else if (t->kind != AIR_TYPE_VOID) {
+         if (!(md->ops[i] = new_unlisted_value_md(r, t, v)))
+            return false;
+      }
+   }
+   return true;
+}
+
 static bool
 read_md_strings(struct reader *r, const struct air_bs_entry *e)
 {
@@ -1050,6 +1158,9 @@ read_metadata_block(struct reader *r)
          break; /* for lazy loading and global attachments; nothing AIR needs */
       case METADATA_OLD_NODE:
       case METADATA_OLD_FN_NODE:
+         if (!read_md_old_node(r, &e))   /* (2026-12-22, issue #17) */
+            return false;
+         break;
       case METADATA_ARG_LIST:
          return fail(r, "unsupported metadata record %u", e.id);
       default:
@@ -1092,6 +1203,12 @@ resolve_md_values(struct reader *r, unsigned first)
       if (md->kind == AIR_MD_VALUE && !md->value)
          if (!(md->value = value_by_id(r, md->value_id)))
             return false;
+   }
+   /* (2026-12-22, issue #17) and the value operands of old nodes, which have no id to be found by in md[] */
+   for (unsigned i = 0; i < r->num_md_unlisted; i++) {
+      struct air_md *md = r->md_unlisted[i];
+      if (!md->value && !(md->value = value_by_id(r, md->value_id)))
+         return false;
    }
    return true;
 }
@@ -1463,17 +1580,24 @@ read_instruction(struct reader *r, const struct air_bs_entry *e, struct air_bloc
          in->flags = take(&rc);
       break;
    }
-   case FUNC_CODE_INST_GEP: {
-      bool inbounds = take(&rc) & 1;
-      const struct air_type *src = type_by_id(r, take(&rc));
+   case FUNC_CODE_INST_GEP:
+   case FUNC_CODE_INST_GEP_OLD:
+   case FUNC_CODE_INST_INBOUNDS_GEP_OLD: {
+      /* (2026-12-22, issue #17) the _OLDs, LLVM's before 3.7: no flags, inbounds in the code, and no source element
+       * type -- the base pointer's pointee (LLVM's reader: getContainedTypeID of the base), pointers being typed */
+      const bool old = e->id != FUNC_CODE_INST_GEP;
+      bool inbounds = old ? e->id == FUNC_CODE_INST_INBOUNDS_GEP_OLD : take(&rc) & 1;
+      const struct air_type *src = old ? NULL : type_by_id(r, take(&rc));
       unsigned ids[64], n = 0;
       while (more(&rc) && n < ARRAY_SIZE(ids))
          ids[n++] = take_value_type(r, &rc);
-      if (!src || n == 0 || more(&rc))
+      if ((!old && !src) || n == 0 || more(&rc))
          return fail(r, "GEP of %u operands", n);
       const struct air_type *pt = type_of_id(r, ids[0]);
       if (!pt)
          return false;
+      if (old && !(src = pt->kind == AIR_TYPE_POINTER ? pt->elem : NULL))
+         return fail(r, "an old GEP whose base is no typed pointer");
       in = new_inst(r, AIR_OP_GEP, NULL, n);
       if (!in)
          return false;
@@ -1746,9 +1870,12 @@ read_instruction(struct reader *r, const struct air_bs_entry *e, struct air_bloc
       in->is_volatile = take(&rc);
       break;
    }
-   case FUNC_CODE_INST_STORE: {
+   case FUNC_CODE_INST_STORE:
+   case FUNC_CODE_INST_STORE_OLD: {
       a = take_value_type(r, &rc); /* the pointer */
-      b = take_value_type(r, &rc); /* the value */
+      /* the value; (2026-12-22, issue #17) STORE_OLD, LLVM's before 3.7, gives it no type even when it is a forward
+       * reference (it is the pointer's pointee) */
+      b = e->id == FUNC_CODE_INST_STORE ? take_value_type(r, &rc) : take_value(r, &rc);
       in = new_inst(r, AIR_OP_STORE, NULL, 2);
       if (!in)
          return false;
