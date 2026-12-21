@@ -8899,6 +8899,8 @@ translate_disk(struct rwa_device *device, void *mem_ctx, const void *bitcode, si
          _mesa_sha1_update(&sha, "fc-locations", 12);
       if (air_split_locals_enabled())    /* (2026-12-21, metal_split_locals=1: the same) */
          _mesa_sha1_update(&sha, "split-locals", 12);
+      if (air_fp_contract_enabled())     /* (2026-12-22, metal_fp_contract=1: the same) */
+         _mesa_sha1_update(&sha, "fp-contract", 11);
       if (air_simd32_width()) {          /* (W10 P3.5, metal_simd32=1: the same, with the cluster's width) */
          char k[16];
          _mesa_sha1_update(&sha, k, (size_t)snprintf(k, sizeof(k), "simd32-%u", air_simd32_width()));

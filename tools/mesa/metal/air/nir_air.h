@@ -513,6 +513,12 @@ unsigned air_simd32_width(void);
  * cache's key (air_metal.c translate_disk). */
 bool air_split_locals_enabled(void);
 
+/* (2026-12-22) boot-arg metal_fp_contract=1 (HAKIOS_AIR_FP_CONTRACT=1 in a host build): a float add, subtract,
+ * multiply or divide that Metal compiled in its fast mode (nnan ninf nsz) is not `exact` in NIR, so NIR may fuse a
+ * multiply into the add after it and reassociate (air_to_nir.c fp_contract_licensed): a different last bit. Read
+ * once a process; part of the translation cache's key (air_metal.c translate_disk). */
+bool air_fp_contract_enabled(void);
+
 #ifdef __cplusplus
 }
 #endif

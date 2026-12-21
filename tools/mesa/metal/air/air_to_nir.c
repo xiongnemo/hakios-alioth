@@ -3795,6 +3795,35 @@ translate_gep(struct air_ctx *c, const struct air_inst *in)
 
 static const char *air_value_kind_name(const struct air_value *v);
 
+/*
+ * (2026-12-22; HAKIOS_AIR_FP_CONTRACT=1, boot-arg metal_fp_contract=1, off by default) A FLOAT ADD, SUBTRACT, MULTIPLY
+ * OR DIVIDE THAT NIR MAY CONTRACT. Metal's fast math marks every one of them nnan ninf nsz arcp afn -- Yamanote Rush's
+ * 67 modules, 6,835 of their 6,850 float binary operators -- but neither `contract` nor `reassoc`, so translate_binop keeps
+ * each `exact`, and NIR then never fuses a multiply into the add after it (nir_opt_algebraic_late's ffma, ir3's mad)
+ * nor reassociates. With the switch, an operator Metal compiled in its fast mode (nnan, ninf and nsz all three) is
+ * left inexact: one rounding instead of two where a product feeds a sum, constants gathered -- a different last bit,
+ * which is why it is a switch. NIR has one bit for both, so contraction cannot be had without reassociation.
+ * The PC (ir3, a650): YR/Toon's fragment stage 6,807 -> 6,579 instructions that are not nops, the 67 modules -3.4 %.
+ */
+bool
+air_fp_contract_enabled(void)
+{
+   static int on = -1;
+
+   if (on < 0) {
+      const char *e = getenv("HAKIOS_AIR_FP_CONTRACT");
+      on = e && e[0] == '1';
+   }
+   return on;
+}
+
+static bool
+fp_contract_licensed(unsigned flags)
+{
+   const unsigned fast = AIR_FMF_NNAN | AIR_FMF_NINF | AIR_FMF_NSZ;
+   return air_fp_contract_enabled() && (flags & fast) == fast;
+}
+
 static bool
 translate_binop(struct air_ctx *c, const struct air_inst *in)
 {
@@ -3821,7 +3850,7 @@ translate_binop(struct air_ctx *c, const struct air_inst *in)
     */
    bool was_exact = c->b.exact;
    if (is_float)
-      c->b.exact = !(in->flags & (AIR_FMF_UNSAFE_ALGEBRA | AIR_FMF_REASSOC));
+      c->b.exact = !(in->flags & (AIR_FMF_UNSAFE_ALGEBRA | AIR_FMF_REASSOC)) && !fp_contract_licensed(in->flags);
 
    /* (the K40's) an odd width: the signed operations see the value sign-extended from its own
     * top bit, and every result is wrapped back to the width below */
