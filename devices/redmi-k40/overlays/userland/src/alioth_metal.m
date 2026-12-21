@@ -2770,6 +2770,17 @@ mesa_available(void)
 			setenv("HAKIOS_AIR_CACHE", "0", 0);
 			rw_print("metal_air_cache=0: every render pipeline's stages translated from their AIR again\n");
 		}
+		/* (2026-12-22, issue #11) metal_packed16_high=1: Metal's four packed 16-bit formats (B5G6R5Unorm 40,
+		 * A1BGR5Unorm 41, ABGR4Unorm 42, BGR5A1Unorm 43) served with their colour channels named from the HIGH end
+		 * again, as until 12-22 (air_metal.c packed16_served, HAKIOS_METAL_PACKED16_HIGH): the comparison road for
+		 * a home screen drawn with ca_metal=1 whose 43 textures come out with red and blue exchanged. By default
+		 * they are Apple's layout (MoltenVK's and an Apple M4's): Maps' satellite tiles (40) need it */
+		if ((at = strstr(args, "metal_packed16_high=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_METAL_PACKED16_HIGH") == NULL) {
+			setenv("HAKIOS_METAL_PACKED16_HIGH", "1", 0);
+			rw_print("metal_packed16_high=1: the packed 16-bit formats (40-43) with red and blue in each other's "
+			    "place, as before 12-22\n");
+		}
 		/* (11-17) metal_gmem_search=0: freedreno's own choice of bins, not the fewest that fit
 		 * (tools/mesa/metal/fd-gmem-bins.patch, HAKIOS_FD_GMEM_SEARCH) */
 		if (strstr(args, "metal_gmem_search=0") != NULL && getenv("HAKIOS_FD_GMEM_SEARCH") == NULL) {
