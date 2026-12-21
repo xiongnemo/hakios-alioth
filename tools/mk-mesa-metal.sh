@@ -28,8 +28,12 @@ patches() {
 PATCHES=$(cat $(patches) | sha256sum | cut -d' ' -f1)
 if [ ! -d mesa-$VERSION ] || [ "$(cat mesa-$VERSION/.hakios-patches 2>/dev/null)" != "$PATCHES" ]; then
 	# (the archive the OpenGL ES build fetched, if it is there)
+	# (2026-12-22: retried, and said when it fails -- a failed download used to end the build without a word under
+	# set -e, the kit's "the user space did not build" with an empty log)
 	[ -f mesa-$VERSION.tar.xz ] || cp "$ROOT/xnu-deps/build/mesa/mesa-$VERSION.tar.xz" . 2>/dev/null ||
-		curl -sL --fail -o mesa-$VERSION.tar.xz https://archive.mesa3d.org/mesa-$VERSION.tar.xz
+		curl -sSL --fail --retry 5 --retry-delay 15 --retry-all-errors -o mesa-$VERSION.tar.xz \
+			https://archive.mesa3d.org/mesa-$VERSION.tar.xz ||
+		{ echo "mk-mesa-metal.sh: mesa-$VERSION.tar.xz could not be downloaded"; exit 1; }
 	echo "$SHA256  mesa-$VERSION.tar.xz" | sha256sum -c --quiet
 	rm -rf mesa-$VERSION build-*
 	tar xJf mesa-$VERSION.tar.xz
@@ -76,8 +80,11 @@ BUILD=build-${DRIVERS//,/-}
 	-Dosmesa=true -Dllvm=disabled -Dshared-glapi=enabled -Dgles1=enabled -Dgles2=enabled -Dopengl=true \
 	-Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=enabled -Dvalgrind=disabled \
 	-Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= -Dgallium-vdpau=disabled -Dgallium-va=disabled \
-	-Dgallium-xa=disabled -Dlmsensors=disabled -Dbuild-tests=false > meson-setup.log
-ninja -C $BUILD src/gallium/drivers/freedreno/libhakios.air.dylib src/gallium/drivers/freedreno/air_metal_test > ninja.log
+	-Dgallium-xa=disabled -Dlmsensors=disabled -Dbuild-tests=false > meson-setup.log ||
+	{ echo "mk-mesa-metal.sh: meson setup failed:"; tail -40 meson-setup.log; exit 1; }
+# (2026-12-22: a failed compile now shows its errors -- they used to stay in ninja.log on the CI runner)
+ninja -C $BUILD src/gallium/drivers/freedreno/libhakios.air.dylib src/gallium/drivers/freedreno/air_metal_test > ninja.log ||
+	{ echo "mk-mesa-metal.sh: the build failed:"; grep -E -A3 'error:|FAILED:' ninja.log | head -60; tail -15 ninja.log; exit 1; }
 # (every symbol of the library as linked, local ones too, in address order: what names a fault's address inside
 # Mesa -- the stripped library below names only the rwa_*; CI keeps this file with its logs)
 llvm-nm -n --defined-only $BUILD/src/gallium/drivers/freedreno/libhakios.air.dylib > out/libhakios.air.nm || true
