@@ -12319,6 +12319,62 @@ alioth_tile_skip_any(void)
 	}
 }
 
+/*
+ * (the K40's, 12-18) WHAT A BUFFER THE GPU DID NOT FINISH HELD, said under its "THE GPU DID NOT FINISH" line: its draws,
+ * dispatches, clear-only passes and blits, and the labels of the pipelines it ran with the draws of each, in the order
+ * first met. The ring runs in order, so the first such buffer of a process holds the submission the GPU stopped at (the
+ * kernel's "the core has done N": N + 1) -- beside the kernel's "hung" and "THE SMMU REFUSED" lines, the pipelines to
+ * look at. Yamanote Rush (12-18 night): six buffers not finished, and nothing said what they ran. Said only on that
+ * failure, for the first three such buffers of a process; reads the recorded work, which the buffer keeps until it goes.
+ */
+- (void)aliothSayUnfinished
+{
+	static int said;
+	NSMutableArray *order = [NSMutableArray array];
+	NSCountedSet *labels = [NSCountedSet set];
+	unsigned draws = 0, dispatches = 0, clears = 0, blits = 0;
+	NSMutableString *list = [NSMutableString string];
+	NSString *mine = [self label];
+
+	if (__atomic_add_fetch(&said, 1, __ATOMIC_RELAXED) > 3) {
+		return;
+	}
+	for (id item in _work) {
+		if ([item isKindOfClass:[AliothMetalWork class]]) {
+			AliothMetalWork *w = item;
+			NSString *l;
+
+			if (w->render != nil) {
+				draws++;
+				l = [w->render label] ?: @"(a render pipeline with no label)";
+			} else if (w->pipeline != nil) {
+				dispatches++;
+				l = [w->pipeline label] ?: @"(a compute pipeline with no label)";
+			} else {
+				clears++;
+				continue;
+			}
+			if ([labels countForObject:l] == 0) {
+				[order addObject:l];
+			}
+			[labels addObject:l];
+		} else if ([item isKindOfClass:[AliothMetalBlit class]]) {
+			blits++;
+		}
+	}
+	for (NSString *l in order) {
+		if ([list length] > 700) {
+			[list appendString:@", ..."];
+			break;
+		}
+		[list appendFormat:@"%@%@ x%lu", [list length] ? @", " : @"", l, (unsigned long)[labels countForObject:l]];
+	}
+	rw_print("  ... that command buffer%s%s%s: %u draws, %u dispatches, %u passes that only clear, %u blits; its "
+		 "pipelines in the order met, with their draws or dispatches: %s\n", mine != nil ? " (\"" : "",
+		 mine != nil ? [mine UTF8String] : "", mine != nil ? "\")" : "", draws, dispatches, clears, blits,
+		 [list length] ? [list UTF8String] : "none");
+}
+
 /* The fence is the whole point: a dispatch that the GPU does not finish must not read as a
  * result. air_run learned that the expensive way (docs/air.md section 5). */
 - (void)waitUntilCompleted
@@ -12349,6 +12405,7 @@ alioth_tile_skip_any(void)
 	alioth_stat(ST_WAIT, waited);
 	if (finished != 0) {
 		rw_print("THE GPU DID NOT FINISH: %s\n", why);
+		[self aliothSayUnfinished];
 		_error = [[NSError errorWithDomain:@"AliothMetal" code:3
 					  userInfo:@{ NSLocalizedDescriptionKey:
 						      [NSString stringWithUTF8String:why] }] retain];
@@ -12648,6 +12705,7 @@ alioth_tile_skip_any(void)
 			[signals release];
 			if (waited != 0) {
 				rw_print("THE GPU DID NOT FINISH: %s\n", why);
+				[self aliothSayUnfinished];
 				_error = [[NSError errorWithDomain:@"AliothMetal" code:3
 							  userInfo:@{ NSLocalizedDescriptionKey:
 								      [NSString stringWithUTF8String:why] }] retain];

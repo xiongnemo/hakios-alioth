@@ -910,6 +910,38 @@ def simd_matrix(rng):
                             checked="a 32-lane matrix", why_not="its SIMD-group is narrower than Metal's 32 lanes")])
 
 
+# --- (12-18) the stencil aspect through a view: tools/air/stencil_view.ll -----------------------------------------
+#
+# A Depth32Float_Stencil8 2D array whose two slices kernelrun clears to depth 0.25 and to stencils 0x5a and 0xa7 (its z:
+# resource reads both back before the dispatch, so a failed clear is said as one), one slice viewed as
+# MTLPixelFormatX32_Stencil8 -- Unity URP's view of every depth/stencil target it makes, nil until 12-18 -- and read as
+# texture2d<uint>: every texel's .r must be that slice's stencil. The depth's bits (0x3e800000) hold neither stencil in
+# any byte, so a view of the depth aspect, of the wrong slice or of the wrong bytes reads a wrong number, not a
+# plausible one. Only .r is Metal's promise for a stencil read; .g .b .a are not checked.
+SV_SIZE, SV_STENCIL = 4, (0x5A, 0xA7)
+
+
+@fixture("stencil_view.ll", "sv")
+def stencil_view(rng):
+    n = SV_SIZE * SV_SIZE
+    runs = []
+    for k, s in enumerate(SV_STENCIL):
+        def props(inp, out, k=k, s=s):
+            o, bad = words("I", out[0]), []
+            for t in range(n):
+                if o[4 * t] != s:
+                    bad.append("texel (%d, %d) of slice %d reads %#x in .r, and its stencil is %#x" % (
+                        t % SV_SIZE, t // SV_SIZE, k, o[4 * t], s))
+            return bad
+        runs.append(dict(what="slice %d (stencil %#x) of a %dx%d Depth32Float_Stencil8 as X32_Stencil8" % (
+                             k, s, SV_SIZE, SV_SIZE),
+                         grid=((1, 1, 1), (SV_SIZE, SV_SIZE, 1)), buf={0: blank(4 * 4 * n)},
+                         zs={0: dict(view=261, w=SV_SIZE, h=SV_SIZE, slice=k, stencil=SV_STENCIL)},
+                         nocpu=True, props=props, checked="each texel's stencil in .r",
+                         why_nocpu="no CPU reference: the CPU side has no depth/stencil texture to read"))
+    return runs
+
+
 if __name__ == "__main__":
     # the helpers' own consistency: the packed layout round-trips, a zero step leaves p, the axes come apart
     import random

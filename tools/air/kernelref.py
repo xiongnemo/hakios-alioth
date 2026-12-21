@@ -857,6 +857,12 @@ def run_one(case, tools, tol):
                 res[a.i] = dict(path=path)
                 sp_args.append("b:%d:%s" % (a.loc, path))
                 outputs.append((a, path, None, "buffer %d (%s)" % (a.loc, a.type_name)))
+            elif a.role == "texture" and a.loc in ((spec or {}).get("zs") or {}):
+                # (12-18) kernelchecks.py's depth/stencil input: kernelrun's z: resource (a Depth32Float_Stencil8 whose
+                # slices it clears and reads back, bound as a view of one slice); an input only, nothing comes back
+                z = spec["zs"][a.loc]
+                sp_args.append("z:%d:%d:%d:%d:%d:%s" % (a.loc, z["view"], z["w"], z["h"], z["slice"],
+                                                       ",".join("%d" % s for s in z["stencil"])))
             elif a.role == "texture":
                 fmt, w, h = ((spec or {}).get("tex") or case.get("tex", {})).get(
                     a.loc, (73 if "uint" in a.type_name else 70, 8, 8))
@@ -942,8 +948,9 @@ def run_one(case, tools, tol):
                 return "FAIL", summary + " -- nothing was written: a vacuous check"
             # (W10 P3.5) what a run says beside its verdict (simd32_act.ll: the lanes lost without the model)
             said = spec["summary"](inputs, outs) if spec.get("summary") else ""
-            return "PASS", summary + " -- the kernel's math holds (%s; no CPU reference for SIMD-group operations)%s" % (
-                spec.get("checked") or "kernelchecks.py", " -- " + said if said else "")
+            return "PASS", summary + " -- the kernel's math holds (%s; %s)%s" % (
+                spec.get("checked") or "kernelchecks.py",
+                spec.get("why_nocpu") or "no CPU reference for SIMD-group operations", " -- " + said if said else "")
         cpu, sp = {}, {}
         for a, path, fmt, what in outputs:
             with open(path + ".cpu", "rb") as f0, open(path + ".sp", "rb") as f1:
@@ -1054,6 +1061,9 @@ def suite():
         # the implementation's SIMD-group and with boot-arg metal_simd32=1's model (kernelchecks.py with_model)
         dict(file=fx("simd32.ll"), fn="s32", fixture=True),
         dict(file=fx("simd32_act.ll"), fn="act", fixture=True),
+        # (12-18) a depth/stencil texture's stencil aspect through an MTLPixelFormatX32_Stencil8 view, read as
+        # texture2d<uint> (kernelchecks.py stencil_view: kernelrun's z: resource, the stencil in .r)
+        dict(file=fx("stencil_view.ll"), fn="sv", fixture=True),
     ]
 
 

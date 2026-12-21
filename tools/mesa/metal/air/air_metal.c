@@ -2421,6 +2421,48 @@ format_is_depth_stencil(enum pipe_format f)
 }
 
 /*
+ * (the K40's, 12-18) THE STENCIL ASPECT AS A TEXTURE OF ITS OWN. Metal reads the stencil of a depth/stencil texture
+ * through a view: -newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8 (261) of a Depth32Float_Stencil8 one --
+ * X24_Stencil8 (262) is the same for Depth24Unorm_Stencil8, which iOS has not got -- sampled as texture2d<uint>, the
+ * stencil value in .r. Stencil8 (253) is a stencil-only format too, and a Stencil8 render target is a
+ * Depth32Float_Stencil8 underneath (texture_of_shape). Until 12-18 a view as 261 was refused ("no translation here",
+ * nil): Unity's URP asks for one of every depth/stencil target it makes (Yamanote Rush, 12-18 night).
+ *
+ * Such a view keeps the RESOURCE's format as its view_format (rwa_texture_subview), so that everything that is not
+ * sampling -- a clear, rwa_depth_read, the attachment checks -- sees the texture it is; what a sampler view is made in
+ * is sample_format's, below.
+ */
+static bool
+metal_stencil_only(unsigned mtl)
+{
+   return mtl == METAL_STENCIL8 || mtl == 261 || mtl == 262;
+}
+
+static const char *
+metal_stencil_only_name(unsigned mtl)
+{
+   return mtl == 261 ? "MTLPixelFormatX32_Stencil8" : mtl == 262 ? "MTLPixelFormatX24_Stencil8"
+                                                                 : "MTLPixelFormatStencil8";
+}
+
+/*
+ * (the K40's, 12-18) The format a texture is SAMPLED in: its view_format, except where its Metal format is a
+ * stencil-only one over a resource that has a depth aspect too -- a stencil view (above), or a Stencil8 render target
+ * sampled itself, which until 12-18 was refused as "a floating-point or normalised format" for a texture2d<uint>.
+ * Those are sampled as Gallium's stencil-only twin of the resource's format (util_format_stencil_only:
+ * Z32_FLOAT_S8X24_UINT -> X32_S8X24_UINT), the way Mesa's own GL samples a stencil: freedreno reads that out of the
+ * resource's separate stencil plane (a6xx fd6_sampler_view_update) and softpipe out of each texel's stencil byte
+ * (u_tile.c), the value in .r both. A stencil-only resource (S8_UINT) is its own.
+ */
+static enum pipe_format
+sample_format(const struct rwa_texture *t)
+{
+   if (metal_stencil_only(t->shape.pixel_format) && util_format_is_depth_and_stencil(t->view_format))
+      return util_format_stencil_only(t->view_format);
+   return t->view_format;
+}
+
+/*
  * (the K40's, 12-09) A colour attachment's clear value as Gallium reads it. MTLClearColor is four doubles whatever the
  * attachment's format, and the driver hands them over as floats; Gallium's union is read as .ui of a pure unsigned
  * format and .i of a pure signed one (freedreno packs the GMEM clear and the 2D engine's solid colour from those), so
@@ -2546,9 +2588,8 @@ pixel_format_refusal(unsigned f)
              "does not have must not be allocatable through it";
    if (f == 261 || f == 262)
       return "one of the X*_Stencil8 formats, which is not a texture but a view of the "
-             "stencil aspect of one made as Depth32Float_Stencil8: it comes from "
-             "-newTextureViewWithPixelFormat:, which this library does not do, and "
-             "rwa_depth_read asks for an aspect of the texture itself instead";
+             "stencil aspect of one made as Depth32Float_Stencil8: it is served as the "
+             "format of -newTextureViewWithPixelFormat: (rwa_texture_subview) and only there";
    if (f >= 250 && f <= 262)
       return "a depth or stencil format of Metal's enumeration that this library has no "
              "Gallium equivalent for by name";
@@ -5367,10 +5408,11 @@ texture_fits(const struct rwa_texture *t, const struct rwa_slot *s, const char *
     * slot_element's -- shared with the query so that what a caller is told to bind and
     * what it is refused for cannot be two different things.
     */
-   /* (the format the shader sees: a texture view's own, rwa_texture_view) */
-   nir_alu_type want = util_format_is_pure_uint(t->view_format) ? nir_type_uint
-                     : util_format_is_pure_sint(t->view_format) ? nir_type_int
-                                                                : nir_type_float;
+   /* (the format the shader sees: a texture view's own, rwa_texture_view; a stencil aspect's, sample_format) */
+   const enum pipe_format seen = sample_format(t);
+   nir_alu_type want = util_format_is_pure_uint(seen) ? nir_type_uint
+                     : util_format_is_pure_sint(seen) ? nir_type_int
+                                                      : nir_type_float;
    nir_alu_type have;
    const char *have_word;
    if (!slot_element(s, &have, &have_word, NULL))
@@ -5959,7 +6001,8 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
           */
          if (!t->view) {
             struct pipe_sampler_view tmpl = { 0 };
-            u_sampler_view_default_template(&tmpl, t->res, t->view_format);
+            /* (12-18: a stencil aspect is sampled in its own format, sample_format) */
+            u_sampler_view_default_template(&tmpl, t->res, sample_format(t));
             /* (the K40's) a view's own levels, slices and type (rwa_texture_subview);
              * a 3D texture's depth is not slices and stays the default's */
             tmpl.target = t->view_target;
@@ -11501,7 +11544,8 @@ rwa_render_arguments(struct rwa_render *render, unsigned stage, struct rwa_argum
  * (the K40's) A texture view: a second texture over the same memory, Metal's
  * -newTextureViewWithPixelFormat: and its textureType:levels:slices: form. The format may change
  * to one of the same texel size and kind -- the sRGB and linear twins SceneKit and CoreAnimation
- * reach for, or a cast between same-size colour formats. The resource is shared by reference;
+ * reach for, or a cast between same-size colour formats -- or (12-18) to a stencil-only one, which
+ * is the texture's stencil aspect (metal_stencil_only). The resource is shared by reference;
  * what changes is the format, target, levels and slices every view and surface of it is made in
  * (view_format, view_target, base_level/levels, base_layer/layers, and the shape Metal is
  * answered from).
@@ -11557,20 +11601,37 @@ rwa_texture_subview(struct rwa_texture *texture, const struct rwa_texture_shape 
       say(why, why_size, "a view needs a texture and the shape it is to have");
       return NULL;
    }
-   const struct rwa_pixel_format *fmt = pixel_format(shape->pixel_format);
-   if (!fmt) {
-      say(why, why_size, "a view as MTLPixelFormat %u, which has no translation here",
-          shape->pixel_format);
-      return NULL;
-   }
    enum pipe_format from = texture->res->format;
-   if (util_format_get_blocksize(fmt->pipe) != util_format_get_blocksize(from) ||
-       util_format_get_blockwidth(fmt->pipe) != util_format_get_blockwidth(from) ||
-       util_format_get_blockheight(fmt->pipe) != util_format_get_blockheight(from) ||
-       util_format_is_depth_or_stencil(fmt->pipe) != util_format_is_depth_or_stencil(from)) {
-      say(why, why_size, "a view of %s as %s: Metal views a texture only as a format of the "
-                         "same texel size and kind", texture->format_name, fmt->name);
-      return NULL;
+   enum pipe_format view_format;
+   const char *view_name;
+   /* (the K40's, 12-18) a stencil-only format views the stencil aspect of whatever the texture is underneath --
+    * Depth32Float_Stencil8, a Stencil8 made as one, or a Stencil8 of its own -- in the resource's own format, sampled
+    * as that aspect (metal_stencil_only, sample_format) */
+   if (metal_stencil_only(shape->pixel_format)) {
+      if (!format_has_stencil(from)) {
+         say(why, why_size, "a view of %s as %s: that texture has no stencil aspect to view",
+             texture->format_name, metal_stencil_only_name(shape->pixel_format));
+         return NULL;
+      }
+      view_format = from;
+      view_name = metal_stencil_only_name(shape->pixel_format);
+   } else {
+      const struct rwa_pixel_format *fmt = pixel_format(shape->pixel_format);
+      if (!fmt) {
+         say(why, why_size, "a view as MTLPixelFormat %u, which has no translation here",
+             shape->pixel_format);
+         return NULL;
+      }
+      if (util_format_get_blocksize(fmt->pipe) != util_format_get_blocksize(from) ||
+          util_format_get_blockwidth(fmt->pipe) != util_format_get_blockwidth(from) ||
+          util_format_get_blockheight(fmt->pipe) != util_format_get_blockheight(from) ||
+          util_format_is_depth_or_stencil(fmt->pipe) != util_format_is_depth_or_stencil(from)) {
+         say(why, why_size, "a view of %s as %s: Metal views a texture only as a format of the "
+                            "same texel size and kind", texture->format_name, fmt->name);
+         return NULL;
+      }
+      view_format = fmt->pipe;
+      view_name = fmt->name;
    }
    unsigned have = texture->shape.type, want = shape->type;
    const char *want_name = texture_type_name(want) ? texture_type_name(want) : "type nobody has";
@@ -11610,8 +11671,8 @@ rwa_texture_subview(struct rwa_texture *texture, const struct rwa_texture_shape 
    view->tile_surface = NULL;
    view->res = NULL;
    pipe_resource_reference(&view->res, texture->res);
-   view->format_name = fmt->name;
-   view->view_format = fmt->pipe;
+   view->format_name = view_name;
+   view->view_format = view_format;
    view->base_level = texture->base_level + base_level;
    view->base_layer = texture->base_layer + base_slice;
    view->levels = levels;
