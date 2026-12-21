@@ -2751,10 +2751,10 @@ mesa_available(void)
 		 * getelementptrs is a local array of its own and not bytes of the one scratch block (air_to_nir.c
 		 * split_locals, HAKIOS_AIR_SPLIT_LOCALS) -- ir3 then keeps it in registers (up to 256 bytes) or as constant
 		 * data, where the scratch block was private memory (ldp/stp) for every pixel: Yamanote Rush's cab LCD, 19
-		 * HLSLcc temporaries, 249 stp and 284 ldp a pixel, ~75 ms of its 4x MSAA scene pass. Off by default: a test
-		 * road until the phone has shown it; part of the translation cache's key */
-		if ((at = strstr(args, "metal_split_locals=1")) != NULL && (at == args || at[-1] == ' ') &&
-		    getenv("HAKIOS_AIR_SPLIT_LOCALS") == NULL) {
+		 * HLSLcc temporaries, 249 stp and 284 ldp a pixel, ~75 ms of its 4x MSAA scene pass. Part of the translation
+		 * cache's key. (2026-12-21, run I: the pass 107.8 -> 43.2 ms with the cab drawn, ~8 -> ~16 fps) on by default
+		 * since the owner's word, metal_split_locals=0 turns it off */
+		if (!bootarg_off(args, "metal_split_locals") && getenv("HAKIOS_AIR_SPLIT_LOCALS") == NULL) {
 			setenv("HAKIOS_AIR_SPLIT_LOCALS", "1", 0);
 			rw_print("metal_split_locals=1: locals used as 32-bit words are arrays of their own, not scratch\n");
 		}
