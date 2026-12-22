@@ -199,7 +199,8 @@ hakios_drm_first_fence_after(uint32_t after, uint32_t upto, uint32_t *first)
  * itself (fd_rd_output is set up, only turnip writes to it), and a whole marked buffer (MSM_SUBMIT_BO_DUMP) is too much
  * to copy at every submission: ring buffers come out of 4 MB heap blocks. So only what the command processor reads is
  * written: each submitted command buffer, and what it points to through CP_INDIRECT_BUFFER (and its _PFD and _CHAIN
- * forms) and CP_SET_DRAW_STATE's groups, followed RD_DEPTH levels deep, each range once. Shaders, descriptors and
+ * forms) and CP_SET_DRAW_STATE's groups, followed RD_DEPTH levels deep, each range once, and (12-23) what the
+ * CP_LOAD_STATE6 packets met there load from memory (rd_data: shaders, descriptors, constants). Vertex, index and
  * other buffers are not in it. The kernel's report of a hang (hakios.adreno.c hakios_gpu_report: "submission N", the
  * first command buffer's address and the words it had to go) then names the file and the packet. Diagnostic: off
  * without the boot-arg, and each submission of a named process costs a file.
@@ -358,6 +359,50 @@ rd_at(uint64_t iova, uint32_t dwords)
 	return NULL;
 }
 
+/*
+ * (2026-12-23) What a CP_LOAD_STATE6 packet loads from memory (SS6_INDIRECT): data, written but never read as packets
+ * -- a shader's instructions (the GPU's own copy, to set beside a compile on the PC), texture descriptors, sampler
+ * states, constants, UBO and IBO descriptors. Yamanote Rush's hang (YR/CabGlass's first draw) needed the one texture
+ * descriptor and the fragment shader the GPU was given, which the first files did not hold.
+ */
+static void
+rd_data(uint64_t iova, uint32_t dwords)
+{
+	const uint32_t *w;
+
+	if (iova == 0 || dwords == 0 || rd_range_count == RD_RANGES) {
+		return;
+	}
+	for (uint32_t i = 0; i < rd_range_count; i++) {
+		if (rd_ranges[i].iova == iova && rd_ranges[i].dwords >= dwords) {
+			return;
+		}
+	}
+	if ((w = rd_at(iova, dwords)) != NULL) {
+		rd_ranges[rd_range_count++] = (struct rd_range){ iova, dwords, w };
+	}
+}
+
+/* A CP_LOAD_STATE6 (_GEOM 0x32, _FRAG 0x34, 0x36) packet's source words: its words per unit, by type and block */
+static void
+rd_load_state(const uint32_t *payload, uint32_t count)
+{
+	uint32_t d0 = payload[0], type = d0 >> 14 & 3, src = d0 >> 16 & 3, block = d0 >> 18 & 0xf, units = d0 >> 22;
+	uint32_t per;
+
+	if (src != 2 || count < 3 || units == 0) {      /* (only SS6_INDIRECT reads memory of its own) */
+		return;
+	}
+	if (block >= 8 && block <= 13) {                /* SB6_xS_SHADER: instructions, constants, UBO descriptors */
+		per = type == 0 ? 32 : type == 1 ? 4 : type == 2 ? 2 : 16;
+	} else if (block <= 5) {                        /* SB6_xS_TEX: sampler states (ST6_SHADER), texture descriptors */
+		per = type == 0 ? 4 : 16;
+	} else {                                        /* SB6_IBO, SB6_CS_IBO */
+		per = 16;
+	}
+	rd_data(payload[1] | (uint64_t)payload[2] << 32, units * per);
+}
+
 static void
 rd_follow(uint64_t iova, uint32_t dwords, unsigned depth)
 {
@@ -403,6 +448,8 @@ rd_follow(uint64_t iova, uint32_t dwords, unsigned depth)
 					rd_follow(at, w[g] & 0xffff, depth + 1);
 				}
 			}
+		} else if (op == 0x32 || op == 0x34 || op == 0x36) {    /* CP_LOAD_STATE6_GEOM, _FRAG, CP_LOAD_STATE6 */
+			rd_load_state(&w[i + 1], count);
 		}
 		i += 1 + count;
 	}
