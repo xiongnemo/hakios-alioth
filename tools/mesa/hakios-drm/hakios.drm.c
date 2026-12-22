@@ -390,6 +390,23 @@ rd_load_state(const uint32_t *payload, uint32_t count)
 	uint32_t d0 = payload[0], type = d0 >> 14 & 3, src = d0 >> 16 & 3, block = d0 >> 18 & 0xf, units = d0 >> 22;
 	uint32_t per;
 
+	/*
+	 * (2026-12-23) UBO descriptors given in the packet itself (SS6_DIRECT, ST6_UBO: freedreno's fd6_emit_ubos): the
+	 * buffers they name, up to 1024 vec4s each -- what a shader reads with ldc at an index of its own, which no other
+	 * packet loads. Yamanote Rush's hang turns in URP's Forward+ light loop, whose end is decided by urp_ZBins (UBO 2
+	 * of YR/Toon, 1024 vec4s) and urp_Tiles. The larger ones (Unity's constant ring, bound with all that is left of it,
+	 * 25000 vec4s) are skipped: the parts a shader reads at fixed offsets come in as SS6_INDIRECT constants above.
+	 */
+	if (src == 0 && type == 2 && block >= 8 && block <= 13 && count >= 3 + 2 * units) {
+		for (uint32_t i = 0; i < units; i++) {
+			uint32_t lo = payload[3 + 2 * i], hi = payload[4 + 2 * i], vec4s = hi >> 17;
+
+			if (vec4s != 0 && vec4s <= 1024) {
+				rd_data(lo | (uint64_t)(hi & 0x1ffff) << 32, vec4s * 4);
+			}
+		}
+		return;
+	}
 	if (src != 2 || count < 3 || units == 0) {      /* (only SS6_INDIRECT reads memory of its own) */
 		return;
 	}

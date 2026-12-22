@@ -369,6 +369,93 @@ fs_takes_derivatives(nir_shader *nir)
    return false;
 }
 
+/*
+ * (2026-12-23) metal_loop_cap=N (HAKIOS_AIR_LOOP_CAP=N, 1 = 1024; a diagnostic, off by default): EVERY LOOP OF A
+ * SHADER LEFT AFTER N TURNS IN ALL -- Yamanote Rush's GPU hang. Its hang reports (RBBM_STATUS 0xe59485 / 0xe594a5,
+ * runs 041111 and 051445) have the shader processors, HLSQ, VPC, VFD and RB busy and the texture unit, UCHE, VBIF,
+ * CCU and 2D engine idle: a shader turning without touching memory, and never a fault. 5 of the game's 67 modules
+ * loop at all, both YR/Toon variants among them, and theirs is URP's Forward+ extra-light loop (ClusterNext), which
+ * ends only when the zbin header it reads is sane: a header whose top 16 bits are 0xffe0 or more never ends it. One
+ * counter for the whole invocation, so that nested loops leave too (each the next time round): N turns plus the
+ * depth at most. A capped pixel's picture is wrong (the lights it had left), but the frame ends and the GPU is not
+ * reset. After air_to_nir's cache on disk (air_metal.c translate_disk), so no key changes; ir3's own key is the
+ * final NIR's.
+ */
+static unsigned
+loop_cap(void)
+{
+   static int cap = -1;
+
+   if (cap < 0) {
+      const char *e = getenv("HAKIOS_AIR_LOOP_CAP");
+      long v = e ? strtol(e, NULL, 0) : 0;
+      cap = v <= 0 ? 0 : v == 1 ? 1024 : v > (1l << 24) ? (1 << 24) : (int)v;
+   }
+   return (unsigned)cap;
+}
+
+/*
+ * The shader is in SSA form here, so a new way out of a loop needs care: the loop is first put in LCSSA form (every
+ * value of the loop used after it goes through a phi in the block after it), then the early exit gives each of those
+ * phis an undefined value for its own edge -- what a capped pixel computes after the loop is garbage, which is the
+ * point; every other pixel's values are what they were. Inner loops first.
+ */
+static bool
+cap_loops_in(nir_builder *b, nir_function_impl *impl, struct exec_list *list, nir_variable *count, unsigned cap)
+{
+   bool progress = false;
+
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |= cap_loops_in(b, impl, &nif->then_list, count, cap);
+         progress |= cap_loops_in(b, impl, &nif->else_list, count, cap);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |= cap_loops_in(b, impl, &loop->body, count, cap);
+         if (nir_loop_has_continue_construct(loop))
+            continue;   /* (nir_convert_loop_to_lcssa takes none; the translator makes none) */
+         nir_convert_loop_to_lcssa(loop);
+         /* at the top of the body, which every turn passes, after its phis */
+         b->cursor = nir_after_phis(nir_loop_first_block(loop));
+         nir_def *n = nir_iadd_imm(b, nir_load_var(b, count), 1);
+         nir_store_var(b, count, n, 0x1);
+         nir_push_if(b, nir_uge(b, n, nir_imm_int(b, (int)cap)));
+         nir_jump(b, nir_jump_break);
+         nir_block *exit = nir_cursor_current_block(b->cursor);
+         nir_pop_if(b, NULL);
+         nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&loop->cf_node));
+         nir_foreach_phi(phi, after) {
+            nir_builder u = nir_builder_at(nir_before_impl(impl));
+            nir_def *undef = nir_undef(&u, phi->def.num_components, phi->def.bit_size);
+            nir_phi_src *src = nir_phi_instr_add_src(phi, exit, undef);
+            list_addtail(&src->src.use_link, &undef->uses);   /* (the phi is in the shader already) */
+         }
+         nir_metadata_preserve(impl, nir_metadata_none);   /* (the next loop's LCSSA wants fresh block indices) */
+         progress = true;
+      }
+   }
+   return progress;
+}
+
+static bool
+cap_loops(nir_shader *nir, unsigned cap)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      nir_variable *count = nir_local_variable_create(impl, glsl_uint_type(), "hakios_loop_cap");
+
+      b.cursor = nir_before_impl(impl);
+      nir_store_var(&b, count, nir_imm_int(&b, 0), 0x1);
+      if (cap_loops_in(&b, impl, &impl->body, count, cap))
+         progress = true;
+      nir_metadata_preserve(impl, nir_metadata_none);
+   }
+   return progress;
+}
+
 void
 air_finalize_for_gallium(nir_shader *nir, bool fs_position_is_sysval, bool base_group)
 {
@@ -383,6 +470,10 @@ void
 air_finalize_for_gallium_io(nir_shader *nir, bool fs_position_is_sysval, bool base_group, bool lower_io)
 {
    NIR_PASS(_, nir, scratch_to_local_array);
+   if (loop_cap()) {                    /* (2026-12-23, metal_loop_cap=N: above) */
+      NIR_PASS(_, nir, cap_loops, loop_cap());
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   }
    /* A fragment shader's [[position]]: the frontend hands it over as a system-value
     * variable, because that is the one form both of the drivers behind this library can
     * be served from (the long version is beside air.position in air_to_nir.c and in

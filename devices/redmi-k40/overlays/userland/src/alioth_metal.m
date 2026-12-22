@@ -3675,6 +3675,20 @@ mesa_available(void)
 			setenv("HAKIOS_FD_GMEM_CCU", "0", 0);
 			rw_print("metal_gmem_ccu=0: bins up to the whole GMEM, under the CCU's colour cache (as before 12-23)\n");
 		}
+		/* (2026-12-23, a diagnostic, off) metal_loop_cap=N: every loop of a shader left after N turns in all
+		 * (1 = 1024) -- air_finalize.c says why (Yamanote Rush's hang); HAKIOS_AIR_LOOP_CAP */
+		if ((at = strstr(args, "metal_loop_cap=")) != NULL && getenv("HAKIOS_AIR_LOOP_CAP") == NULL) {
+			char v[12];
+			size_t n = strspn(at + strlen("metal_loop_cap="), "0123456789");
+
+			if (n > 0 && n < sizeof(v)) {
+				memcpy(v, at + strlen("metal_loop_cap="), n);
+				v[n] = '\0';
+				setenv("HAKIOS_AIR_LOOP_CAP", v, 0);
+				rw_print("metal_loop_cap=%s: every shader loop left after %s turns in all (a diagnostic)\n", v,
+				    strcmp(v, "1") == 0 ? "1024" : v);
+			}
+		}
 		/* (11-17) metal_ir3_threads=N: N shader compile threads (ir3q; freedreno's own is half the processors
 		 * online, 3) -- tools/mesa/ir3-compile-threads.patch, HAKIOS_IR3_THREADS; a launch's first frames
 		 * wait for that queue. THE DEFAULT is one fewer than the processors online (6 of 7): rounds b70/b71, every
