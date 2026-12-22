@@ -4683,7 +4683,8 @@ static uint32_t gov_idle_on, gov_looks, gov_naps, gov_nap_submits, gov_nap_touch
  * added up at the next submission (gpu_times()), so a look in which a long submission ran and none came reads 0 %.
  * With it: (1) the idle rule only when everything submitted is done (the fence the core writes, as
  * hakios_gpu_hung() reads it); (2) a look at whose start work was outstanding that is still not done at its end
- * counts as 100 % busy. 0 / absent, the default: as before.
+ * counts as 100 % busy. The default since 2026-12-23 (graphics gate 1223-000445: no regression); gpugov_pending=0:
+ * as before.
  */
 static uint32_t gov_pending_on, gov_pending_full;
 extern volatile bool hakios_gpu_gov_napping;    /* hakios.input.c: a touch wakes &hakios_gpu_gov_napping while it is set */
@@ -4848,11 +4849,12 @@ gpu_gov_start(void)
 	}
 	PE_parse_boot_argn("gpugov_jump", &gov_jump, sizeof(gov_jump));
 	PE_parse_boot_argn("gpugov_idle", &gov_idle_on, sizeof(gov_idle_on));
+	/* (the default since 2026-12-23, owner: what is fixed is the default; gpugov_pending=0: as before) */
+	gov_pending_on = 1;
 	PE_parse_boot_argn("gpugov_pending", &gov_pending_on, sizeof(gov_pending_on));
-	if (gov_pending_on) {
-		printf("adreno: gpugov: gpugov_pending=1: the lowest level only with nothing outstanding, and a "
-		    "look through which a submission stayed outstanding counts as busy\n");
-	}
+	printf("adreno: gpugov: gpugov_pending=%u: %s\n", gov_pending_on ? 1 : 0,
+	    gov_pending_on ? "the lowest level only with nothing outstanding, and a look through which a submission "
+	    "stayed outstanding counts as busy" : "outstanding work not counted, as before 2026-12-23");
 	gov_idle_on = gov_idle_on == 1;
 	if (gov_idle_on) {
 		printf("adreno: gpugov: gpugov_idle=1: at its lowest level, nothing submitted for %u ms and no touch for %u ms, "

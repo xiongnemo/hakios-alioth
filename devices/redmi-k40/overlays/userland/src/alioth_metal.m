@@ -3037,14 +3037,16 @@ mesa_available(void)
 			}
 			rw_print("metal_draw_lean=1: a draw checks and binds again only what can differ from the draw before\n");
 		}
-		/* (2026-12-22) metal_msaa_ubwc=0: every multisample texture made without UBWC compression, still tiled
-		 * (air_metal.c rwa_device.msaa_no_ubwc, HAKIOS_METAL_MSAA_UBWC=0; rwa_texture_create says why: Yamanote
-		 * Rush's 4x scene target came out as noise wherever it went through memory, and right without UBWC) */
-		if ((at = strstr(args, "metal_msaa_ubwc=0")) != NULL && (at == args || at[-1] == ' ')) {
+		/* (2026-12-22; the default since 12-23) every multisample texture made without UBWC compression,
+		 * still tiled (air_metal.c rwa_device.msaa_no_ubwc; rwa_texture_create says why: Yamanote Rush's 4x
+		 * scene target came out as noise wherever it went through memory, and right without UBWC).
+		 * metal_msaa_ubwc=1 (HAKIOS_METAL_MSAA_UBWC=1): compressed, as before */
+		if ((at = strstr(args, "metal_msaa_ubwc=1")) != NULL && (at == args || at[-1] == ' ')) {
 			if (getenv("HAKIOS_METAL_MSAA_UBWC") == NULL) {
-				setenv("HAKIOS_METAL_MSAA_UBWC", "0", 0);
+				setenv("HAKIOS_METAL_MSAA_UBWC", "1", 0);
 			}
-			rw_print("metal_msaa_ubwc=0: multisample textures are made without UBWC compression\n");
+			rw_print("metal_msaa_ubwc=1: multisample textures are made with UBWC compression, as before "
+			    "2026-12-23\n");
 		}
 		/* (11-21) metal_upload=1: -replaceRegion:'s copy outside the library's lock (locked_texture_write) */
 		if ((at = strstr(args, "metal_upload=1")) != NULL && (at == args || at[-1] == ' ')) {
