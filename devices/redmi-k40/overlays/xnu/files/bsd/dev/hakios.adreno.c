@@ -2772,8 +2772,8 @@ step_core_power(void)
  * the GMU it reaches memory through the SMMU: this gives its UMI or HK stream match a
  * context with tables of ours that hold the ring, the microcode and later what is drawn into.
  * What is written to the core's registers before its processor is started, and in what order,
- * is Linux's a6xx_gpu.c hw_init for this GPU, less what only matters once it draws (clock gating,
- * the protection of registers against user programs' commands, counters).
+ * is Linux's a6xx_gpu.c hw_init for this GPU, less what only matters once it draws (clock gating --
+ * since 12-23 with boot-arg gpu_hwcg=1 --, the protection of registers against user programs' commands, counters).
  */
 #define CORE_STREAM_REDWOOD     0
 #define CORE_STREAM_UMI         0               /* dt: gfx3d_user iommus = <SMMU 0 0x401> */
@@ -3243,6 +3243,72 @@ ring_window(void)
 	return true;
 }
 
+/*
+ * (2026-12-23) Boot-arg gpu_hwcg=1 (off by default until phone runs say it helps): the 3D core's hardware clock gating,
+ * as Linux's a6xx_hw_init sets it for this GPU -- a6xx_set_hwcg(gpu, true) with the a650_hwcg table of Linux v6.6
+ * a6xx_gpu.c (offsets: Mesa's a6xx.xml; the same 49 values in FFT-infra/UniXNU-alioth's GpuProbe.cpp): the shader
+ * processors' clock stopped (the GMU's GPU_GMU_GX_SPTPRAC_CLOCK_CONTROL bit 0), the table, that clock back, then
+ * RBBM_CLOCK_CNTL = 0x8aa8aa82 (Linux's clock_cntl_on for all but the A630 / A610 / A702). Until now this driver left
+ * every one of them as the core's reset leaves them: RBBM_CLOCK_CNTL reads 0 at step 17 -- no gating, every clock
+ * running, which is what Linux sets only around its crash dumps (a6xx_set_hwcg(false)). Why it may matter: Yamanote
+ * Rush's GPU hangs (12-18 on) leave the fixed-function blocks busy with no shader wave at all (gpu_perf_s, 12-23),
+ * and they came oftener at 670 MHz than at 370; the gated configuration is the one the vendor's hardware runs.
+ */
+#define GMU_GX_SPTPRAC_CLOCK_CONTROL GMU_WORD(0x0080)
+#define RBBM_CLOCK_CNTL_ON      0x8aa8aa82u
+static const uint32_t a650_hwcg[][2] = {
+	{ 0x00b0, 0x02222222 }, { 0x00b4, 0x02222220 }, { 0x00b8, 0x00000080 }, { 0x00bc, 0x0000f3cf },  /* SP0 */
+	{ 0x00c0, 0x02222222 }, { 0x00c4, 0x22222222 }, { 0x00c8, 0x22222222 }, { 0x00cc, 0x00022222 },  /* TP0 CNTL..4 */
+	{ 0x00d0, 0x11111111 }, { 0x00d4, 0x11111111 }, { 0x00d8, 0x11111111 }, { 0x00dc, 0x00011111 },  /* TP0 DELAY..4 */
+	{ 0x00e0, 0x77777777 }, { 0x00e4, 0x77777777 }, { 0x00e8, 0x77777777 }, { 0x00ec, 0x00077777 },  /* TP0 HYST..4 */
+	{ 0x00f0, 0x22222222 }, { 0x00f4, 0x01002222 }, { 0x00f8, 0x00002220 }, { 0x0100, 0x00040f00 },  /* RB0, CCU0 */
+	{ 0x0104, 0x25222022 }, { 0x0105, 0x00005555 }, { 0x0106, 0x00000011 }, { 0x0107, 0x00445044 },  /* RAC */
+	{ 0x0108, 0x04222222 }, { 0x0111, 0x00002222 }, { 0x0114, 0x00222222 }, { 0x0117, 0x00000002 },  /* TSE_RAS_RBBM, VFD, GPC, HLSQ_2 */
+	{ 0x011b, 0x00002222 }, { 0x0109, 0x00004000 }, { 0x0112, 0x00002222 }, { 0x0115, 0x00000200 },  /* HLSQ; delays */
+	{ 0x011c, 0x00000000 }, { 0x010a, 0x00000000 }, { 0x0113, 0x00000000 }, { 0x0116, 0x04104004 },  /* delay HLSQ; hysts */
+	{ 0x011d, 0x00000000 }, { 0x0120, 0x00000222 }, { 0x0121, 0x00000111 }, { 0x0122, 0x00000777 },  /* hyst HLSQ; TEX_FCHE */
+	{ 0x010b, 0x22222222 }, { 0x0110, 0x00000004 }, { 0x010f, 0x00000002 }, { 0x0533, 0x00000182 },  /* UCHE; ISDB_CNT */
+	{ 0x0044, 0x00000000 }, { 0x0042, 0x00000000 }, { 0x0118, 0x00000222 }, { 0x0119, 0x00000111 },  /* RAC_THRESHOLD, SP_HYST; GMU_GX */
+	{ 0x011a, 0x00000555 },
+};
+static int gpu_hwcg = -1;                       /* -1: the boot-arg not read yet */
+
+static void
+core_clock_gating(void)
+{
+	uint32_t sptprac;
+	bool was = quiet;
+
+	if (gpu_hwcg < 0) {
+		uint32_t value = 0;
+
+		PE_parse_boot_argn("gpu_hwcg", &value, sizeof(value));
+		gpu_hwcg = value != 0;
+	}
+	if (!gpu_hwcg) {
+		return;
+	}
+	if (!umi_a650) {
+		printf("adreno: %u: gpu_hwcg=1: the table is the A650's; this GPU's is not here, gating stays off\n", step);
+		return;
+	}
+	sptprac = get(&gmu, "gx_sptprac_clock_control", GMU_GX_SPTPRAC_CLOCK_CONTROL);
+	put(&gmu, "gx_sptprac_clock_control: the shader processors' clock stopped", GMU_GX_SPTPRAC_CLOCK_CONTROL,
+	    sptprac & ~1u);
+	quiet = true;
+	for (unsigned i = 0; i < sizeof(a650_hwcg) / sizeof(a650_hwcg[0]); i++) {
+		put(&gpu, "hwcg", GPU_WORD(a650_hwcg[i][0]), a650_hwcg[i][1]);
+	}
+	quiet = was;
+	sptprac = get(&gmu, "gx_sptprac_clock_control", GMU_GX_SPTPRAC_CLOCK_CONTROL);
+	put(&gmu, "gx_sptprac_clock_control: the shader processors' clock back", GMU_GX_SPTPRAC_CLOCK_CONTROL,
+	    sptprac | 1u);
+	put(&gpu, "rbbm_clock_cntl: gating on", RBBM_CLOCK_CNTL, RBBM_CLOCK_CNTL_ON);
+	printf("adreno: %u: gpu_hwcg=1: hardware clock gating on as Linux sets it (%u registers of a650_hwcg; "
+	    "rbbm_clock_cntl now %#x, rbbm_clock_cntl_sp0 %#x)\n", step, (unsigned)(sizeof(a650_hwcg) / sizeof(a650_hwcg[0])),
+	    rd(gpu.base + RBBM_CLOCK_CNTL), rd(gpu.base + GPU_WORD(0x00b0)));
+}
+
 /* ---- step 20: the 3D core's registers, its command processor started, its first command ------------------- */
 
 static bool
@@ -3265,6 +3331,7 @@ step_core_start(void)
 	for (unsigned i = 0; i < sizeof(address_modes) / sizeof(address_modes[0]); i++) {
 		put(&gpu, "address mode: 64 bits", GPU_WORD(address_modes[i]), 1);
 	}
+	core_clock_gating();    /* (boot-arg gpu_hwcg=1; Linux's place for a6xx_set_hwcg) */
 	for (unsigned i = 0; i < 4; i++) {
 		put(&gbif, "qsb_side", GBIF_QSB_SIDE0 + 4 * i, 0x00071620);
 	}
