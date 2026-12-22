@@ -4621,6 +4621,33 @@ gpu_times(void)
 }
 
 /*
+ * (2026-12-22) When the core began and ended submission `fence`, in ticks of its 19.2 MHz always-on counter (ring_time,
+ * both ends of every submission; the end after the pipeline is idle with gpu_exact=1, the default): for the Metal
+ * driver's GPUStartTime / GPUEndTime, through HakiosGPU's kHakiosFenceTimes. False when that submission is not done
+ * yet, when its slot may have been taken by a later one (GPU_TIMES slots: one started GPU_TIMES on means the ones in
+ * between are done, so a margin of two is kept), or when the two times are not in order. Only reads.
+ */
+bool
+hakios_gpu_fence_times(uint32_t fence, uint64_t *start, uint64_t *end)
+{
+	volatile uint64_t *times;
+	uint32_t done, slot = fence % GPU_TIMES;
+
+	if (core_scratch.memory == 0 || fence == 0) {
+		return false;
+	}
+	times = (volatile uint64_t *)(core_scratch.memory + GPU_TIMES_AT);
+	to_memory(core_scratch.memory, 4096);
+	done = *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
+	if ((int32_t)(done - fence) < 0 || done - fence >= GPU_TIMES - 2) {
+		return false;
+	}
+	*start = times[2 * slot];
+	*end = times[2 * slot + 1];
+	return *end > *start;
+}
+
+/*
  * How long the 3D core has worked since this was last asked, on how many submissions, and how
  * many of those took it under 0.1, 0.25, 0.5, 1, 2, 4 milliseconds and longer.
  */

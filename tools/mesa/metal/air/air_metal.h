@@ -1675,6 +1675,11 @@ void rwa_set_trace(void (*fn)(const char *line));
  * hardware's fetch size keeps their vertex reads inside the buffers. */
 void rwa_device_set_index_walk(struct rwa_device *device, unsigned walk);
 int rwa_fence_wait(struct rwa_device *device, void *fence, char *why, size_t why_size);
+/* (2026-12-22, the K40's) rwa_fence_wait, and when the GPU began and ended the kernel submission the fence stands for,
+ * in ticks of the GPU's 19.2 MHz always-on counter; both 0 when they are not to be had (software rasterizer, off the
+ * phone, the kernel no longer has them). */
+int rwa_fence_wait_times(struct rwa_device *device, void *fence, char *why, size_t why_size, uint64_t *start,
+                         uint64_t *end);
 
 /* (2026-12-10, W11 A1) A fence of rwa_flush asked about without a wait, the reference kept: every
  * submit up to it handed to the kernel first (freedreno merges small submits and sends them only

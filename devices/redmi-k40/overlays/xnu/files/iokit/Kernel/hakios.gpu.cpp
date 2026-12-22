@@ -76,6 +76,7 @@ void hakios_gpu_irq_late(uint32_t * n, uint64_t * sched, uint64_t * lock);
 int hakios_gpu_irq_wait(uint32_t fence, uint64_t deadline, lck_mtx_t * held);
 void hakios_gpu_irq_counts(uint64_t * arrived, uint64_t * empty);
 uint32_t hakios_gpu_last(void);
+bool hakios_gpu_fence_times(uint32_t fence, uint64_t * start, uint64_t * end);
 void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
 void hakios_gpu_report(const char * why);
 void hakios_gpu_stop(void);
@@ -109,6 +110,7 @@ enum {
 	kMsmSubmitQueueNew      = 0x4a,
 	kMsmSubmitQueueClose    = 0x4b,
 	kMsmSubmitQueueQuery    = 0x4c,
+	kHakiosFenceTimes      = 0x7d,         /* ours: a finished submission's GPU start and end (2026-12-22) */
 	kHakiosSurface         = 0x7e,         /* ours: an IOSurface's memory as a buffer */
 	kHakiosShow            = 0x7f,         /* ours: pixels of the caller's onto the panel, to see a test's result */
 };
@@ -178,6 +180,13 @@ struct hakios_surface {
 struct hakios_show {
 	uint64_t pixels;
 	uint32_t width, height, rowBytes, pad;
+};
+/* (2026-12-22) kHakiosFenceTimes: when the GPU began and ended a submission it has finished, in ticks of its 19.2 MHz
+ * always-on counter (hakios.adreno.c ring_time writes both into every submission); ok 0 when that submission is not
+ * done yet or its times have been written over by later ones (the last 64 are kept) */
+struct hakios_fence_times {
+	uint32_t fence, ok;
+	uint64_t start, end;
 };
 
 #define kHakiosDescribe        0xffffffffu
@@ -1956,6 +1965,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		struct drm_gem_close close;
 		struct hakios_surface surface;
 		struct hakios_show show;
+		struct hakios_fence_times times;
 	} r;
 	size_t size = args->structureInputSize;
 	struct gpu_buffer * b;
@@ -2059,6 +2069,9 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		break;
 	case kHakiosSurface:
 		ret = surfaceBuffer(&r.surface);
+		break;
+	case kHakiosFenceTimes:
+		r.times.ok = hakios_gpu_fence_times(r.times.fence, &r.times.start, &r.times.end) ? 1 : 0;
 		break;
 	case kHakiosShow:
 		ret = show(&r.show);

@@ -686,6 +686,9 @@ static struct {
 	/* (2026-12-10, W11 A1) a fence asked about without a wait, freedreno's kept-back submits sent first (air_metal.h
 	 * rwa_fence_peek); looked up, not required: metal_submit_now=1 and metal_wait_batch=1 use it */
 	int (*fence_peek)(struct rwa_device *, void *);
+	/* (2026-12-22) rwa_fence_wait + the GPU's start and end of the submission, in its 19.2 MHz ticks; looked up,
+	 * not required: metal_gpu_times=1 uses it */
+	int (*fence_wait_times)(struct rwa_device *, void *, char *, size_t, uint64_t *, uint64_t *);
 	/* (the K40's) what sampling a texture reads, channel by channel (air_metal.h rwa_texture_swizzle) */
 	int (*texture_swizzle)(struct rwa_texture *, const unsigned char *, char *, size_t);
 	/* (the K40's, 11-16) an attachment's contents let go: a pass's DontCare store (air_metal.h rwa_texture_discard) */
@@ -977,7 +980,7 @@ alioth_stat_avg(const uint64_t *t, const uint64_t *n, unsigned which)
  *                       (-aliothCommitInOrder:), and a buffer's handlers for a named completion queue go there as one
  *                       block, not one each (-aliothDeliverAll:)
  */
-static struct { BOOL nodefer, submit_now, wait_batch, few_hops; } alioth_w11;
+static struct { BOOL nodefer, submit_now, wait_batch, few_hops, gpu_times; } alioth_w11;
 
 /* (2026-12-10, W11 A2) metal_draw_lean=1 (mesa_available, with the library's HAKIOS_METAL_DRAW_LEAN): -runDraw: reads
  * the rwa_* pointers out of our own objects' ivars (alioth_rwa_*), a message only for any other class */
@@ -1004,6 +1007,11 @@ alioth_w11_setup(void)
 		alioth_w11.submit_now = strstr(args, "metal_submit_now=1") != NULL;
 		alioth_w11.wait_batch = strstr(args, "metal_wait_batch=1") != NULL;
 		alioth_w11.few_hops = strstr(args, "metal_few_hops=1") != NULL;
+		alioth_w11.gpu_times = strstr(args, "metal_gpu_times=1") != NULL;
+		if (alioth_w11.gpu_times) {
+			rw_print("metal_gpu_times=1: GPUStartTime / GPUEndTime from the GPU's own clock, each command "
+			    "buffer sent to the kernel at its commit\n");
+		}
 		if (alioth_w11.nodefer) {
 			/* (read by freedreno at its first submit, after this: set before device_open) */
 			setenv("HAKIOS_FD_NODEFER", "1", 0);
@@ -1056,6 +1064,47 @@ alioth_fence_wait(struct rwa_device *device, void *fence, char *why, size_t size
 		}
 	}
 	return rc;
+}
+
+/*
+ * (2026-12-22, metal_gpu_times=1) The GPU's always-on ticks (19.2 MHz, counted from when the GPU block was powered up)
+ * as mach time. One crystal drives both clocks, so they differ by an offset only, and the buffers themselves tell it:
+ * a buffer is seen done (`seen`, mach) after the GPU ended it, so seen - end is the offset plus a wake-up, and the
+ * smallest such difference is the best estimate. Learnt again when the GPU's counter goes back by more than a second
+ * (the GPU block powered up again; buffers of two queues may be looked at a little out of order).
+ */
+static os_unfair_lock alioth_gt_lock = OS_UNFAIR_LOCK_INIT;
+static BOOL alioth_gt_have;
+static int64_t alioth_gt_offset;        /* mach ticks */
+static uint64_t alioth_gt_last;         /* the GPU end looked at last, in its ticks */
+
+static uint64_t
+alioth_gpu_ticks_mach(uint64_t ticks)
+{
+	static mach_timebase_info_data_t tb;
+
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	/* ns = ticks * 10^9 / 19.2 MHz = ticks * 625 / 12; mach = ns * denom / numer */
+	return (uint64_t)((__uint128_t)ticks * 625u * tb.denom / ((__uint128_t)12u * tb.numer));
+}
+
+static void
+alioth_gpu_times_mach(uint64_t start, uint64_t end, uint64_t seen, uint64_t *mstart, uint64_t *mend)
+{
+	uint64_t s = alioth_gpu_ticks_mach(start), e = alioth_gpu_ticks_mach(end);
+	int64_t diff = (int64_t)(seen - e);
+
+	os_unfair_lock_lock(&alioth_gt_lock);
+	if (!alioth_gt_have || end + 19200000u < alioth_gt_last || diff < alioth_gt_offset) {
+		alioth_gt_offset = diff;
+		alioth_gt_have = YES;
+	}
+	alioth_gt_last = end;
+	*mstart = (uint64_t)((int64_t)s + alioth_gt_offset);
+	*mend = (uint64_t)((int64_t)e + alioth_gt_offset);
+	os_unfair_lock_unlock(&alioth_gt_lock);
 }
 
 /* (2026-12-10, W11 A1) the window's submit / wait line, a second (alioth_stats_commit) */
@@ -3147,6 +3196,7 @@ mesa_available(void)
 	*(void **)&mesa.flush = dlsym(mesa.handle, "rwa_flush");
 	*(void **)&mesa.fence_wait = dlsym(mesa.handle, "rwa_fence_wait");
 	*(void **)&mesa.fence_peek = dlsym(mesa.handle, "rwa_fence_peek");
+	*(void **)&mesa.fence_wait_times = dlsym(mesa.handle, "rwa_fence_wait_times");
 	*(void **)&mesa.texture_swizzle = dlsym(mesa.handle, "rwa_texture_swizzle");
 	*(void **)&mesa.texture_discard = dlsym(mesa.handle, "rwa_texture_discard");
 	*(void **)&mesa.query_begin = dlsym(mesa.handle, "rwa_query_begin");
@@ -10675,6 +10725,7 @@ static int alioth_ca_metal_drill_fired;
 	/* (the K40's) mach times: -commit began and its work was flushed (kernelStart/EndTime); the GPU took it -- after
 	 * the flush and the queue's buffer before, its one ring being in order -- and was seen done (GPUStart/EndTime) */
 	uint64_t _kernelStart, _kernelEnd, _gpuStart, _gpuEnd;
+	uint64_t _gpuOwnStart, _gpuOwnEnd;      /* (2026-12-22, metal_gpu_times=1) the GPU's own, mach; 0: none */
 	/* (the K40's) -commit was called; it has run (-aliothRun: its work submitted, scheduled handlers delivered);
 	 * _ranGroup is left once when it has, for -waitUntilScheduled (the queue's enqueue order decides when) */
 	BOOL _committed, _ran;
@@ -13118,7 +13169,8 @@ alioth_tile_skip_any(void)
 		 * question it then asks is answered from memory). Order is kept: the kept submits go in the order made, all
 		 * before any later one, on the one ring; the fence and its wait below are the same as without the switch.
 		 */
-		if (async && fence != NULL && alioth_w11.submit_now && mesa.fence_peek != NULL) {
+		if (async && fence != NULL && (alioth_w11.submit_now || alioth_w11.gpu_times) &&
+		    mesa.fence_peek != NULL) {
 			(void)mesa.fence_peek(device, fence);
 			alioth_sw_count(SW_SENT, 1);
 		}
@@ -13158,6 +13210,12 @@ alioth_tile_skip_any(void)
 			_gpuStart = MAX(flushed, _queue.aliothLastGPUEnd);
 			_gpuEnd = end;
 			_queue.aliothLastGPUEnd = end;
+			/* (2026-12-22, metal_gpu_times=1) the GPU's own start and end of this buffer's submission,
+			 * when it has them (set by the wait below just before this) */
+			if (_gpuOwnEnd > _gpuOwnStart && _gpuOwnStart != 0) {
+				_gpuStart = _gpuOwnStart;
+				_gpuEnd = _gpuOwnEnd;
+			}
 			if (late) {
 				[self aliothDeliverAll:scheduled];
 				[scheduled release];
@@ -13197,9 +13255,21 @@ alioth_tile_skip_any(void)
 		dispatch_async([_queue aliothWaitQueue], ^{
 			char why[512] = { 0 };
 
-			int waited = alioth_fence_wait(device, fence, why, sizeof(why));
+			int waited;
+			uint64_t gs = 0, ge = 0, seen;
 
-			complete(waited, why, mach_absolute_time());
+			/* (2026-12-22) metal_gpu_times=1: the wait that also asks the kernel when the GPU began and
+			 * ended it */
+			if (alioth_w11.gpu_times && mesa.fence_wait_times != NULL) {
+				waited = mesa.fence_wait_times(device, fence, why, sizeof(why), &gs, &ge);
+			} else {
+				waited = alioth_fence_wait(device, fence, why, sizeof(why));
+			}
+			seen = mach_absolute_time();
+			if (waited == 0 && ge > gs && gs != 0) {
+				alioth_gpu_times_mach(gs, ge, seen, &_gpuOwnStart, &_gpuOwnEnd);
+			}
+			complete(waited, why, seen);
 		});
 		return;
 	}

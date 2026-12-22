@@ -42,7 +42,7 @@ to provide shows up as a test that cannot be written.
 +  files('../../../compiler/air/air_metal.c'),
 +  include_directories : [inc_include, inc_src, inc_mapi, inc_mesa, inc_gallium,
 +                         inc_gallium_aux, inc_gallium_winsys_sw, inc_gallium_winsys,
-+                         include_directories('../../drivers')],
++                         inc_freedreno, include_directories('../../drivers')],
 +  dependencies : [dep_m, idep_air, idep_mesautil, driver_softpipe, driver_freedreno,
 +                  dep_libdrm],
 +  link_with : [libgallium, libgalliumvl_stub, libws_null, libfreedrenowinsys],

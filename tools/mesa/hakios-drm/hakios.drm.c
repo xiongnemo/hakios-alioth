@@ -238,6 +238,25 @@ hakios_drm_surface(int fd, struct hakios_drm_surface *surface)
 	return 0;
 }
 
+#define HAKIOS_GPU_FENCE_TIMES 0x7d            /* (2026-12-22) a finished submission's GPU start and end */
+
+int
+hakios_drm_fence_times(int fd, uint32_t fence, uint64_t *start, uint64_t *end)
+{
+	struct {
+		uint32_t fence, ok;
+		uint64_t start, end;
+	} request = { .fence = fence };
+
+	(void)fd;
+	if (connection == 0 || call(HAKIOS_GPU_FENCE_TIMES, &request, sizeof(request)) != 0 || !request.ok) {
+		return -1;
+	}
+	*start = request.start;
+	*end = request.end;
+	return 0;
+}
+
 int
 drmPrimeFDToHandle(int fd, int surface, uint32_t *handle)
 {

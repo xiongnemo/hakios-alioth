@@ -45,6 +45,9 @@
 #include "null/null_sw_winsys.h"
 #ifdef GALLIUM_FREEDRENO
 #include "freedreno/drm/freedreno_drm_public.h"
+#ifdef __APPLE__
+#include "freedreno/freedreno_fence.h"  /* (2026-12-22: rwa_fence_wait_times reads the kernel's fence number) */
+#endif
 /* (11-18) freedreno's ir3_gallium.h's, declared here (its header wants src/freedreno on the include path): a shader
  * state's initial-variant compile waited for, on its fence; the threaded context calls it from the app's thread */
 struct ir3_shader;
@@ -6594,6 +6597,40 @@ rwa_fence_wait(struct rwa_device *device, void *fence, char *why, size_t why_siz
    if (!device || !f)
       return 0;
    bool done = device->screen->fence_finish(device->screen, NULL, f, RWA_FENCE_TIMEOUT_NS);
+   device->screen->fence_reference(device->screen, &f, NULL);
+   if (!done) {
+      say(why, why_size, "the GPU did not finish the work within two seconds");
+      return -1;
+   }
+   return 0;
+}
+
+/*
+ * (2026-12-22, the K40's) rwa_fence_wait, and then -- before the fence is let go -- when the GPU began and ended the
+ * kernel submission it stands for, in ticks of the GPU's 19.2 MHz always-on counter (the kernel notes both ends of
+ * every submission; HakiosGPU's kHakiosFenceTimes, hakios_drm_fence_times). Both 0 when the times are not to be had:
+ * on a software rasterizer (whose fences are not freedreno's), off the phone, when the submit never reached the kernel,
+ * or when the kernel no longer has them. The Metal driver's GPUStartTime / GPUEndTime with metal_gpu_times=1, which
+ * also sends every command buffer's work to the kernel at its commit, so that one submission is one command buffer.
+ */
+int
+rwa_fence_wait_times(struct rwa_device *device, void *fence, char *why, size_t why_size, uint64_t *start,
+                     uint64_t *end)
+{
+   struct pipe_fence_handle *f = fence;
+
+   *start = *end = 0;
+   if (!device || !f)
+      return 0;
+   bool done = device->screen->fence_finish(device->screen, NULL, f, RWA_FENCE_TIMEOUT_NS);
+#if defined(__APPLE__) && defined(GALLIUM_FREEDRENO)
+   /* (freedreno's fence: one made for a flush that had nothing of its own to send points at the submission before,
+    * last_fence, as in its own fd_pipe_fence_finish -- that submission's times are not this buffer's, so none are
+    * given; the kernel's fence number is good once the submit has gone down) */
+   if (done && !device->software && !f->last_fence && f->fence && util_queue_fence_is_signalled(&f->fence->ready) &&
+       f->fence->kfence != 0)
+      (void)hakios_drm_fence_times(-1, f->fence->kfence, start, end);
+#endif
    device->screen->fence_reference(device->screen, &f, NULL);
    if (!done) {
       say(why, why_size, "the GPU did not finish the work within two seconds");

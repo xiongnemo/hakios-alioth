@@ -73,4 +73,11 @@ struct hakios_drm_surface {
 };
 int hakios_drm_surface(int fd, struct hakios_drm_surface *surface);
 
+/*
+ * (2026-12-22) When the GPU began and ended kernel submission `fence`, in ticks of its 19.2 MHz always-on counter
+ * (struct hakios_fence_times in iokit/Kernel/hakios.gpu.cpp): 0 and the two, or -1 when the kernel does not have them
+ * (not done yet, written over, or a kernel without the request).
+ */
+int hakios_drm_fence_times(int fd, uint32_t fence, uint64_t *start, uint64_t *end);
+
 #endif
