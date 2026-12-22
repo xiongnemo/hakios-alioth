@@ -124,7 +124,8 @@ cat "$O/inline-sampler.txt"
 # (grep --line-buffered: a line one write, which the pipe keeps whole between the JOBS writers; a block-buffered write
 # past PIPE_BUF was cut into by another library's lines -- run 51061224269's 85 "words" for 75)
 census() {
-	AIR_SAMPLERS=1 timeout 300 "$AIR2NIR_REL" --interface "$1" 2> /dev/null | grep --line-buffered '^sampler' || true
+	AIR_SAMPLERS=1 timeout 300 "$AIR2NIR_REL" --interface "$1" 2> /dev/null |
+		grep --line-buffered '^sampler' || true
 }
 export -f census
 export AIR2NIR_REL
