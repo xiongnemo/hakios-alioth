@@ -1,0 +1,51 @@
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
+@@ -59,6 +59,33 @@
+    }
+ }
+
++/*
++ * (hakios, the K40's Metal, 2026-12-23) HAKIOS_FD_DRAW_MARK=1 (boot-arg metal_draw_mark=1; a diagnostic, off by
++ * default): WHICH DRAW A HUNG GPU IS AT. After every draw call the GPU writes a mark of it -- the batch's number in the
++ * top 16 bits, the draw's number in the batch below -- to one word of the context's control buffer (struct
++ * fd6_control is 288 bytes of its 4 KB), with RB_DONE_TS: written once every draw before it has left the render
++ * backend, so the word stops at the last draw that finished and the one after it is the one that did not. A draw a
++ * bin's visibility skips still moves it on (nothing of it is pending). Yamanote Rush's hang (12-23): the 3D core
++ * stops in the scene pass in the same bins at the same command-stream place every time, with the shader processors
++ * busy and the loop cap (metal_loop_cap=1) no help; the register dump tells the bin, not the draw. hakios-drm's
++ * hkdrm_rd keeps the word the events write (CP_EVENT_WRITE's target) and hkdrm_rd's late copy reads it again while
++ * the GPU is stuck. Each mark is one CP_EVENT_WRITE in the draw stream, replayed in every bin.
++ */
++#define HAKIOS_DRAW_MARK_AT 0xf00
++
++static inline bool
++hakios_draw_mark(void)
++{
++   static int on = -1;
++
++   if (on < 0) {
++      const char *e = getenv("HAKIOS_FD_DRAW_MARK");
++
++      on = e != NULL && e[0] == '1';
++   }
++   return on;
++}
++
+ static void
+ draw_emit_xfb(struct fd_ringbuffer *ring, struct CP_DRAW_INDX_OFFSET_0 *draw0,
+               const struct pipe_draw_info *info,
+@@ -520,6 +547,14 @@
+       }
+    }
+
++   if (unlikely(hakios_draw_mark()) && CHIP == A6XX) {
++      /* (above: the batch's number and the draw's, as freedreno counts them; fd_draw_vbo has counted this one) */
++      uint32_t mark = (ctx->batch->seqno & 0xffff) << 16 | (ctx->batch->num_draws & 0xffff);
++
++      __event_write<CHIP>(ring, FD_RB_DONE, EV_WRITE_USER_32B, EV_DST_RAM, mark,
++                          fd6_ctx->control_mem, HAKIOS_DRAW_MARK_AT, 0, 0);
++   }
++
+    emit_marker6(ring, 7);
+
+    flush_streamout<CHIP>(ctx, &emit);

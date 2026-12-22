@@ -3716,6 +3716,15 @@ mesa_available(void)
 			rw_print("metal_half_f32=%s: half arithmetic done in 32 bits%s\n", v,
 			    v[0] == '2' ? ", from half texture reads and fragment inputs too" : "");
 		}
+		/* (2026-12-23, a diagnostic, off) metal_draw_mark=1: after every draw the GPU writes a mark of it to one word of
+		 * freedreno's control buffer as it leaves the render backend, so that a hung GPU tells which draw it is stuck
+		 * at (tools/mesa/metal/fd6-draw-mark.patch says why: Yamanote Rush's hang); hkdrm_rd keeps the word and its
+		 * late copy reads it again while the GPU is stuck; HAKIOS_FD_DRAW_MARK */
+		if ((at = strstr(args, "metal_draw_mark=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_FD_DRAW_MARK") == NULL) {
+			setenv("HAKIOS_FD_DRAW_MARK", "1", 0);
+			rw_print("metal_draw_mark=1: every draw marked as it finishes (a diagnostic)\n");
+		}
 		/* (11-17) metal_ir3_threads=N: N shader compile threads (ir3q; freedreno's own is half the processors
 		 * online, 3) -- tools/mesa/ir3-compile-threads.patch, HAKIOS_IR3_THREADS; a launch's first frames
 		 * wait for that queue. THE DEFAULT is one fewer than the processors online (6 of 7): rounds b70/b71, every

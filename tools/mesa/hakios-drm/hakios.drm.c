@@ -482,6 +482,13 @@ rd_follow(uint64_t iova, uint32_t dwords, unsigned depth)
 			}
 		} else if (op == 0x32 || op == 0x34 || op == 0x36) {    /* CP_LOAD_STATE6_GEOM, _FRAG, CP_LOAD_STATE6 */
 			rd_load_state(&w[i + 1], count);
+		} else if (op == 0x46 && count == 4 && (w[i + 1] & 0x80000000u)) {
+			/*
+			 * (2026-12-23) CP_EVENT_WRITE with a value (TIMESTAMP): the word it writes when the event is reached --
+			 * freedreno's fences, and metal_draw_mark=1's marks (tools/mesa/metal/fd6-draw-mark.patch): the late copy
+			 * (rd_late) reads them again while the GPU is stuck, and the last one written tells how far it got.
+			 */
+			rd_data(w[i + 2] | (uint64_t)w[i + 3] << 32, 1);
 		}
 		i += 1 + count;
 	}
