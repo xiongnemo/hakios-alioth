@@ -19,8 +19,8 @@ The gates (.github/workflows/metal-check.yml):
              informational (section 3b: the functions, the instructions with it and without)
   phone      (2026-12-22) with the phone's translation switches (metal_ptr_slots, metal_split_locals, metal_simd32: on
              by default there, off in the corpus report) the tree loses no function the base translates, changes no
-             NIR or interface but nir-changes.tsv's, and no air2nir run dies on the tree only (section 3c, with why the
-             rest does not translate there)
+             NIR or interface but nir-changes.tsv's, no air2nir run dies on the tree only, and the debug ir3_compiler
+             compiles every function the tree gains with them (section 3c, with why the rest does not translate there)
   samplers   (2026-12-22) tools/air/inline_sampler.sh passes: the fixture's four inline samplers decoded as their words
              say, seven words Apple's encoder does not write refused (section 3d, with the corpus's words)
   sweep      no function died in the sweep but of a renderer limit known-limits.tsv lists, or as
@@ -367,11 +367,16 @@ def phone_section(C, gates, headline):
         if len(c) >= 2 and c[0] and not c[0].startswith('#'):
             allowed.add((c[0], c[1]))
     dl = [l for l in nd[:-1] if nir_diff_key(l) in allowed]
+    ig = lines(os.path.join(C, 'ir3-phone-gained.tsv'))
+    ibad = [l.split('\t') for l in ig or [] if l and not l.startswith('0\t')]
     R.append('translated: tree **%d**, base %d; gained %d, **LOST %d**; NIR + interface blocks: %d identical, **%d '
              'differ** (%d of them deliberate: nir-changes.tsv), %d only in the base; air2nir deaths on the tree '
-             'only: %d' % (len(t_ok), len(b_ok), len(gained), len(lost), same, differ, len(dl), nlost,
-                           runfail + len(died)))
+             'only: %d; debug ir3 with them over the gained: %s' % (
+                 len(t_ok), len(b_ok), len(gained), len(lost), same, differ, len(dl), nlost, runfail + len(died),
+                 '%d of %d failed' % (len(ibad), len(ig)) if ig is not None else 'not run'))
     R.append('')
+    for b in ibad[:30]:
+        R.append('- debug ir3 rc %s `%s` `%s`: %s' % (b[0], b[1], b[2], b[4] if len(b) > 4 else ''))
     for k in lost[:30]:
         R.append('- LOST `%s` `%s`' % k)
     for k in gained[:30]:
@@ -387,11 +392,13 @@ def phone_section(C, gates, headline):
     R.append('')
     headline.append('phone switches (metal_ptr_slots, metal_split_locals, metal_simd32): translated tree %d, base %d; '
                     'gained %d, lost %d' % (len(t_ok), len(b_ok), len(gained), len(lost)))
-    gates.append((not lost and not nlost and not runfail and not died and differ - len(dl) == 0, 'phone',
+    gates.append((not lost and not nlost and not runfail and not died and differ - len(dl) == 0 and not ibad and
+                  (ig is not None or not gained), 'phone',
                   'with the phone\'s switches: LOST %d of the base\'s %d translated (gained %d); %d NIR blocks '
-                  'differ%s, %d only in the base, %d tree-only air2nir deaths' % (
+                  'differ%s, %d only in the base, %d tree-only air2nir deaths; debug ir3 %s' % (
                       len(lost), len(b_ok), len(gained), differ - len(dl),
-                      ' (+%d deliberate)' % len(dl) if dl else '', nlost, runfail + len(died))))
+                      ' (+%d deliberate)' % len(dl) if dl else '', nlost, runfail + len(died),
+                      '%d of the %d gained failed' % (len(ibad), len(ig)) if ig is not None else 'not run')))
     return R
 
 

@@ -11,7 +11,7 @@
 #   simd-audit.tsv                     every function using a SIMD-group feature: operations, width read, signs of 32
 #   corpus-simd32.txt, nirdiff-simd32.txt, simd32-changed.keys, ir3-simd32-on.tsv, ir3-simd32-off.tsv, simd32-cost.tsv
 #                                      (W10 P3.5) boot-arg metal_simd32=1 against the switch off (below)
-#   corpus-phone.txt, corpus-phone-base.txt, nirdiff-phone.txt
+#   corpus-phone.txt, corpus-phone-base.txt, nirdiff-phone.txt, phone-gained.keys, ir3-phone-gained.tsv
 #                                      (2026-12-22) the tree against the base with the phone's switches (below)
 #   inline-sampler.txt, samplers-corpus.txt
 #                                      (2026-12-22) tools/air/inline_sampler.sh; the corpus's inline sampler words
@@ -95,6 +95,13 @@ chmod +x "$MC_WORK/air2nir-phone" "$MC_WORK/air2nir-phone-base"
 bash "$HERE/corpus-report.sh" "$MC_WORK/air2nir-phone" "$O/corpus-phone.txt"
 bash "$HERE/corpus-report.sh" "$MC_WORK/air2nir-phone-base" "$O/corpus-phone-base.txt"
 bash "$HERE/nirdiff.sh" "$MC_WORK/air2nir-phone-base" "$MC_WORK/air2nir-phone" "$O/nirdiff-phone.txt"
+# ... and the debug ir3 over what the tree gains with them, compiled with them (ir3-phone-gained.tsv): the functions
+# section 3 cannot see
+key "$O/corpus-phone.txt" > "$MC_WORK/phone.keys"
+key "$O/corpus-phone-base.txt" > "$MC_WORK/phone-base.keys"
+LC_ALL=C comm -13 "$MC_WORK/phone-base.keys" "$MC_WORK/phone.keys" > "$O/phone-gained.keys"
+step "the phone's switches: debug ir3 over the $(wc -l < "$O/phone-gained.keys") functions the tree gains with them"
+env $PHONE_ENV bash "$HERE/ir3-debug.sh" "$O/phone-gained.keys" "$O/ir3-phone-gained.tsv"
 
 # (2026-12-22) every function constant 0, as a pipeline's specialisation (AIR_FC set and empty: air2nir.c apply_fc_env
 # gives no values, specialize on) -- informational: what the corpus report refuses only for want of a pipeline's
