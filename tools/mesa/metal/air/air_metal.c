@@ -340,7 +340,27 @@ struct rwa_device {
     * back); HAKIOS_METAL_LINK_NAMES=0 (alioth_metal.m metal_link_names=0): each stage's own numbering, as before,
     * and the pipelines that disagree said */
    bool link_names;
+   /* (2026-12-23, Yamanote Rush's frame rate) HAKIOS_METAL_DRAW_PHASES=1 (alioth_metal.m metal_draw_phases=1): a
+    * draw's processor time inside rwa_render_draw summed by phase, RWA_DP_* (air_metal.h; [RWA_DP_DRAWS] a count, the
+    * rest ns), until rwa_device_draw_phases takes them. metal_stats=1 says 55-85 us a draw "in the library" in its
+    * scenes, and 60 frames a second leave ~20 us: this says which part. Off, a phase costs one branch (phase_mark).
+    * The clock is the one this file's other times read (os_time_get_nano: CLOCK_MONOTONIC, which Darwin's libc
+    * counts in whole microseconds) -- so a phase shorter than that is right as an average over many draws only, and
+    * an average over thousands is what the K40's line says. */
+   bool draw_phases;
+   uint64_t draw_phase[RWA_DP_N];
 };
+
+/* (2026-12-23) HAKIOS_METAL_DRAW_PHASES=1: the time since *mark added to phase `which` and the mark moved to now -- the
+ * caller tests rwa_device.draw_phases first, so that with the switch off a phase is one branch and no clock read */
+static inline void
+phase_mark(struct rwa_device *device, unsigned which, uint64_t *mark)
+{
+   uint64_t now = os_time_get_nano();
+
+   device->draw_phase[which] += now - *mark;
+   *mark = now;
+}
 
 /* (2026-12-09, W10 P0.3) every entry of rwa_device.held unknown: the next bind of each slot is made, and not the same */
 static void
@@ -1766,6 +1786,8 @@ device_switches(struct rwa_device *device)
    device->stencil_twoface = !(e && e[0] == '0');
    e = getenv("HAKIOS_METAL_LINK_NAMES");     /* (2026-12-23: rwa_device.link_names) */
    device->link_names = !(e && e[0] == '0');   /* (12-23: on unless "0") */
+   e = getenv("HAKIOS_METAL_DRAW_PHASES");    /* (2026-12-23: rwa_device.draw_phases, a diagnostic) */
+   device->draw_phases = e && e[0] == '1';
 }
 
 struct rwa_device *
@@ -6014,6 +6036,10 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
    /* (the K40's, 11-16) a keep_bound draw's fragment or vertex stage: its views and samplers stay bound and are bound
     * only where they differ (rwa_device.kept); any other binding of those stages forgets what was kept first */
    int k = stage == PIPE_SHADER_FRAGMENT ? 0 : stage == PIPE_SHADER_VERTEX ? 1 : -1;
+   /* (2026-12-23) HAKIOS_METAL_DRAW_PHASES=1: a draw's stage timed in two, its walk of the resources (the constant
+    * buffers set inside it) and the binds after it (RWA_DP_STAGE_WALK, _BIND; rwa_render_draw times the rest) */
+   const bool phases = k >= 0 && device->draw_phases;
+   uint64_t mark = phases ? os_time_get_nano() : 0;
 
    if (k >= 0 && !keep)
       kept_drop_stage(device, (unsigned)k);
@@ -6339,6 +6365,8 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       }
       num_samplers = MAX2(num_samplers, i + 1);
    }
+   if (phases)
+      phase_mark(device, RWA_DP_STAGE_WALK, &mark);
 
    if (num_ssbo) {
       /* (2026-12-09, W10 P0.3) a draw's stage: whether the context holds these shader buffers already, the same
@@ -6435,6 +6463,8 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
 
    bound->num_ssbo = num_ssbo;
    bound->num_images = keep_images ? 0 : num_images;   /* (W11 A2: kept images are left bound, as kept views) */
+   if (phases)
+      phase_mark(device, RWA_DP_STAGE_BIND, &mark);
    return 0;
 }
 
@@ -10238,6 +10268,17 @@ rwa_device_bind_counts(struct rwa_device *device, uint64_t *out, unsigned n)
    return filled;
 }
 
+/* (2026-12-23) air_metal.h; summed under the caller's lock (rwa_render_draw, bind_stage), so read under it */
+unsigned
+rwa_device_draw_phases(struct rwa_device *device, uint64_t *out, unsigned n)
+{
+   unsigned filled = MIN2(n, (unsigned)RWA_DP_N);
+
+   for (unsigned i = 0; i < filled; i++)
+      out[i] = device ? __atomic_exchange_n(&device->draw_phase[i], 0, __ATOMIC_RELAXED) : 0;
+   return filled;
+}
+
 /* (the K40's, 11-16) the caller's lock (air_metal.h) */
 void
 rwa_device_set_lock(struct rwa_device *device, void (*lock)(void *), void (*unlock)(void *), void *context)
@@ -10369,6 +10410,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       say(why, why_size, "a draw with no description");
       return -1;
    }
+   /* (2026-12-23) HAKIOS_METAL_DRAW_PHASES=1: this draw's phases timed, each from the end of the one before
+    * (rwa_device.draw_phases, RWA_DP_*; the two stages' binding is bind_stage's own two) */
+   const bool phases = device->draw_phases;
+   uint64_t mark = phases ? os_time_get_nano() : 0;
    /* (the K40's, 11-18) A pipeline's first draw waits for its stages' compile -- freedreno's initial variants, on the
     * ir3q threads -- WITHOUT the caller's lock. Inside the draw it waited holding it (ir3_get_shader, from fd6's
     * program emit), and every other thread's Metal call stood behind it: metal_stats "the library's lock held
@@ -10384,6 +10429,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       if (device->lock)
          device->lock(device->lock_context);
       render->stages_ready = true;
+      if (phases)
+         phase_mark(device, RWA_DP_COMPILE_WAIT, &mark);
    }
    /* The attachments of the pass must be the attachments the pipeline was compiled for:
     * Metal requires the render pass descriptor's colour formats to match the pipeline
@@ -10760,6 +10807,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       if (draw->render_height && draw->render_height < h)
          h = draw->render_height;
    }
+   if (phases)
+      phase_mark(device, RWA_DP_CHECKS, &mark);
 
 
    /* Everything each stage declares has to be bound, the same check a dispatch makes.
@@ -10784,6 +10833,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                                why_size)) != 0)
          return -1;
    }
+   if (phases)
+      phase_mark(device, RWA_DP_BIND_CHECKS, &mark);
 
    /* The framebuffer, from the caller's own textures. create_surface wants a context,
     * so it is a draw-time cost and not a pipeline one, and it is released again below
@@ -10826,6 +10877,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       fb.zsbuf = zsurf;
    }
    pipe->set_framebuffer_state(pipe, &fb);
+   if (phases)
+      phase_mark(device, RWA_DP_FRAMEBUFFER, &mark);
 
    /* The viewport, and now its z as well. Gallium's window depth is
     * clip_z/w * scale[2] + translate[2], and with clip_halfz (the rasterizer state
@@ -11024,6 +11077,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       pipe->bind_fs_state(pipe, render->fs_cso);
       device->bound.fs = render->fs_cso;
    }
+   if (phases)
+      phase_mark(device, RWA_DP_STATE, &mark);
 
    /*
     * The vertex state, bound on BOTH paths and never NULL.
@@ -11125,6 +11180,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       device->held_vb_known = true;
       pipe->set_vertex_buffers(pipe, nvb, vbs);
    }
+   if (phases)
+      phase_mark(device, RWA_DP_VERTEX_BUFFERS, &mark);
 
    struct rwa_bound fbound = { 0 }, vbound = { 0 };
    struct pipe_sampler_view *sw_fetch[8] = { 0 };   /* (12-09: softpipe's framebuffer fetch, below) */
@@ -11148,6 +11205,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       if (!render->generated_vertex)
          sw_bind_constant_data(device, PIPE_SHADER_VERTEX, render->sw_vs);
    }
+   if (phases)
+      mark = os_time_get_nano();   /* (2026-12-23: the stages' time is bind_stage's own two phases) */
 
    /* clear_color NULL is MTLLoadActionLoad: keep what the attachment holds. A pointer
     * to four floats is MTLLoadActionClear, and the union is filled from them -- as
@@ -11291,7 +11350,11 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          .stride = 0,
          .draw_count = 1,
       };
+      if (phases)
+         phase_mark(device, RWA_DP_REST, &mark);   /* (2026-12-23: the clears, and softpipe's fetch copies) */
       pipe->draw_vbo(pipe, &info, 0, indirect ? &ind : NULL, &sc, 1);
+      if (phases)
+         phase_mark(device, RWA_DP_DRAW_VBO, &mark);
    }
 
    /* Waited for here, on the same grounds as a dispatch: a picture that was never drawn
@@ -11329,6 +11392,10 @@ unbind:
     */
    if (!draw->keep_bound)
       pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
+   if (phases) {
+      phase_mark(device, RWA_DP_REST, &mark);   /* (2026-12-23: the wait, none for keep_bound, and the unbinding) */
+      device->draw_phase[RWA_DP_DRAWS]++;
+   }
    return rc;
 }
 

@@ -714,6 +714,30 @@ enum {
 };
 unsigned rwa_device_bind_counts(struct rwa_device *device, uint64_t *out, unsigned n);
 
+/* (2026-12-23, Yamanote Rush's frame rate) HAKIOS_METAL_DRAW_PHASES=1 (the K40's metal_draw_phases=1): where a draw's
+ * processor time goes inside rwa_render_draw, by phase, since the last call and zeroed, as RWA_DP_* in out[0 .. n-1]
+ * (a caller built against fewer entries asks for fewer); all 0 with the switch off. Summed under the caller's lock, so
+ * read under it. Answers how many it filled. The title screen spent 3.3 ms in this library for 60 draws and a scene's
+ * command buffer 17-22 ms for ~200; 60 frames a second leave ~20 us a draw. */
+enum {
+   RWA_DP_DRAWS,              /* draws timed to their end (one a check refused adds its time so far, not itself) */
+   RWA_DP_COMPILE_WAIT,       /* ns: a pipeline's first draw waiting for its stages' compile, the caller's lock out */
+   RWA_DP_CHECKS,             /* ns: the draw's counts, indices, vertex streams and attachments checked */
+   RWA_DP_BIND_CHECKS,        /* ns: every resource each stage declares checked bound (check_bindings, _lean) */
+   RWA_DP_FRAMEBUFFER,        /* ns: the attachments' surfaces and set_framebuffer_state */
+   RWA_DP_STATE,              /* ns: viewport, blend, depth/stencil, stencil reference, rasterizer (a variant made at
+                               * its first use), blend colour, scissor, the two shader states bound */
+   RWA_DP_VERTEX_BUFFERS,     /* ns: the vertex elements and buffers */
+   RWA_DP_STAGE_WALK,         /* ns: bind_stage's walk of both stages' resources -- the constant buffers set there
+                               * (set_constant_buffer, a copy's upload included), argument buffers' members looked up,
+                               * sampler views made at a first use, samplers chosen */
+   RWA_DP_STAGE_BIND,         /* ns: bind_stage's binds after the walk: shader buffers, images, views, samplers */
+   RWA_DP_DRAW_VBO,           /* ns: pipe->draw_vbo -- freedreno's state emit and the draw itself */
+   RWA_DP_REST,               /* ns: the pass's clears, the wait (none for keep_bound) and the unbinding */
+   RWA_DP_N
+};
+unsigned rwa_device_draw_phases(struct rwa_device *device, uint64_t *out, unsigned n);
+
 /* (2026-12-10, W10 P7.1) What this library refused or served short so far in this process, counted whatever any
  * switch says; the K40's metal_stats=1 says them on its "stats: refused:" line (looked up, not required). Fills up to
  * n, answers how many there are. */

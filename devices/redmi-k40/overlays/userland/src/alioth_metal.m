@@ -1474,6 +1474,92 @@ alioth_stats_commit(void)
 }
 
 /*
+ * (2026-12-23, Yamanote Rush's frame rate) boot-arg metal_draw_phases=1 (read in mesa_available): where ONE draw's
+ * processor time goes, a "stats: draw phases:" line every 2 s while command buffers run, whatever metal_stats says.
+ * metal_stats=1 says a scene's command buffer of ~200 draws spends 17-22 ms in the library (55-85 us a draw; the title
+ * screen 3.3 ms for 60, the GPU not saturated) and 60 frames a second leave ~20 us a draw. Microseconds a draw:
+ * -runDraw:'s own part before the call (the work's arguments gathered into the library's tables), the call (the
+ * library's lock and the library), and inside the library its phases (air_metal.c rwa_device.draw_phases, set by
+ * HAKIOS_METAL_DRAW_PHASES=1; rwa_device_draw_phases, looked up, not required). "The lock and the call itself" is
+ * the call less the library's phases. A diagnostic, off by default: off, -runDraw: tests one flag twice.
+ */
+static BOOL alioth_draw_phases;
+static unsigned (*alioth_draw_phase_counts)(struct rwa_device *, uint64_t *, unsigned);
+/* air_metal.h's RWA_DP_*: [DP_DRAWS] a count, the rest ns */
+enum { DP_DRAWS, DP_COMPILE_WAIT, DP_CHECKS, DP_BIND_CHECKS, DP_FRAMEBUFFER, DP_STATE, DP_VERTEX_BUFFERS, DP_STAGE_WALK,
+	DP_STAGE_BIND, DP_DRAW_VBO, DP_REST, DP_N };
+/* -runDraw:'s own: [0] mach ticks before the call, [1] in it, [2] draws; and the window's start */
+static uint64_t alioth_dp_own[3], alioth_dp_since;
+
+/* (2026-12-23) metal_draw_phases=1: one draw's two parts as -runDraw: saw them */
+static void
+alioth_phase_draw(uint64_t began, uint64_t called, uint64_t done)
+{
+	__atomic_fetch_add(&alioth_dp_own[0], called - began, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&alioth_dp_own[1], done - called, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&alioth_dp_own[2], 1, __ATOMIC_RELAXED);
+}
+
+/* (2026-12-23) metal_draw_phases=1: at each -commit, the window's line once 2 s have passed (as alioth_stats_commit) */
+static void
+alioth_phases_commit(void)
+{
+	static mach_timebase_info_data_t tb;
+	uint64_t now = mach_absolute_time(), since = __atomic_load_n(&alioth_dp_since, __ATOMIC_RELAXED);
+	uint64_t own[3], lib[DP_N] = { 0 };
+	double us[DP_N] = { 0 }, in_lib = 0.0;
+
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	if (since == 0) {
+		(void)__atomic_compare_exchange_n(&alioth_dp_since, &since, now, false, __ATOMIC_RELAXED,
+		    __ATOMIC_RELAXED);
+		return;
+	}
+	double seconds = (double)(now - since) * tb.numer / tb.denom / 1e9;
+
+	if (seconds < 2.0 ||
+	    !__atomic_compare_exchange_n(&alioth_dp_since, &since, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+		return;
+	}
+	for (unsigned i = 0; i < 3; i++) {
+		own[i] = __atomic_exchange_n(&alioth_dp_own[i], 0, __ATOMIC_RELAXED);
+	}
+	/* (summed under the library's lock, so read under it; when another thread has it, left for the next window --
+	 * each side is averaged over its own draws) */
+	if (alioth_draw_phase_counts != NULL && alioth_stats_device != NULL &&
+	    pthread_mutex_trylock(&alioth_gpu) == 0) {
+		(void)alioth_draw_phase_counts(alioth_stats_device, lib, DP_N);
+		pthread_mutex_unlock(&alioth_gpu);
+	}
+	if (own[2] == 0 && lib[DP_DRAWS] == 0) {
+		return;
+	}
+	double n = own[2] != 0 ? (double)own[2] : 1.0;
+	double before = (double)own[0] * tb.numer / tb.denom / 1e3 / n;
+	double call = (double)own[1] * tb.numer / tb.denom / 1e3 / n;
+
+	if (lib[DP_DRAWS] == 0) {
+		rw_print("stats: draw phases: %llu draws in %.1f s, a draw %.2f us before the call (its arguments "
+		    "gathered) + %.2f us in the call; the library timed none (no rwa_device_draw_phases, or "
+		    "HAKIOS_METAL_DRAW_PHASES not 1)\n", (unsigned long long)own[2], seconds, before, call);
+		return;
+	}
+	for (unsigned i = DP_COMPILE_WAIT; i < DP_N; i++) {
+		us[i] = (double)lib[i] / 1e3 / (double)lib[DP_DRAWS];
+		in_lib += us[i];
+	}
+	rw_print("stats: draw phases: %llu draws in %.1f s, a draw %.2f us before the call (its arguments gathered) + "
+	    "%.2f us in the call; in the library (%llu draws) %.2f us: compile wait %.2f, checks %.2f, binding checks "
+	    "%.2f, framebuffer %.2f, state %.2f, vertex buffers %.2f, stage walk and constant buffers %.2f, shader "
+	    "buffers / images / views / samplers %.2f, draw_vbo %.2f, clears and the rest %.2f; the lock and the call "
+	    "itself %.2f us\n", (unsigned long long)own[2], seconds, before, call, (unsigned long long)lib[DP_DRAWS],
+	    in_lib, us[DP_COMPILE_WAIT], us[DP_CHECKS], us[DP_BIND_CHECKS], us[DP_FRAMEBUFFER], us[DP_STATE],
+	    us[DP_VERTEX_BUFFERS], us[DP_STAGE_WALK], us[DP_STAGE_BIND], us[DP_DRAW_VBO], us[DP_REST], call - in_lib);
+}
+
+/*
  * (the K40's, 11-16) metal_stats=1: a render pass counted for the window's line, and the first 24 different SHAPES of
  * pass a process makes said once each -- each attachment's pixel format (MTLPixelFormat's number), sample count, load
  * and store action (Metal's numbers), resolve and whether it is done in the tiles; the depth/stencil; a visibility
@@ -3763,6 +3849,17 @@ mesa_available(void)
 			}
 			rw_print("metal_link_names=0: each stage numbers its varyings in its own order, as before 2026-12-23\n");
 		}
+		/* (2026-12-23, Yamanote Rush's frame rate) metal_draw_phases=1: one draw's processor time by phase,
+		 * a "stats: draw phases:" line every 2 s (alioth_phases_commit says what is timed), the library's own
+		 * phases by HAKIOS_METAL_DRAW_PHASES=1 (air_metal.c rwa_device.draw_phases), read at device_open,
+		 * after this. A diagnostic, off by default */
+		if ((at = strstr(args, "metal_draw_phases=1")) != NULL && (at == args || at[-1] == ' ')) {
+			alioth_draw_phases = YES;
+			if (getenv("HAKIOS_METAL_DRAW_PHASES") == NULL) {
+				setenv("HAKIOS_METAL_DRAW_PHASES", "1", 0);
+			}
+			rw_print("metal_draw_phases=1: one draw's processor time by phase, a line every 2 s\n");
+		}
 		/* (11-21) metal_upload=1: -replaceRegion:'s copy outside the library's lock (locked_texture_write) */
 		if ((at = strstr(args, "metal_upload=1")) != NULL && (at == args || at[-1] == ' ')) {
 			metal_upload_split = true;
@@ -3813,6 +3910,7 @@ mesa_available(void)
 	*(void **)&alioth_bind_counts = dlsym(mesa.handle, "rwa_device_bind_counts");   /* (2026-12-09, W10 P0.3) */
 	*(void **)&alioth_refusal_counts = dlsym(mesa.handle, "rwa_refusal_counts");    /* (2026-12-10, W10 P7.1) */
 	*(void **)&alioth_render_kinds = dlsym(mesa.handle, "rwa_device_render_kinds");    /* (2026-12-12, S2.0 d) */
+	*(void **)&alioth_draw_phase_counts = dlsym(mesa.handle, "rwa_device_draw_phases");     /* (2026-12-23) */
 	*(void **)&mesa.texture_write = dlsym(mesa.handle, "rwa_texture_write");
 	*(void **)&mesa.texture_write_begin = dlsym(mesa.handle, "rwa_texture_write_begin");
 	*(void **)&mesa.texture_write_copy = dlsym(mesa.handle, "rwa_texture_write_copy");
@@ -13263,6 +13361,9 @@ done:
 	 * is not waiting for a slot this one still holds */
 	[self aliothDeliverHandlers];
 	alioth_stats_commit();
+	if (alioth_draw_phases) {
+		alioth_phases_commit();         /* (2026-12-23) metal_draw_phases=1 */
+	}
 	/* (the K40's) scheduled, for -waitUntilScheduled and -waitUntilCompleted: its work is with the GPU */
 	if (!_ran) {
 		_ran = YES;
@@ -13353,6 +13454,8 @@ alioth_tile_skip_any(void)
 	/* (metal_tile_skip=*: the pass's first draw, which carries its clears, into the top-left pixel only) */
 	static const unsigned one_pixel[4] = { 0, 0, 1, 1 };
 	BOOL pixel_only = NO;
+	/* (2026-12-23) metal_draw_phases=1: this method's own part, then the call (alioth_phase_draw) */
+	uint64_t phase_began = alioth_draw_phases ? mach_absolute_time() : 0;
 
 	if (work->tileMask != 0 && alioth_tile_skip_any() && [work->color[0] isKindOfClass:[AliothMetalTexture class]] &&
 	    [(AliothMetalTexture *)work->color[0] aliothImported] && alioth_tile_skips([work->render label])) {
@@ -13622,11 +13725,18 @@ alioth_tile_skip_any(void)
 
 	/* (2026-12-10, W11 A1: the clock read only for metal_stats=1 -- it was one read a draw whatever the switch said) */
 	uint64_t drawn = alioth_stat_now();
+	/* (2026-12-23) metal_draw_phases=1: the pipeline asked for its library pointer (a message without
+	 * metal_draw_lean=1) first, so that the call is the call */
+	struct rwa_render *call_render = lean ? lib_render : [work->render render];
+	uint64_t phase_called = alioth_draw_phases ? mach_absolute_time() : 0;
 
-	if (mesa.render_draw(lean ? lib_render : [work->render render], &draw, why, size) != 0) {
+	if (mesa.render_draw(call_render, &draw, why, size) != 0) {
 		rw_print("the draw failed: %s\n", why);
 		[self failWith:why];
 		return NO;
+	}
+	if (alioth_draw_phases) {
+		alioth_phase_draw(phase_began, phase_called, mach_absolute_time());
 	}
 	alioth_stat(ST_DRAW, drawn);
 	return YES;
