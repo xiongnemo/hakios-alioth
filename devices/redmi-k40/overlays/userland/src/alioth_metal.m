@@ -1008,10 +1008,11 @@ alioth_w11_setup(void)
 		alioth_w11.submit_now = strstr(args, "metal_submit_now=1") != NULL;
 		alioth_w11.wait_batch = strstr(args, "metal_wait_batch=1") != NULL;
 		alioth_w11.few_hops = strstr(args, "metal_few_hops=1") != NULL;
-		alioth_w11.gpu_times = strstr(args, "metal_gpu_times=1") != NULL;
-		if (alioth_w11.gpu_times) {
-			rw_print("metal_gpu_times=1: GPUStartTime / GPUEndTime from the GPU's own clock, each command "
-			    "buffer sent to the kernel at its commit\n");
+		/* (the default since 2026-12-23, owner: what is fixed is the default; graphics gate 1222-225802:
+		 * metal.gputime fixed. metal_gpu_times=0: the host's times, as before) */
+		alioth_w11.gpu_times = strstr(args, "metal_gpu_times=0") == NULL;
+		if (!alioth_w11.gpu_times) {
+			rw_print("metal_gpu_times=0: GPUStartTime / GPUEndTime are the host's, as before 2026-12-23\n");
 		}
 		if (alioth_w11.nodefer) {
 			/* (read by freedreno at its first submit, after this: set before device_open) */
