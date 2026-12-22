@@ -1574,6 +1574,13 @@ unsigned rwa_draw_features(void);
  * and why. */
 int rwa_texture_discard(struct rwa_device *device, struct rwa_texture *texture, char *why, size_t why_size);
 
+/* (2026-12-22, issue #11) A new texture's every level and slice set to zero bytes, which every format reads as zero:
+ * Apple's new textures read as zeros before their first write, and memory this library is given may hold an earlier
+ * owner's pixels. By the GPU (Gallium's clear_texture) where the screen can, by the processor through a map for a
+ * compressed format; ordered before any later use. A texture over an IOSurface is left alone. Uses the context: the
+ * caller holds whatever lock it holds for the context. 0, or -1 and why. */
+int rwa_texture_zero(struct rwa_texture *texture, char *why, size_t why_size);
+
 /* (the K40's, 11-16) OCCLUSION: Metal's visibility results (setVisibilityResultMode:offset:). A query counts the
  * samples that pass the depth and stencil tests in the draws made on the device between its begin and its end
  * (Gallium PIPE_QUERY_OCCLUSION_COUNTER; `boolean`: PIPE_QUERY_OCCLUSION_PREDICATE, any or none). The result is read
