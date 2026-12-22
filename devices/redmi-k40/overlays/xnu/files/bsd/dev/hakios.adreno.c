@@ -2820,6 +2820,8 @@ step_core_power(void)
 #define UCHE_CLIENT_PF          GPU_WORD(0x0e19)
 #define RB_DBG_ECO_CNTL         GPU_WORD(0x8e04)
 #define PC_DBG_ECO_CNTL         GPU_WORD(0x9e00)
+#define SP_PERFCTR_SP_SEL(i)    GPU_WORD(0xae10 + (i))  /* (a6xx.xml; the countable each SP counter counts) */
+#define RBBM_PERFCTR_SP(i)      GPU_WORD(0x04a6 + 2 * (i))      /* (... and the counters, 64 bits: low word, high) */
 #define RBBM_SECVID_TSB_TRUSTED_BASE GPU_WORD(0xf800)
 #define RBBM_SECVID_TSB_TRUSTED_SIZE GPU_WORD(0xf802)
 #define RBBM_SECVID_TSB_CNTL    GPU_WORD(0xf803)
@@ -3246,6 +3248,12 @@ step_core_start(void)
 	}
 	put(&gpu, "cp_apriv_cntl", CP_APRIV_CNTL, 1u << 6 | 1u << 5 | 1u << 3 | 1u << 2 | 1u << 1);
 	put(&gpu, "rb_dbg_eco_cntl", RB_DBG_ECO_CNTL, 0x04100000);     /* Mesa's value for this GPU */
+	/* (2026-12-23) the shader processors' counters 20-23, which the hang watch reads (hakios_gpu_hung): busy, ALU
+	 * working, stalled on the VPC, stalled on the RB (a6xx.xml PERF_SP_* 0, 1, 3, 6) */
+	put(&gpu, "sp_perfctr_sp_sel 20: busy", SP_PERFCTR_SP_SEL(20), 0);
+	put(&gpu, "sp_perfctr_sp_sel 21: alu working", SP_PERFCTR_SP_SEL(21), 1);
+	put(&gpu, "sp_perfctr_sp_sel 22: stalled on the vpc", SP_PERFCTR_SP_SEL(22), 3);
+	put(&gpu, "sp_perfctr_sp_sel 23: stalled on the rb", SP_PERFCTR_SP_SEL(23), 6);
 	/*
 	 * adreno_blind=1: the command processor is started with its microcode at an address where
 	 * nothing is. All it can do then is ask the SMMU for it, and the SMMU's record of the refusal
@@ -5081,6 +5089,67 @@ static uint64_t gpu_recovered_at[3];
 static uint32_t hang_seen[4];
 static uint64_t hang_still_since;
 
+/*
+ * (2026-12-23) boot-arg gpu_hang_s=N (1-120; 2 by default): how long the core may stand still -- the fence, the ring's
+ * read pointer and its place in the first command buffer unmoved -- before it is called hung. Yamanote Rush's hang
+ * stops the core inside one draw command buffer (the second level, which the watch does not follow) with the shader
+ * processors, HLSQ, VPC, VFD, the rasteriser and the RB busy and nothing waiting on memory: a draw that never ends, or
+ * one that takes seconds? With N above 2 the watch waits longer, and once the core has stood still a second it says
+ * every second where it is and what the shader processors did meanwhile (their counters 20-23, step_core_start):
+ * cycles busy, with the ALUs working, stalled on the VPC, stalled on the RB. ALU cycles going on = shaders still
+ * running (a long loop); none = a deadlock. Those lines come whatever N is.
+ */
+static uint32_t
+gpu_hang_window_s(void)
+{
+	static uint32_t seconds;
+
+	if (seconds == 0) {
+		uint32_t value = 2;
+
+		PE_parse_boot_argn("gpu_hang_s", &value, sizeof(value));
+		seconds = value < 1 ? 1 : value > 120 ? 120 : value;
+		if (seconds != 2) {
+			printf("adreno: gpu_hang_s=%u: the GPU is called hung after %u s standing still (2 by default)\n", seconds,
+			    seconds);
+		}
+	}
+	return seconds;
+}
+
+static uint64_t hang_said_at;           /* (when the last "standing still" line was said) */
+static uint64_t hang_counted[4];        /* (the SP counters 20-23 then) */
+
+static void
+gpu_hang_progress(uint64_t now)
+{
+	uint64_t second, ns, counted[4];
+
+	nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
+	if (now - hang_still_since < second || (hang_said_at > hang_still_since && now - hang_said_at < second)) {
+		return;
+	}
+	for (unsigned i = 0; i < 4; i++) {
+		counted[i] = (uint64_t)rd(gpu.base + RBBM_PERFCTR_SP(20 + i) + 4) << 32 | rd(gpu.base + RBBM_PERFCTR_SP(20 + i));
+	}
+	absolutetime_to_nanoseconds(now - hang_still_since, &ns);
+	if (hang_said_at > hang_still_since) {
+		printf("adreno: gpu: standing still %llu ms: status %#x, first command buffer %u words to go, second at %#llx, %u to "
+		    "go; the shader processors since the last line: busy %llu cycles, ALUs working %llu, stalled on the VPC %llu, "
+		    "on the RB %llu\n", ns / NSEC_PER_MSEC, rd(gpu.base + RBBM_STATUS), rd(gpu.base + CP_IB1_REM_SIZE),
+		    (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE), rd(gpu.base + CP_IB2_REM_SIZE),
+		    counted[0] - hang_counted[0], counted[1] - hang_counted[1], counted[2] - hang_counted[2],
+		    counted[3] - hang_counted[3]);
+	} else {
+		printf("adreno: gpu: standing still %llu ms: status %#x, first command buffer %u words to go, second at %#llx, %u to "
+		    "go (the shader processors' counts follow each second)\n", ns / NSEC_PER_MSEC, rd(gpu.base + RBBM_STATUS),
+		    rd(gpu.base + CP_IB1_REM_SIZE), (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE),
+		    rd(gpu.base + CP_IB2_REM_SIZE));
+	}
+	memcpy(hang_counted, counted, sizeof(hang_counted));
+	hang_said_at = now;
+}
+
 bool
 hakios_gpu_hung(void)
 {
@@ -5105,8 +5174,9 @@ hakios_gpu_hung(void)
 			memcpy(hang_seen, now_seen, sizeof(hang_seen));
 			hang_still_since = now;
 		} else {
-			nanoseconds_to_absolutetime(2 * NSEC_PER_SEC, &window);
+			nanoseconds_to_absolutetime((uint64_t)gpu_hang_window_s() * NSEC_PER_SEC, &window);
 			hung = now - hang_still_since >= window;
+			gpu_hang_progress(now);         /* (gpu_hang_s: a line a second while it stands still) */
 		}
 	}
 	lck_mtx_unlock(&gpu_gov_mtx);
@@ -5135,9 +5205,9 @@ hakios_gpu_recover(void)
 	done = *word;
 	/* (whose the submission it is stuck at is: with gpu_ring_switch=1 the ring can hold several clients' work) */
 	blamed = gpu_fence - done <= FENCE_SPACES ? fence_space[(done + 1) % FENCE_SPACES] : gpu_space_now;
-	printf("adreno: THE GPU HAS HUNG: submission %u is the last, the core has done %u, nothing has moved for 2 s; the work "
-	    "is %s's; bringing it back (%u)\n", gpu_fence, done, blamed != NULL ? "a client" : "the shared space's",
-	    gpu_recoveries + 1);
+	printf("adreno: THE GPU HAS HUNG: submission %u is the last, the core has done %u, nothing has moved for %u s; the work "
+	    "is %s's; bringing it back (%u)\n", gpu_fence, done, gpu_hang_window_s(), blamed != NULL ? "a client" :
+	    "the shared space's", gpu_recoveries + 1);
 	hakios_gpu_report("hung");
 	lck_mtx_lock(&gpu_gov_mtx);
 	gpu_irq_off(true);                      /* (11-19: the core is reset and loses its power; gpu_wake_core() takes it again) */
