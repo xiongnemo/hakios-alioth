@@ -13506,6 +13506,81 @@ alioth_tile_skip_any(void)
 	return any;
 }
 
+/*
+ * (2026-12-23) boot-arg metal_skip_draws=PREFIX[,PREFIX...] (at most 8; a space in a label written _): A TEST ROAD, off
+ * by default -- every draw whose render pipeline's label begins with one of them is left out, in any pass (a draw that
+ * carries its pass's clears is drawn all the same: the clears would go with it). Made for Yamanote Rush's GPU hang,
+ * which comes in the first command buffer that draws with "YR/CabGlass" (the cab's window, met when the camera enters
+ * the cab) and in no buffer without it: metal_skip_draws=YR/CabGlass says whether that pipeline's draw is what hangs.
+ * The first draw left out of each prefix is said once.
+ */
+static unsigned
+alioth_draw_skip_index(NSString *label)
+{
+	static dispatch_once_t once;
+	static char prefixes[8][48];
+	static unsigned count;
+
+	dispatch_once(&once, ^{
+		char args[1024] = "";
+		size_t len = sizeof(args) - 1;
+		const char *at;
+
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0 || (at = strstr(args, "metal_skip_draws=")) == NULL) {
+			return;
+		}
+		at += strlen("metal_skip_draws=");
+		while (*at != '\0' && *at != ' ' && count < 8) {
+			size_t n = 0;
+
+			while (at[n] != '\0' && at[n] != ' ' && at[n] != ',' && n + 1 < sizeof(prefixes[0])) {
+				prefixes[count][n] = at[n] == '_' ? ' ' : at[n];
+				n++;
+			}
+			prefixes[count][n] = '\0';
+			if (n != 0) {
+				rw_print("metal_skip_draws: draws of pipelines labelled \"%s...\" are left out (a test road)\n",
+				    prefixes[count]);
+				count++;
+			}
+			at += n;
+			while (*at != '\0' && *at != ' ' && *at != ',') {
+				at++;
+			}
+			if (*at == ',') {
+				at++;
+			}
+		}
+	});
+	if (count == 0 || label == nil) {
+		return 0;
+	}
+	const char *l = [label UTF8String];
+
+	for (unsigned i = 0; i < count && l != NULL; i++) {
+		if (strncmp(l, prefixes[i], strlen(prefixes[i])) == 0) {
+			return i + 1;
+		}
+	}
+	return 0;
+}
+
+/* (metal_skip_draws=) whether it is there at all: asked once, so that a draw without it tests one flag */
+static BOOL
+alioth_draw_skip_any(void)
+{
+	static dispatch_once_t once;
+	static BOOL any;
+
+	dispatch_once(&once, ^{
+		char args[1024] = "";
+		size_t len = sizeof(args) - 1;
+
+		any = sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 && strstr(args, "metal_skip_draws=") != NULL;
+	});
+	return any;
+}
+
 - (BOOL)runDraw:(AliothMetalWork *)work why:(char *)why size:(size_t)size
 {
 	/* (metal_tile_skip=*: the pass's first draw, which carries its clears, into the top-left pixel only) */
@@ -13513,6 +13588,20 @@ alioth_tile_skip_any(void)
 	BOOL pixel_only = NO;
 	/* (2026-12-23) metal_draw_phases=1: this method's own part, then the call (alioth_phase_draw) */
 	uint64_t phase_began = alioth_draw_phases ? mach_absolute_time() : 0;
+
+	/* (2026-12-23) metal_skip_draws=PREFIX,...: a test road (alioth_draw_skip_index above) */
+	if (alioth_draw_skip_any() && !work->clears && !work->clearsDepth && !work->clearsStencil) {
+		unsigned skip = alioth_draw_skip_index([work->render label]);
+
+		if (skip != 0) {
+			static unsigned said;   /* (a bit a prefix) */
+
+			if (!(__atomic_fetch_or(&said, 1u << (skip - 1), __ATOMIC_RELAXED) & (1u << (skip - 1)))) {
+				rw_print("metal_skip_draws: the first draw of \"%s\" left out\n", [[work->render label] UTF8String]);
+			}
+			return YES;
+		}
+	}
 
 	if (work->tileMask != 0 && alioth_tile_skip_any() && [work->color[0] isKindOfClass:[AliothMetalTexture class]] &&
 	    [(AliothMetalTexture *)work->color[0] aliothImported] && alioth_tile_skips([work->render label])) {
