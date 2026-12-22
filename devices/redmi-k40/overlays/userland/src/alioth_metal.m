@@ -7309,9 +7309,39 @@ static BOOL alioth_ca_metal_armed;      /* (a tentative definition: the variable
  * which _MTLDevice itself does not implement at all -- so this method is the whole of
  * both, and without it that forward would die on an unrecognized selector naming OUR
  * class (docs/metal.md 10.1's trap).
+ *
+ * (2026-12-23, Yamanote Rush's frame rate -- a test road) boot-arg metal_max_samples=1 or =2: counts above it are
+ * answered no, so an application that picks the highest count it is told (Unity's MSAA setting) asks for fewer. A
+ * 4x pass of 9 bytes a sample (RG11B10F + D32S8) fills the tiles 60 times at 886x1918; 2x about 30, 1x about 15.
+ * Only the answer changes: a texture of more samples asked without the question is still made.
  */
+static NSUInteger
+alioth_max_samples(void)
+{
+	static NSUInteger max = 4;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		char args[1024] = "";
+		size_t len = sizeof(args) - 1;
+		const char *at;
+
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 &&
+		    (at = strstr(args, "metal_max_samples=")) != NULL && (at == args || at[-1] == ' ') &&
+		    (at[18] == '1' || at[18] == '2')) {
+			max = (NSUInteger)(at[18] - '0');
+			rw_print("metal_max_samples=%lu: sample counts above %lu are answered unsupported (a test road)\n",
+			    (unsigned long)max, (unsigned long)max);
+		}
+	});
+	return max;
+}
+
 - (BOOL)supportsSampleCount:(NSUInteger)count
 {
+	if (count > alioth_max_samples()) {
+		return NO;
+	}
 	return count == 1 || (mesa.texture_resolve != NULL && (count == 2 || count == 4));
 }
 - (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)type
