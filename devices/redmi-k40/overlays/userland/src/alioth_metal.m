@@ -11065,6 +11065,54 @@ alioth_half_texels(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t *
 	}
 }
 
+/*
+ * (2026-12-22) The bit fields of Metal's four packed 16-bit formats, from the least significant bit: their widths, 0
+ * after the last. Which channel each field is (the two readings in air_metal.c's rwa_pixel_format) does not matter
+ * for averaging: both readings cut the word at the same places. NULL for any other format.
+ */
+static const uint8_t *
+alioth_packed16_fields(NSUInteger format)
+{
+	static const uint8_t b5g6r5[] = { 5, 6, 5, 0 }, a1bgr5[] = { 1, 5, 5, 5, 0 }, abgr4[] = { 4, 4, 4, 4, 0 },
+	    bgr5a1[] = { 5, 5, 5, 1, 0 };
+
+	switch (format) {
+	case MTLPixelFormatB5G6R5Unorm: return b5g6r5;
+	case MTLPixelFormatA1BGR5Unorm: return a1bgr5;
+	case MTLPixelFormatABGR4Unorm: return abgr4;
+	case MTLPixelFormatBGR5A1Unorm: return bgr5a1;
+	default: return NULL;
+	}
+}
+
+/* the next level of a packed 16-bit format's mipmap chain: a 2x2 box of each bit field, rounded */
+static void
+alioth_half_texels16(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t *below, NSUInteger bw, NSUInteger bh,
+    const uint8_t *fields)
+{
+	const uint16_t *a = (const uint16_t *)(const void *)above;
+	uint16_t *b = (uint16_t *)(void *)below;
+
+	for (NSUInteger y = 0; y < bh; y++) {
+		for (NSUInteger x = 0; x < bw; x++) {
+			NSUInteger x0 = MIN(2 * x, aw - 1), x1 = MIN(2 * x + 1, aw - 1);
+			NSUInteger y0 = MIN(2 * y, ah - 1), y1 = MIN(2 * y + 1, ah - 1);
+			uint16_t t[4] = { a[y0 * aw + x0], a[y0 * aw + x1], a[y1 * aw + x0], a[y1 * aw + x1] }, out = 0;
+			unsigned shift = 0;
+
+			for (const uint8_t *f = fields; *f != 0; shift += *f++) {
+				unsigned mask = (1u << *f) - 1, sum = 0;
+
+				for (int k = 0; k < 4; k++) {
+					sum += (t[k] >> shift) & mask;
+				}
+				out |= (uint16_t)(((sum + 2) / 4) << shift);
+			}
+			b[y * bw + x] = out;
+		}
+	}
+}
+
 /* One blit record, by the processor (see AliothMetalBlit). NO and the reason when it cannot be done. */
 - (BOOL)runBlit:(AliothMetalBlit *)b why:(char *)why size:(size_t)size
 {
@@ -11251,14 +11299,17 @@ alioth_half_texels(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t *
 		id<MTLTexture> texture = b->destination;
 		NSUInteger bpp = alioth_texel_bytes([texture pixelFormat]), w = [texture width], h = [texture height];
 		NSUInteger levels = [texture mipmapLevelCount], format = [texture pixelFormat];
+		const uint8_t *fields = alioth_packed16_fields(format);
 		uint8_t *above, *below;
 
-		/* (a box of bytes is right for 8-bit channels only; sRGB is averaged as stored, a small error) */
+		/* (a box of bytes is right for 8-bit channels only; sRGB is averaged as stored, a small error.
+		 * The packed 16-bit four by their bit fields since 2026-12-22: 41-43 were averaged as bytes,
+		 * wrong, and 40 refused) */
 		if (bpp == 0 || format == MTLPixelFormatRGBA16Float || format == MTLPixelFormatR16Float ||
 		    format == MTLPixelFormatRG16Float || format == MTLPixelFormatR32Float || format == MTLPixelFormatRGBA32Float ||
-		    format == MTLPixelFormatRG32Float || format == MTLPixelFormatB5G6R5Unorm || format == MTLPixelFormatDepth32Float) {
-			RW_ONCE("mipmaps of pixel format %lu are not made: this driver averages 8-bit channels only\n",
-				(unsigned long)format);
+		    format == MTLPixelFormatRG32Float || format == MTLPixelFormatDepth32Float) {
+			RW_ONCE("mipmaps of pixel format %lu are not made: this driver averages 8-bit channels and "
+				"the packed 16-bit formats only\n", (unsigned long)format);
 			return YES;
 		}
 		if ((above = malloc(w * h * bpp)) == NULL) {
@@ -11273,7 +11324,11 @@ alioth_half_texels(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t *
 			if ((below = malloc(bw * bh * bpp)) == NULL) {
 				break;
 			}
-			alioth_half_texels(above, w, h, below, bw, bh, bpp);
+			if (fields != NULL) {
+				alioth_half_texels16(above, w, h, below, bw, bh, fields);
+			} else {
+				alioth_half_texels(above, w, h, below, bw, bh, bpp);
+			}
 			alioth_texture_in(texture, below, bw * bpp, bw * bh * bpp, MTLOriginMake(0, 0, 0),
 					  MTLSizeMake(bw, bh, 1), level, 0);
 			free(above);
