@@ -13251,12 +13251,15 @@ alioth_tile_skip_any(void)
 			/* (2026-12-22, metal_gpu_times=1) the GPU's own start and end of this buffer's submission,
 			 * when it has them (set by the wait below just before this) */
 			if (_gpuOwnEnd > _gpuOwnStart && _gpuOwnStart != 0) {
-				/* (the GPU cannot have begun before the commit: the offset's error kept out, as
-				 * metal2vulkan times.rs clamps) */
-				BOOL early = _gpuOwnStart < _kernelStart && _kernelStart < _gpuOwnEnd;
+				/* (2026-12-23) Apple's order, kernelEndTime <= GPUStartTime <= GPUEndTime, and not
+				 * after the buffer was seen done: the start no earlier than _kernelEnd (the work goes
+				 * to the kernel at the commit, so the GPU can begin before that stamp is taken just
+				 * after; graphics gate 1223-012531: metal.status, GPU start 11 us before it), the end
+				 * no later than `end` (the offset's error; metal2vulkan times.rs clamps both) */
+				uint64_t s = MAX(_gpuOwnStart, _kernelEnd), e = MIN(_gpuOwnEnd, end);
 
-				_gpuStart = early ? _kernelStart : _gpuOwnStart;
-				_gpuEnd = _gpuOwnEnd;
+				_gpuStart = s;
+				_gpuEnd = MAX(e, s);
 			}
 			if (late) {
 				[self aliothDeliverAll:scheduled];
