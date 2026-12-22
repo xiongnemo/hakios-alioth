@@ -3675,6 +3675,21 @@ mesa_available(void)
 			setenv("HAKIOS_FD_GMEM_CCU", "0", 0);
 			rw_print("metal_gmem_ccu=0: bins up to the whole GMEM, under the CCU's colour cache (as before 12-23)\n");
 		}
+		/* (2026-12-23, off until measured) metal_pred_max=N: a divergent leaf if whose arm has more than N NIR
+		 * instructions branched over instead of predicated (tools/mesa/metal/ir3-wide-if-branch.patch says why:
+		 * YR/Toon ran 2,344 predicated slots for every pixel); HAKIOS_IR3_PRED_MAX, Metal processes only */
+		if ((at = strstr(args, "metal_pred_max=")) != NULL && getenv("HAKIOS_IR3_PRED_MAX") == NULL) {
+			char v[12];
+			size_t n = strspn(at + strlen("metal_pred_max="), "0123456789");
+
+			if (n > 0 && n < sizeof(v)) {
+				memcpy(v, at + strlen("metal_pred_max="), n);
+				v[n] = '\0';
+				setenv("HAKIOS_IR3_PRED_MAX", v, 0);
+				rw_print("metal_pred_max=%s: if arms of more than %s instructions branched over, not predicated\n",
+				    v, v);
+			}
+		}
 		/* (2026-12-23, a diagnostic, off) metal_loop_cap=N: every loop of a shader left after N turns in all
 		 * (1 = 1024) -- air_finalize.c says why (Yamanote Rush's hang); HAKIOS_AIR_LOOP_CAP */
 		if ((at = strstr(args, "metal_loop_cap=")) != NULL && getenv("HAKIOS_AIR_LOOP_CAP") == NULL) {

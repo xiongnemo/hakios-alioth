@@ -1,0 +1,47 @@
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include <stdarg.h>
++#include <stdlib.h>
+ 
+ #include "util/u_math.h"
+ #include "util/u_memory.h"
+@@ -4520,6 +4521,36 @@
+       return false;
+    }
+ 
++   /* (hakios, the K40's Metal, 2026-12-23) A WIDE ARM IS BRANCHED OVER, NOT PREDICATED. Every wave issues a
++    * predicated arm whatever its condition, where a branch skips the arm when no fiber of the wave takes it --
++    * the usual case for a condition that varies only from mesh to mesh (a varying constant over a draw), which
++    * still counts as divergent. Yamanote Rush's YR/Toon fragment shader ran 2,344 of its 8,487 slots in 19
++    * predicated blocks for every pixel (the main path's shortest way 1,361 slots); with arms of at most 16 NIR
++    * instructions predicated, 124 slots and 1,051. HAKIOS_IR3_PRED_MAX=N (boot-arg metal_pred_max=N, set in
++    * Metal processes only): arms of more than N instructions (phis, constants and undefs not counted) take a
++    * branch; unset, upstream's rule (any leaf arm that can be predicated is).
++    */
++   static int pred_max = -2;
++   if (pred_max == -2) {
++      const char *e = getenv("HAKIOS_IR3_PRED_MAX");
++      pred_max = e && e[0] >= '0' && e[0] <= '9' ? atoi(e) : -1;
++   }
++   if (pred_max >= 0) {
++      unsigned n_then = 0, n_else = 0;
++      nir_foreach_instr (instr, nir_if_first_then_block(nif)) {
++         if (instr->type != nir_instr_type_phi && instr->type != nir_instr_type_load_const &&
++             instr->type != nir_instr_type_undef)
++            n_then++;
++      }
++      nir_foreach_instr (instr, nir_if_first_else_block(nif)) {
++         if (instr->type != nir_instr_type_phi && instr->type != nir_instr_type_load_const &&
++             instr->type != nir_instr_type_undef)
++            n_else++;
++      }
++      if (n_then > (unsigned)pred_max || n_else > (unsigned)pred_max)
++         return false;
++   }
++
+    nir_foreach_instr (instr, nir_if_first_then_block(nif)) {
+       if (!instr_can_be_predicated(instr))
+          return false;
