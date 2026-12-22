@@ -4674,6 +4674,18 @@ static bool gov_running;
  */
 #define GPU_GOV_NAP_MS          1000
 static uint32_t gov_idle_on, gov_looks, gov_naps, gov_nap_submits, gov_nap_touches;
+/*
+ * (2026-12-22, boot-arg gpugov_pending=1; Yamanote Rush at ~16 fps) Work the core has not finished counts. Yamanote
+ * submits a frame and waits for it; at 370 MHz a frame took over 100 ms, so no submission came for GPU_GOV_IDLE_MS
+ * while the core was busy with the last one, and the idle rule put it at the lowest level -- where every frame took
+ * that long again. Only a touch lifted it (to the top for GPU_GOV_TOUCH_MS): the minute's lines read 370 MHz 56 %,
+ * 670 MHz 41 %, the two between 0 %, while each command buffer waited ~60 ms for the GPU. And the busy share is
+ * added up at the next submission (gpu_times()), so a look in which a long submission ran and none came reads 0 %.
+ * With it: (1) the idle rule only when everything submitted is done (the fence the core writes, as
+ * hakios_gpu_hung() reads it); (2) a look at whose start work was outstanding that is still not done at its end
+ * counts as 100 % busy. 0 / absent, the default: as before.
+ */
+static uint32_t gov_pending_on, gov_pending_full;
 extern volatile bool hakios_gpu_gov_napping;    /* hakios.input.c: a touch wakes &hakios_gpu_gov_napping while it is set */
 
 static bool
@@ -4752,6 +4764,23 @@ gpu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 		if (fence_now != fence_then) {
 			idle_since = now;
 		}
+		if (gov_pending_on && !gpu_asleep && core_runs) {
+			/* (gpugov_pending=1) what the core has finished: anything after it is outstanding, and the
+			 * core is not idle; work submitted before the last look and not done yet kept it busy the
+			 * whole look */
+			volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
+			uint32_t done;
+
+			to_memory((vm_offset_t)word, 4);
+			done = *word;
+			if ((int32_t)(done - fence_now) < 0) {
+				idle_since = now;
+				if ((int32_t)(done - fence_then) < 0 && pct < 100) {
+					pct = 100;
+					gov_pending_full++;
+				}
+			}
+		}
 		input_at = hakios_input_at;
 		if (input_at != 0 && now - input_at < touch_window) {
 			want = top;
@@ -4819,6 +4848,11 @@ gpu_gov_start(void)
 	}
 	PE_parse_boot_argn("gpugov_jump", &gov_jump, sizeof(gov_jump));
 	PE_parse_boot_argn("gpugov_idle", &gov_idle_on, sizeof(gov_idle_on));
+	PE_parse_boot_argn("gpugov_pending", &gov_pending_on, sizeof(gov_pending_on));
+	if (gov_pending_on) {
+		printf("adreno: gpugov: gpugov_pending=1: the lowest level only with nothing outstanding, and a "
+		    "look through which a submission stayed outstanding counts as busy\n");
+	}
 	gov_idle_on = gov_idle_on == 1;
 	if (gov_idle_on) {
 		printf("adreno: gpugov: gpugov_idle=1: at its lowest level, nothing submitted for %u ms and no touch for %u ms, "
@@ -5241,6 +5275,11 @@ hakios_adreno_minute(void)
 			printf("adreno: gpugov: gpugov_idle: since the last line %u looks, %u of them after a nap; %u naps ended by "
 			    "a submission, %u by a touch\n", gov_looks, gov_naps, gov_nap_submits, gov_nap_touches);
 		}
+		if (gov_pending_on) {
+			printf("adreno: gpugov: gpugov_pending: %u looks counted busy with a submission outstanding "
+			    "through them\n", gov_pending_full);
+		}
+		gov_pending_full = 0;
 		gov_looks = gov_naps = gov_nap_submits = gov_nap_touches = 0;
 		bzero(gov_level_us, sizeof(gov_level_us));
 		gov_votes = gov_refused = 0;
