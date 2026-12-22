@@ -1678,8 +1678,11 @@ int rwa_fence_wait(struct rwa_device *device, void *fence, char *why, size_t why
 /* (2026-12-22, the K40's) rwa_fence_wait, and when the GPU began and ended the kernel submission the fence stands for,
  * in ticks of the GPU's 19.2 MHz always-on counter; both 0 when they are not to be had (software rasterizer, off the
  * phone, the kernel no longer has them). */
-int rwa_fence_wait_times(struct rwa_device *device, void *fence, char *why, size_t why_size, uint64_t *start,
-                         uint64_t *end);
+int rwa_fence_wait_times(struct rwa_device *device, void *fence, char *why, size_t why_size, unsigned after,
+                         uint64_t *start, uint64_t *end);
+/* (2026-12-22) this process's last kernel submission so far, taken when a command buffer starts to run; handed to
+ * rwa_fence_wait_times as `after` so that a buffer of several submissions starts at its first one (0: unknown) */
+unsigned rwa_submit_mark(struct rwa_device *device);
 
 /* (2026-12-10, W11 A1) A fence of rwa_flush asked about without a wait, the reference kept: every
  * submit up to it handed to the kernel first (freedreno merges small submits and sends them only

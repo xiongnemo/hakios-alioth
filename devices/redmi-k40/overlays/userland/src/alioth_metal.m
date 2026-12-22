@@ -688,7 +688,8 @@ static struct {
 	int (*fence_peek)(struct rwa_device *, void *);
 	/* (2026-12-22) rwa_fence_wait + the GPU's start and end of the submission, in its 19.2 MHz ticks; looked up,
 	 * not required: metal_gpu_times=1 uses it */
-	int (*fence_wait_times)(struct rwa_device *, void *, char *, size_t, uint64_t *, uint64_t *);
+	int (*fence_wait_times)(struct rwa_device *, void *, char *, size_t, unsigned, uint64_t *, uint64_t *);
+	unsigned (*submit_mark)(struct rwa_device *);
 	/* (the K40's) what sampling a texture reads, channel by channel (air_metal.h rwa_texture_swizzle) */
 	int (*texture_swizzle)(struct rwa_texture *, const unsigned char *, char *, size_t);
 	/* (the K40's, 11-16) an attachment's contents let go: a pass's DontCare store (air_metal.h rwa_texture_discard) */
@@ -3197,6 +3198,7 @@ mesa_available(void)
 	*(void **)&mesa.fence_wait = dlsym(mesa.handle, "rwa_fence_wait");
 	*(void **)&mesa.fence_peek = dlsym(mesa.handle, "rwa_fence_peek");
 	*(void **)&mesa.fence_wait_times = dlsym(mesa.handle, "rwa_fence_wait_times");
+	*(void **)&mesa.submit_mark = dlsym(mesa.handle, "rwa_submit_mark");
 	*(void **)&mesa.texture_swizzle = dlsym(mesa.handle, "rwa_texture_swizzle");
 	*(void **)&mesa.texture_discard = dlsym(mesa.handle, "rwa_texture_discard");
 	*(void **)&mesa.query_begin = dlsym(mesa.handle, "rwa_query_begin");
@@ -10726,6 +10728,7 @@ static int alioth_ca_metal_drill_fired;
 	 * the flush and the queue's buffer before, its one ring being in order -- and was seen done (GPUStart/EndTime) */
 	uint64_t _kernelStart, _kernelEnd, _gpuStart, _gpuEnd;
 	uint64_t _gpuOwnStart, _gpuOwnEnd;      /* (2026-12-22, metal_gpu_times=1) the GPU's own, mach; 0: none */
+	unsigned _submitMark;                   /* ... and the process's last kernel submission when it began */
 	/* (the K40's) -commit was called; it has run (-aliothRun: its work submitted, scheduled handlers delivered);
 	 * _ranGroup is left once when it has, for -waitUntilScheduled (the queue's enqueue order decides when) */
 	BOOL _committed, _ran;
@@ -12046,6 +12049,10 @@ alioth_strict(void)
 	uint64_t committed = mach_absolute_time();
 
 	_kernelStart = committed;
+	/* (2026-12-22, metal_gpu_times=1) where this buffer's own submissions will begin (rwa_submit_mark) */
+	if (alioth_w11.gpu_times && mesa.submit_mark != NULL) {
+		_submitMark = mesa.submit_mark([[_queue device] mesaDevice]);
+	}
 	alioth_stat(ST_ENCODE, _created);
 	_status = RW_CB_COMMITTED;
 	/* (12-09, metal_nocopy=1) the mirrors it uses filled from the caller's memory first; looked for only while any live */
@@ -13213,7 +13220,11 @@ alioth_tile_skip_any(void)
 			/* (2026-12-22, metal_gpu_times=1) the GPU's own start and end of this buffer's submission,
 			 * when it has them (set by the wait below just before this) */
 			if (_gpuOwnEnd > _gpuOwnStart && _gpuOwnStart != 0) {
-				_gpuStart = _gpuOwnStart;
+				/* (the GPU cannot have begun before the commit: the offset's error kept out, as
+				 * metal2vulkan times.rs clamps) */
+				BOOL early = _gpuOwnStart < _kernelStart && _kernelStart < _gpuOwnEnd;
+
+				_gpuStart = early ? _kernelStart : _gpuOwnStart;
 				_gpuEnd = _gpuOwnEnd;
 			}
 			if (late) {
@@ -13261,7 +13272,7 @@ alioth_tile_skip_any(void)
 			/* (2026-12-22) metal_gpu_times=1: the wait that also asks the kernel when the GPU began and
 			 * ended it */
 			if (alioth_w11.gpu_times && mesa.fence_wait_times != NULL) {
-				waited = mesa.fence_wait_times(device, fence, why, sizeof(why), &gs, &ge);
+				waited = mesa.fence_wait_times(device, fence, why, sizeof(why), _submitMark, &gs, &ge);
 			} else {
 				waited = alioth_fence_wait(device, fence, why, sizeof(why));
 			}

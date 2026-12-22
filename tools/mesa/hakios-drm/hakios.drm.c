@@ -135,6 +135,53 @@ drmCommandWrite(int fd, unsigned long index, const void *data, unsigned long siz
 
 /* DRM_MSM_GEM_MADVISE: { u32 handle; u32 madv; u32 retained; } */
 #define HAKIOS_MSM_GEM_MADVISE  0x08
+/* DRM_MSM_GEM_SUBMIT: { u32 flags; u32 fence (out); ... } */
+#define HAKIOS_MSM_GEM_SUBMIT   0x06
+
+/*
+ * (2026-12-22) The kernel fences of this process's own submissions, the last OWN_FENCES of them, in order: a Metal
+ * command buffer can be several submissions (freedreno sends a large batch at once and keeps small ones back to merge),
+ * and its GPU start is the start of the first of them (hakios_drm_first_fence_after), not of the one its fence names.
+ */
+#define OWN_FENCES              256
+static uint32_t own_fence[OWN_FENCES];
+static uint32_t own_count;              /* how many recorded so far (the ring's next slot is own_count % OWN_FENCES) */
+
+static void
+own_fence_note(uint32_t fence)
+{
+	uint32_t n = __atomic_fetch_add(&own_count, 1, __ATOMIC_ACQ_REL);
+
+	__atomic_store_n(&own_fence[n % OWN_FENCES], fence, __ATOMIC_RELEASE);
+}
+
+uint32_t
+hakios_drm_last_fence(void)
+{
+	uint32_t n = __atomic_load_n(&own_count, __ATOMIC_ACQUIRE);
+
+	return n == 0 ? 0 : __atomic_load_n(&own_fence[(n - 1) % OWN_FENCES], __ATOMIC_ACQUIRE);
+}
+
+int
+hakios_drm_first_fence_after(uint32_t after, uint32_t upto, uint32_t *first)
+{
+	uint32_t n = __atomic_load_n(&own_count, __ATOMIC_ACQUIRE), best = 0;
+	int found = 0;
+
+	for (uint32_t i = 0; i < OWN_FENCES && i < n; i++) {
+		uint32_t f = __atomic_load_n(&own_fence[(n - 1 - i) % OWN_FENCES], __ATOMIC_ACQUIRE);
+
+		if ((int32_t)(f - after) > 0 && (int32_t)(upto - f) >= 0 && (!found || (int32_t)(f - best) < 0)) {
+			best = f;
+			found = 1;
+		}
+	}
+	if (found) {
+		*first = best;
+	}
+	return found ? 0 : -1;
+}
 
 int
 drmCommandWriteRead(int fd, unsigned long index, void *data, unsigned long size)
@@ -152,7 +199,12 @@ drmCommandWriteRead(int fd, unsigned long index, void *data, unsigned long size)
 		((uint32_t *)data)[2] = 1;
 		return 0;
 	}
-	return -call((unsigned)(DRM_COMMAND_BASE + index), data, size);
+	int error = call((unsigned)(DRM_COMMAND_BASE + index), data, size);
+
+	if (error == 0 && index == HAKIOS_MSM_GEM_SUBMIT && data != NULL && size >= 2 * sizeof(uint32_t)) {
+		own_fence_note(((uint32_t *)data)[1]);
+	}
+	return -error;
 }
 
 /*

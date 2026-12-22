@@ -6613,9 +6613,22 @@ rwa_fence_wait(struct rwa_device *device, void *fence, char *why, size_t why_siz
  * or when the kernel no longer has them. The Metal driver's GPUStartTime / GPUEndTime with metal_gpu_times=1, which
  * also sends every command buffer's work to the kernel at its commit, so that one submission is one command buffer.
  */
+/* (2026-12-22) this process's last kernel submission so far (0: none, or not on the phone): taken when a command
+ * buffer starts to run, so that rwa_fence_wait_times can find the first submission that is the buffer's own */
+unsigned
+rwa_submit_mark(struct rwa_device *device)
+{
+#if defined(__APPLE__) && defined(GALLIUM_FREEDRENO)
+   if (device && !device->software)
+      return hakios_drm_last_fence();
+#endif
+   (void)device;
+   return 0;
+}
+
 int
-rwa_fence_wait_times(struct rwa_device *device, void *fence, char *why, size_t why_size, uint64_t *start,
-                     uint64_t *end)
+rwa_fence_wait_times(struct rwa_device *device, void *fence, char *why, size_t why_size, unsigned after,
+                     uint64_t *start, uint64_t *end)
 {
    struct pipe_fence_handle *f = fence;
 
@@ -6628,8 +6641,15 @@ rwa_fence_wait_times(struct rwa_device *device, void *fence, char *why, size_t w
     * last_fence, as in its own fd_pipe_fence_finish -- that submission's times are not this buffer's, so none are
     * given; the kernel's fence number is good once the submit has gone down) */
    if (done && !device->software && !f->last_fence && f->fence && util_queue_fence_is_signalled(&f->fence->ready) &&
-       f->fence->kfence != 0)
-      (void)hakios_drm_fence_times(-1, f->fence->kfence, start, end);
+       f->fence->kfence != 0 && hakios_drm_fence_times(-1, f->fence->kfence, start, end) == 0) {
+      /* (a buffer of several submissions -- freedreno sends a large batch at once -- began with its first one after
+       * `after`, rwa_submit_mark's when it started to run) */
+      uint32_t first;
+      uint64_t s, e;
+      if (after != 0 && hakios_drm_first_fence_after(after, f->fence->kfence, &first) == 0 &&
+          first != f->fence->kfence && hakios_drm_fence_times(-1, first, &s, &e) == 0 && s < *start)
+         *start = s;
+   }
 #endif
    device->screen->fence_reference(device->screen, &f, NULL);
    if (!done) {
