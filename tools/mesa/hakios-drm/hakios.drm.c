@@ -9,6 +9,8 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -108,6 +110,9 @@ trace(const char *format, unsigned a, unsigned b)
 	}
 }
 
+static bool rd_wanted(void);                    /* (2026-12-23, hkdrm_rd=NAME: below, before drmCommandWriteRead) */
+static void rd_buffer_closed(uint32_t handle);
+
 int
 drmIoctl(int fd, unsigned long request, void *arg)
 {
@@ -115,6 +120,9 @@ drmIoctl(int fd, unsigned long request, void *arg)
 
 	if ((request & 0xff) == 0x09 && arg != NULL) {       /* DRM_IOCTL_GEM_CLOSE: { u32 handle; u32 pad; } */
 		trace("close handle %u%.0u\n", *(uint32_t *)arg, 0);
+		if (rd_wanted()) {
+			rd_buffer_closed(*(uint32_t *)arg);     /* (hkdrm_rd=NAME: its mapping of the buffer first) */
+		}
 	}
 	error = call((unsigned)(request & 0xff), arg, IOCPARM_LEN(request));
 
@@ -183,6 +191,266 @@ hakios_drm_first_fence_after(uint32_t after, uint32_t upto, uint32_t *first)
 	return found ? 0 : -1;
 }
 
+/*
+ * (2026-12-23, a GPU hang named by its packet) boot-arg hkdrm_rd=NAME[,NAME...]: every submission of a process whose
+ * name (getprogname) contains one of the NAMEs written to its tmp directory (TMPDIR, else /var/tmp) as
+ * hkrd-FENCE.rd, FENCE being the kernel's fence of it, the last RD_KEEP of them kept. The format is freedreno's .rd
+ * (Mesa src/freedreno/common/redump.h; cffdump and crashdec read it). Mesa 25.0's gallium freedreno writes none
+ * itself (fd_rd_output is set up, only turnip writes to it), and a whole marked buffer (MSM_SUBMIT_BO_DUMP) is too much
+ * to copy at every submission: ring buffers come out of 4 MB heap blocks. So only what the command processor reads is
+ * written: each submitted command buffer, and what it points to through CP_INDIRECT_BUFFER (and its _PFD and _CHAIN
+ * forms) and CP_SET_DRAW_STATE's groups, followed RD_DEPTH levels deep, each range once. Shaders, descriptors and
+ * other buffers are not in it. The kernel's report of a hang (hakios.adreno.c hakios_gpu_report: "submission N", the
+ * first command buffer's address and the words it had to go) then names the file and the packet. Diagnostic: off
+ * without the boot-arg, and each submission of a named process costs a file.
+ */
+#define HAKIOS_MSM_GET_PARAM    0x00
+#define HAKIOS_MSM_GEM_NEW      0x02
+#define RD_KEEP                 64
+#define RD_DEPTH                4
+#define RD_RANGES               4096
+#define RD_GPUADDR              3
+#define RD_CMD                  2
+#define RD_CMDSTREAM_ADDR       6
+#define RD_BUFFER_CONTENTS      12
+#define RD_GPU_ID               13
+#define RD_CHIP_ID              14
+
+struct rd_submit_bo {                   /* Linux's drm_msm_gem_submit_bo */
+	uint32_t flags, handle;
+	uint64_t presumed;
+};
+struct rd_submit_cmd {                  /* drm_msm_gem_submit_cmd */
+	uint32_t type, submit_idx, submit_offset, size, pad, nr_relocs;
+	uint64_t relocs;
+};
+struct rd_submit {                      /* the start of drm_msm_gem_submit */
+	uint32_t flags, fence, nr_bos, nr_cmds;
+	uint64_t bos, cmds;
+};
+struct rd_buffer {                      /* a buffer of this process, by handle */
+	uint64_t size;                  /* from DRM_MSM_GEM_NEW; 0: not made here (a surface) */
+	void *cpu;                      /* this dump's own mapping of it, made when first read */
+};
+struct rd_range {
+	uint64_t iova;
+	uint32_t dwords;
+	const uint32_t *cpu;
+};
+
+static int rd_on = -1;
+static pthread_mutex_t rd_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct rd_buffer *rd_buffers;
+static uint32_t rd_buffer_count;
+static uint32_t rd_kept[RD_KEEP], rd_kept_count;
+static uint32_t rd_gpu_id;
+static uint64_t rd_chip_id;
+static struct rd_range rd_ranges[RD_RANGES];
+static uint32_t rd_range_count;
+static const struct rd_submit_bo *rd_bos;
+static uint32_t rd_nr_bos;
+
+static bool
+rd_wanted(void)
+{
+	char args[1100] = "", *at, *end;
+	size_t len = sizeof(args) - 1;
+	const char *me = getprogname();
+
+	if (rd_on >= 0) {
+		return rd_on;
+	}
+	rd_on = 0;
+	if (me == NULL || sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0 ||
+	    (at = strstr(args, "hkdrm_rd=")) == NULL || (at != args && at[-1] != ' ')) {
+		return false;
+	}
+	at += strlen("hkdrm_rd=");
+	end = at + strcspn(at, " ");
+	*end = '\0';
+	for (char *rest = NULL, *name = strtok_r(at, ",", &rest); name != NULL; name = strtok_r(NULL, ",", &rest)) {
+		if (*name != '\0' && strstr(me, name) != NULL) {
+			rd_on = 1;
+		}
+	}
+	return rd_on;
+}
+
+static void
+rd_buffer_made(uint32_t handle, uint64_t size)
+{
+	if (handle >= rd_buffer_count) {
+		uint32_t count = handle + 256;
+		struct rd_buffer *more;
+
+		if (handle >= (1u << 20) || (more = realloc(rd_buffers, count * sizeof(*more))) == NULL) {
+			return;
+		}
+		memset(more + rd_buffer_count, 0, (count - rd_buffer_count) * sizeof(*more));
+		rd_buffers = more;
+		rd_buffer_count = count;
+	}
+	rd_buffers[handle].size = size;
+	rd_buffers[handle].cpu = NULL;
+}
+
+/* (before the kernel closes it: this dump's mapping goes first) */
+static void
+rd_buffer_closed(uint32_t handle)
+{
+	pthread_mutex_lock(&rd_lock);
+	if (handle < rd_buffer_count) {
+		if (rd_buffers[handle].cpu != NULL) {
+			hakios_drm_unmap(-1, handle, rd_buffers[handle].cpu);
+		}
+		rd_buffers[handle].size = 0;
+		rd_buffers[handle].cpu = NULL;
+	}
+	pthread_mutex_unlock(&rd_lock);
+}
+
+/* The CPU address of dwords words at iova, inside one buffer of the submission; NULL if none holds them all. */
+static const uint32_t *
+rd_at(uint64_t iova, uint32_t dwords)
+{
+	for (uint32_t i = 0; i < rd_nr_bos; i++) {
+		uint32_t handle = rd_bos[i].handle;
+		struct rd_buffer *b;
+
+		if (handle >= rd_buffer_count || (b = &rd_buffers[handle])->size == 0 || iova < rd_bos[i].presumed ||
+		    iova + (uint64_t)dwords * 4 > rd_bos[i].presumed + b->size) {
+			continue;
+		}
+		if (b->cpu == NULL) {
+			void *cpu = hakios_drm_map(-1, handle, b->size);
+
+			if (cpu == (void *)-1) {
+				return NULL;
+			}
+			b->cpu = cpu;
+		}
+		return (const uint32_t *)((const char *)b->cpu + (iova - rd_bos[i].presumed));
+	}
+	return NULL;
+}
+
+static void
+rd_follow(uint64_t iova, uint32_t dwords, unsigned depth)
+{
+	const uint32_t *w;
+
+	if (dwords == 0 || rd_range_count == RD_RANGES) {
+		return;
+	}
+	for (uint32_t i = 0; i < rd_range_count; i++) {
+		if (rd_ranges[i].iova == iova && rd_ranges[i].dwords >= dwords) {
+			return;
+		}
+	}
+	if ((w = rd_at(iova, dwords)) == NULL) {
+		return;
+	}
+	rd_ranges[rd_range_count++] = (struct rd_range){ iova, dwords, w };
+	if (depth >= RD_DEPTH) {
+		return;
+	}
+	for (uint32_t i = 0; i < dwords;) {
+		uint32_t header = w[i], count, op;
+
+		if (header >> 28 == 4) {                /* a type 4 packet: registers, count in bits 0-6 */
+			i += 1 + (header & 0x7f);
+			continue;
+		}
+		if (header >> 28 != 7) {                /* nothing else is a6xx's: past the stream's end */
+			break;
+		}
+		count = header & 0x7fff;
+		op = header >> 16 & 0x7f;
+		if (i + count >= dwords) {
+			break;
+		}
+		if ((op == 0x3f || op == 0x37 || op == 0x57) && count >= 3) {  /* CP_INDIRECT_BUFFER, _PFD, _CHAIN */
+			rd_follow(w[i + 1] | (uint64_t)w[i + 2] << 32, w[i + 3] & 0xfffff, depth + 1);
+		} else if (op == 0x43) {                /* CP_SET_DRAW_STATE: groups of 3, the count in bits 0-15 */
+			for (uint32_t g = i + 1; g + 2 <= i + count; g += 3) {
+				uint64_t at = w[g + 1] | (uint64_t)w[g + 2] << 32;
+
+				if (at != 0 && !(w[g] & 1u << 17)) {    /* (bit 17: the group disabled) */
+					rd_follow(at, w[g] & 0xffff, depth + 1);
+				}
+			}
+		}
+		i += 1 + count;
+	}
+}
+
+static void
+rd_section(int file, uint32_t type, const void *data, uint32_t size)
+{
+	uint32_t head[2] = { type, size };
+
+	(void)write(file, head, sizeof(head));
+	(void)write(file, data, size);
+}
+
+static void
+rd_dump(const struct rd_submit *submit)
+{
+	const struct rd_submit_cmd *cmds = (const struct rd_submit_cmd *)(uintptr_t)submit->cmds;
+	const char *tmp = getenv("TMPDIR");
+	char path[1024];
+	int file;
+
+	pthread_mutex_lock(&rd_lock);
+	rd_bos = (const struct rd_submit_bo *)(uintptr_t)submit->bos;
+	rd_nr_bos = submit->nr_bos;
+	rd_range_count = 0;
+	for (uint32_t i = 0; i < submit->nr_cmds; i++) {
+		if (cmds[i].submit_idx < rd_nr_bos) {
+			rd_follow(rd_bos[cmds[i].submit_idx].presumed + cmds[i].submit_offset, cmds[i].size / 4, 0);
+		}
+	}
+	snprintf(path, sizeof(path), "%s/hkrd-%u.rd", tmp != NULL && *tmp != '\0' ? tmp : "/var/tmp", submit->fence);
+	if ((file = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644)) >= 0) {
+		const char *me = getprogname();
+
+		if (rd_gpu_id != 0) {
+			rd_section(file, RD_GPU_ID, &rd_gpu_id, 4);
+		}
+		if (rd_chip_id != 0) {
+			rd_section(file, RD_CHIP_ID, &rd_chip_id, 8);
+		}
+		rd_section(file, RD_CMD, me, (uint32_t)strlen(me) + 1);
+		for (uint32_t i = 0; i < rd_range_count; i++) {
+			uint32_t where[3] = { (uint32_t)rd_ranges[i].iova, rd_ranges[i].dwords * 4,
+			    (uint32_t)(rd_ranges[i].iova >> 32) };
+
+			rd_section(file, RD_GPUADDR, where, sizeof(where));
+			rd_section(file, RD_BUFFER_CONTENTS, rd_ranges[i].cpu, rd_ranges[i].dwords * 4);
+		}
+		for (uint32_t i = 0; i < submit->nr_cmds; i++) {
+			uint64_t at;
+
+			if (cmds[i].submit_idx >= rd_nr_bos) {
+				continue;
+			}
+			at = rd_bos[cmds[i].submit_idx].presumed + cmds[i].submit_offset;
+			uint32_t where[3] = { (uint32_t)at, cmds[i].size / 4, (uint32_t)(at >> 32) };
+			rd_section(file, RD_CMDSTREAM_ADDR, where, sizeof(where));
+		}
+		close(file);
+		if (rd_kept_count >= RD_KEEP) {
+			snprintf(path, sizeof(path), "%s/hkrd-%u.rd", tmp != NULL && *tmp != '\0' ? tmp : "/var/tmp",
+			    rd_kept[rd_kept_count % RD_KEEP]);
+			(void)unlink(path);
+		}
+		rd_kept[rd_kept_count++ % RD_KEEP] = submit->fence;
+	}
+	rd_bos = NULL;
+	rd_nr_bos = 0;
+	pthread_mutex_unlock(&rd_lock);
+}
+
 int
 drmCommandWriteRead(int fd, unsigned long index, void *data, unsigned long size)
 {
@@ -203,6 +471,22 @@ drmCommandWriteRead(int fd, unsigned long index, void *data, unsigned long size)
 
 	if (error == 0 && index == HAKIOS_MSM_GEM_SUBMIT && data != NULL && size >= 2 * sizeof(uint32_t)) {
 		own_fence_note(((uint32_t *)data)[1]);
+	}
+	/* (2026-12-23, hkdrm_rd=NAME: rd_dump above) */
+	if (error == 0 && data != NULL && rd_wanted()) {
+		if (index == HAKIOS_MSM_GEM_SUBMIT && size >= sizeof(struct rd_submit)) {
+			rd_dump(data);
+		} else if (index == HAKIOS_MSM_GEM_NEW && size >= 16) {         /* { u64 size; u32 flags, handle; } */
+			pthread_mutex_lock(&rd_lock);
+			rd_buffer_made(((uint32_t *)data)[3], *(uint64_t *)data);
+			pthread_mutex_unlock(&rd_lock);
+		} else if (index == HAKIOS_MSM_GET_PARAM && size >= 16) {       /* { u32 pipe, param; u64 value; } */
+			if (((uint32_t *)data)[1] == 0x01) {                    /* MSM_PARAM_GPU_ID */
+				rd_gpu_id = (uint32_t)*(uint64_t *)((char *)data + 8);
+			} else if (((uint32_t *)data)[1] == 0x03) {             /* MSM_PARAM_CHIP_ID */
+				rd_chip_id = *(uint64_t *)((char *)data + 8);
+			}
+		}
 	}
 	return -error;
 }
