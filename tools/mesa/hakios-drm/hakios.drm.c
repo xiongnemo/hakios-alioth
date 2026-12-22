@@ -11,10 +11,12 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <IOKit/IOKitLib.h>
@@ -134,10 +136,23 @@ drmIoctl(int fd, unsigned long request, void *arg)
 	return 0;
 }
 
+#define HAKIOS_MSM_WAIT_FENCE   0x07            /* DRM_MSM_WAIT_FENCE: { u32 fence; u32 pad; timespec; u32 queue; } */
+static void rd_late(uint32_t fence);            /* (2026-12-23, hkdrm_rd=NAME: below, after rd_dump) */
+
 int
 drmCommandWrite(int fd, unsigned long index, const void *data, unsigned long size)
 {
 	(void)fd;
+	if (index == HAKIOS_MSM_WAIT_FENCE && data != NULL && size >= 4 && rd_wanted()) {
+		/* (a wait that ran out after a second or more: the GPU is stuck behind it) */
+		uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+		int error = call((unsigned)(DRM_COMMAND_BASE + index), (void *)(uintptr_t)data, size);
+
+		if (error == ETIMEDOUT && clock_gettime_nsec_np(CLOCK_MONOTONIC) - start >= 1000000000ull) {
+			rd_late(*(const uint32_t *)data);
+		}
+		return -error;
+	}
 	return -call((unsigned)(DRM_COMMAND_BASE + index), (void *)(uintptr_t)data, size);
 }
 
@@ -536,6 +551,127 @@ rd_dump(const struct rd_submit *submit)
 	}
 	rd_bos = NULL;
 	rd_nr_bos = 0;
+	pthread_mutex_unlock(&rd_lock);
+}
+
+/*
+ * (2026-12-23) THE SAME FILES AGAIN WHEN A WAIT RUNS OUT: hkrd-FENCE-late.rd beside hkrd-FENCE.rd for this process's
+ * kept submissions up to RD_LATE_SPAN fences before the one waited for, each range read again from memory as it is
+ * now, while the GPU is stuck (a wait of 2 s that ran out; the kernel resets the core about 2 s later). Yamanote
+ * Rush's hang: the urp_ZBins headers in hkrd-32344.rd (taken just after the submission) were all sane, which leaves
+ * the loop no way to run on -- unless what the GPU reads changed after: the buffers, the shaders' instructions, the
+ * descriptors. tools/rd-diff.py compares the two files range by range. A range in no buffer any more (closed since)
+ * is written as it was, and counted.
+ */
+#define RD_LATE_SPAN            32
+static uint32_t rd_late_last;
+
+/* any buffer of this process, by address (the submission's list is gone by now) */
+static const uint32_t *
+rd_at_any(uint64_t iova, uint32_t dwords)
+{
+	for (uint32_t h = 0; h < rd_buffer_count; h++) {
+		struct rd_buffer *b = &rd_buffers[h];
+
+		if (b->size == 0 || b->iova == 0 || iova < b->iova || iova + (uint64_t)dwords * 4 > b->iova + b->size) {
+			continue;
+		}
+		if (b->cpu == NULL) {
+			void *cpu = hakios_drm_map(-1, h, b->size);
+
+			if (cpu == (void *)-1) {
+				return NULL;
+			}
+			b->cpu = cpu;
+		}
+		return (const uint32_t *)((const char *)b->cpu + (iova - b->iova));
+	}
+	return NULL;
+}
+
+static void
+rd_late_one(const char *dir, uint32_t f)
+{
+	char path[1024];
+	int in, out;
+	off_t size;
+	uint8_t *file;
+	uint64_t iova = 0;
+	unsigned gone = 0, ranges = 0;
+
+	snprintf(path, sizeof(path), "%s/hkrd-%u.rd", dir, f);
+	if ((in = open(path, O_RDONLY)) < 0) {
+		return;
+	}
+	size = lseek(in, 0, SEEK_END);
+	if (size <= 0 || size > (64 << 20) || (file = malloc((size_t)size)) == NULL) {
+		close(in);
+		return;
+	}
+	if (pread(in, file, (size_t)size, 0) != size) {
+		free(file);
+		close(in);
+		return;
+	}
+	close(in);
+	snprintf(path, sizeof(path), "%s/hkrd-%u-late.rd", dir, f);
+	if ((out = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644)) < 0) {
+		free(file);
+		return;
+	}
+	for (off_t at = 0; at + 8 <= size;) {
+		uint32_t type, len;
+
+		memcpy(&type, file + at, 4);
+		memcpy(&len, file + at + 4, 4);
+		if (at + 8 + (off_t)len > size) {
+			break;
+		}
+		const uint8_t *data = file + at + 8;
+		if (type == RD_GPUADDR && len >= 12) {
+			uint32_t w[3];
+
+			memcpy(w, data, 12);
+			iova = w[0] | (uint64_t)w[2] << 32;
+		}
+		if (type == RD_BUFFER_CONTENTS && len >= 4) {
+			const uint32_t *now = rd_at_any(iova, len / 4);
+
+			ranges++;
+			if (now != NULL) {
+				data = (const uint8_t *)now;
+			} else {
+				gone++;
+			}
+		}
+		rd_section(out, type, data, len);
+		at += 8 + len;
+	}
+	close(out);
+	free(file);
+	fprintf(stderr, "hkdrm_rd: %s: %u ranges read again, %u in no buffer now (written as they were)\n", path,
+	    ranges, gone);
+}
+
+static void
+rd_late(uint32_t fence)
+{
+	const char *tmp = getenv("TMPDIR");
+	const char *dir = tmp != NULL && *tmp != '\0' ? tmp : "/var/tmp";
+
+	pthread_mutex_lock(&rd_lock);
+	for (uint32_t k = 0; k < RD_KEEP && k < rd_kept_count; k++) {
+		uint32_t f = rd_kept[(rd_kept_count - 1 - k) % RD_KEEP];
+
+		if ((int32_t)(f - fence) > 0 || (int32_t)(fence - f) >= RD_LATE_SPAN ||
+		    (rd_late_last != 0 && (int32_t)(f - rd_late_last) <= 0)) {
+			continue;
+		}
+		rd_late_one(dir, f);
+	}
+	if (rd_late_last == 0 || (int32_t)(fence - rd_late_last) > 0) {
+		rd_late_last = fence;
+	}
 	pthread_mutex_unlock(&rd_lock);
 }
 
