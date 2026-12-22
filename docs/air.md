@@ -639,7 +639,7 @@ key (of 456), so the order of work follows it.
 | `air.texture` + `air.sample`/`air.read` | 96 | `nir_tex_instr`, `texture_index` = `location_index` | sampled/read textures |
 | `air.texture` + `air.write`/`air.read_write` | | `image_store`/`image_load`, image index = `location_index` | storage images (7.3) |
 | `air.sampler` | 15 | `sampler_index` = `location_index` | |
-| `!air.sampler_states` (inline `constexpr sampler`) | 10 | inline sampler, index after the API ones | **the state word is not decoded**: passed to the runtime verbatim (section 3.3) |
+| `!air.sampler_states` (inline `constexpr sampler`) | 10 | inline sampler, index after the API ones | the word decoded (`air_resource.sampler`, section 3.3); an `i64` or (2026-12-22) a `[2 x i64]` with a LOD bias |
 | `!air.function_constants` | 11 | constant folded from the values given to `air_to_nir` | `!{ptr @g, type, name, index, i1}` |
 | `air.struct_type_info`, `air.arg_type_*` | | reflection only, not used for code | layout comes from the LLVM types |
 
@@ -754,7 +754,29 @@ trigonometry (`acos`, `asin`, `atan`, `acosh`, `asinh`, `atanh`, `cosh`, `sinh`,
 `sincos` (two results from one call), `hadd`, `rhadd`, `mad_hi`, `mad_sat`, `any_msb`/`all_msb`,
 the `gamma_*` conversions, `pack`/`unpack`, and `assert`.
 
-### 3.3 The sampler state word, which is not decoded
+### 3.3 The sampler state word
+
+**Now (2026-12-22): decoded.** `nir_air.h` (above `enum air_sampler_address`) has the layout and its sources;
+`air_to_nir.c` `air_decode_sampler_words` reads it. Two corrections came from steelbrain/metal2vulkan's decoder
+(`metal2vulkan-air/src/abi/sampler.rs`, `from_words`), which has the same bit positions, measured one option at a
+time out of Apple's metal frontend:
+
+- **Address code 0 is clamp-to-border.** With the border colour transparent black (border 0) that is clamp_to_zero.
+  With opaque black (1) or opaque white (2) the sampler reads that colour outside the texture. This decoder took
+  code 0 for clamp_to_zero whatever the border was, and took 4 for clamp_to_border. Codes 4 to 7 are never written
+  and are now refused. The runtime writes the colour into the Gallium state itself (`air_metal.c`
+  `own_sampler_extras`), because `rwa_sampler_state` has no field for it.
+- **The two-word form** (`[2 x i64]`, AIR 2.7 on) carries a LOD bias, a half, in bits 0-15 of the second word. The
+  rest of that word is zero. It was refused before; now it is decoded and applied as `pipe_sampler_state.lod_bias`.
+
+A word holding a value Apple's encoder does not write is refused by name (`check_sampler_words`): an address code
+of 4-7, a filter or mip filter of 3, a compare function above 8, a border colour or reduction of 3, or a set bit in
+60-62 of the first word or in 16-63 of the second. Bit 63 only marks the one-word form. The checks are
+`tools/air/inline_sampler.sh` (the decode and the refusals) and `tools/air/inline_sampler.ll` on softpipe under
+`kernelref.py --suite` (what each sampler reads outside the texture). metal-check also lists every inline sampler
+word in the corpus (`samplers-corpus.txt`). No Apple header was available to check the encoder against again.
+
+What follows is the record from before the word was decoded.
 
 Metal's `constexpr sampler` — a sampler the shader declares itself rather than one the API binds —
 arrives as a global holding one 64-bit word. **That word's layout is not worked out.** The

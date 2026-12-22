@@ -867,6 +867,8 @@ air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned al
  * at run time). Refused as before: a slot whose place is not known while translating, one slot given pointers to
  * two places, an argument-buffer or function-constant pointer, a load from a
  * slot nothing was kept in before it in the translation's order, and a slot read back as a number.
+ * (2026-12-22) A place is known too when it is a function's pointer argument whose call site knows the offset
+ * (known_offset; translate_callee specialises a callee that keeps pointers there to the call site).
  */
 bool
 air_pointer_slots_enabled(void)
@@ -880,12 +882,50 @@ air_pointer_slots_enabled(void)
    return on;
 }
 
+/*
+ * (2026-12-22) A slot's byte offset as it is known while translating: a constant, or a sum with a callee's offset
+ * parameter whose value its call site knows (air_ctx.known_offsets, translate_callee) -- MPS's kernels build a struct
+ * of device pointers in a local and hand its address to a function of the module, which reads the pointers back (or
+ * keeps them) there: the address is a parameter of the callee's nir_function, so the slot's place was "not known
+ * while translating" for every pointer the callee touched -- 388 of the corpus's functions refused with the phone's
+ * switches, MPSNDArray, MPSImage, MPSNeuralNetwork, AvatarKit. The emitted code goes on using the parameter, which
+ * nir_inline_functions replaces by that same constant; only the slot -- where the translator remembers the pointer
+ * -- is found by the value.
+ */
+static bool
+known_offset(struct air_ctx *c, nir_def *d, uint32_t *v, unsigned depth)
+{
+   if (nir_src_is_const(nir_src_for_ssa(d))) {
+      *v = (uint32_t)nir_src_as_uint(nir_src_for_ssa(d));
+      return true;
+   }
+   struct hash_entry *e = c->known_offsets ? _mesa_hash_table_search(c->known_offsets, d) : NULL;
+   if (e) {
+      *v = (uint32_t)(uintptr_t)e->data;
+      return true;
+   }
+   nir_instr *ins = d->parent_instr;
+   if (depth < 8 && d->num_components == 1 && ins->type == nir_instr_type_alu &&
+       nir_instr_as_alu(ins)->op == nir_op_iadd) {
+      nir_alu_instr *add = nir_instr_as_alu(ins);
+      uint32_t a, b;
+      if (add->src[0].swizzle[0] == 0 && add->src[1].swizzle[0] == 0 &&
+          add->src[0].src.ssa->num_components == 1 && add->src[1].src.ssa->num_components == 1 &&
+          known_offset(c, add->src[0].src.ssa, &a, depth + 1) && known_offset(c, add->src[1].src.ssa, &b, depth + 1)) {
+         *v = a + b;
+         return true;
+      }
+   }
+   return false;
+}
+
 static bool
 pointer_slot_place(struct air_ctx *c, struct air_ptr slot, uint32_t *place)
 {
-   if (slot.offset && !nir_src_is_const(nir_src_for_ssa(slot.offset)))
-      return air_error(c, "instruction: a pointer kept in a local at a place not known while translating");
-   *place = slot.offset ? (uint32_t)nir_src_as_uint(nir_src_for_ssa(slot.offset)) : 0;
+   *place = 0;
+   if (slot.offset && !known_offset(c, slot.offset, place, 0))
+      return air_error(c, "instruction: a pointer kept in a local at a place not known while translating (a "
+                          "store)");
    return true;
 }
 
@@ -969,11 +1009,18 @@ load_handle_slot_dynamic(struct air_ctx *c, struct air_ptr slot)
    uint32_t k = 0;
    nir_def *d = NULL;
 
+   /* (2026-12-22) the refusals say which of the three it is: the corpus's 388 were one sentence */
    if (!slot.offset || !split_offset(slot.offset, &k, &d, 0) || !d)
-      return air_error(c, "instruction: a pointer kept in a local at a place not known while translating"), NULL;
+      return air_error(c, "instruction: a pointer loaded from a local at a place known only at run time, in more "
+                          "than one part"), NULL;
    struct air_ptr_slot *first = pointer_slot_at(c, k);
-   if (!first || first->where.class != AIR_PTR_TEXTURE || first->where.offset)
-      return air_error(c, "instruction: a pointer kept in a local at a place not known while translating"), NULL;
+   if (!first)
+      return air_error(c, "instruction: a pointer loaded from a local at a place known only at run time, from "
+                          "slots none of which keeps a pointer at their start"), NULL;
+   if (first->where.class != AIR_PTR_TEXTURE || first->where.offset)
+      return air_error(c, "instruction: a pointer loaded from a local at a place known only at run time, from "
+                          "slots of pointers of class %u (only a run of textures is chosen at run time)",
+                       first->where.class), NULL;
    /* every later slot of the run: the next binding, 8 bytes on */
    for (unsigned n = 1;; n++) {
       struct air_ptr_slot *s = pointer_slot_at(c, k + 8 * n);
@@ -993,12 +1040,11 @@ load_handle_slot_dynamic(struct air_ctx *c, struct air_ptr slot)
 static struct air_val *
 load_pointer_slot(struct air_ctx *c, struct air_ptr slot, unsigned align)
 {
-   uint32_t place;
+   uint32_t place = 0;
 
-   if (slot.offset && !nir_src_is_const(nir_src_for_ssa(slot.offset)))
+   /* (2026-12-22: a place known through a caller's offset too, known_offset) */
+   if (slot.offset && !known_offset(c, slot.offset, &place, 0))
       return load_handle_slot_dynamic(c, slot);
-   if (!pointer_slot_place(c, slot, &place))
-      return NULL;
    struct air_ptr_slot *s = pointer_slot_at(c, place);
    if (!s)
       return air_error(c, "instruction: a pointer loaded from a local no pointer was kept in before it"), NULL;
@@ -1057,9 +1103,10 @@ reads_pointer_slot(struct air_ctx *c, struct air_ptr from, const struct air_type
 {
    if (!c->num_ptr_slots || from.class != AIR_PTR_SCRATCH)
       return false;
-   if (from.offset && !nir_src_is_const(nir_src_for_ssa(from.offset)))
+   uint32_t at = 0;
+   /* (2026-12-22: or known through a caller's offset, known_offset) */
+   if (from.offset && !known_offset(c, from.offset, &at, 0))
       return false;   /* (not known here: a local indexed at run time; such a read is not in the corpus) */
-   uint32_t at = from.offset ? (uint32_t)nir_src_as_uint(nir_src_for_ssa(from.offset)) : 0;
    uint32_t size = MAX2(air_nir_components(type) * MAX2(air_nir_bit_size(c, type), 8) / 8, 1);
    for (unsigned i = 0; i < c->num_ptr_slots; i++)
       if (at < c->ptr_slots[i].offset + 8 && c->ptr_slots[i].offset < at + size)
@@ -3717,6 +3764,8 @@ load_through_choice(struct air_ctx *c, struct air_val *v, const struct air_type 
    return nir_bcsel(&c->b, v->def, a, b);
 }
 
+static bool store_through_choice(struct air_ctx *c, const struct air_val *p, nir_def *v, unsigned align);
+
 static bool
 gep_into(struct air_ctx *c, struct air_val *base, const struct air_inst *in,
          struct air_val **out)
@@ -4871,9 +4920,11 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       if (val_is_pointerish(sv))
          return air_error(c, "instruction: a store of a pointer into memory, which this "
                              "frontend has no address to write");
-      if (p->kind == AIR_VAL_PTR_SELECT)
-         return air_error(c, "instruction: a store through a chosen pointer, which would "
-                             "have to write both of them");
+      if (p->kind == AIR_VAL_PTR_SELECT) {
+         /* (2026-12-22) both sides in one place: a store at the offset chosen (store_through_choice) */
+         nir_def *v = air_get_ssa(c, in->operands[0]);
+         return v && store_through_choice(c, p, v, in->align);
+      }
       if (odd_vector(in->operands[0]->type) && sv->kind == AIR_VAL_AGG && p->kind == AIR_VAL_PTR) {
          /* (W10 P3.3) lane by lane, as the load above; a lane that is undefined is not written */
          const struct air_type *et = in->operands[0]->type->elem;
@@ -5211,6 +5262,57 @@ agg_call_srcs(nir_call_instr *call, unsigned *idx, const struct air_val *v)
  * phis are all keyed on this function's own objects, and leaving the caller's
  * entries in place would let a callee resolve a value it cannot see.
  */
+/* (2026-12-22, HAKIOS_AIR_PTR_SLOTS=1) whether function F loads or stores a POINTER through its argument ARG -- the
+ * argument as it is, or a getelementptr, a cast, a phi or a select of it -- or hands such an address to a call (which
+ * may): the one case where the argument's offset known at the call site (known_offset) is worth a callee of that call
+ * site's own. A callee that keeps no pointer there is translated and shared as before. */
+static bool
+callee_keeps_pointers_at(const struct air_function *f, unsigned arg)
+{
+   struct set *derived = _mesa_pointer_set_create(NULL);
+   _mesa_set_add(derived, &f->args[arg]);
+   bool found = false;
+   /* the addresses derived from it, to a fixed point (a getelementptr may come after its use in block order: a loop) */
+   for (bool grew = true; grew && !found;) {
+      grew = false;
+      for (unsigned b = 0; b < f->num_blocks && !found; b++) {
+         for (unsigned k = 0; k < f->blocks[b].num_insts && !found; k++) {
+            const struct air_inst *in = f->blocks[b].insts[k];
+            bool from = false;
+            for (unsigned o = 0; o < in->num_operands && !from; o++)
+               from = in->operands[o] && _mesa_set_search(derived, in->operands[o]);
+            if (!from)
+               continue;
+            switch (in->op) {
+            case AIR_OP_GEP:
+            case AIR_OP_CAST:
+            case AIR_OP_PHI:
+            case AIR_OP_SELECT:
+               if (in->base.type && in->base.type->kind == AIR_TYPE_POINTER && !_mesa_set_search(derived, in)) {
+                  _mesa_set_add(derived, in);
+                  grew = true;
+               }
+               break;
+            case AIR_OP_LOAD:
+               found = in->base.type && in->base.type->kind == AIR_TYPE_POINTER;
+               break;
+            case AIR_OP_STORE:
+               found = in->num_operands == 2 && in->operands[0] && in->operands[0]->type &&
+                       in->operands[0]->type->kind == AIR_TYPE_POINTER;
+               break;
+            case AIR_OP_CALL:
+               found = true;
+               break;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   _mesa_set_destroy(derived, NULL);
+   return found;
+}
+
 static nir_function *
 translate_callee(struct air_ctx *c, const struct air_function *f,
                  struct air_val **argv, bool *is_param, bool *off_param, bool *agg_param)
@@ -5231,6 +5333,15 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
     * Processing...). A caller passing no off_param gets the old refusal.
     */
    bool specialised = false;
+   /* (2026-12-22, HAKIOS_AIR_PTR_SLOTS=1) the offsets of the pointers into the caller's private memory that the
+    * caller knows while translating (known_offset): the callee's offset parameter of such a pointer is known as that
+    * value for its pointer slots, so the callee is this call site's own (specialised, not cached) */
+   uint32_t *known = NULL;
+   bool *is_known = NULL;
+   if (air_pointer_slots_enabled() && argv && f->num_args) {
+      known = rzalloc_array(c->mem_ctx, uint32_t, f->num_args);
+      is_known = rzalloc_array(c->mem_ctx, bool, f->num_args);
+   }
    for (unsigned i = 0; i < f->num_args; i++) {
       /* A struct holding a pointer counts as one too: CoreImage passes a
        * texture and a sampler as metal::texture2d and metal::sampler, which
@@ -5249,6 +5360,11 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
       }
       if (off_param)
          off_param[i] = off;
+      if (off && off_param && is_known && argv[i]->ptr.class == AIR_PTR_SCRATCH && !argv[i]->ptr.local &&
+          known_offset(c, argv[i]->ptr.offset, &known[i], 0) && callee_keeps_pointers_at(f, i)) {
+         is_known[i] = true;
+         specialised = true;
+      }
       /* (the K40's, 11-17) a struct or an array of numbers, by value: its leaves as parameters (agg_is_numbers) */
       bool agg = agg_param && argv && argv[i] && !ptr && argv[i]->kind == AIR_VAL_AGG && agg_is_numbers(argv[i]);
       if (agg_param)
@@ -5423,6 +5539,11 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
          /* (the K40's, 11-17) the caller's resolution at the offset it passed */
          struct air_ptr p = argv[i]->ptr;
          p.offset = nir_load_param(&c->b, oidx++);
+         if (is_known && is_known[i]) {   /* (2026-12-22) its value, for the pointer slots (known_offset) */
+            if (!c->known_offsets)
+               c->known_offsets = _mesa_pointer_hash_table_create(c->mem_ctx);
+            _mesa_hash_table_insert(c->known_offsets, p.offset, (void *)(uintptr_t)known[i]);
+         }
          air_set(c, &f->args[i], air_val_ptr(c, p));
          continue;
       }
@@ -5777,6 +5898,62 @@ ptr_offset_is_runtime(enum air_ptr_class k)
 {
    return k == AIR_PTR_UBO || k == AIR_PTR_SSBO || k == AIR_PTR_SHARED || k == AIR_PTR_SCRATCH ||
           k == AIR_PTR_CONSTANT_DATA;
+}
+
+/* (2026-12-22) a pointer chosen at run time (AIR_VAL_PTR_SELECT, nested or not) whose every side is in one place: that
+ * place, at the byte offset chosen between theirs (a bcsel, as a pointer phi's offset register is chosen by its edge);
+ * false when two sides are in different places or one is not a run-time byte offset (a texture, an argument buffer) */
+static bool
+choice_in_one_place(struct air_ctx *c, const struct air_val *p, struct air_ptr *out)
+{
+   if (p->kind == AIR_VAL_PTR) {
+      *out = p->ptr;
+      return ptr_offset_is_runtime(p->ptr.class);
+   }
+   struct air_ptr a, b;
+   if (p->kind != AIR_VAL_PTR_SELECT || !choice_in_one_place(c, p->elems[0], &a) ||
+       !choice_in_one_place(c, p->elems[1], &b) || !same_place(&a, &b))
+      return false;
+   *out = a;
+   if (!same_ptr(&a, &b))
+      out->offset = nir_bcsel(&c->b, p->def, ptr_offset(c, a), ptr_offset(c, b));
+   return true;
+}
+
+/*
+ * (2026-12-22) A STORE THROUGH A POINTER CHOSEN AT RUN TIME (`store %v, select(%c, %p, %q)`): 144 of the corpus's
+ * functions (Espresso's conv_* kernels the most of them) were refused for one, "which would have to write both of
+ * them". A load through such a pointer loads both sides and selects the values (load_through_choice); a store cannot
+ * write both. It need not when both sides are in ONE place -- one device buffer, one threadgroup block, the scratch
+ * every alloca shares -- at two offsets: the store goes there, at the offset chosen between the two, which is the
+ * store the program made and nothing more. Two places (two buffers, a buffer and threadgroup memory) are refused as
+ * before, named: writing the side not chosen would be a write the program did not make, of memory another invocation
+ * may be writing. Only a function that was refused before reaches this, so no translation made before changes.
+ */
+static bool
+store_through_choice(struct air_ctx *c, const struct air_val *p, nir_def *v, unsigned align)
+{
+   static const char *const kind[] = {
+      [AIR_PTR_NONE] = "null", [AIR_PTR_UBO] = "constant buffer", [AIR_PTR_SSBO] = "device buffer",
+      [AIR_PTR_SHARED] = "threadgroup memory", [AIR_PTR_SCRATCH] = "private memory",
+      [AIR_PTR_CONSTANT_DATA] = "constant data", [AIR_PTR_FUNCTION_CONSTANT] = "function constant",
+      [AIR_PTR_TEXTURE] = "texture", [AIR_PTR_SAMPLER] = "sampler", [AIR_PTR_ARGBUF] = "argument buffer",
+      [AIR_PTR_TEXTURE_TABLE] = "texture array",
+   };
+   struct air_ptr one;
+   if (choice_in_one_place(c, p, &one))
+      return air_store_ptr(c, one, v, align);
+   /* the two sides of the outermost choice, for the message (a nested choice says "chosen") */
+   const struct air_val *s[2] = { p->elems[0], p->elems[1] };
+   const char *what[2];
+   unsigned bind[2];
+   for (unsigned i = 0; i < 2; i++) {
+      bool plain = s[i]->kind == AIR_VAL_PTR && s[i]->ptr.class < ARRAY_SIZE(kind);
+      what[i] = s[i]->kind != AIR_VAL_PTR ? "a chosen pointer" : plain ? kind[s[i]->ptr.class] : "a pointer";
+      bind[i] = s[i]->kind == AIR_VAL_PTR ? s[i]->ptr.binding : 0;
+   }
+   return air_error(c, "instruction: a store through a pointer chosen between two places (%s %u, %s %u), which "
+                       "would have to write both of them", what[0], bind[0], what[1], bind[1]);
 }
 
 /*
@@ -6189,17 +6366,19 @@ function_constant_index(struct air_ctx *c, const struct air_global *g)
  * function's builder matters (see materialise_globals).
  */
 /* The 64-bit `constexpr sampler` word, field by field (nir_air.h has where the
- * layout comes from and why it took three sources). Bit 63 marks the one-word
- * form; the two-word form of AIR 2.6 carries a LOD bias in the second word's
- * low 16 bits and no module of this corpus uses it, so it is reported rather
- * than decoded.
+ * layout comes from and why it took three sources, and (2026-12-22) a fourth).
+ * Bit 63 marks the one-word form and carries nothing; the two-word form's
+ * second word carries the LOD bias, a half, in its bits 0-15. Address code 0 is
+ * clamp-to-border: clamp_to_zero with a transparent black border, the border
+ * colour otherwise; codes 4-7 are not the word's (AIR_SAMPLER_ADDRESS_INVALID,
+ * refused by check_sampler_words). Every other field as it stands, a value the
+ * word does not hold included: check_sampler_words says which.
  */
 struct air_sampler_state
-air_decode_sampler_state(uint64_t w)
+air_decode_sampler_words(uint64_t w, uint64_t w1)
 {
 #define FIELD(lo, n) ((unsigned)((w >> (lo)) & ((1ull << (n)) - 1)))
    struct air_sampler_state s = {
-      .address = { FIELD(0, 3), FIELD(3, 3), FIELD(6, 3) },
       .mag_filter = FIELD(9, 2),
       .min_filter = FIELD(11, 2),
       .mip_filter = FIELD(13, 2),
@@ -6210,9 +6389,100 @@ air_decode_sampler_state(uint64_t w)
       .lod_max = FIELD(40, 16),
       .border_color = FIELD(56, 2),
       .reduction = FIELD(58, 2),
+      .lod_bias = (uint16_t)(w1 & 0xffff),
    };
+   for (unsigned i = 0; i < 3; i++) {
+      unsigned code = FIELD(3 * i, 3);
+      s.address[i] = code >= 4 ? AIR_SAMPLER_ADDRESS_INVALID
+                   : code == 0 && s.border_color != 0 ? AIR_SAMPLER_CLAMP_TO_BORDER
+                   : (enum air_sampler_address)code;
+   }
 #undef FIELD
    return s;
+}
+
+struct air_sampler_state
+air_decode_sampler_state(uint64_t w)
+{
+   return air_decode_sampler_words(w, 0);
+}
+
+/*
+ * (2026-12-22) A `constexpr sampler`'s words that Apple's encoder would not have written, refused by name rather than
+ * sampled as something else (metal2vulkan's from_words refuses the same): an address code of 4 to 7, a filter or mip
+ * filter of 3, a compare function past 8 never, a border colour or reduction of 3, a set bit among 60-62 of the first
+ * word or 16-63 of the second. Bit 63 of the first marks the one-word form and is not looked at.
+ */
+static bool
+check_sampler_words(struct air_ctx *c, const char *name, uint64_t w, uint64_t w1)
+{
+   static const char *const axis[3] = { "an s address code", "a t address code", "an r address code" };
+   const struct air_sampler_state s = air_decode_sampler_words(w, w1);
+   const char *what = NULL;
+   unsigned v = 0;
+
+   for (unsigned i = 0; i < 3 && !what; i++) {
+      if (s.address[i] == AIR_SAMPLER_ADDRESS_INVALID) {
+         what = axis[i];
+         v = (unsigned)(w >> (3 * i)) & 7;
+      }
+   }
+   if (what) {
+      /* said above */
+   } else if (s.mag_filter > AIR_SAMPLER_BICUBIC || s.min_filter > AIR_SAMPLER_BICUBIC) {
+      what = "a filter";
+      v = MAX2(s.mag_filter, s.min_filter);
+   } else if (s.mip_filter > AIR_SAMPLER_MIP_LINEAR) {
+      what = "a mip filter";
+      v = s.mip_filter;
+   } else if (s.compare_func > 8) {
+      what = "a compare function";
+      v = s.compare_func;
+   } else if (s.border_color > 2) {
+      what = "a border colour";
+      v = s.border_color;
+   } else if (s.reduction > 2) {
+      what = "a reduction";
+      v = s.reduction;
+   }
+   if (what)
+      return air_error(c, "interface: the inline sampler %s holds %s of %u, which a sampler's word does not hold "
+                          "(0x%016llx)", name, what, v, (unsigned long long)w);
+   if ((w >> 60) & 7)
+      return air_error(c, "interface: the inline sampler %s sets bits %#x of 60-62, which a sampler's word keeps "
+                          "zero (0x%016llx)", name, (unsigned)((w >> 60) & 7), (unsigned long long)w);
+   if (w1 >> 16)
+      return air_error(c, "interface: the inline sampler %s's second word is 0x%016llx: past its LOD bias in bits "
+                          "0-15 it is zero", name, (unsigned long long)w1);
+   return true;
+}
+
+/* (2026-12-22) A `constexpr sampler` global's words: an i64 is the one-word form (*w1 = 0), a [2 x i64] the two-word
+ * form (AIR 2.7 on; nir_air.h) -- the global's type says which, as in metal2vulkan. A zeroinitializer is zeros. False
+ * for anything else. */
+static bool
+inline_sampler_words(const struct air_global *g, uint64_t *w0, uint64_t *w1)
+{
+   const struct air_type *t = g->value_type;
+   const struct air_constant *k = air_value_as_constant(g->init);
+
+   *w0 = *w1 = 0;
+   if (!g->init)
+      return true;   /* (a declaration: as before, the zero word) */
+   if (t && t->kind == AIR_TYPE_INT && t->bits == 64)
+      return air_const_uint(g->init, w0);
+   if (!k || !t || t->kind != AIR_TYPE_ARRAY || t->count != 2 || !t->elem || t->elem->kind != AIR_TYPE_INT ||
+       t->elem->bits != 64)
+      return false;
+   if (k->ckind == AIR_CONST_NULL)
+      return true;
+   if (k->ckind == AIR_CONST_DATA && k->data && k->num_elems == 2) {
+      *w0 = k->data[0];
+      *w1 = k->data[1];
+      return true;
+   }
+   return k->ckind == AIR_CONST_AGGREGATE && k->num_elems == 2 && air_const_uint(k->elems[0], w0) &&
+          air_const_uint(k->elems[1], w1);
 }
 
 /*
@@ -6351,11 +6621,16 @@ plan_globals(struct air_ctx *c)
          pl->class = AIR_PTR_SAMPLER;
          pl->binding = next;
 
-         uint64_t word = 0;
-         if (g->init && !air_const_uint(g->init, &word)) {
-            air_error(c, "interface: an inline sampler whose state is not a constant");
+         /* (2026-12-22) one word or two (inline_sampler_words), and refused when a field holds what Apple's encoder
+          * does not write (check_sampler_words) -- it was decoded as it stood before, address code 4 as
+          * clamp_to_border and code 0 with an opaque border as clamp_to_zero, and the two-word form refused */
+         uint64_t word = 0, word1 = 0;
+         if (!inline_sampler_words(g, &word, &word1)) {
+            air_error(c, "interface: an inline sampler whose state is not a constant i64 or [2 x i64]");
             return;
          }
+         if (!check_sampler_words(c, name, word, word1))
+            return;
          struct air_shader_info *info = c->info;
          info->resources = reralloc(c->mem_ctx, info->resources, struct air_resource,
                                     info->num_resources + 1);
@@ -6363,7 +6638,7 @@ plan_globals(struct air_ctx *c)
             .kind = AIR_RESOURCE_SAMPLER, .index = next, .read = true,
             .param = ~0u, .name = name,
             .inline_sampler = true, .sampler_state = word,
-            .sampler = air_decode_sampler_state(word),
+            .sampler = air_decode_sampler_words(word, word1),
             /* not through add_resource, so the "no group" value has to be
              * written here: a zeroed field would read as group 0, and a zeroed
              * argbuf_set as "member 0 of the set at Metal index 0" */

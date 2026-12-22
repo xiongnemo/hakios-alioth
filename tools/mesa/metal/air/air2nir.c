@@ -482,6 +482,22 @@ interface_module(const struct module_ref *mod)
              r->argbuf_set == ~0u ? -1 : (int)r->argbuf_set,
              r->argbuf_id == ~0u ? -1 : (int)r->argbuf_id);
    }
+   /* (2026-12-22) AIR_SAMPLERS=1: each inline sampler as decoded (tools/air/inline_sampler.sh) -- with it only, so that
+    * every other interface stays as it was */
+   for (unsigned i = 0; getenv("AIR_SAMPLERS") && i < info.num_resources; i++) {
+      static const char *const addr[] = { "zero", "edge", "repeat", "mirrored_repeat", "border", "?" };
+      static const char *const filt[] = { "nearest", "linear", "bicubic", "?" };
+      const struct air_resource *r = &info.resources[i];
+      const struct air_sampler_state *s = &r->sampler;
+      if (r->kind != AIR_RESOURCE_SAMPLER || !r->inline_sampler)
+         continue;
+      printf("sampler\tindex=%u\tword=0x%016" PRIx64 "\taddress=%s,%s,%s\tfilter=%s,%s\tmip=%u\tcoord=%s"
+             "\tcompare=%u\tanisotropy=%u\tlod=0x%04x,0x%04x\tborder=%u\treduction=%u\tbias=0x%04x\n",
+             r->index, r->sampler_state, addr[MIN2(s->address[0], 5)], addr[MIN2(s->address[1], 5)],
+             addr[MIN2(s->address[2], 5)], filt[MIN2(s->mag_filter, 3)], filt[MIN2(s->min_filter, 3)],
+             s->mip_filter, s->pixel_coord ? "pixel" : "normalized", s->compare_func, s->max_anisotropy,
+             s->lod_min, s->lod_max, s->border_color, s->reduction, s->lod_bias);
+   }
    for (unsigned i = 0; i < info.num_notes; i++) {
       fputs("note\t", stdout);
       one_line(info.notes[i], stdout);
@@ -504,12 +520,13 @@ dump_info(FILE *fp, const struct air_shader_info *i)
    for (unsigned k = 0; k < i->num_resources; k++) {
       const struct air_resource *r = &i->resources[k];
       const struct air_sampler_state *s = &r->sampler;
-      fprintf(fp, "r %d %u %u %d%d %u %s %s %d %u %u %u %u %d %#" PRIx64 " %u%u%u %u%u%u %d %u %u %u %u %u %u %d %u %u\n",
+      fprintf(fp, "r %d %u %u %d%d %u %s %s %d %u %u %u %u %d %#" PRIx64 " %u%u%u %u%u%u %d %u %u %u %u %u %u %d %u %u "
+              "%u\n",
               r->kind, r->index, r->size, r->read, r->write, r->param, S(r->name), S(r->type_name), r->unused,
               r->array_length, r->type_size, r->type_align, r->num_members, r->inline_sampler, r->sampler_state,
               s->address[0], s->address[1], s->address[2], s->mag_filter, s->min_filter, s->mip_filter,
               s->pixel_coord, s->compare_func, s->max_anisotropy, s->lod_min, s->lod_max, s->border_color,
-              s->reduction, r->raster_order_group, r->argbuf_set, r->argbuf_id);
+              s->reduction, r->raster_order_group, r->argbuf_set, r->argbuf_id, s->lod_bias);
       for (unsigned m = 0; m < r->num_members; m++)
          fprintf(fp, "  m %s %s %u %u %d\n", S(r->members[m].name), S(r->members[m].type_name),
                  r->members[m].offset, r->members[m].size, r->members[m].is_struct);

@@ -826,6 +826,7 @@ sampler_from_air(const struct air_sampler_state *a, bool compares)
       .max_anisotropy = a->max_anisotropy > 1 ? a->max_anisotropy : 0,
       .min_lod = _mesa_half_to_float(a->lod_min),
       .max_lod = _mesa_half_to_float(a->lod_max),
+      .lod_bias = _mesa_half_to_float(a->lod_bias),   /* (2026-12-22) the two-word form's; 0 in one */
    };
    /* The comparison, where the shader asked for one. The table is the one in
     * air_metal.c's sampler_state_from_air -- MTLCompareFunction and

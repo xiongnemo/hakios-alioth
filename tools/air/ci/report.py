@@ -17,6 +17,12 @@ The gates (.github/workflows/metal-check.yml):
              translates without it, no air2nir run dies with it only, and the debug ir3_compiler compiles every
              function it changes or gains (one failing without it too is listed, not counted); what it changes is
              informational (section 3b: the functions, the instructions with it and without)
+  phone      (2026-12-22) with the phone's translation switches (metal_ptr_slots, metal_split_locals, metal_simd32: on
+             by default there, off in the corpus report) the tree loses no function the base translates, changes no
+             NIR or interface but nir-changes.tsv's, no air2nir run dies on the tree only, and the debug ir3_compiler
+             compiles every function the tree gains with them (section 3c, with why the rest does not translate there)
+  samplers   (2026-12-22) tools/air/inline_sampler.sh passes: the fixture's four inline samplers decoded as their words
+             say, seven words Apple's encoder does not write refused (section 3d, with the corpus's words)
   sweep      no function died in the sweep but of a renderer limit known-limits.tsv lists, or as
              known-failures.tsv lists that function (a front-end bug found and not yet fixed)
   kernelref  no kernel differs from LLVM's answer -- where that varies with the order of the threads, from every
@@ -327,6 +333,112 @@ def simd32_section(C, t_ok, tree_failed, gates, headline):
     return R
 
 
+# --- (2026-12-22) the phone's translation switches, inline samplers ----------------------------------------------
+
+def nir_diff_key(l):
+    """a nirdiff DIFFERS line's (library, function); the interface block's too"""
+    if not l.startswith('DIFFERS '):
+        return None
+    key, _, name = l[len('DIFFERS '):].partition('\t')
+    name = re.sub(r' #\d+$', '', name)
+    return key, name[len('interface '):] if name.startswith('interface ') else name
+
+
+def phone_section(C, gates, headline):
+    """report lines for check.sh's phone part (corpus-phone.txt, corpus-phone-base.txt, nirdiff-phone.txt): the tree
+    against the base with the switches alioth_metal.m turns on by default; its gate appended to GATES"""
+    R = ['## 3c. The phone\'s translation switches (metal_ptr_slots, metal_split_locals, metal_simd32: on by default '
+         'there, off in section 1): the tree against the base', '']
+    t_fns, t_failed = corpus(os.path.join(C, 'corpus-phone.txt'))
+    b_fns, b_failed = corpus(os.path.join(C, 'corpus-phone-base.txt'))
+    nd = lines(os.path.join(C, 'nirdiff-phone.txt'))
+    if not t_fns or not b_fns or nd is None:
+        gates.append((False, 'phone', 'no corpus-phone.txt / corpus-phone-base.txt / nirdiff-phone.txt'))
+        return R + ['(no phone part in this run)', '']
+    ok = lambda fns: {k for k, f in fns.items() if f.get('translate') == 'ok'}  # noqa: E731
+    t_ok, b_ok = ok(t_fns), ok(b_fns)
+    lost, gained = sorted(b_ok - t_ok), sorted(t_ok - b_ok)
+    died = [f for f in t_failed if f[0] not in {g[0] for g in b_failed}]   # (air2nir died on the tree only)
+    m = re.search(r'identical=(\d+) differ=(\d+) gained=(\d+) lost=(\d+) runfail=(\d+)', nd[-1] if nd else '')
+    same, differ, _, nlost, runfail = map(int, m.groups()) if m else (0, 0, 0, 0, 0)
+    allowed = set()
+    for l in lines(os.path.join(C, 'nir-changes.txt')) or []:
+        c = l.split('\t')
+        if len(c) >= 2 and c[0] and not c[0].startswith('#'):
+            allowed.add((c[0], c[1]))
+    dl = [l for l in nd[:-1] if nir_diff_key(l) in allowed]
+    ig = lines(os.path.join(C, 'ir3-phone-gained.tsv'))
+    ibad = [l.split('\t') for l in ig or [] if l and not l.startswith('0\t')]
+    R.append('translated: tree **%d**, base %d; gained %d, **LOST %d**; NIR + interface blocks: %d identical, **%d '
+             'differ** (%d of them deliberate: nir-changes.tsv), %d only in the base; air2nir deaths on the tree '
+             'only: %d; debug ir3 with them over the gained: %s' % (
+                 len(t_ok), len(b_ok), len(gained), len(lost), same, differ, len(dl), nlost, runfail + len(died),
+                 '%d of %d failed' % (len(ibad), len(ig)) if ig is not None else 'not run'))
+    R.append('')
+    for b in ibad[:30]:
+        R.append('- debug ir3 rc %s `%s` `%s`: %s' % (b[0], b[1], b[2], b[4] if len(b) > 4 else ''))
+    for k in lost[:30]:
+        R.append('- LOST `%s` `%s`' % k)
+    for k in gained[:30]:
+        R.append('- gained `%s` `%s`' % k)
+    for l in nd[:-1][:40]:
+        R.append('- `%s`%s' % (l, ' -- deliberate (nir-changes.tsv)' if l in dl else ''))
+    R.append('')
+    errs = [('%s:%s' % k, f.get('error', '?')) for k, f in t_fns.items() if f.get('translate') == 'fail']
+    cl, n = classes(errs, norm_reason, 30)
+    R.append('### Why the rest does not translate with them (the tree), by class')
+    R.append('')
+    R += class_lines(cl, n, 'air2nir error')
+    R.append('')
+    headline.append('phone switches (metal_ptr_slots, metal_split_locals, metal_simd32): translated tree %d, base %d; '
+                    'gained %d, lost %d' % (len(t_ok), len(b_ok), len(gained), len(lost)))
+    gates.append((not lost and not nlost and not runfail and not died and differ - len(dl) == 0 and not ibad and
+                  (ig is not None or not gained), 'phone',
+                  'with the phone\'s switches: LOST %d of the base\'s %d translated (gained %d); %d NIR blocks '
+                  'differ%s, %d only in the base, %d tree-only air2nir deaths; debug ir3 %s' % (
+                      len(lost), len(b_ok), len(gained), differ - len(dl),
+                      ' (+%d deliberate)' % len(dl) if dl else '', nlost, runfail + len(died),
+                      '%d of the %d gained failed' % (len(ibad), len(ig)) if ig is not None else 'not run')))
+    return R
+
+
+def sampler_section(C, gates):
+    """report lines for check.sh's inline sampler part (inline-sampler.txt, samplers-corpus.txt); its gate appended"""
+    R = ['## 3d. Inline samplers (tools/air/inline_sampler.sh; the corpus\'s words as the tree decodes them)', '']
+    t = lines(os.path.join(C, 'inline-sampler.txt'))
+    if t is None:
+        gates.append((False, 'samplers', 'no inline-sampler.txt'))
+        return R + ['(no inline sampler part in this run)', '']
+    rc = next((l for l in reversed(t) if l.startswith('inline_sampler.sh rc ')), 'inline_sampler.sh rc ?')
+    said = next((l for l in t if l.startswith('inline_sampler.sh:') or l.startswith('FAIL')), rc)
+    R += ['    ' + l for l in t[-14:]]
+    R.append('')
+    words, malformed = [], 0
+    for l in lines(os.path.join(C, 'samplers-corpus.txt')) or []:
+        count, _, rest = l.strip().partition(' ')
+        if count.isdigit():
+            f = dict(kv.partition('=')[::2] for kv in rest.split('\t'))
+            if not rest.startswith('word=') or len(f) != 11:
+                malformed += int(count)   # (a line cut into by another: check.sh's census)
+                continue
+            words.append((int(count), f))
+    # a word whose meaning the 2026-12-22 decode changed: code 0 with an opaque border, or a LOD bias (two words)
+    moved = [(n, f) for n, f in words if 'border' in f.get('address', '') or f.get('bias', '0x0000') != '0x0000']
+    R.append('the corpus: %d inline samplers, %d distinct words; %d of them (%d samplers) an address code 0 with an '
+             'opaque border or a LOD bias; %d lines not read (malformed)' % (
+                 sum(n for n, _ in words), len(words), len(moved), sum(n for n, _ in moved), malformed))
+    R.append('')
+    R += table([(n, '`%s`' % f.get('word', '?'), f.get('address', '?'), f.get('filter', '?'), f.get('coord', '?'),
+                 f.get('border', '?'), f.get('bias', '?')) for n, f in words[:20]],
+               ['samplers', 'word', 'address', 'filter', 'coord', 'border', 'bias'])
+    R.append('')
+    gates.append((rc == 'inline_sampler.sh rc 0', 'samplers', '%s; the corpus: %d inline samplers in %d words, %d '
+                  'words with an opaque border or a bias%s' % (said[:150], sum(n for n, _ in words), len(words),
+                                                              len(moved), ', %d malformed' % malformed if malformed
+                                                              else '')))
+    return R
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--check')
@@ -393,6 +505,24 @@ def main():
         R.append('')
         R += class_lines(cl, n, 'air2nir error')
         R.append('')
+        # (2026-12-22) every function constant 0, as a pipeline's specialisation (check.sh's corpus-fc0.txt)
+        z_fns, _ = corpus(os.path.join(C, 'corpus-fc0.txt'))
+        if z_fns:
+            z_ok = {k for k, f in z_fns.items() if f.get('translate') == 'ok'}
+            fcl = {k for k, f in tree_fns.items() if f.get('translate') == 'fail' and
+                   'computes from function constants' in f.get('error', '')}
+            R.append('With every function constant 0, as a pipeline\'s specialisation (AIR_FC=, informational): '
+                     'translated %d (%+d against the above); of the %d refused above for a resource index the static '
+                     'initializers compute from function constants, %d translate' % (
+                         len(z_ok), len(z_ok) - len(t_ok), len(fcl), len(fcl & z_ok)))
+            headline.append('every function constant 0, specialised (AIR_FC=): %d translated; %d of the %d refused for '
+                            'a computed resource index translate' % (len(z_ok), len(fcl & z_ok), len(fcl)))
+            zerr = [('%s:%s' % k, z_fns[k].get('error', '?')) for k in sorted(fcl - z_ok) if k in z_fns]
+            zc, zn = classes(zerr, norm_reason, 8)
+            if zc:
+                R.append('')
+                R += class_lines(zc, zn, 'air2nir error with every constant 0 (of those)')
+            R.append('')
         gates.append((not lost, 'lost', 'LOST %d of the base\'s %d translated (gained %d)' % (len(lost), len(b_ok), len(gained))))
 
         R.append('## 2. NIR: every function both translate, base against tree')
@@ -472,6 +602,8 @@ def main():
         R.append('')
 
         R += simd32_section(C, t_ok, tree_failed, gates, headline)
+        R += phone_section(C, gates, headline)
+        R += sampler_section(C, gates)
 
         R.append('## 4. Reader check (upstream readercheck.c, ASan + UBSan)')
         R.append('')

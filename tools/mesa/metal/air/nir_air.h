@@ -77,13 +77,40 @@ enum air_resource_kind {
  * other field equal to the header's default -- including a lod range of
  * [0, 65504], which is two separate 16-bit halves that a wrong layout would
  * not land on.
+ *
+ * (2026-12-22) THE ADDRESS CODE 0 AND THE BORDER COLOUR, and the second word.
+ * steelbrain/metal2vulkan's decoder (metal2vulkan-air src/abi/sampler.rs
+ * from_words, at a9bfbf40) has the same field positions, measured one
+ * `constexpr sampler` option at a time out of Apple's metal frontend, and two
+ * things this decoder did not: the word has no code of its own for
+ * clamp_to_border -- address::clamp_to_border with border_color::opaque_black
+ * comes out as address code 0 with border 1 (0x017bff0000080000), with
+ * opaque_white as code 0 with border 2 -- and codes 4 to 7 are not written at
+ * all. That is the libGPUCompilerImpl printer above read the other way round:
+ * code 0 IS "clamp to the border colour", and clamp_to_zero is that with the
+ * colour transparent black (the two are the same sampler, so the encoder need
+ * not tell them apart). So code 0 with an opaque border decodes as
+ * AIR_SAMPLER_CLAMP_TO_BORDER and samples that colour -- it was taken for
+ * clamp_to_zero and sampled transparent black -- and a code of 4 to 7 is refused
+ * (air_to_nir.c check_sampler_words), as is any other field holding a value the
+ * word does not hold and a set bit among the ones that must be zero (60-62;
+ * bit 63 marks the one-word form and carries nothing). And the global's TYPE
+ * says the form: an i64 is the one word (AIR 2.5 and 2.6), a [2 x i64] two,
+ * the second carrying a LOD bias, a half, in its bits 0-15 and zeros above
+ * (AIR 2.7 on; metal2vulkan: bias(2.0f) is 0x4000). Not checked again against
+ * Apple's own files: no metal_stdlib header or libGPUCompilerImpl is on the PC
+ * this was written on. The 4 this enum gave clamp_to_border before was taken
+ * for a code of the word; metal2vulkan's measured words never hold it, and no
+ * module of the corpus does either (all three of its words have border 0), so
+ * no translation that was made before changes.
  */
 enum air_sampler_address {
-   AIR_SAMPLER_CLAMP_TO_ZERO = 0,   /* transparent black, and not a border colour */
+   AIR_SAMPLER_CLAMP_TO_ZERO = 0,   /* code 0 with a transparent black border */
    AIR_SAMPLER_CLAMP_TO_EDGE = 1,   /* the default */
    AIR_SAMPLER_REPEAT = 2,
    AIR_SAMPLER_MIRRORED_REPEAT = 3,
-   AIR_SAMPLER_CLAMP_TO_BORDER = 4,
+   AIR_SAMPLER_CLAMP_TO_BORDER = 4, /* code 0 with an opaque border: not a code of the word's own */
+   AIR_SAMPLER_ADDRESS_INVALID = 5, /* codes 4-7, which the word does not hold (refused while translating) */
 };
 
 enum air_sampler_filter {
@@ -106,8 +133,9 @@ struct air_sampler_state {
    unsigned compare_func;
    unsigned max_anisotropy;       /* 1 to 16 */
    uint16_t lod_min, lod_max;     /* halves, as their bits */
-   unsigned border_color;
+   unsigned border_color;         /* 0 transparent black, 1 opaque black, 2 opaque white */
    unsigned reduction;            /* AGX does not read this field */
+   uint16_t lod_bias;             /* (2026-12-22) a half, as its bits: the two-word form's second word; 0 in one */
 };
 
 /* (the K40's) One member of a plain buffer argument's struct, as `air.struct_type_info`
@@ -362,9 +390,11 @@ struct air_shader_info {
 };
 
 /* The word, field by field. A runtime that holds only `sampler_state` can call
- * this; `air_resource.sampler` is what it returns.
+ * this; `air_resource.sampler` is what it returns. (2026-12-22) The one-word
+ * form; air_decode_sampler_words takes the two-word form's second word too.
  */
 struct air_sampler_state air_decode_sampler_state(uint64_t word);
+struct air_sampler_state air_decode_sampler_words(uint64_t word0, uint64_t word1);
 
 /* -- the translator --------------------------------------------------------- */
 
