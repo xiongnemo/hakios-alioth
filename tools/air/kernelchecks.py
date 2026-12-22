@@ -945,9 +945,10 @@ def stencil_view(rng):
 # --- (2026-12-22) inline samplers: tools/air/inline_sampler.ll -----------------------------------------------------
 #
 # Four `constexpr sampler`s, each sampled at (0.5, 0.5), inside a 4x4 RGBA8Unorm texture whose every texel is (0x40,
-# 0x80, 0xc0, 0x20), and at (-0.5, 0.5), outside it, at level 0: outside, s0 reads opaque white -- address code 0 with
-# border 2, which this frontend took for clamp_to_zero until 12-22 --, s1 (the two-word form, refused until then)
-# opaque black, s2 (clamp_to_zero) transparent black and s3 (clamp_to_edge) the texel; inside, every one the texel.
+# 0x80, 0xc0, 0x20) -- sampler k texture k --, and at (-0.5, 0.5), outside it, at level 0: outside, s0 reads opaque
+# white -- address code 0 with border 2, which this frontend took for clamp_to_zero until 12-22 --, s1 (the two-word
+# form, refused until then) opaque black, s2 (clamp_to_zero) transparent black and s3 (clamp_to_edge) the texel;
+# inside, every one the texel.
 # The texel's alpha is neither 0 nor 1 and its colour neither black nor white, so each of the four answers is a
 # different one.
 IS_SIZE, IS_TEXEL = 4, (0x40, 0x80, 0xC0, 0x20)
@@ -970,9 +971,10 @@ def inline_sampler(rng):
                 if len(got) < 4 or not all(close(g, r, 1e-6, 1e-6) for g, r in zip(got, ref)):
                     bad.append("%s %s reads %s, not %s" % (what, where, show(got), show(ref)))
         return bad
-    return [dict(what="4 inline samplers inside and outside a %dx%d RGBA8Unorm texture" % (IS_SIZE, IS_SIZE),
-                 grid=ONE, buf={0: blank(4 * 4 * 8)}, tex={0: (70, IS_SIZE, IS_SIZE)},
-                 texdata={0: bytes(IS_TEXEL) * (IS_SIZE * IS_SIZE)}, nocpu=True, props=props,
+    # (sampler k samples texture k: softpipe's TGSI TEX takes the texture from the sampler's unit; four alike)
+    return [dict(what="4 inline samplers inside and outside %dx%d RGBA8Unorm textures" % (IS_SIZE, IS_SIZE),
+                 grid=ONE, buf={0: blank(4 * 4 * 8)}, tex={k: (70, IS_SIZE, IS_SIZE) for k in range(4)},
+                 texdata={k: bytes(IS_TEXEL) * (IS_SIZE * IS_SIZE) for k in range(4)}, nocpu=True, props=props,
                  checked="each inline sampler's border, edge or texel",
                  why_nocpu="no CPU reference: LLVM on the processor has no texture to sample")]
 
