@@ -413,25 +413,29 @@ def sampler_section(C, gates):
     said = next((l for l in t if l.startswith('inline_sampler.sh:') or l.startswith('FAIL')), rc)
     R += ['    ' + l for l in t[-14:]]
     R.append('')
-    words = []
+    words, malformed = [], 0
     for l in lines(os.path.join(C, 'samplers-corpus.txt')) or []:
         count, _, rest = l.strip().partition(' ')
         if count.isdigit():
             f = dict(kv.partition('=')[::2] for kv in rest.split('\t'))
+            if not rest.startswith('word=') or len(f) != 11:
+                malformed += int(count)   # (a line cut into by another: check.sh's census)
+                continue
             words.append((int(count), f))
     # a word whose meaning the 2026-12-22 decode changed: code 0 with an opaque border, or a LOD bias (two words)
     moved = [(n, f) for n, f in words if 'border' in f.get('address', '') or f.get('bias', '0x0000') != '0x0000']
     R.append('the corpus: %d inline samplers, %d distinct words; %d of them (%d samplers) an address code 0 with an '
-             'opaque border or a LOD bias' % (sum(n for n, _ in words), len(words), len(moved),
-                                               sum(n for n, _ in moved)))
+             'opaque border or a LOD bias; %d lines not read (malformed)' % (
+                 sum(n for n, _ in words), len(words), len(moved), sum(n for n, _ in moved), malformed))
     R.append('')
     R += table([(n, '`%s`' % f.get('word', '?'), f.get('address', '?'), f.get('filter', '?'), f.get('coord', '?'),
                  f.get('border', '?'), f.get('bias', '?')) for n, f in words[:20]],
                ['samplers', 'word', 'address', 'filter', 'coord', 'border', 'bias'])
     R.append('')
     gates.append((rc == 'inline_sampler.sh rc 0', 'samplers', '%s; the corpus: %d inline samplers in %d words, %d '
-                  'words with an opaque border or a bias' % (said[:150], sum(n for n, _ in words), len(words),
-                                                            len(moved))))
+                  'words with an opaque border or a bias%s' % (said[:150], sum(n for n, _ in words), len(words),
+                                                              len(moved), ', %d malformed' % malformed if malformed
+                                                              else '')))
     return R
 
 

@@ -121,7 +121,11 @@ AIR2NIR=$AIR2NIR_REL LLVM_AS=$(command -v llvm-as) bash "$MC_ROOT/tools/air/inli
 	> "$O/inline-sampler.txt" 2>&1
 echo "inline_sampler.sh rc $?" >> "$O/inline-sampler.txt"
 cat "$O/inline-sampler.txt"
-census() { AIR_SAMPLERS=1 timeout 300 "$AIR2NIR_REL" --interface "$1" 2> /dev/null | grep '^sampler' || true; }
+# (grep --line-buffered: a line one write, which the pipe keeps whole between the JOBS writers; a block-buffered write
+# past PIPE_BUF was cut into by another library's lines -- run 51061224269's 85 "words" for 75)
+census() {
+	AIR_SAMPLERS=1 timeout 300 "$AIR2NIR_REL" --interface "$1" 2> /dev/null | grep --line-buffered '^sampler' || true
+}
 export -f census
 export AIR2NIR_REL
 xargs -d '\n' -P "$JOBS" -n 1 bash -c 'census "$0"' < "$MC_CORPUS/libs.txt" | cut -f3- | LC_ALL=C sort | uniq -c |
