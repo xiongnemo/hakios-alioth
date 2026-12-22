@@ -5015,6 +5015,27 @@ bool hakios_gpu_space_faulted(void *space);
 void hakios_gpu_test_hang(void);
 static uint32_t gpu_recoveries, gpu_failed_after, gpu_failed_upto;
 static bool gpu_failed_any;
+
+/*
+ * (2026-12-23) boot-arg gpu_hang_forgive=1 (off by default): THE CLIENT WHOSE WORK HUNG THE GPU GOES ON after it is
+ * brought back -- only the submissions that were lost fail -- as Linux's msm does (a fault is counted against the
+ * submit queue, nothing is refused). Yamanote Rush's hang (12-23 runs) comes on a random frame of a static scene after
+ * minutes of the same frames, and the game stayed frozen only because every submission it made after the reset was
+ * refused. The 3-a-minute limit above stays: a client that hangs the GPU every frame is still left as before.
+ */
+static bool
+gpu_hang_forgive(void)
+{
+	static int forgive = -1;
+
+	if (forgive < 0) {
+		uint32_t value = 0;
+
+		PE_parse_boot_argn("gpu_hang_forgive", &value, sizeof(value));
+		forgive = value != 0;
+	}
+	return forgive != 0;
+}
 static uint64_t gpu_recovered_at[3];
 static uint32_t hang_seen[4];
 static uint64_t hang_still_since;
@@ -5120,7 +5141,7 @@ hakios_gpu_recover(void)
 		}
 		gpu_failed_after = done;
 		gpu_failed_upto = gpu_fence;
-		gpu_failed_space = blamed;
+		gpu_failed_space = gpu_hang_forgive() ? NULL : blamed;  /* (gpu_hang_forgive=1: above) */
 		gpu_failed_any = true;
 		*word = gpu_fence;              /* (every waiter let go: what it waited for will not come) */
 		to_memory((vm_offset_t)word, 4);
@@ -5133,8 +5154,9 @@ hakios_gpu_recover(void)
 	}
 	lck_mtx_unlock(&gpu_gov_mtx);
 	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
-	printf("adreno: %s after %llu ms; submissions %u to %u are lost\n", ok ? "THE GPU IS BACK" : "THE GPU DID NOT COME BACK",
-	    ns / NSEC_PER_MSEC, done + 1, gpu_fence);
+	printf("adreno: %s after %llu ms; submissions %u to %u are lost%s\n", ok ? "THE GPU IS BACK" : "THE GPU DID NOT COME BACK",
+	    ns / NSEC_PER_MSEC, done + 1, gpu_fence, ok && gpu_hang_forgive() && blamed != NULL ?
+	    "; its client goes on (gpu_hang_forgive=1)" : "");
 	return ok;
 }
 
