@@ -3230,6 +3230,17 @@ mesa_available(void)
 			rw_print("metal_msaa_ubwc=1: multisample textures are made with UBWC compression, as before "
 			    "2026-12-23\n");
 		}
+		/* (2026-12-23, Yamanote Rush's title screen) a render pipeline's vertex outputs linked to its fragment
+		 * inputs by the name both stages give them, as Metal links them (air_metal.c link_varyings_by_name):
+		 * a fragment stage that skips one of the vertex outputs read the next one in its place -- Unity's UI
+		 * clipped by a RectMask2D took the world position for its mask and was drawn with alpha 0 */
+		if ((at = strstr(args, "metal_link_names=1")) != NULL && (at == args || at[-1] == ' ')) {
+			if (getenv("HAKIOS_METAL_LINK_NAMES") == NULL) {
+				setenv("HAKIOS_METAL_LINK_NAMES", "1", 0);
+			}
+			rw_print("metal_link_names=1: vertex outputs go to the slots the fragment stage reads them at, "
+			    "by name\n");
+		}
 		/* (11-21) metal_upload=1: -replaceRegion:'s copy outside the library's lock (locked_texture_write) */
 		if ((at = strstr(args, "metal_upload=1")) != NULL && (at == args || at[-1] == ' ')) {
 			metal_upload_split = true;

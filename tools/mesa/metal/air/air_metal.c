@@ -335,6 +335,10 @@ struct rwa_device {
     * phone); HAKIOS_METAL_STENCIL_TWOFACE=0 (alioth_metal.m metal_stencil_twoface=0): only when the two faces'
     * descriptors differ, as before. */
    bool stencil_twoface;
+   /* (2026-12-23, Yamanote Rush's missing UI) the vertex outputs moved to the slots the fragment stage reads them at,
+    * by the name both stages give them (link_varyings_by_name). HAKIOS_METAL_LINK_NAMES=1 (alioth_metal.m
+    * metal_link_names=1); off: each stage's own numbering, as before, and the pipelines that disagree said */
+   bool link_names;
 };
 
 /* (2026-12-09, W10 P0.3) every entry of rwa_device.held unknown: the next bind of each slot is made, and not the same */
@@ -1759,6 +1763,8 @@ device_switches(struct rwa_device *device)
    device->stencil_ref_mask = e && e[0] == '0';
    e = getenv("HAKIOS_METAL_STENCIL_TWOFACE");   /* (rwa_device.stencil_twoface; 2026-12-23: off with "0" only) */
    device->stencil_twoface = !(e && e[0] == '0');
+   e = getenv("HAKIOS_METAL_LINK_NAMES");     /* (2026-12-23: rwa_device.link_names) */
+   device->link_names = e && e[0] == '1';
 }
 
 struct rwa_device *
@@ -4920,6 +4926,85 @@ varyings_agree(const struct air_shader_info *vinfo, const struct air_shader_info
       }
    }
    return true;
+}
+
+/*
+ * (2026-12-23, Yamanote Rush's title screen: a button's label, the scrolling board and a panel missing) THE TWO
+ * STAGES LINKED BY NAME -- docs/air.md's "a pipeline-time link step assigns the same VARYING_SLOT_VAR* to the same
+ * name on both sides", written down and never done. Each stage numbers its own varyings in the order it declares
+ * them (air_to_nir.c translate_input / translate_output), so a fragment stage that reads some of the vertex outputs
+ * with a gap between them reads the wrong ones. Unity's UI/Default with a RectMask2D (UNITY_UI_CLIP_RECT): the vertex
+ * stage writes COLOR0, TEXCOORD0, TEXCOORD1 (the world position) and TEXCOORD2 (the clip mask) at VAR0..VAR3, the
+ * fragment stage reads COLOR0, TEXCOORD0 and TEXCOORD2 -- at VAR2, where the vertex stage put the world position: the
+ * mask's arithmetic came out 0 and every clipped element was drawn with alpha 0. Metal links by the name both give it
+ * ([[user(...)]] / generated(...)), and so does this: each vertex output takes the slot of the fragment input of its
+ * name, the outputs no fragment input names the slots left over. On the pipeline's own clone of the vertex stage
+ * (translate_cached), before make_stage_cso lowers it. `apply` false: nothing changed, only counted. Returns how many
+ * outputs move (0: the two already agree), or -1 when they cannot be placed; `first` gets the first that moves.
+ */
+static int
+link_varyings_by_name(nir_shader *vs, struct air_shader_info *vinfo, const struct air_shader_info *finfo, bool apply,
+                      char *first, size_t first_size)
+{
+   int to[32];
+   bool taken[32] = { false };
+   int moved = 0;
+
+   for (unsigned s = 0; s < 32; s++)
+      to[s] = -1;
+   for (unsigned i = 0; i < finfo->num_varyings; i++) {
+      unsigned s = finfo->varyings[i].slot - VARYING_SLOT_VAR0;
+      if (s < 32)
+         taken[s] = true;
+   }
+   for (unsigned k = 0; k < vinfo->num_varyings; k++) {
+      const struct air_varying *out = &vinfo->varyings[k];
+      unsigned s = out->slot - VARYING_SLOT_VAR0;
+      if (s >= 32 || !out->link)
+         continue;
+      for (unsigned i = 0; i < finfo->num_varyings; i++) {
+         const struct air_varying *in = &finfo->varyings[i];
+         if (in->link && !strcmp(in->link, out->link) && in->slot - VARYING_SLOT_VAR0 < 32) {
+            to[s] = (int)(in->slot - VARYING_SLOT_VAR0);
+            break;
+         }
+      }
+   }
+   unsigned next = 0;
+   for (unsigned k = 0; k < vinfo->num_varyings; k++) {
+      unsigned s = vinfo->varyings[k].slot - VARYING_SLOT_VAR0;
+      if (s >= 32 || to[s] >= 0)
+         continue;
+      while (next < 32 && taken[next])
+         next++;
+      if (next >= 32)
+         return -1;
+      to[s] = (int)next;
+      taken[next] = true;
+   }
+   for (unsigned k = 0; k < vinfo->num_varyings; k++) {
+      unsigned s = vinfo->varyings[k].slot - VARYING_SLOT_VAR0;
+      if (s >= 32 || to[s] == (int)s)
+         continue;
+      if (moved++ == 0 && first)
+         snprintf(first, first_size, "%s from varying %u to %d", vinfo->varyings[k].link ? vinfo->varyings[k].link
+                  : "(unnamed)", s, to[s]);
+   }
+   if (!apply || moved == 0)
+      return moved;
+   nir_foreach_shader_out_variable(var, vs) {
+      if (var->data.location < VARYING_SLOT_VAR0 || var->data.location >= VARYING_SLOT_VAR0 + 32)
+         continue;
+      int t = to[var->data.location - VARYING_SLOT_VAR0];
+      if (t >= 0)
+         var->data.location = VARYING_SLOT_VAR0 + t;
+   }
+   for (unsigned k = 0; k < vinfo->num_varyings; k++) {
+      unsigned s = vinfo->varyings[k].slot - VARYING_SLOT_VAR0;
+      if (s < 32 && to[s] >= 0)
+         vinfo->varyings[k].slot = VARYING_SLOT_VAR0 + to[s];
+   }
+   return moved;
 }
 
 static struct rwa_compute *
@@ -9702,6 +9787,26 @@ render_create(struct rwa_device *device,
          if (fragment_given)
             fragment_given->refused = 1;
          goto fail;
+      }
+      /* (2026-12-23) the two stages linked by name (link_varyings_by_name): HAKIOS_METAL_LINK_NAMES=1 (boot-arg
+       * metal_link_names=1) moves the vertex outputs; without it the pipelines whose stages disagree are only said
+       * (the first four, then every power of two) */
+      if (fragment_bitcode) {
+         static unsigned said;
+         char first[160] = "";
+         int moved = link_varyings_by_name(vs, &render->vinfo, &render->finfo, device->link_names, first,
+                                           sizeof(first));
+         if (moved != 0) {
+            unsigned n = __atomic_add_fetch(&said, 1, __ATOMIC_RELAXED);
+            if (n <= 4 || (n & (n - 1)) == 0)
+               console_line("metal: varyings by name: pipeline %s / %s (#%u): %d vertex output%s %s (first: %s)\n",
+                            vertex_entry ? vertex_entry : "(vertex)", fragment_entry ? fragment_entry : "(fragment)",
+                            n, moved < 0 ? 0 : moved, moved == 1 ? "" : "s",
+                            moved < 0 ? "cannot be placed in 32 slots, left as they were"
+                            : device->link_names ? "moved to the fragment stage's slots (metal_link_names=1)"
+                            : "in the wrong slot for the fragment stage, left there (metal_link_names=1 links them)",
+                            first[0] ? first : "-");
+         }
       }
       /*
        * The vertex attributes, which used to be the end of this road: a shader with a
