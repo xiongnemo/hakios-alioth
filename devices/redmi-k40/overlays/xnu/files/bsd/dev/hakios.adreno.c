@@ -105,6 +105,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/hakios.input.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/hakios.board.h>
 #include <vm/vm_kern.h>
@@ -2577,6 +2578,19 @@ static struct block gpu = { "gpu", 0x03d00000, 0x40000 };
 static uint32_t core_khz;               /* the 3D core's speed, as asked of the GMU */
 
 /*
+ * (2026-12-23) For System Check (an app reads them; its gpu.supply and gpu.hangs): which table of speeds and supply
+ * levels the GMU was given -- 1 the phone's own (gpu-opp-table_v2, gpu_opp=1), 0 the old alioth table, 2 another
+ * phone's -- and how many times the GPU has hung since the boot (hakios_gpu_recover: each "THE GPU HAS HUNG", brought
+ * back or not).
+ */
+static uint32_t hakios_gpu_supply = 2, hakios_gpu_hangs;
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_supply, CTLFLAG_RD | CTLFLAG_LOCKED, &hakios_gpu_supply, 0,
+    "the GPU's speeds and supply levels: 1 the phone's own (gpu_opp=1), 0 the old alioth table, 2 another phone's");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_hangs, CTLFLAG_RD | CTLFLAG_LOCKED, &hakios_gpu_hangs, 0,
+    "GPU hangs since the boot");
+
+/*
  * What the vendor's driver sends at this point (a6xx_hfi_start; Linux the same with fewer
  * levels): the table of speeds of the 3D core with the supply level each needs -- the phone's
  * stock levels (UMI: 305 through 587 MHz, ending at nominal level 256;
@@ -2666,6 +2680,7 @@ step_core_power(void)
 		    "the phone's own (gpu_opp=1: gpu-opp-table_v2, 305-670 MHz at LOW_SVS-NOM_L1)" :
 		    "the old table (370-670 MHz at MIN_SVS-NOM; gpu_opp=1 takes the phone's own)");
 	}
+	hakios_gpu_supply = alioth_dt ? 1 : alioth ? 0 : 2;
 	for (unsigned i = 0; i < perf.gpu_levels; i++) {
 		printf("adreno: %u: 3D core level %u: %u kHz, rail vote %#x\n", step, i, perf.gpu[i].khz, perf.gpu[i].vote);
 	}
@@ -5108,6 +5123,7 @@ hakios_gpu_recover(void)
 	bool ok;
 
 	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &minute);
+	hakios_gpu_hangs++;                     /* (kern.hakios.gpu_hangs, for System Check) */
 	if (gpu_recovered_at[2] != 0 && began - gpu_recovered_at[2] < minute) {
 		if (gpu_recoveries < 1000) {
 			printf("adreno: THE GPU HAS HUNG AGAIN: three times within a minute; it is not brought back any more\n");
