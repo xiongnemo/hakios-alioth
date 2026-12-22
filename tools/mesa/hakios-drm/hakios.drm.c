@@ -206,6 +206,7 @@ hakios_drm_first_fence_after(uint32_t after, uint32_t upto, uint32_t *first)
  */
 #define HAKIOS_MSM_GET_PARAM    0x00
 #define HAKIOS_MSM_GEM_NEW      0x02
+#define HAKIOS_MSM_GEM_INFO     0x03
 #define RD_KEEP                 64
 #define RD_DEPTH                4
 #define RD_RANGES               4096
@@ -230,6 +231,7 @@ struct rd_submit {                      /* the start of drm_msm_gem_submit */
 };
 struct rd_buffer {                      /* a buffer of this process, by handle */
 	uint64_t size;                  /* from DRM_MSM_GEM_NEW; 0: not made here (a surface) */
+	uint64_t iova;                  /* the kernel's answer to MSM_INFO_GET_IOVA; 0: not asked yet */
 	void *cpu;                      /* this dump's own mapping of it, made when first read */
 };
 struct rd_range {
@@ -291,7 +293,25 @@ rd_buffer_made(uint32_t handle, uint64_t size)
 		rd_buffer_count = count;
 	}
 	rd_buffers[handle].size = size;
+	rd_buffers[handle].iova = 0;
 	rd_buffers[handle].cpu = NULL;
+}
+
+/*
+ * Where a buffer of the submission is for the GPU. (2026-12-23) The first files were wrong: Mesa's msm submission
+ * leaves every buffer's `presumed` 0 (softpin: the addresses are in the packets already), so a command buffer was
+ * looked for at its offset alone, found in the first buffer at least that large -- vertex data written as the
+ * command stream -- and the kernel's hang address matched no stream. The address the kernel gave (GEM_INFO) instead.
+ */
+static uint64_t
+rd_bo_base(uint32_t i)
+{
+	uint32_t handle = rd_bos[i].handle;
+
+	if (handle < rd_buffer_count && rd_buffers[handle].iova != 0) {
+		return rd_buffers[handle].iova;
+	}
+	return rd_bos[i].presumed;
 }
 
 /* (before the kernel closes it: this dump's mapping goes first) */
@@ -315,10 +335,14 @@ rd_at(uint64_t iova, uint32_t dwords)
 {
 	for (uint32_t i = 0; i < rd_nr_bos; i++) {
 		uint32_t handle = rd_bos[i].handle;
+		uint64_t base;
 		struct rd_buffer *b;
 
-		if (handle >= rd_buffer_count || (b = &rd_buffers[handle])->size == 0 || iova < rd_bos[i].presumed ||
-		    iova + (uint64_t)dwords * 4 > rd_bos[i].presumed + b->size) {
+		if (handle >= rd_buffer_count || (b = &rd_buffers[handle])->size == 0 || b->iova == 0) {
+			continue;       /* (not made here, or its address never asked: nothing of it can be placed) */
+		}
+		base = b->iova;
+		if (iova < base || iova + (uint64_t)dwords * 4 > base + b->size) {
 			continue;
 		}
 		if (b->cpu == NULL) {
@@ -329,7 +353,7 @@ rd_at(uint64_t iova, uint32_t dwords)
 			}
 			b->cpu = cpu;
 		}
-		return (const uint32_t *)((const char *)b->cpu + (iova - rd_bos[i].presumed));
+		return (const uint32_t *)((const char *)b->cpu + (iova - base));
 	}
 	return NULL;
 }
@@ -407,7 +431,7 @@ rd_dump(const struct rd_submit *submit)
 	rd_range_count = 0;
 	for (uint32_t i = 0; i < submit->nr_cmds; i++) {
 		if (cmds[i].submit_idx < rd_nr_bos) {
-			rd_follow(rd_bos[cmds[i].submit_idx].presumed + cmds[i].submit_offset, cmds[i].size / 4, 0);
+			rd_follow(rd_bo_base(cmds[i].submit_idx) + cmds[i].submit_offset, cmds[i].size / 4, 0);
 		}
 	}
 	snprintf(path, sizeof(path), "%s/hkrd-%u.rd", tmp != NULL && *tmp != '\0' ? tmp : "/var/tmp", submit->fence);
@@ -434,7 +458,7 @@ rd_dump(const struct rd_submit *submit)
 			if (cmds[i].submit_idx >= rd_nr_bos) {
 				continue;
 			}
-			at = rd_bos[cmds[i].submit_idx].presumed + cmds[i].submit_offset;
+			at = rd_bo_base(cmds[i].submit_idx) + cmds[i].submit_offset;
 			uint32_t where[3] = { (uint32_t)at, cmds[i].size / 4, (uint32_t)(at >> 32) };
 			rd_section(file, RD_CMDSTREAM_ADDR, where, sizeof(where));
 		}
@@ -479,6 +503,15 @@ drmCommandWriteRead(int fd, unsigned long index, void *data, unsigned long size)
 		} else if (index == HAKIOS_MSM_GEM_NEW && size >= 16) {         /* { u64 size; u32 flags, handle; } */
 			pthread_mutex_lock(&rd_lock);
 			rd_buffer_made(((uint32_t *)data)[3], *(uint64_t *)data);
+			pthread_mutex_unlock(&rd_lock);
+		} else if (index == HAKIOS_MSM_GEM_INFO && size >= 16 &&       /* { u32 handle, info; u64 value; ... } */
+		    ((uint32_t *)data)[1] == 0x01) {                            /* MSM_INFO_GET_IOVA */
+			uint32_t handle = ((uint32_t *)data)[0];
+
+			pthread_mutex_lock(&rd_lock);
+			if (handle < rd_buffer_count && rd_buffers[handle].size != 0) {
+				rd_buffers[handle].iova = *(uint64_t *)((char *)data + 8);
+			}
 			pthread_mutex_unlock(&rd_lock);
 		} else if (index == HAKIOS_MSM_GET_PARAM && size >= 16) {       /* { u32 pipe, param; u64 value; } */
 			if (((uint32_t *)data)[1] == 0x01) {                    /* MSM_PARAM_GPU_ID */
