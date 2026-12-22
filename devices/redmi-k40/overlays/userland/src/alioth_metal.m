@@ -1817,6 +1817,527 @@ alioth_census_draw(id pipeline, NSUInteger primitive, const id *textures, unsign
 	}
 }
 
+/*
+ * (2026-12-23) metal_draw_trace=N (a boot-arg; a diagnostic, off by default): ONE FRAME'S WHOLE DRAW LIST, as
+ * "draw trace:" lines on the console. Yamanote Rush (Unity, URP) draws its UI hints nowhere while its other text
+ * draws, and Unity's UI masks are stencil work -- but the census above says each pass SHAPE once (metal_stats=1) and
+ * nothing of the draws inside a pass or the state each is made with. So about N seconds after the process's first
+ * command buffer, one frame -- from a present (-presentDrawable:) to the next, or the next 8 command buffers in a
+ * process that does not present -- is said whole, in the order it is encoded:
+ *   - each render pass: its attachments (MTLPixelFormat, sample count, size, load and store actions, clear values,
+ *     resolves and how), its draws counted at its end with its final depth/stencil store actions;
+ *   - each draw: its pipeline -- each stage's function name and the FNV-1a of its AIR and name, which is the HASH of
+ *     metal_dump_air=1's air-NAME-HASH.bc (Unity names every function xlatMtlMain) --, primitive, counts, cull mode
+ *     and winding, the depth/stencil state (compare and write; per face the stencil compare, its fail / depth-fail /
+ *     pass operations, read and write masks) with the reference values in force, each colour attachment's blend and
+ *     write mask, the scissor and viewport, and the fragment stage's textures and samplers;
+ *   - each compute dispatch (its kernel, its grid) and each blit (its kind).
+ * A texture is "#" and six hex digits of its address, so a render target can be followed to where it is sampled. A
+ * copy goes to drawtrace-PID-K.txt in the process's temporary directory: a frame of many draws is many lines, and the
+ * console may lose some of them.
+ * The second trigger: a file named hk-draw-trace appearing in that same temporary directory records the next frame --
+ * looked for at most once a second, at a -commit, and taken away when seen, so making it again asks again: a frame
+ * later in a game, at the screen in question. metal_draw_trace=file: that trigger only.
+ * Off, it costs one test of alioth_trace_live at each draw (one at each pass, dispatch and blit) and one at each
+ * -commit; the -presentDrawable: hooks are installed only when it is on. Every Metal process of the boot traces unless
+ * metal_draw_trace_procs=NAME[,NAME...] names some (alioth_trace_proc_named; metal_procs= says which system programs
+ * get the device, not which trace).
+ */
+#include <sys/stat.h>
+#include <sys/uio.h>
+
+enum { TRACE_OFF, TRACE_TIMED, TRACE_FILE };
+#define ALIOTH_TRACE_LINES 4000         /* lines a frame says at most (the frame's ends are said past them) */
+static int alioth_trace_live;           /* a frame is being said: the one test a draw makes */
+static int alioth_trace_mode;           /* TRACE_TIMED (N s, and the file) or TRACE_FILE; set once, at the load */
+static unsigned alioth_trace_seconds;
+static uint64_t alioth_trace_second;    /* mach ticks in a second */
+static char alioth_trace_dir[900], alioth_trace_file[1024];
+static os_unfair_lock alioth_trace_lock = OS_UNFAIR_LOCK_INIT;          /* the frame's state below */
+static os_unfair_lock alioth_trace_out_lock = OS_UNFAIR_LOCK_INIT;      /* its file copy: written, opened, closed */
+static struct {
+	uint64_t first, due, next_look, pending_since, began;
+	int pending;                    /* TRACE_TIMED / TRACE_FILE: a frame is asked for; 0: none */
+	BOOL timed_done, by_present;    /* the N s frame was taken; this frame ends at a present (not 8 buffers) */
+	unsigned presents, buffers, frames;
+	unsigned lines, passes, draws, dispatches, blits;
+	int out;                        /* the frame's file copy; -1: none */
+	ino_t seen_ino;                 /* a trigger file that could not be taken away, so it asks once */
+	time_t seen_mtime;
+} alioth_trace = { .out = -1 };
+static __thread int alioth_trace_presenting;    /* (a present's hooks inside one another count once) */
+
+/* (2026-12-23, metal_draw_trace=N) what a draw's line says of its pipeline, made with it only while the trace is on:
+ * each stage's function name and the FNV-1a of its AIR and name (as air_metal.c's module_hash, metal_dump_air=1's file
+ * name; a kernel in stage[0]), and what its descriptor gave of the colour attachments, the blend and the formats */
+struct alioth_trace_pipe {
+	char stage[2][96];
+	unsigned color_count, sample_count, depth_format, stencil_format;
+	unsigned color_format[8];
+	struct rwa_color_blend blend[8];
+};
+
+static void
+alioth_trace_stage(char *out, size_t room, id function, NSData *air)
+{
+	const char *name = function != nil ? [[function name] UTF8String] : NULL;
+	const uint8_t *b = air != nil ? (const uint8_t *)[air bytes] : NULL;
+	size_t n = air != nil ? [air length] : 0;
+	uint64_t h = 14695981039346656037ull;
+
+	if (function == nil) {
+		snprintf(out, room, "none");
+		return;
+	}
+	for (size_t i = 0; b != NULL && i < n; i++) {
+		h = (h ^ b[i]) * 1099511628211ull;
+	}
+	for (const char *p = name; p != NULL && *p != '\0'; p++) {
+		h = (h ^ (uint8_t)*p) * 1099511628211ull;
+	}
+	snprintf(out, room, "%s-%016llx", name != NULL ? name : "?", (unsigned long long)h);
+}
+
+/* a render pipeline's (from -newRenderPipelineStateWithDescriptor:'s shape and stages); freed with the pipeline */
+static struct alioth_trace_pipe *
+alioth_trace_pipe_render(const struct rwa_render_shape *shape, id vertex, NSData *vertex_air, id fragment,
+    NSData *fragment_air)
+{
+	struct alioth_trace_pipe *p = calloc(1, sizeof(*p));
+
+	if (p == NULL) {
+		return NULL;
+	}
+	alioth_trace_stage(p->stage[0], sizeof(p->stage[0]), vertex, vertex_air);
+	alioth_trace_stage(p->stage[1], sizeof(p->stage[1]), fragment, fragment_air);
+	p->color_count = MIN(shape->color_count, 8u);
+	p->sample_count = shape->sample_count;
+	p->depth_format = shape->depth_format;
+	p->stencil_format = shape->stencil_format;
+	memcpy(p->color_format, shape->color_format, sizeof(p->color_format));
+	memcpy(p->blend, shape->color_blend, sizeof(p->blend));
+	return p;
+}
+
+static unsigned
+alioth_trace_id(id object)
+{
+	return (unsigned)(((uintptr_t)object >> 4) & 0xffffff);
+}
+
+/* a texture in a trace line: its "#" name, MTLPixelFormat, sample count, size; its type when not 2D, memoryless */
+static void
+alioth_trace_texture(char *line, size_t room, size_t *used, id texture)
+{
+	id<MTLTexture> t = texture;
+
+	if (t == nil) {
+		alioth_census_add(line, room, used, "none");
+		return;
+	}
+	if (![t respondsToSelector:@selector(pixelFormat)] || ![t respondsToSelector:@selector(storageMode)]) {
+		alioth_census_add(line, room, used, "#%06x a %s", alioth_trace_id(t), object_getClassName(t));
+		return;
+	}
+	alioth_census_add(line, room, used, "#%06x %lu x%lu %lux%lu", alioth_trace_id(t),
+	    (unsigned long)[t pixelFormat], (unsigned long)[t sampleCount], (unsigned long)[t width],
+	    (unsigned long)[t height]);
+	if ([t textureType] != MTLTextureType2D && [t textureType] != MTLTextureType2DMultisample) {
+		alioth_census_add(line, room, used, " type %lu", (unsigned long)[t textureType]);
+	}
+	if ([t storageMode] == MTLStorageModeMemoryless) {
+		alioth_census_add(line, room, used, " memoryless");
+	}
+}
+
+/* a bound sampler: its filters (N nearest, L linear; mip - none), address modes, compare function when it has one */
+static void
+alioth_trace_sampler(char *line, size_t room, size_t *used, unsigned index, id sampler)
+{
+	static const char filter[] = "NLB", mip[] = "-NL";
+	MTLSamplerDescriptor *d = [sampler respondsToSelector:@selector(aliothDescriptor)] ?
+	    [(id<AliothCensusState>)sampler aliothDescriptor] : nil;
+
+	if (d == nil) {
+		alioth_census_add(line, room, used, " [%u] #%06x", index, alioth_trace_id(sampler));
+		return;
+	}
+	alioth_census_add(line, room, used, " [%u] min %c mag %c mip %c addr %lu,%lu", index,
+	    filter[[d minFilter] % 3], filter[[d magFilter] % 3], mip[[d mipFilter] % 3],
+	    (unsigned long)[d sAddressMode], (unsigned long)[d tAddressMode]);
+	if ([d compareFunction] != MTLCompareFunctionNever) {
+		alioth_census_add(line, room, used, " compare %lu", (unsigned long)[d compareFunction]);
+	}
+}
+
+/* One sentence of the trace: on the console (rw_print, "draw trace:"), split at a "; " where it would not fit
+ * rw_print's line, and whole into the frame's file copy. The first ALIOTH_TRACE_LINES a frame; `always` past them. */
+static void alioth_trace_say(BOOL always, const char *format, ...) __attribute__((format(printf, 2, 3)));
+static void
+alioth_trace_say(BOOL always, const char *format, ...)
+{
+	char text[2400];
+	va_list ap;
+	size_t n, at = 0;
+	unsigned line = __atomic_add_fetch(&alioth_trace.lines, 1, __ATOMIC_RELAXED);
+
+	if (!always && line > ALIOTH_TRACE_LINES) {
+		if (line == ALIOTH_TRACE_LINES + 1) {
+			rw_print("draw trace: more than %u lines in this frame: the rest are not said\n",
+			    ALIOTH_TRACE_LINES);
+		}
+		return;
+	}
+	va_start(ap, format);
+	vsnprintf(text, sizeof(text), format, ap);
+	va_end(ap);
+	n = strlen(text);
+	os_unfair_lock_lock(&alioth_trace_out_lock);
+	if (alioth_trace.out >= 0) {
+		struct iovec v[2] = { { text, n }, { "\n", 1 } };
+
+		(void)writev(alioth_trace.out, v, 2);
+	}
+	os_unfair_lock_unlock(&alioth_trace_out_lock);
+	for (BOOL first = YES; at < n; first = NO) {
+		size_t take = MIN(n - at, (size_t)880);
+
+		for (size_t k = take; at + take < n && k > 600; k--) {
+			if (text[at + k - 2] == ';' && text[at + k - 1] == ' ') {
+				take = k;
+				break;
+			}
+		}
+		rw_print("draw trace: %s%.*s\n", first ? "" : "... ", (int)take, text + at);
+		at += take;
+	}
+}
+
+/* a blit encoder's copy, fill or mipmaps (AliothMetalBlit's kinds, in their order): what from, what into */
+static void
+alioth_trace_blit(int kind, id source, id destination, id buffer)
+{
+	static const char *const kinds[] = { "fill", "buffer to buffer", "buffer to texture", "texture to buffer",
+	    "texture to texture", "mipmaps", "resolve" };
+	char line[700];
+	size_t used = 0;
+	id ends[2] = { source, destination };
+
+	__atomic_add_fetch(&alioth_trace.blits, 1, __ATOMIC_RELAXED);
+	alioth_census_add(line, sizeof(line), &used, "blit (command buffer #%06x): %s", alioth_trace_id(buffer),
+	    kind >= 0 && kind < (int)(sizeof(kinds) / sizeof(kinds[0])) ? kinds[kind] : "?");
+	for (unsigned i = 0; i < 2; i++) {
+		if (ends[i] == nil) {
+			continue;
+		}
+		alioth_census_add(line, sizeof(line), &used, "%s", i == 0 ? " from " : " into ");
+		if ([ends[i] respondsToSelector:@selector(pixelFormat)]) {
+			alioth_trace_texture(line, sizeof(line), &used, ends[i]);
+		} else {
+			alioth_census_add(line, sizeof(line), &used, "buffer #%06x of %lu bytes",
+			    alioth_trace_id(ends[i]), [ends[i] respondsToSelector:@selector(length)] ?
+			    (unsigned long)[ends[i] length] : 0ul);
+		}
+	}
+	alioth_trace_say(NO, "%s", line);
+}
+
+/* a frame begins (alioth_trace_lock held): its file opened, its legend said; from now on every draw says itself */
+static void
+alioth_trace_begin(BOOL by_present, uint64_t now)
+{
+	char path[1100];
+	int out;
+
+	alioth_trace.by_present = by_present;
+	alioth_trace.buffers = 0;
+	alioth_trace.began = now;
+	alioth_trace.passes = alioth_trace.draws = alioth_trace.dispatches = alioth_trace.blits = 0;
+	__atomic_store_n(&alioth_trace.lines, 0, __ATOMIC_RELAXED);
+	alioth_trace.frames++;
+	snprintf(path, sizeof(path), "%sdrawtrace-%d-%u.txt", alioth_trace_dir, (int)getpid(), alioth_trace.frames);
+	out = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+	os_unfair_lock_lock(&alioth_trace_out_lock);
+	alioth_trace.out = out;
+	os_unfair_lock_unlock(&alioth_trace_out_lock);
+	alioth_trace_say(YES, "frame %u of %s begins (%s), %s; a copy in %s", alioth_trace.frames, getprogname(),
+	    alioth_trace.pending == TRACE_TIMED ? "the time after the first command buffer" : "hk-draw-trace appeared",
+	    by_present ? "from this present to the next" : "the next 8 command buffers (no present seen)",
+	    out >= 0 ? path : "no file (it could not be made)");
+	alioth_trace_say(YES, "legend: MTLPixelFormat numbers; load 0 dontcare 1 load 2 clear; store 0 dontcare "
+	    "1 store 2 resolve 3 store+resolve 4 unknown; primitive 0 point 1 line 2 line strip 3 triangle 4 triangle "
+	    "strip; cull 0 none 1 front 2 back; compare 0 never 1 less 2 equal 3 lessequal 4 greater 5 notequal "
+	    "6 greaterequal 7 always");
+	alioth_trace_say(YES, "legend: depth/stencil state \"depth C[ w], front|back stencil C SF/DF/PASS rRM wWM\" "
+	    "-- operations 0 keep 1 zero 2 replace 3 incr-clamp 4 decr-clamp 5 invert 6 incr-wrap 7 decr-wrap; blend "
+	    "\"rgb SRC/DST op O alpha SRC/DST op O\" MTLBlendFactor / MTLBlendOperation numbers; mask "
+	    "MTLColorWriteMask (8 red 4 green 2 blue 1 alpha); P.D = pass P's draw D of this frame");
+	alioth_trace.pending = 0;
+	__atomic_store_n(&alioth_trace_live, 1, __ATOMIC_RELEASE);
+}
+
+/* ... and ends (alioth_trace_lock held) */
+static void
+alioth_trace_end(const char *why)
+{
+	unsigned lines = __atomic_load_n(&alioth_trace.lines, __ATOMIC_RELAXED);
+
+	__atomic_store_n(&alioth_trace_live, 0, __ATOMIC_RELEASE);
+	alioth_trace_say(YES, "frame %u ends (%s): %u render passes, %u draws, %u dispatches, %u blits; %u command "
+	    "buffers committed in it%s", alioth_trace.frames, why, alioth_trace.passes, alioth_trace.draws,
+	    alioth_trace.dispatches, alioth_trace.blits, alioth_trace.buffers,
+	    lines > ALIOTH_TRACE_LINES ? "; lines past the limit were not said" : "");
+	os_unfair_lock_lock(&alioth_trace_out_lock);
+	if (alioth_trace.out >= 0) {
+		close(alioth_trace.out);
+	}
+	alioth_trace.out = -1;
+	os_unfair_lock_unlock(&alioth_trace_out_lock);
+}
+
+/* the trigger file there? Taken away when it is (so making it again asks again); one that cannot be taken away (made
+ * by another user) asks once, and again only when it is made anew */
+static BOOL
+alioth_trace_file_seen(void)
+{
+	struct stat st;
+
+	if (stat(alioth_trace_file, &st) != 0) {
+		alioth_trace.seen_ino = 0;
+		return NO;
+	}
+	if (unlink(alioth_trace_file) == 0) {
+		return YES;
+	}
+	if (st.st_ino == alioth_trace.seen_ino && st.st_mtime == alioth_trace.seen_mtime) {
+		return NO;
+	}
+	alioth_trace.seen_ino = st.st_ino;
+	alioth_trace.seen_mtime = st.st_mtime;
+	return YES;
+}
+
+/* -commit's part (the boot-arg on): the first command buffer's time; a frame asked for (the time, the file looked for
+ * once a second) begun here when no present comes; one that counts command buffers ended at the 8th */
+static void
+alioth_trace_commit(id buffer)
+{
+	uint64_t now = mach_absolute_time();
+
+	os_unfair_lock_lock(&alioth_trace_lock);
+	if (alioth_trace.first == 0) {
+		alioth_trace.first = now;
+		alioth_trace.due = alioth_trace_seconds != 0 ? now + alioth_trace_seconds * alioth_trace_second : 0;
+		alioth_trace.next_look = now;
+	}
+	if (__atomic_load_n(&alioth_trace_live, __ATOMIC_RELAXED)) {
+		alioth_trace.buffers++;
+		alioth_trace_say(NO, "command buffer #%06x committed (%u in this frame)", alioth_trace_id(buffer),
+		    alioth_trace.buffers);
+		if (!alioth_trace.by_present && alioth_trace.buffers >= 8) {
+			alioth_trace_end("8 command buffers");
+		} else if (alioth_trace.by_present && now - alioth_trace.began > 4 * alioth_trace_second) {
+			alioth_trace_end("no present in 4 s");
+		}
+		os_unfair_lock_unlock(&alioth_trace_lock);
+		return;
+	}
+	if (alioth_trace.pending == 0 && alioth_trace.due != 0 && !alioth_trace.timed_done && now >= alioth_trace.due) {
+		alioth_trace.pending = TRACE_TIMED;
+		alioth_trace.timed_done = YES;
+		alioth_trace.pending_since = now;
+	}
+	if (alioth_trace.pending == 0 && now >= alioth_trace.next_look) {
+		alioth_trace.next_look = now + alioth_trace_second;
+		if (alioth_trace_file_seen()) {
+			alioth_trace.pending = TRACE_FILE;
+			alioth_trace.pending_since = now;
+		}
+	}
+	/* (a process that presents begins at its next present; one that has not presented, or not for 2 s, here) */
+	if (alioth_trace.pending != 0 && (alioth_trace.presents == 0 || now - alioth_trace.pending_since >
+	    2 * alioth_trace_second)) {
+		alioth_trace_begin(NO, now);
+	}
+	os_unfair_lock_unlock(&alioth_trace_lock);
+}
+
+/* a command buffer's -presentDrawable: (the hooks below): a frame asked for begins, one being said ends */
+static void
+alioth_trace_present(id buffer)
+{
+	uint64_t now = mach_absolute_time();
+
+	os_unfair_lock_lock(&alioth_trace_lock);
+	alioth_trace.presents++;
+	if (__atomic_load_n(&alioth_trace_live, __ATOMIC_RELAXED)) {
+		alioth_trace_say(YES, "present, in command buffer #%06x", alioth_trace_id(buffer));
+		alioth_trace_end(alioth_trace.by_present ? "at the next present" : "at a present");
+	} else if (alioth_trace.pending != 0) {
+		alioth_trace_begin(YES, now);
+		alioth_trace_say(YES, "present, in command buffer #%06x (the frame's start)", alioth_trace_id(buffer));
+	}
+	os_unfair_lock_unlock(&alioth_trace_lock);
+}
+
+/* _MTLCommandBuffer's three presents, each told to the trace first and then run as Metal has them: added to
+ * AliothMetalCommandBuffer (which has none of its own) only with the boot-arg on, so without it nothing is in the
+ * way */
+static void (*alioth_trace_super_present)(id, SEL, id);
+static void (*alioth_trace_super_present_at)(id, SEL, id, CFTimeInterval);
+static void (*alioth_trace_super_present_after)(id, SEL, id, CFTimeInterval);
+
+static void
+alioth_trace_present_hook(id self, SEL cmd, id drawable)
+{
+	if (alioth_trace_presenting++ == 0) {
+		alioth_trace_present(self);
+	}
+	alioth_trace_super_present(self, cmd, drawable);
+	alioth_trace_presenting--;
+}
+
+static void
+alioth_trace_present_at_hook(id self, SEL cmd, id drawable, CFTimeInterval time)
+{
+	if (alioth_trace_presenting++ == 0) {
+		alioth_trace_present(self);
+	}
+	alioth_trace_super_present_at(self, cmd, drawable, time);
+	alioth_trace_presenting--;
+}
+
+static void
+alioth_trace_present_after_hook(id self, SEL cmd, id drawable, CFTimeInterval duration)
+{
+	if (alioth_trace_presenting++ == 0) {
+		alioth_trace_present(self);
+	}
+	alioth_trace_super_present_after(self, cmd, drawable, duration);
+	alioth_trace_presenting--;
+}
+
+static unsigned
+alioth_trace_hooks(void)
+{
+	Class mine = objc_getClass("AliothMetalCommandBuffer");
+	Class base = mine != Nil ? class_getSuperclass(mine) : Nil;
+	const char *names[3] = { "presentDrawable:", "presentDrawable:atTime:",
+	    "presentDrawable:afterMinimumDuration:" };
+	IMP hooks[3] = { (IMP)alioth_trace_present_hook, (IMP)alioth_trace_present_at_hook,
+	    (IMP)alioth_trace_present_after_hook };
+	void **supers[3] = { (void **)&alioth_trace_super_present, (void **)&alioth_trace_super_present_at,
+	    (void **)&alioth_trace_super_present_after };
+	unsigned hooked = 0;
+
+	for (unsigned i = 0; base != Nil && i < 3; i++) {
+		SEL sel = sel_registerName(names[i]);
+		Method m = class_getInstanceMethod(base, sel);
+
+		if (m == NULL) {
+			continue;
+		}
+		*supers[i] = (void *)method_getImplementation(m);
+		if (class_addMethod(mine, sel, hooks[i], method_getTypeEncoding(m))) {
+			hooked++;
+		}
+	}
+	return hooked;
+}
+
+/* metal_draw_trace_procs=NAME[,NAME...]: whether this process is one to trace -- its name (getprogname) contains one
+ * of the NAMEs, as hakios.drm.c's hkdrm_rd=NAME picks its processes; without it every Metal process is, and the other
+ * Metal apps of a boot (a Flutter app's frame is hundreds of lines too) then share the console with the one asked
+ * about */
+static BOOL
+alioth_trace_proc_named(const char *args)
+{
+	const char *at, *me = getprogname();
+	char names[256];
+	size_t n;
+
+	for (at = args; (at = strstr(at, "metal_draw_trace_procs=")) != NULL; at++) {
+		if (at == args || at[-1] == ' ') {
+			break;
+		}
+	}
+	if (at == NULL) {
+		return YES;
+	}
+	at += strlen("metal_draw_trace_procs=");
+	n = MIN(strcspn(at, " "), sizeof(names) - 1);
+	memcpy(names, at, n);
+	names[n] = '\0';
+	for (char *rest = NULL, *name = strtok_r(names, ",", &rest); name != NULL; name = strtok_r(NULL, ",", &rest)) {
+		if (*name != '\0' && me != NULL && strstr(me, name) != NULL) {
+			return YES;
+		}
+	}
+	return NO;
+}
+
+/* at the library's load (mesa_available), with the boot-args: metal_draw_trace=N (seconds, 1-86400) or =file */
+static void
+alioth_trace_setup(const char *args)
+{
+	const char *at, *tmp = getenv("TMPDIR");
+	char *end = NULL;
+	unsigned long n = 0;
+	size_t len;
+	int mode;
+
+	for (at = args; (at = strstr(at, "metal_draw_trace=")) != NULL; at++) {
+		if (at == args || at[-1] == ' ') {
+			break;
+		}
+	}
+	if (at == NULL) {
+		return;
+	}
+	at += strlen("metal_draw_trace=");
+	if (strncmp(at, "file", 4) == 0 && (at[4] == '\0' || at[4] == ' ')) {
+		mode = TRACE_FILE;
+	} else if ((n = strtoul(at, &end, 10)) != 0 && end != at && (*end == '\0' || *end == ' ')) {
+		mode = TRACE_TIMED;
+		alioth_trace_seconds = (unsigned)MIN(n, 86400ul);
+	} else {
+		rw_print("metal_draw_trace=%.*s: not a number of seconds (1-86400) or \"file\": no trace\n",
+		    (int)MIN(strcspn(at, " "), (size_t)16), at);
+		return;
+	}
+	if (!alioth_trace_proc_named(args)) {
+		return;         /* (not one of metal_draw_trace_procs=: nothing armed, nothing said) */
+	}
+	alioth_trace_mode = mode;
+	if (tmp != NULL && tmp[0] != '\0') {
+		strlcpy(alioth_trace_dir, tmp, sizeof(alioth_trace_dir));
+	} else if ((len = confstr(_CS_DARWIN_USER_TEMP_DIR, alioth_trace_dir, sizeof(alioth_trace_dir))) == 0 ||
+	    len > sizeof(alioth_trace_dir)) {
+		strlcpy(alioth_trace_dir, "/tmp/", sizeof(alioth_trace_dir));
+	}
+	len = strlen(alioth_trace_dir);
+	if (len != 0 && alioth_trace_dir[len - 1] != '/' && len + 1 < sizeof(alioth_trace_dir)) {
+		alioth_trace_dir[len] = '/';
+		alioth_trace_dir[len + 1] = '\0';
+	}
+	snprintf(alioth_trace_file, sizeof(alioth_trace_file), "%shk-draw-trace", alioth_trace_dir);
+
+	mach_timebase_info_data_t tb;
+
+	mach_timebase_info(&tb);
+	alioth_trace_second = tb.numer != 0 ? 1000000000ull * tb.denom / tb.numer : 24000000ull;
+	unsigned hooked = alioth_trace_hooks();
+
+	if (alioth_trace_mode == TRACE_TIMED) {
+		rw_print("metal_draw_trace=%u: one frame's draws as \"draw trace:\" lines %u s after the first command "
+		    "buffer, and the next frame whenever %s appears (presents hooked: %u of 3)\n", alioth_trace_seconds,
+		    alioth_trace_seconds, alioth_trace_file, hooked);
+	} else {
+		rw_print("metal_draw_trace=file: the next frame's draws as \"draw trace:\" lines whenever %s appears "
+		    "(presents hooked: %u of 3)\n", alioth_trace_file, hooked);
+	}
+}
+
 static id
 alioth_next_drawable(id layer, SEL selector)
 {
@@ -3246,6 +3767,8 @@ mesa_available(void)
 			metal_upload_split = true;
 			rw_print("metal_upload=1: texture writes copy their bytes outside the library's lock\n");
 		}
+		/* (2026-12-23) metal_draw_trace=N / =file: one frame's draw list (alioth_trace_setup above says why) */
+		alioth_trace_setup(args);
 		if ((at = strstr(args, "metal_fd_debug=")) != NULL) {
 			char flags[64];
 			size_t n = 0;
@@ -4223,7 +4746,11 @@ struct gem_close { uint32_t handle, pad; };
 	 * out from its reflection at the first ask (-aliothWrittenSlots:textures:) */
 	uint64_t _written[2];
 	int _writtenKnown;
+	struct alioth_trace_pipe *_trace;       /* (2026-12-23, metal_draw_trace=N) its kernel's name; NULL: off */
 }
+/* (2026-12-23, metal_draw_trace=N) what a dispatch's line says of it, kept (and freed) by it; NULL when not kept */
+- (void)aliothTraceKeep:(struct alioth_trace_pipe *)trace;
+- (const struct alioth_trace_pipe *)aliothTrace;
 @end
 
 /* One recorded dispatch. Metal's rule is that nothing runs until the command buffer is
@@ -4481,8 +5008,12 @@ alioth_linked_functions(id device, SEL call, id descriptor)
 	struct rwa_render_info _info;
 	uint64_t _written[2][2];        /* (12-09, metal_nocopy=1) as the compute pipeline's, [stage][buffers, textures] */
 	int _writtenKnown;
+	struct alioth_trace_pipe *_trace;       /* (2026-12-23, metal_draw_trace=N) its stages, blend; NULL: off */
 }
 - (struct rwa_render *)render;
+/* (2026-12-23, metal_draw_trace=N) what a draw's line says of it, kept (and freed) by it; NULL when not kept */
+- (void)aliothTraceKeep:(struct alioth_trace_pipe *)trace;
+- (const struct alioth_trace_pipe *)aliothTrace;
 /* (the K40's) Metal's pipeline reflection of it, autoreleased; nil when the library has none */
 - (id)aliothReflection;
 /* (12-09, metal_nocopy=1) the buffer (or texture) slots of a stage (0 vertex, 1 fragment) it may write, one bit each */
@@ -5639,10 +6170,17 @@ alioth_metal_plugin_strict_once(void)
 	if (shape.color_count > 0) {
 		rw_blend_result(info.blend_enabled_mask, info.color_write_masks);
 	}
-	return [[AliothMetalRenderPipeline alloc] initWithAliothDevice:self
-								 render:render
-								   info:&info
-							     descriptor:descriptor];
+	AliothMetalRenderPipeline *pipeline = [[AliothMetalRenderPipeline alloc] initWithAliothDevice:self
+											       render:render
+												 info:&info
+											   descriptor:descriptor];
+
+	/* (2026-12-23, metal_draw_trace=N) what its draws' lines say of it -- the stages as made (a refused fold's are
+	 * Metal's own specialisation): only while the trace is on */
+	if (pipeline != nil && alioth_trace_mode != TRACE_OFF) {
+		[pipeline aliothTraceKeep:alioth_trace_pipe_render(&shape, vertex, vertex_air, fragment, fragment_air)];
+	}
+	return pipeline;
 }
 
 /* (the K40's) with Metal's reflection of what was built, which SpriteKit and SceneKit bind by:
@@ -6495,10 +7033,23 @@ alioth_metal_plugin_strict_once(void)
 		 * which construct it refused, and an application can act on that. */
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
 	}
-	return [[AliothMetalComputePipeline alloc] initWithAliothDevice:self
-								 compute:compute
-								    info:&info
-							      descriptor:descriptor];
+	AliothMetalComputePipeline *pipeline = [[AliothMetalComputePipeline alloc] initWithAliothDevice:self
+												compute:compute
+												   info:&info
+											     descriptor:descriptor];
+
+	/* (2026-12-23, metal_draw_trace=N) its kernel's name and hash, for its dispatches' lines: only while the
+	 * trace is on */
+	if (pipeline != nil && alioth_trace_mode != TRACE_OFF) {
+		struct alioth_trace_pipe *p = calloc(1, sizeof(*p));
+
+		if (p != NULL) {
+			alioth_trace_stage(p->stage[0], sizeof(p->stage[0]), function, air);
+			snprintf(p->stage[1], sizeof(p->stage[1]), "none");
+		}
+		[pipeline aliothTraceKeep:p];
+	}
+	return pipeline;
 }
 
 - (id)fail:(NSError **)error with:(NSString *)reason
@@ -9682,6 +10233,7 @@ alioth_written_slots(const struct rwa_argument *args, unsigned count, uint64_t w
 	if (_compute != NULL) {
 		mesa.compute_destroy(_compute);
 	}
+	free(_trace);           /* (2026-12-23, metal_draw_trace=N; NULL without it) */
 	[super dealloc];
 }
 
@@ -9689,6 +10241,14 @@ alioth_written_slots(const struct rwa_argument *args, unsigned count, uint64_t w
 {
 	return _compute;
 }
+
+- (void)aliothTraceKeep:(struct alioth_trace_pipe *)trace
+{
+	free(_trace);
+	_trace = trace;
+}
+
+- (const struct alioth_trace_pipe *)aliothTrace { return _trace; }
 
 - (id)aliothReflection
 {
@@ -9769,10 +10329,19 @@ alioth_written_slots(const struct rwa_argument *args, unsigned count, uint64_t w
 	if (_render != NULL) {
 		mesa.render_destroy(_render);
 	}
+	free(_trace);           /* (2026-12-23, metal_draw_trace=N; NULL without it) */
 	[super dealloc];
 }
 
 - (struct rwa_render *)render { return _render; }
+
+- (void)aliothTraceKeep:(struct alioth_trace_pipe *)trace
+{
+	free(_trace);
+	_trace = trace;
+}
+
+- (const struct alioth_trace_pipe *)aliothTrace { return _trace; }
 
 /* (12-09, metal_nocopy=1) the slots a stage stores to (alioth_written_slots); every slot when it cannot be told */
 - (uint64_t)aliothWrittenSlots:(unsigned)stage textures:(BOOL)textures
@@ -11865,6 +12434,11 @@ alioth_half_texels16(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t
 	if (__atomic_load_n(&alioth_ycbcr_live, __ATOMIC_RELAXED) != 0) {
 		[self aliothYCbCrRefresh];      /* (12-07, R-9 G3: on the committing thread, before the buffer is run) */
 	}
+	/* (2026-12-23, metal_draw_trace=N) the trace's clock, its trigger file, a frame's start or end
+	 * (alioth_trace_commit) */
+	if (__builtin_expect(alioth_trace_mode != TRACE_OFF, 0)) {
+		alioth_trace_commit(self);
+	}
 	[_queue aliothCommitInOrder:self];
 }
 
@@ -13792,6 +14366,7 @@ alioth_bind_slot(id *slot, id object)
 	unsigned _vertexTextureCount, _vertexSamplerCount;
 	BOOL _complained;
 	BOOL _drew, _ended;     /* (the K40's: a draw was recorded; -endEncoding has run) */
+	unsigned _tracePass, _traceDraws;       /* (2026-12-23, metal_draw_trace=N) its number in a frame; draws */
 }
 
 /* (the K40's) The texture a pass draws into for an attachment's texture, level, slice and depthPlane:
@@ -14166,7 +14741,229 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 		alioth_pass_mixed(_color, _colorCount, _depth, _renderWidth, _renderHeight, &_areaWidth, &_areaHeight);
 	}
 	alioth_pass_census(descriptor, _tileMask);
+	/* (2026-12-23, metal_draw_trace=N) the pass's line, while a frame is said */
+	if (__builtin_expect(alioth_trace_live, 0)) {
+		[self aliothTracePass:descriptor];
+	}
 	return self;
+}
+
+/* (2026-12-23, metal_draw_trace=N) the pass's and the draw's trace lines below are built in `line` with this */
+#define TRACE_ADD(...) alioth_census_add(line, sizeof(line), &used, __VA_ARGS__)
+
+/* (2026-12-23, metal_draw_trace=N) this pass's line: its attachments as the descriptor names them (the textures the
+ * application made, not the views and resolve targets this encoder draws into, so they match its draws' textures) */
+- (void)aliothTracePass:(MTLRenderPassDescriptor *)descriptor
+{
+	char line[2000];
+	size_t used = 0;
+
+	_tracePass = __atomic_add_fetch(&alioth_trace.passes, 1, __ATOMIC_RELAXED);
+	TRACE_ADD("pass %u (command buffer #%06x, its pass %u):", _tracePass, alioth_trace_id(_commandBuffer), _pass);
+	for (unsigned i = 0; i < 8; i++) {
+		MTLRenderPassColorAttachmentDescriptor *a = [[descriptor colorAttachments] objectAtIndexedSubscript:i];
+		id t = [a texture];
+
+		if (t == nil) {
+			continue;
+		}
+		TRACE_ADD(" colour %u ", i);
+		alioth_trace_texture(line, sizeof(line), &used, t);
+		TRACE_ADD(" load %lu store %lu", (unsigned long)[a loadAction], (unsigned long)[a storeAction]);
+		if ([a loadAction] == MTLLoadActionClear) {
+			MTLClearColor c = [a clearColor];
+
+			TRACE_ADD(" clear %g,%g,%g,%g", c.red, c.green, c.blue, c.alpha);
+		}
+		if ([a level] != 0 || [a slice] != 0) {
+			TRACE_ADD(" level %lu slice %lu", (unsigned long)[a level], (unsigned long)[a slice]);
+		}
+		if ([a resolveTexture] != nil) {
+			TRACE_ADD(" -> resolve ");
+			alioth_trace_texture(line, sizeof(line), &used, [a resolveTexture]);
+			TRACE_ADD("%s", (_tileMask & (1u << i)) != 0 ? " in the tiles" : " by a blit");
+		}
+		TRACE_ADD(";");
+	}
+	MTLRenderPassDepthAttachmentDescriptor *za = [descriptor depthAttachment];
+	MTLRenderPassStencilAttachmentDescriptor *sa = [descriptor stencilAttachment];
+	id z = [za texture], s = [sa texture];
+
+	if (z != nil || s != nil) {
+		TRACE_ADD(" depth/stencil ");
+		alioth_trace_texture(line, sizeof(line), &used, z != nil ? z : s);
+	} else {
+		TRACE_ADD(" no depth/stencil;");
+	}
+	if (z != nil) {
+		TRACE_ADD(", depth load %lu store %lu", (unsigned long)[za loadAction],
+		    (unsigned long)[za storeAction]);
+		if ([za loadAction] == MTLLoadActionClear) {
+			TRACE_ADD(" clear %g", [za clearDepth]);
+		}
+		if ([za resolveTexture] != nil) {
+			TRACE_ADD(" -> resolve ");
+			alioth_trace_texture(line, sizeof(line), &used, [za resolveTexture]);
+		}
+	}
+	if (s != nil) {
+		TRACE_ADD(", stencil load %lu store %lu", (unsigned long)[sa loadAction],
+		    (unsigned long)[sa storeAction]);
+		if ([sa loadAction] == MTLLoadActionClear) {
+			TRACE_ADD(" clear %u", (unsigned)[sa clearStencil]);
+		}
+		if (z != nil && s != z) {
+			TRACE_ADD(" (its own texture ");
+			alioth_trace_texture(line, sizeof(line), &used, s);
+			TRACE_ADD(")");
+		}
+	}
+	if (z != nil || s != nil) {
+		TRACE_ADD(";");
+	}
+	if (_renderWidth != 0 || _renderHeight != 0) {
+		TRACE_ADD(" render target %ux%u;", _renderWidth, _renderHeight);
+	}
+	if (_visibility != nil) {
+		TRACE_ADD(" visibility buffer;");
+	}
+	alioth_trace_say(NO, "%s", line);
+}
+
+/* (2026-12-23, metal_draw_trace=N) this draw's line: everything it is drawn with (alioth_trace_setup says why) */
+- (void)aliothTraceDraw:(NSUInteger)primitive
+		  start:(NSUInteger)start
+		  count:(NSUInteger)count
+		  index:(id)indexBuffer
+		   type:(NSUInteger)indexType
+		 offset:(NSUInteger)indexOffset
+		   base:(NSInteger)baseVertex
+	      instances:(NSUInteger)instances
+	   baseInstance:(NSUInteger)baseInstance
+{
+	char line[2300];
+	size_t used = 0;
+	const struct alioth_trace_pipe *p = [_pipeline respondsToSelector:@selector(aliothTrace)] ?
+	    [_pipeline aliothTrace] : NULL;
+	NSString *label = [_pipeline respondsToSelector:@selector(label)] ? [(id)_pipeline label] : nil;
+	id ds = _depthStencilState;
+	unsigned shown = 0;
+
+	if (_tracePass == 0) {
+		/* (a pass begun before the frame was: numbered now; its attachments were not said) */
+		_tracePass = __atomic_add_fetch(&alioth_trace.passes, 1, __ATOMIC_RELAXED);
+		alioth_trace_say(NO, "pass %u (command buffer #%06x, its pass %u): begun before the frame, its "
+		    "attachments not said", _tracePass, alioth_trace_id(_commandBuffer), _pass);
+	}
+	_traceDraws++;
+	__atomic_add_fetch(&alioth_trace.draws, 1, __ATOMIC_RELAXED);
+	TRACE_ADD("%u.%u pipeline #%06x", _tracePass, _traceDraws, alioth_trace_id(_pipeline));
+	if (label != nil) {
+		TRACE_ADD(" \"%s\"", [label UTF8String]);
+	}
+	TRACE_ADD(" vs %s fs %s", p != NULL ? p->stage[0] : "?", p != NULL ? p->stage[1] : "?");
+	if (p != NULL) {
+		TRACE_ADD(" samples %u depth/stencil formats %u/%u", p->sample_count, p->depth_format,
+		    p->stencil_format);
+	}
+	TRACE_ADD("; primitive %lu ", (unsigned long)primitive);
+	if (indexBuffer != nil) {
+		TRACE_ADD("indexed %s count %lu offset %lu base vertex %ld", indexType == MTLIndexTypeUInt32 ? "u32" :
+		    "u16", (unsigned long)count, (unsigned long)indexOffset, (long)baseVertex);
+	} else {
+		TRACE_ADD("vertices %lu from %lu", (unsigned long)count, (unsigned long)start);
+	}
+	TRACE_ADD(" instances %lu from %lu", (unsigned long)instances, (unsigned long)baseInstance);
+	if (_pendingIndirect != nil) {
+		TRACE_ADD(" (indirect: its counts from buffer #%06x at %lu)", alioth_trace_id(_pendingIndirect),
+		    (unsigned long)_pendingIndirectOffset);
+	}
+	TRACE_ADD("; cull %u front %s%s", _cullMode, _frontCCW ? "ccw" : "cw", _fillLines ? " lines" : "");
+	if (ds != nil && [ds respondsToSelector:@selector(aliothSummary)]) {
+		TRACE_ADD("; %s", [(id<AliothCensusState>)ds aliothSummary]);
+	} else {
+		TRACE_ADD("; no depth/stencil state (no test, no write)");
+	}
+	TRACE_ADD(", reference front %u back %u%s%s", _stencilReference[0], _stencilReference[1],
+	    _depth == nil ? " (no depth/stencil attachment)" : "", _depthClamp ? ", depth clamp" : "");
+	if (_depthBias[0] != 0.0f || _depthBias[1] != 0.0f) {
+		TRACE_ADD(", depth bias %g slope %g clamp %g", _depthBias[0], _depthBias[1], _depthBias[2]);
+	}
+	for (unsigned i = 0; p != NULL && i < p->color_count; i++) {
+		const struct rwa_color_blend *b = &p->blend[i];
+
+		TRACE_ADD("; colour %u format %u ", i, p->color_format[i]);
+		if (b->blending_enabled) {
+			TRACE_ADD("blend rgb %u/%u op %u alpha %u/%u op %u", b->source_rgb_blend_factor,
+			    b->destination_rgb_blend_factor, b->rgb_blend_operation, b->source_alpha_blend_factor,
+			    b->destination_alpha_blend_factor, b->alpha_blend_operation);
+		} else {
+			TRACE_ADD("no blend");
+		}
+		TRACE_ADD(" mask %x", b->write_mask);
+	}
+	if (_blendColor[0] != 0.0f || _blendColor[1] != 0.0f || _blendColor[2] != 0.0f || _blendColor[3] != 0.0f) {
+		TRACE_ADD("; blend colour %g,%g,%g,%g", _blendColor[0], _blendColor[1], _blendColor[2], _blendColor[3]);
+	}
+	/* (the scissor and viewport as given; this encoder sends one of the whole target as none) */
+	if (_hasScissor || _scissor[2] != 0 || _scissor[3] != 0) {
+		TRACE_ADD("; scissor %u,%u %ux%u%s", _scissor[0], _scissor[1], _scissor[2], _scissor[3],
+		    _hasScissor ? "" : " (the whole target)");
+	} else {
+		TRACE_ADD("; no scissor");
+	}
+	if (_hasDepthRange) {
+		TRACE_ADD("; viewport %g,%g %gx%g z %g..%g%s", _viewport[0], _viewport[1], _viewport[2], _viewport[3],
+		    _depthRange[0], _depthRange[1], _hasViewport ? "" : " (the whole target)");
+	} else {
+		TRACE_ADD("; no viewport set");
+	}
+	TRACE_ADD("; fragment textures");
+	for (unsigned i = 0; i < _fragmentTextureCount && i < RW_MAX_BUFFERS; i++) {
+		if (_fragmentTextures[i] != nil) {
+			TRACE_ADD(" [%u] ", i);
+			alioth_trace_texture(line, sizeof(line), &used, _fragmentTextures[i]);
+			shown++;
+		}
+	}
+	TRACE_ADD("%s; samplers", shown == 0 ? " none" : "");
+	shown = 0;
+	for (unsigned i = 0; i < _fragmentSamplerCount && i < RW_MAX_BUFFERS; i++) {
+		if (_fragmentSamplers[i] != nil) {
+			alioth_trace_sampler(line, sizeof(line), &used, i, _fragmentSamplers[i]);
+			shown++;
+		}
+	}
+	if (shown == 0) {
+		TRACE_ADD(" none");
+	}
+	shown = 0;
+	for (unsigned i = 0; i < _vertexTextureCount && i < RW_MAX_BUFFERS; i++) {
+		if (_vertexTextures[i] != nil) {
+			TRACE_ADD("%s [%u] ", shown++ == 0 ? "; vertex textures" : "", i);
+			alioth_trace_texture(line, sizeof(line), &used, _vertexTextures[i]);
+		}
+	}
+	alioth_trace_say(NO, "%s", line);
+}
+#undef TRACE_ADD
+
+/* (2026-12-23, metal_draw_trace=N) the pass's end: its draws, its resolves by a blit, its final depth/stencil
+ * stores */
+- (void)aliothTracePassEnd
+{
+	unsigned blits = 0;
+
+	for (unsigned i = 0; i <= _colorCount && i <= 8; i++) {
+		id from = i < _colorCount ? _color[i] : _depth;
+		id to = i < _colorCount ? _resolve[i] : _depthResolve;
+
+		blits += from != nil && to != nil;
+	}
+	alioth_trace_say(NO, "pass %u ends: %u draws%s, %u resolves by a blit; depth store %lu, stencil store %lu%s",
+	    _tracePass, _traceDraws, !_drew && (_clears || _clearsDepth || _clearsStencil) ? " (a clear only)" : "",
+	    blits, (unsigned long)_depthStore, (unsigned long)_stencilStore,
+	    _depth == nil ? " (no depth/stencil)" : "");
 }
 
 - (id)device { return [_commandBuffer device]; }
@@ -14420,6 +15217,11 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 	/* (2026-12-12, S2.1, metal_stats=1) which textures this pipeline is drawn with, once per shape */
 	alioth_census_draw(_pipeline, primitive, _fragmentTextures, _fragmentTextureCount, _color, _colorCount,
 	    _fragmentSamplers, RW_MAX_BUFFERS, _depthStencilState, _stencilReference);
+	/* (2026-12-23, metal_draw_trace=N) the draw's line while a frame is said: the one test it costs otherwise */
+	if (__builtin_expect(alioth_trace_live, 0)) {
+		[self aliothTraceDraw:primitive start:start count:count index:indexBuffer type:indexType
+			       offset:indexOffset base:baseVertex instances:instances baseInstance:baseInstance];
+	}
 	work->render = _pipeline;
 	work->colorCount = _colorCount;
 	for (unsigned i = 0; i < _colorCount; i++) {
@@ -14882,6 +15684,12 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 	if (index < 8 && __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 4) {
 		rw_print("a late colour store action %lu for attachment %lu (%s)\n", (unsigned long)action,
 		    (unsigned long)index, (_tileMask & (1u << index)) != 0 ? "resolved in the tiles" : "stored");
+	}
+	/* (2026-12-23, metal_draw_trace=N) and every one, while a frame is said */
+	if (__builtin_expect(alioth_trace_live, 0) && index < 8) {
+		alioth_trace_say(NO, "pass %u: colour %lu given store action %lu late (%s)", _tracePass,
+		    (unsigned long)index, (unsigned long)action,
+		    (_tileMask & (1u << index)) != 0 ? "resolved in the tiles" : "stored");
 	}
 }
 /* (the K40's, 11-16) a store action given late (MTLStoreActionUnknown at the start) counts for -endEncoding's discard */
@@ -15669,6 +16477,10 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 			[work release];
 		}
 	}
+	/* (2026-12-23, metal_draw_trace=N) the pass's end, while a frame is said (a pass begun in it) */
+	if (__builtin_expect(alioth_trace_live, 0) && !_ended && _tracePass != 0) {
+		[self aliothTracePassEnd];
+	}
 	_ended = YES;
 	[super endEncoding];
 }
@@ -16118,6 +16930,10 @@ alioth_listener_queue(id listener)
 	b->destination = [destination retain];
 	[_commandBuffer recordBlit:b];
 	[b release];
+	/* (2026-12-23, metal_draw_trace=N) its line, while a frame is said */
+	if (__builtin_expect(alioth_trace_live, 0)) {
+		alioth_trace_blit(kind, source, destination, _commandBuffer);
+	}
 	return b;       /* (the command buffer holds it) */
 }
 
@@ -16478,6 +17294,36 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 	return work;
 }
 
+/* (2026-12-23, metal_draw_trace=N) a dispatch's line, while a frame is said: its kernel, its grid (`how`: threadgroups
+ * or threads; an indirect one's from its buffer), the textures it is given */
+- (void)aliothTraceDispatch:(const char *)how grid:(MTLSize)grid size:(MTLSize)size indirect:(id)indirect
+{
+	char line[1400];
+	size_t used = 0;
+	const struct alioth_trace_pipe *p = [_pipeline respondsToSelector:@selector(aliothTrace)] ?
+	    [_pipeline aliothTrace] : NULL;
+
+	__atomic_add_fetch(&alioth_trace.dispatches, 1, __ATOMIC_RELAXED);
+	alioth_census_add(line, sizeof(line), &used, "compute (command buffer #%06x): kernel %s pipeline #%06x",
+	    alioth_trace_id(_commandBuffer), p != NULL ? p->stage[0] : "?", alioth_trace_id(_pipeline));
+	if (indirect != nil) {
+		alioth_census_add(line, sizeof(line), &used, " threadgroups from buffer #%06x",
+		    alioth_trace_id(indirect));
+	} else {
+		alioth_census_add(line, sizeof(line), &used, " %s %lux%lux%lu", how, (unsigned long)grid.width,
+		    (unsigned long)grid.height, (unsigned long)grid.depth);
+	}
+	alioth_census_add(line, sizeof(line), &used, " of %lux%lux%lu", (unsigned long)size.width,
+	    (unsigned long)size.height, (unsigned long)size.depth);
+	for (unsigned i = 0; i < _highestTexture && i < RW_MAX_BUFFERS; i++) {
+		if (_textures[i] != nil) {
+			alioth_census_add(line, sizeof(line), &used, "; texture [%u] ", i);
+			alioth_trace_texture(line, sizeof(line), &used, _textures[i]);
+		}
+	}
+	alioth_trace_say(NO, "%s", line);
+}
+
 /* (the K40's) An indirect dispatch: its grid is three words a kernel may have written earlier in this command buffer,
  * so they are read at -commit, after the GPU's writes to that buffer (-aliothWaitForWrites:), as an indirect draw's
  * are. It was dropped with a sentence until 11-09. */
@@ -16494,6 +17340,9 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 	if ((work = [self aliothDispatchWork:size]) == nil) {
 		return;
 	}
+	if (__builtin_expect(alioth_trace_live, 0)) {   /* (2026-12-23, metal_draw_trace=N) */
+		[self aliothTraceDispatch:"threadgroups" grid:size size:size indirect:buffer];
+	}
 	work->indirectBuffer = buffer;
 	work->indirectOffset = offset;
 	[_commandBuffer recordWork:work];
@@ -16505,6 +17354,9 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 
 	if (work == nil) {
 		return;
+	}
+	if (__builtin_expect(alioth_trace_live, 0)) {   /* (2026-12-23, metal_draw_trace=N) */
+		[self aliothTraceDispatch:"threadgroups" grid:groups size:size indirect:nil];
 	}
 	work->groups[0] = (unsigned)groups.width;
 	work->groups[1] = (unsigned)groups.height;
@@ -16546,6 +17398,11 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 			        "its kernel reads threadgroup_position_in_grid, threadgroups_per_grid or threads_per_grid, "
 			        "which a piece of the grid would get wrong");
 			return;
+		}
+		/* (2026-12-23, metal_draw_trace=N) the whole grid's line, before it is cut in pieces (a grid that
+		 * divides says its threadgroups' line, below) */
+		if (__builtin_expect(alioth_trace_live, 0)) {
+			[self aliothTraceDispatch:"threads" grid:threads size:size indirect:nil];
 		}
 		const NSUInteger t[3] = { threads.width, threads.height, threads.depth };
 		const NSUInteger s[3] = { size.width, size.height, size.depth };
