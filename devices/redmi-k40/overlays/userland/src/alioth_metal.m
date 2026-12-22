@@ -3088,6 +3088,17 @@ mesa_available(void)
 			}
 			rw_print("metal_draw_lean=1: a draw checks and binds again only what can differ from the draw before\n");
 		}
+		/* (2026-12-22; the default since 12-23) every multisample texture made without UBWC compression,
+		 * still tiled (air_metal.c rwa_device.msaa_no_ubwc; rwa_texture_create says why: Yamanote Rush's 4x
+		 * scene target came out as noise wherever it went through memory, and right without UBWC).
+		 * metal_msaa_ubwc=1 (HAKIOS_METAL_MSAA_UBWC=1): compressed, as before */
+		if ((at = strstr(args, "metal_msaa_ubwc=1")) != NULL && (at == args || at[-1] == ' ')) {
+			if (getenv("HAKIOS_METAL_MSAA_UBWC") == NULL) {
+				setenv("HAKIOS_METAL_MSAA_UBWC", "1", 0);
+			}
+			rw_print("metal_msaa_ubwc=1: multisample textures are made with UBWC compression, as before "
+			    "2026-12-23\n");
+		}
 		/* (11-21) metal_upload=1: -replaceRegion:'s copy outside the library's lock (locked_texture_write) */
 		if ((at = strstr(args, "metal_upload=1")) != NULL && (at == args || at[-1] == ' ')) {
 			metal_upload_split = true;
@@ -4523,8 +4534,14 @@ alioth_keep_release(struct alioth_keep *k)
 	uint64_t _accounted;      /* (2026-12-10, W10 P7.1) its bytes (an estimate) in alioth_allocated, given back */
 	id _heap;                 /* (W10 P7.1, metal_honest_caps=1) the heap it was made from, retained; nil */
 	uint64_t _heapBytes;      /* ... and what the heap counted for it (its own measure), given back */
+	/* (2026-12-22, metal_tile_unresolve=1) a multisample texture whose last pass was resolved in the tiles: its
+	 * samples were never written, and its newest picture is in this one-sample resolve texture (retained);
+	 * nil: in its own samples */
+	id _samplesIn;
 }
 @property (readonly) struct rwa_texture *mesaTexture;
+/* (2026-12-22, metal_tile_unresolve=1) where this multisample texture's newest picture is, when not in its samples */
+@property (retain, setter=aliothSetSamplesIn:) id aliothSamplesIn;
 /* (2026-12-10, W10 P7.1) its memory counted in the device's currentAllocatedSize (an estimate from its shape) */
 - (void)aliothAccount;
 /* (W10 P7.1, metal_honest_caps=1) made from this heap: -heap answers it, and its bytes go back to it at -dealloc */
@@ -7940,8 +7957,21 @@ alioth_present_after_gpu(void)
 	return self;
 }
 
+- (id)aliothSamplesIn { return _samplesIn; }
+
+- (void)aliothSetSamplesIn:(id)texture
+{
+	if (texture != _samplesIn) {
+		[texture retain];
+		[_samplesIn release];
+		_samplesIn = texture;
+	}
+}
+
 - (void)dealloc
 {
+	[_samplesIn release];
+	_samplesIn = nil;
 	/* (2026-12-22, issue #11) metal_memoryless_pool=1: a memoryless texture that is nothing but its memory gives it back
 	 * to the pool for the next one of its shape (alioth_mlpool_put says why that is safe), before anything goes */
 	BOOL poolable = _lazy && _texture != NULL && _attachmentViews == nil && _parent == nil && !_imported &&
@@ -13514,6 +13544,36 @@ alioth_pass_mixed(const id *color, unsigned count, id depth, unsigned rw, unsign
  */
 enum { ALIOTH_TILE_NO, ALIOTH_TILE_DIRECT, ALIOTH_TILE_PROXY };
 
+/*
+ * (2026-12-22, boot-arg metal_tile_unresolve=1; Yamanote Rush's strips at scene start, plan "finish Metal" step 1)
+ * A pass resolved in the tiles never writes its multisample texture: the samples stay what they were. Unity's URP then
+ * LOADS that texture in its next pass (the transparents: load 1, store MultisampleResolve -- a resolve by a blit) and
+ * the blit puts the stale samples plus the new draws over the right picture: garbage at a scene's start (horizontal
+ * strips), the previous frame afterwards. Boot-arg metal_tile_resolve=0 (every resolve through memory) took the strips
+ * away (arm F, 22:4x). With this switch a texture resolved in the tiles remembers its resolve texture
+ * (-aliothSamplesIn), and a later pass that loads it first copies that picture back into every sample (the resolve
+ * blit the other way: Gallium's blit of one sample into many writes them all), then goes on as before.
+ */
+static BOOL
+alioth_tile_unresolve_on(void)
+{
+	static dispatch_once_t once;
+	static BOOL on;
+
+	dispatch_once(&once, ^{
+		char args[1024] = "";
+		size_t len = sizeof(args) - 1;
+
+		on = sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 &&
+		    strstr(args, "metal_tile_unresolve=1") != NULL;
+		if (on) {
+			rw_print("metal_tile_unresolve=1: a pass that loads a multisample texture resolved in the "
+			    "tiles before first copies its resolve texture back into the samples\n");
+		}
+	});
+	return on;
+}
+
 static int
 alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 {
@@ -13601,6 +13661,20 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 		 * and the attachment is stored.
 		 */
 		NSUInteger store = [attachment storeAction];
+		/* (2026-12-22, metal_tile_unresolve=1) a multisample texture whose newest picture is in its
+		 * resolve texture (its last pass was resolved in the tiles): taken here, and the mark cleared --
+		 * this pass writes the samples, or (resolved in the tiles again, below) marks them anew. The
+		 * copy back is after the resolve decision: a pass resolved in the tiles loads from the resolve
+		 * texture and needs none. */
+		id samplesOf = [attachment texture];
+		BOOL unresolve = alioth_tile_unresolve_on() &&
+		    [samplesOf isKindOfClass:[AliothMetalTexture class]] && [samplesOf sampleCount] > 1;
+		id newest = nil;
+
+		if (unresolve) {
+			newest = [[(AliothMetalTexture *)samplesOf aliothSamplesIn] retain];
+			[(AliothMetalTexture *)samplesOf aliothSetSamplesIn:nil];
+		}
 
 		if (store == MTLStoreActionMultisampleResolve ||
 		    store == MTLStoreActionStoreAndMultisampleResolve) {
@@ -13629,11 +13703,40 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 					_proxyMask |= 1u << i;
 					_tileSamples = (unsigned)[[attachment texture] sampleCount];
 				}
+				/* (2026-12-22, metal_tile_unresolve=1) resolved in the tiles: its samples are not
+				 * written, its newest picture is the resolve texture's (level and slice 0 only:
+				 * what the copy back takes) */
+				if (unresolve && (_tileMask & (1u << i)) != 0 && [attachment resolveLevel] == 0 &&
+				    [attachment resolveSlice] == 0 && [attachment level] == 0 &&
+				    [attachment slice] == 0) {
+					[(AliothMetalTexture *)samplesOf
+					    aliothSetSamplesIn:[attachment resolveTexture]];
+				}
 			} else {
 				rw_print("colour attachment %u asks for a multisample resolve "
 				         "(storeAction %lu) with no resolveTexture; the attachment is "
 				         "stored and nothing is resolved\n", i, (unsigned long)store);
 			}
+		}
+		/* (2026-12-22, metal_tile_unresolve=1) this pass draws into the samples and LOADS them, and their
+		 * newest picture is the resolve texture's: copied back into every sample first (Gallium's blit of
+		 * one sample into many writes them all), recorded ahead of the pass's first draw
+		 * (alioth_tile_unresolve_on says why) */
+		if (newest != nil) {
+			if ((_tileMask & (1u << i)) == 0 && [attachment loadAction] == MTLLoadActionLoad &&
+			    [attachment level] == 0 && [attachment slice] == 0 && [attachment depthPlane] == 0) {
+				AliothMetalBlit *b = [[AliothMetalBlit alloc] init];
+
+				b->kind = ALIOTH_BLIT_RESOLVE;  /* (rwa_texture_resolve: one sample into many) */
+				b->source = [newest retain];
+				b->destination = [samplesOf retain];
+				[_recorder recordBlit:b];
+				[b release];
+				RW_ONCE("metal_tile_unresolve=1: a %lux%lu multisample texture loaded after a pass "
+				    "resolved it in the tiles: its resolve texture copied back into its samples\n",
+				    (unsigned long)[samplesOf width], (unsigned long)[samplesOf height]);
+			}
+			[newest release];
 		}
 		/* (the K40's, 11-16) every attachment's own load action and colour: only attachment 0's was read, and
 		 * the library cleared EVERY colour attachment with it -- a G-buffer's normals cleared to the albedo's
@@ -14428,7 +14531,15 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
  */
 - (void)setColorStoreAction:(NSUInteger)action atIndex:(NSUInteger)index
 {
-	(void)action; (void)index;
+	/* (2026-12-22, diagnosis: Yamanote's strips) a late colour store action is said, the first 4 of a process: a
+	 * StoreAndMultisampleResolve (3) given here to a pass resolved in the tiles asks for samples this road never
+	 * writes (metal_tile_unresolve=1 copies the resolve back before a later Load) */
+	static int said;
+
+	if (index < 8 && __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 4) {
+		rw_print("a late colour store action %lu for attachment %lu (%s)\n", (unsigned long)action,
+		    (unsigned long)index, (_tileMask & (1u << index)) != 0 ? "resolved in the tiles" : "stored");
+	}
 }
 /* (the K40's, 11-16) a store action given late (MTLStoreActionUnknown at the start) counts for -endEncoding's discard */
 - (void)setDepthStoreAction:(NSUInteger)action                 { _depthStore = action; }
