@@ -3846,6 +3846,16 @@ mesa_available(void)
 				rw_print("metal_fbfetch_sysmem=%d: not 1-4096; off\n", n);
 			}
 		}
+		/* (2026-12-23) metal_zonly_sysmem=1: freedreno renders a pass that draws into a depth (or depth/stencil)
+		 * attachment only -- no colour, one sample -- of 1 Mpx or more in system memory, not in tiles: a shadow map
+		 * (Yamanote's 4096x2048 z32 pass, 7.35 ms a frame in 33 tiles, 2.3 ms in system memory; metal_gpu_trace=1).
+		 * tools/mesa/metal/fd-zonly-sysmem.patch, HAKIOS_FDM_ZONLY_SYSMEM; metal_fd_trace=1 says which. Read at
+		 * freedreno's first such batch, after this. Off by default */
+		if ((at = strstr(args, "metal_zonly_sysmem=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_FDM_ZONLY_SYSMEM") == NULL) {
+			setenv("HAKIOS_FDM_ZONLY_SYSMEM", "1", 0);
+			rw_print("metal_zonly_sysmem=1: freedreno renders a depth-only pass of 1 Mpx or more in system memory\n");
+		}
 		/* (2026-12-12, S2.1) metal_mixed_sizes=1: a render pass whose attachments differ in size -- Metal's own
 		 * (MTLRenderPass.h: renderTargetWidth "must be smaller than or equal to the minimum width of all attachments")
 		 * -- is drawn over the smallest of them, or over the descriptor's renderTargetWidth x renderTargetHeight when
