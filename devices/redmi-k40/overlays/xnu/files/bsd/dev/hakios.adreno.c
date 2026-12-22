@@ -2822,6 +2822,62 @@ step_core_power(void)
 #define PC_DBG_ECO_CNTL         GPU_WORD(0x9e00)
 #define SP_PERFCTR_SP_SEL(i)    GPU_WORD(0xae10 + (i))  /* (a6xx.xml; the countable each SP counter counts) */
 #define RBBM_PERFCTR_SP(i)      GPU_WORD(0x04a6 + 2 * (i))      /* (... and the counters, 64 bits: low word, high) */
+
+/*
+ * (2026-12-23) eight more of the shader processors' counters, 12-19, for the hang watch (gpu_hang_progress). The first
+ * phone run of counters 20-23 (w23-hangwatch, Yamanote Rush): through 30 s of standing still the shader processors
+ * stay busy every cycle with the ALUs working 0 and stalled on the VPC 0 and on the RB 0 -- no shader runs and none
+ * is held up by its outputs: waves waiting on something. What on is what these say: by default stalled on the
+ * texture unit, wave context cycles, fragment and vertex stage wave cycles, waves waiting, idle, in a long sync (sy)
+ * and at a join (a6xx.xml a6xx_sp_perfcounter_select 4, 9, 10, 12, 20, 22, 24, 26). Boot-arg gpu_hang_sp=N[,N...]:
+ * other countables (0-127, up to eight, in this order).
+ */
+static uint32_t hang_sp_sel[8] = { 4, 9, 10, 12, 20, 22, 24, 26 };
+static const char *const hang_sp_names[27] = {
+	"busy", "ALU working", "EFU working", "stalled on the VPC", "stalled on the TP", "stalled on the UCHE",
+	"stalled on the RB", "not executing", "wave contexts", "wave context cycles", "FS stage wave cycles",
+	"FS stage wave samples", "VS stage wave cycles", "VS stage wave samples", "FS stage duration", "VS stage duration",
+	"wave ctrl", "wave load", "wave emit", "wave nop", "wave wait", "wave fetch", "wave idle", "wave end",
+	"wave long sync", "wave short sync", "wave join",
+};
+
+static const uint32_t *
+gpu_hang_sp_sel(void)
+{
+	static bool read;
+
+	if (!read) {
+		char text[64];
+
+		read = true;
+		if (PE_parse_boot_arg_str("gpu_hang_sp", text, sizeof(text))) {
+			const char *p = text;
+			unsigned n = 0;
+
+			text[sizeof(text) - 1] = 0;
+			while (*p != 0 && n < 8) {
+				uint32_t v = 0, digits = 0;
+
+				while (*p >= '0' && *p <= '9') {
+					if (digits++ < 4) {
+						v = v * 10 + (uint32_t)(*p - '0');
+					}
+					p++;
+				}
+				if (digits != 0 && digits <= 3 && v < 128) {
+					hang_sp_sel[n++] = v;
+				}
+				if (*p != 0) {
+					p++;    /* (a comma, or whatever stands between) */
+				}
+			}
+			printf("adreno: gpu_hang_sp: the hang watch's SP counters 12-19 count %u %u %u %u %u %u %u %u\n",
+			    hang_sp_sel[0], hang_sp_sel[1], hang_sp_sel[2], hang_sp_sel[3], hang_sp_sel[4], hang_sp_sel[5],
+			    hang_sp_sel[6], hang_sp_sel[7]);
+		}
+	}
+	return hang_sp_sel;
+}
 #define RBBM_SECVID_TSB_TRUSTED_BASE GPU_WORD(0xf800)
 #define RBBM_SECVID_TSB_TRUSTED_SIZE GPU_WORD(0xf802)
 #define RBBM_SECVID_TSB_CNTL    GPU_WORD(0xf803)
@@ -3254,6 +3310,14 @@ step_core_start(void)
 	put(&gpu, "sp_perfctr_sp_sel 21: alu working", SP_PERFCTR_SP_SEL(21), 1);
 	put(&gpu, "sp_perfctr_sp_sel 22: stalled on the vpc", SP_PERFCTR_SP_SEL(22), 3);
 	put(&gpu, "sp_perfctr_sp_sel 23: stalled on the rb", SP_PERFCTR_SP_SEL(23), 6);
+	{
+		/* (2026-12-23) and 12-19, what the waves wait on (gpu_hang_sp_sel; boot-arg gpu_hang_sp=N[,N...]) */
+		const uint32_t *sel = gpu_hang_sp_sel();
+
+		for (unsigned i = 0; i < 8; i++) {
+			put(&gpu, "sp_perfctr_sp_sel 12-19: the hang watch's", SP_PERFCTR_SP_SEL(12 + i), sel[i]);
+		}
+	}
 	/*
 	 * adreno_blind=1: the command processor is started with its microcode at an address where
 	 * nothing is. All it can do then is ask the SMMU for it, and the SMMU's record of the refusal
@@ -5118,19 +5182,21 @@ gpu_hang_window_s(void)
 }
 
 static uint64_t hang_said_at;           /* (when the last "standing still" line was said) */
-static uint64_t hang_counted[4];        /* (the SP counters 20-23 then) */
+static uint64_t hang_counted[12];       /* (the SP counters 20-23, then 12-19, at the last line) */
 
 static void
 gpu_hang_progress(uint64_t now)
 {
-	uint64_t second, ns, counted[4];
+	uint64_t second, ns, counted[12];
 
 	nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
 	if (now - hang_still_since < second || (hang_said_at > hang_still_since && now - hang_said_at < second)) {
 		return;
 	}
-	for (unsigned i = 0; i < 4; i++) {
-		counted[i] = (uint64_t)rd(gpu.base + RBBM_PERFCTR_SP(20 + i) + 4) << 32 | rd(gpu.base + RBBM_PERFCTR_SP(20 + i));
+	for (unsigned i = 0; i < 12; i++) {
+		unsigned c = i < 4 ? 20 + i : 12 + (i - 4);
+
+		counted[i] = (uint64_t)rd(gpu.base + RBBM_PERFCTR_SP(c) + 4) << 32 | rd(gpu.base + RBBM_PERFCTR_SP(c));
 	}
 	absolutetime_to_nanoseconds(now - hang_still_since, &ns);
 	if (hang_said_at > hang_still_since) {
@@ -5140,6 +5206,22 @@ gpu_hang_progress(uint64_t now)
 		    (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE), rd(gpu.base + CP_IB2_REM_SIZE),
 		    counted[0] - hang_counted[0], counted[1] - hang_counted[1], counted[2] - hang_counted[2],
 		    counted[3] - hang_counted[3]);
+		/* (2026-12-23) counters 12-19: what the waves wait on (gpu_hang_sp_sel) */
+		char more[400];
+		size_t at = 0;
+
+		more[0] = 0;
+		for (unsigned i = 0; i < 8 && at < sizeof(more); i++) {
+			uint32_t sel = hang_sp_sel[i];
+			char other[24];
+
+			if (sel >= 27) {
+				snprintf(other, sizeof(other), "countable %u", sel);
+			}
+			at += (size_t)snprintf(more + at, sizeof(more) - at, "%s%s %llu", i != 0 ? ", " : "",
+			    sel < 27 ? hang_sp_names[sel] : other, counted[4 + i] - hang_counted[4 + i]);
+		}
+		printf("adreno: gpu:   and since the last line: %s\n", more);
 	} else {
 		printf("adreno: gpu: standing still %llu ms: status %#x, first command buffer %u words to go, second at %#llx, %u to "
 		    "go (the shader processors' counts follow each second)\n", ns / NSEC_PER_MSEC, rd(gpu.base + RBBM_STATUS),
