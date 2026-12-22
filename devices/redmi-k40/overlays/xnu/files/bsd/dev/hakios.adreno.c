@@ -2878,6 +2878,74 @@ gpu_hang_sp_sel(void)
 	}
 	return hang_sp_sel;
 }
+
+/*
+ * (2026-12-23) Boot-arg gpu_hang_map=1 (a diagnostic, off): WHO WAITS ON WHOM. Yamanote Rush's hang (NOEP1, gpu_perf_s)
+ * leaves no shader wave at all -- the SP counters read busy and nothing else -- while RBBM_STATUS says the PC, VFD,
+ * HLSQ, VPC, SP and RB (and at times TSE, LRZ, RAS) are busy and the UCHE, TP, CCU, VBIF idle: a deadlock among the
+ * fixed-function blocks. Their own counters say which stalls on which: 48 of them, set at every start of the core
+ * (each block's PERFCTR_*_SEL slots, a6xx.xml; the countables of a6xx_perfcntrs.xml), read with the hang watch's lines
+ * (the ones that moved, since the last line) and, under gpu_perf_s, with each profile line (the same, for a baseline).
+ * Short names: "X>Y" X stalled on Y (Y does not take), "X<Y" X starved by Y (Y gives nothing).
+ */
+static const struct {
+	uint16_t select;        /* the block's PERFCTR_*_SEL(slot) */
+	uint16_t counter;       /* its RBBM_PERFCTR_*(slot): two words, low then high */
+	uint8_t countable;
+	const char *name;
+} hang_map[] = {
+	{ 0x9e34, 0x424, 0, "PC.busy" }, { 0x9e35, 0x426, 1, "PC.work" }, { 0x9e36, 0x428, 2, "PC>VFD" },
+	{ 0x9e37, 0x42a, 3, "PC>TSE" }, { 0x9e38, 0x42c, 4, "PC>VPC" }, { 0x9e39, 0x42e, 5, "PC>UCHE" },
+	{ 0x9e3a, 0x430, 12, "PC<VSC" }, { 0x9e3b, 0x432, 13, "PC<pos" },
+	{ 0xa610, 0x434, 0, "VFD.busy" }, { 0xa611, 0x436, 1, "VFD>UCHE" }, { 0xa612, 0x438, 2, "VFD>VPCalloc" },
+	{ 0xa613, 0x43a, 3, "VFD>SPinfo" }, { 0xa614, 0x43c, 4, "VFD>SPattr" }, { 0xa615, 0x43e, 5, "VFD<UCHE" },
+	{ 0xa616, 0x440, 18, "VFDP>VFD" }, { 0xa617, 0x442, 21, "VFDP<PC" },
+	{ 0xbe10, 0x444, 0, "HLSQ.busy" }, { 0xbe11, 0x446, 2, "HLSQ>SPstate" }, { 0xbe12, 0x448, 3, "HLSQ>SPfs" },
+	{ 0xbe13, 0x44a, 16, "HLSQ.wave-noquad" }, { 0xbe14, 0x44c, 17, "HLSQ.wave-noprimbase" }, { 0xbe15, 0x44e, 18, "HLSQ>VPC" },
+	{ 0x9604, 0x450, 1, "VPC.work" }, { 0x9605, 0x452, 3, "VPC>VFDwack" }, { 0x9606, 0x454, 4, "VPC>HLSQprim" },
+	{ 0x9607, 0x456, 5, "VPC>PC" }, { 0x9608, 0x458, 6, "VPC>SPlm" }, { 0x9609, 0x45a, 23, "VPC.ramfull" },
+	{ 0x8610, 0x466, 2, "TSE>RAS" }, { 0x8611, 0x468, 3, "TSE>LRZbary" }, { 0x8612, 0x46a, 4, "TSE>LRZz" },
+	{ 0x8613, 0x46c, 5, "TSE<PC" },
+	{ 0x8614, 0x46e, 0, "RAS.busy" }, { 0x8615, 0x470, 2, "RAS>LRZ" }, { 0x8616, 0x472, 3, "RAS<TSE" },
+	{ 0x8617, 0x474, 11, "RAS.lrzif" },
+	{ 0x8618, 0x4ea, 2, "LRZ>RB" }, { 0x8619, 0x4ec, 4, "LRZ>VPC" }, { 0x861a, 0x4ee, 5, "LRZ>flag" },
+	{ 0x861b, 0x4f0, 24, "LRZ>RBz" },
+	{ 0x8e10, 0x4d6, 1, "RB>HLSQ" }, { 0x8e11, 0x4d8, 2, "RB.fifo0" }, { 0x8e12, 0x4da, 3, "RB.fifo1" },
+	{ 0x8e13, 0x4dc, 4, "RB.fifo2" }, { 0x8e14, 0x4de, 5, "RB<SP" }, { 0x8e15, 0x4e0, 6, "RB<LRZtile" },
+	{ 0x8e16, 0x4e2, 8, "RB<zplane" }, { 0x8e17, 0x4e4, 38, "RB>VPC" },
+};
+#define HANG_MAP_N              (sizeof(hang_map) / sizeof(hang_map[0]))
+static int gpu_hang_map = -1;                   /* -1: the boot-arg not read yet */
+
+static bool
+hang_map_wanted(void)
+{
+	if (gpu_hang_map < 0) {
+		uint32_t value = 0;
+
+		PE_parse_boot_argn("gpu_hang_map", &value, sizeof(value));
+		gpu_hang_map = value != 0;
+	}
+	return gpu_hang_map != 0;
+}
+
+/* (gpu_hang_map=1) the moved ones of two readings, "name delta, ..." into text; returns how many moved */
+static unsigned
+hang_map_say(const uint64_t *now, const uint64_t *before, char *text, size_t size)
+{
+	size_t at = 0;
+	unsigned moved = 0;
+
+	text[0] = 0;
+	for (unsigned i = 0; i < HANG_MAP_N && at < size; i++) {
+		if (now[i] != before[i]) {
+			at += (size_t)snprintf(text + at, size - at, "%s%s %llu", moved != 0 ? ", " : "", hang_map[i].name,
+			    now[i] - before[i]);
+			moved++;
+		}
+	}
+	return moved;
+}
 #define RBBM_SECVID_TSB_TRUSTED_BASE GPU_WORD(0xf800)
 #define RBBM_SECVID_TSB_TRUSTED_SIZE GPU_WORD(0xf802)
 #define RBBM_SECVID_TSB_CNTL    GPU_WORD(0xf803)
@@ -3384,6 +3452,18 @@ step_core_start(void)
 		for (unsigned i = 0; i < 8; i++) {
 			put(&gpu, "sp_perfctr_sp_sel 12-19: the hang watch's", SP_PERFCTR_SP_SEL(12 + i), sel[i]);
 		}
+	}
+	if (hang_map_wanted()) {
+		/* (2026-12-23, gpu_hang_map=1) the fixed-function blocks' counters: who waits on whom */
+		bool was = quiet;
+
+		quiet = true;
+		for (unsigned i = 0; i < HANG_MAP_N; i++) {
+			put(&gpu, "the hang map's", GPU_WORD(hang_map[i].select), hang_map[i].countable);
+		}
+		quiet = was;
+		printf("adreno: %u: gpu_hang_map=1: %u counters of the PC, VFD, HLSQ, VPC, TSE, RAS, LRZ and RB set (pc_perfctr_pc_sel "
+		    "0 reads %#x)\n", step, (unsigned)HANG_MAP_N, rd(gpu.base + GPU_WORD(hang_map[0].select)));
 	}
 	/*
 	 * adreno_blind=1: the command processor is started with its microcode at an address where
@@ -5250,6 +5330,48 @@ gpu_hang_window_s(void)
 
 static uint64_t hang_said_at;           /* (when the last "standing still" line was said) */
 static uint64_t hang_counted[12];       /* (the SP counters 20-23, then 12-19, at the last line) */
+static uint64_t hang_map_counted[HANG_MAP_N], perf_map_counted[HANG_MAP_N];    /* (gpu_hang_map=1, at the last lines) */
+
+static void
+hang_map_read(uint64_t *counted)
+{
+	for (unsigned i = 0; i < HANG_MAP_N; i++) {
+		uint32_t at = GPU_WORD(hang_map[i].counter);
+
+		counted[i] = (uint64_t)rd(gpu.base + at + 4) << 32 | rd(gpu.base + at);
+	}
+}
+
+/* (gpu_hang_map=1) one or two lines of the blocks' counters that moved since before[] */
+static void
+hang_map_line(const char *head, const uint64_t *now, const uint64_t *before)
+{
+	static char text[2400];                 /* (both callers hold gpu_gov_mtx) */
+	unsigned moved = hang_map_say(now, before, text, sizeof(text));
+	char *part = text;
+
+	if (moved == 0) {
+		printf("adreno: %s: none of the %u block counters moved\n", head, (unsigned)HANG_MAP_N);
+		return;
+	}
+	/* (long printf lines get cut: pieces of at most ~450 characters, split after a comma) */
+	for (unsigned piece = 0; *part != 0 && piece < 6; piece++) {
+		char *cut = strlen(part) > 450 ? strchr(part + 400, ',') : NULL;
+
+		if (cut != NULL) {
+			*cut = 0;
+		}
+		if (piece == 0) {
+			printf("adreno: %s (%u of %u moved): %s%s\n", head, moved, (unsigned)HANG_MAP_N, part, cut != NULL ? "," : "");
+		} else {
+			printf("adreno: %s ...%s%s\n", head, part, cut != NULL ? "," : "");
+		}
+		if (cut == NULL) {
+			break;
+		}
+		part = cut + 1;
+	}
+}
 
 static void
 gpu_hang_progress(uint64_t now)
@@ -5289,7 +5411,20 @@ gpu_hang_progress(uint64_t now)
 			    sel < 27 ? hang_sp_names[sel] : other, counted[4 + i] - hang_counted[4 + i]);
 		}
 		printf("adreno: gpu:   and since the last line: %s\n", more);
+		if (hang_map_wanted()) {
+			static uint64_t map[HANG_MAP_N];
+
+			hang_map_read(map);
+			hang_map_line("gpu:   the blocks since the last line", map, hang_map_counted);
+			memcpy(hang_map_counted, map, sizeof(hang_map_counted));
+		}
 	} else {
+		if (hang_map_wanted()) {
+			hang_map_read(hang_map_counted);
+			/* (RBBM_STATUS1-3, a6xx.xml 0x211-0x213; 3's bit 24: the SMMU stalled on a fault) */
+			printf("adreno: gpu_hang_map=1: rbbm_status1 %#x, status2 %#x, status3 %#x\n", rd(gpu.base + GPU_WORD(0x0211)),
+			    rd(gpu.base + GPU_WORD(0x0212)), rd(gpu.base + GPU_WORD(0x0213)));
+		}
 		printf("adreno: gpu: standing still %llu ms: status %#x, first command buffer %u words to go, second at %#llx, %u to "
 		    "go (the shader processors' counts follow each second)\n", ns / NSEC_PER_MSEC, rd(gpu.base + RBBM_STATUS),
 		    rd(gpu.base + CP_IB1_REM_SIZE), (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE),
@@ -5367,6 +5502,19 @@ gpu_perf_line(uint64_t now)
 		printf("adreno: gpu perf: %llu ms at %u MHz: busy %llu cycles, ALUs working %llu, stalled on the VPC %llu, on the "
 		    "RB %llu; %s\n", ns / NSEC_PER_MSEC, core_khz / 1000, counted[0] - perf_counted[0],
 		    counted[1] - perf_counted[1], counted[2] - perf_counted[2], counted[3] - perf_counted[3], more);
+	}
+	if (hang_map_wanted()) {
+		static uint64_t map[HANG_MAP_N];
+		bool map_back = false;
+
+		hang_map_read(map);
+		for (unsigned i = 0; i < HANG_MAP_N; i++) {
+			map_back = map_back || map[i] < perf_map_counted[i];
+		}
+		if (perf_said_at != 0 && !back && !map_back) {
+			hang_map_line("gpu perf blocks", map, perf_map_counted);
+		}
+		memcpy(perf_map_counted, map, sizeof(perf_map_counted));
 	}
 	memcpy(perf_counted, counted, sizeof(perf_counted));
 	perf_said_at = now;
