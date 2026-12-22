@@ -867,6 +867,8 @@ air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned al
  * at run time). Refused as before: a slot whose place is not known while translating, one slot given pointers to
  * two places, an argument-buffer or function-constant pointer, a load from a
  * slot nothing was kept in before it in the translation's order, and a slot read back as a number.
+ * (2026-12-22) A place is known too when it is a function's pointer argument whose call site knows the offset
+ * (known_offset; translate_callee specialises a callee that keeps pointers there to the call site).
  */
 bool
 air_pointer_slots_enabled(void)
@@ -880,12 +882,50 @@ air_pointer_slots_enabled(void)
    return on;
 }
 
+/*
+ * (2026-12-22) A slot's byte offset as it is known while translating: a constant, or a sum with a callee's offset
+ * parameter whose value its call site knows (air_ctx.known_offsets, translate_callee) -- MPS's kernels build a struct
+ * of device pointers in a local and hand its address to a function of the module, which reads the pointers back (or
+ * keeps them) there: the address is a parameter of the callee's nir_function, so the slot's place was "not known
+ * while translating" for every pointer the callee touched -- 388 of the corpus's functions refused with the phone's
+ * switches, MPSNDArray, MPSImage, MPSNeuralNetwork, AvatarKit. The emitted code goes on using the parameter, which
+ * nir_inline_functions replaces by that same constant; only the slot -- where the translator remembers the pointer
+ * -- is found by the value.
+ */
+static bool
+known_offset(struct air_ctx *c, nir_def *d, uint32_t *v, unsigned depth)
+{
+   if (nir_src_is_const(nir_src_for_ssa(d))) {
+      *v = (uint32_t)nir_src_as_uint(nir_src_for_ssa(d));
+      return true;
+   }
+   struct hash_entry *e = c->known_offsets ? _mesa_hash_table_search(c->known_offsets, d) : NULL;
+   if (e) {
+      *v = (uint32_t)(uintptr_t)e->data;
+      return true;
+   }
+   nir_instr *ins = d->parent_instr;
+   if (depth < 8 && d->num_components == 1 && ins->type == nir_instr_type_alu &&
+       nir_instr_as_alu(ins)->op == nir_op_iadd) {
+      nir_alu_instr *add = nir_instr_as_alu(ins);
+      uint32_t a, b;
+      if (add->src[0].swizzle[0] == 0 && add->src[1].swizzle[0] == 0 &&
+          add->src[0].src.ssa->num_components == 1 && add->src[1].src.ssa->num_components == 1 &&
+          known_offset(c, add->src[0].src.ssa, &a, depth + 1) && known_offset(c, add->src[1].src.ssa, &b, depth + 1)) {
+         *v = a + b;
+         return true;
+      }
+   }
+   return false;
+}
+
 static bool
 pointer_slot_place(struct air_ctx *c, struct air_ptr slot, uint32_t *place)
 {
-   if (slot.offset && !nir_src_is_const(nir_src_for_ssa(slot.offset)))
-      return air_error(c, "instruction: a pointer kept in a local at a place not known while translating");
-   *place = slot.offset ? (uint32_t)nir_src_as_uint(nir_src_for_ssa(slot.offset)) : 0;
+   *place = 0;
+   if (slot.offset && !known_offset(c, slot.offset, place, 0))
+      return air_error(c, "instruction: a pointer kept in a local at a place not known while translating (a "
+                          "store)");
    return true;
 }
 
@@ -969,11 +1009,18 @@ load_handle_slot_dynamic(struct air_ctx *c, struct air_ptr slot)
    uint32_t k = 0;
    nir_def *d = NULL;
 
+   /* (2026-12-22) the refusals say which of the three it is: the corpus's 388 were one sentence */
    if (!slot.offset || !split_offset(slot.offset, &k, &d, 0) || !d)
-      return air_error(c, "instruction: a pointer kept in a local at a place not known while translating"), NULL;
+      return air_error(c, "instruction: a pointer loaded from a local at a place known only at run time, in more "
+                          "than one part"), NULL;
    struct air_ptr_slot *first = pointer_slot_at(c, k);
-   if (!first || first->where.class != AIR_PTR_TEXTURE || first->where.offset)
-      return air_error(c, "instruction: a pointer kept in a local at a place not known while translating"), NULL;
+   if (!first)
+      return air_error(c, "instruction: a pointer loaded from a local at a place known only at run time, from "
+                          "slots none of which keeps a pointer at their start"), NULL;
+   if (first->where.class != AIR_PTR_TEXTURE || first->where.offset)
+      return air_error(c, "instruction: a pointer loaded from a local at a place known only at run time, from "
+                          "slots of pointers of class %u (only a run of textures is chosen at run time)",
+                       first->where.class), NULL;
    /* every later slot of the run: the next binding, 8 bytes on */
    for (unsigned n = 1;; n++) {
       struct air_ptr_slot *s = pointer_slot_at(c, k + 8 * n);
@@ -993,12 +1040,11 @@ load_handle_slot_dynamic(struct air_ctx *c, struct air_ptr slot)
 static struct air_val *
 load_pointer_slot(struct air_ctx *c, struct air_ptr slot, unsigned align)
 {
-   uint32_t place;
+   uint32_t place = 0;
 
-   if (slot.offset && !nir_src_is_const(nir_src_for_ssa(slot.offset)))
+   /* (2026-12-22: a place known through a caller's offset too, known_offset) */
+   if (slot.offset && !known_offset(c, slot.offset, &place, 0))
       return load_handle_slot_dynamic(c, slot);
-   if (!pointer_slot_place(c, slot, &place))
-      return NULL;
    struct air_ptr_slot *s = pointer_slot_at(c, place);
    if (!s)
       return air_error(c, "instruction: a pointer loaded from a local no pointer was kept in before it"), NULL;
@@ -1057,9 +1103,10 @@ reads_pointer_slot(struct air_ctx *c, struct air_ptr from, const struct air_type
 {
    if (!c->num_ptr_slots || from.class != AIR_PTR_SCRATCH)
       return false;
-   if (from.offset && !nir_src_is_const(nir_src_for_ssa(from.offset)))
+   uint32_t at = 0;
+   /* (2026-12-22: or known through a caller's offset, known_offset) */
+   if (from.offset && !known_offset(c, from.offset, &at, 0))
       return false;   /* (not known here: a local indexed at run time; such a read is not in the corpus) */
-   uint32_t at = from.offset ? (uint32_t)nir_src_as_uint(nir_src_for_ssa(from.offset)) : 0;
    uint32_t size = MAX2(air_nir_components(type) * MAX2(air_nir_bit_size(c, type), 8) / 8, 1);
    for (unsigned i = 0; i < c->num_ptr_slots; i++)
       if (at < c->ptr_slots[i].offset + 8 && c->ptr_slots[i].offset < at + size)
@@ -5215,6 +5262,57 @@ agg_call_srcs(nir_call_instr *call, unsigned *idx, const struct air_val *v)
  * phis are all keyed on this function's own objects, and leaving the caller's
  * entries in place would let a callee resolve a value it cannot see.
  */
+/* (2026-12-22, HAKIOS_AIR_PTR_SLOTS=1) whether function F loads or stores a POINTER through its argument ARG -- the
+ * argument as it is, or a getelementptr, a cast, a phi or a select of it -- or hands such an address to a call (which
+ * may): the one case where the argument's offset known at the call site (known_offset) is worth a callee of that call
+ * site's own. A callee that keeps no pointer there is translated and shared as before. */
+static bool
+callee_keeps_pointers_at(const struct air_function *f, unsigned arg)
+{
+   struct set *derived = _mesa_pointer_set_create(NULL);
+   _mesa_set_add(derived, &f->args[arg]);
+   bool found = false;
+   /* the addresses derived from it, to a fixed point (a getelementptr may come after its use in block order: a loop) */
+   for (bool grew = true; grew && !found;) {
+      grew = false;
+      for (unsigned b = 0; b < f->num_blocks && !found; b++) {
+         for (unsigned k = 0; k < f->blocks[b].num_insts && !found; k++) {
+            const struct air_inst *in = f->blocks[b].insts[k];
+            bool from = false;
+            for (unsigned o = 0; o < in->num_operands && !from; o++)
+               from = in->operands[o] && _mesa_set_search(derived, in->operands[o]);
+            if (!from)
+               continue;
+            switch (in->op) {
+            case AIR_OP_GEP:
+            case AIR_OP_CAST:
+            case AIR_OP_PHI:
+            case AIR_OP_SELECT:
+               if (in->base.type && in->base.type->kind == AIR_TYPE_POINTER && !_mesa_set_search(derived, in)) {
+                  _mesa_set_add(derived, in);
+                  grew = true;
+               }
+               break;
+            case AIR_OP_LOAD:
+               found = in->base.type && in->base.type->kind == AIR_TYPE_POINTER;
+               break;
+            case AIR_OP_STORE:
+               found = in->num_operands == 2 && in->operands[0] && in->operands[0]->type &&
+                       in->operands[0]->type->kind == AIR_TYPE_POINTER;
+               break;
+            case AIR_OP_CALL:
+               found = true;
+               break;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   _mesa_set_destroy(derived, NULL);
+   return found;
+}
+
 static nir_function *
 translate_callee(struct air_ctx *c, const struct air_function *f,
                  struct air_val **argv, bool *is_param, bool *off_param, bool *agg_param)
@@ -5235,6 +5333,15 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
     * Processing...). A caller passing no off_param gets the old refusal.
     */
    bool specialised = false;
+   /* (2026-12-22, HAKIOS_AIR_PTR_SLOTS=1) the offsets of the pointers into the caller's private memory that the
+    * caller knows while translating (known_offset): the callee's offset parameter of such a pointer is known as that
+    * value for its pointer slots, so the callee is this call site's own (specialised, not cached) */
+   uint32_t *known = NULL;
+   bool *is_known = NULL;
+   if (air_pointer_slots_enabled() && argv && f->num_args) {
+      known = rzalloc_array(c->mem_ctx, uint32_t, f->num_args);
+      is_known = rzalloc_array(c->mem_ctx, bool, f->num_args);
+   }
    for (unsigned i = 0; i < f->num_args; i++) {
       /* A struct holding a pointer counts as one too: CoreImage passes a
        * texture and a sampler as metal::texture2d and metal::sampler, which
@@ -5253,6 +5360,11 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
       }
       if (off_param)
          off_param[i] = off;
+      if (off && off_param && is_known && argv[i]->ptr.class == AIR_PTR_SCRATCH && !argv[i]->ptr.local &&
+          known_offset(c, argv[i]->ptr.offset, &known[i], 0) && callee_keeps_pointers_at(f, i)) {
+         is_known[i] = true;
+         specialised = true;
+      }
       /* (the K40's, 11-17) a struct or an array of numbers, by value: its leaves as parameters (agg_is_numbers) */
       bool agg = agg_param && argv && argv[i] && !ptr && argv[i]->kind == AIR_VAL_AGG && agg_is_numbers(argv[i]);
       if (agg_param)
@@ -5427,6 +5539,11 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
          /* (the K40's, 11-17) the caller's resolution at the offset it passed */
          struct air_ptr p = argv[i]->ptr;
          p.offset = nir_load_param(&c->b, oidx++);
+         if (is_known && is_known[i]) {   /* (2026-12-22) its value, for the pointer slots (known_offset) */
+            if (!c->known_offsets)
+               c->known_offsets = _mesa_pointer_hash_table_create(c->mem_ctx);
+            _mesa_hash_table_insert(c->known_offsets, p.offset, (void *)(uintptr_t)known[i]);
+         }
          air_set(c, &f->args[i], air_val_ptr(c, p));
          continue;
       }

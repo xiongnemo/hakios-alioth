@@ -251,6 +251,10 @@ struct air_ctx {
       struct air_ptr where;    /* .offset unused: the slot keeps it */
    } *ptr_slots;
    unsigned num_ptr_slots;
+   /* (2026-12-22, HAKIOS_AIR_PTR_SLOTS=1) a callee's offset parameter for a pointer into its caller's private memory
+    * whose offset the caller knows while translating (translate_callee): nir_def * of the load_param -> the offset,
+    * for the pointer slots' places alone (air_to_nir.c known_offset). NULL until one is made. */
+   struct hash_table *known_offsets;
 
    /* module-scope variables, by their air_global */
    struct hash_table *globals;
