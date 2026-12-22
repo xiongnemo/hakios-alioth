@@ -2593,13 +2593,33 @@ step_core_power(void)
 	static const struct adreno_speed umi_speeds[] = {
 		{ 0, 0 }, { 305000, 64 }, { 400000, 128 }, { 441600, 144 }, { 525000, 192 }, { 587000, 256 }
 	};
-	/* Redmi K40 (alioth), speed bin 2 (fuse 0x419b): its qcom,gpu-pwrlevels-3, 370-670 MHz */
+	/* Redmi K40 (alioth), speed bin 2 (fuse 0x419b): the table of 10-29, 370-670 MHz (gpu_opp=0) */
 	static const struct adreno_speed alioth_speeds[] = {
 		{ 0, 0 }, { 370000, 48 }, { 470000, 80 }, { 570000, 144 }, { 670000, 256 }
 	};
+	/*
+	 * (2026-12-23) boot-arg gpu_opp=1: THE PHONE'S OWN TABLE. The table above is in none of the phone's device trees:
+	 * its kgsl-3d0 node takes gpu-opp-table_v2 (operating-points-v2), whose speeds are its qcom,gpu-pwrlevels-3 (speed
+	 * bin 2): 305, 400, 441.6, 490, 525, 587 and 670 MHz, at RPMh levels 64 (LOW_SVS), 128 (SVS), 144 (SVS_L0), 192
+	 * (SVS_L1), 224 (SVS_L2), 256 (NOM) and 320 (NOM_L1) -- Linux's sm8250.dtsi has the same, and so does UniXNU's
+	 * alioth port (A650Gmu.c). So every speed of the old table ran below its supply level: 670 MHz at NOM instead of
+	 * NOM_L1, 570 at SVS_L0 where 525 already wants SVS_L2, 370 at MIN_SVS (RPMh's 48, as cast: 0x300201) where 305
+	 * wants LOW_SVS -- and without the vendor's adaptive clocking (qcom,acd-level on every level), the margin it buys
+	 * the vendor's levels. Since gpugov_pending (12-23) keeps the core at 670 MHz under load, Yamanote Rush's GPU
+	 * hangs came in 12 of 20 runs: the shader processors stop mid-draw with no fault, no loop (metal_loop_cap), no
+	 * speed change (RDL: 670 MHz 100 %, 0 votes in the minute before) -- what a core short of its supply does.
+	 */
+	static const struct adreno_speed alioth_dt_speeds[] = {
+		{ 0, 0 }, { 305000, 64 }, { 400000, 128 }, { 441600, 144 }, { 490000, 192 }, { 525000, 224 },
+		{ 587000, 256 }, { 670000, 320 }
+	};
+	uint32_t opp = 0;
 	const bool alioth = umi_a650 && hakios_board_is_alioth();
-	const struct adreno_speed *speeds = alioth ? alioth_speeds : umi_a650 ? umi_speeds : hakios_speeds;
-	uint32_t speed_count = alioth ? (uint32_t)(sizeof(alioth_speeds) / sizeof(alioth_speeds[0])) :
+	const bool alioth_dt = alioth && PE_parse_boot_argn("gpu_opp", &opp, sizeof(opp)) && opp == 1;
+	const struct adreno_speed *speeds = alioth_dt ? alioth_dt_speeds : alioth ? alioth_speeds :
+	    umi_a650 ? umi_speeds : hakios_speeds;
+	uint32_t speed_count = alioth_dt ? (uint32_t)(sizeof(alioth_dt_speeds) / sizeof(alioth_dt_speeds[0])) :
+	    alioth ? (uint32_t)(sizeof(alioth_speeds) / sizeof(alioth_speeds[0])) :
 	    umi_a650 ? (uint32_t)(sizeof(umi_speeds) / sizeof(umi_speeds[0])) :
 	    (uint32_t)(sizeof(hakios_speeds) / sizeof(hakios_speeds[0]));
 	static struct hfi_perf_table perf;
@@ -2614,7 +2634,8 @@ step_core_power(void)
 	if (umi_a650) {
 		/* Stock top OPP (UMI 587 MHz, alioth 670 MHz): RPMh nominal level 256, with its MX dependency. */
 		vote[2] = speed_count - 1;
-		/* gpu_level=N: start at speed N of the table instead (alioth: 1 = 370 ... 4 = 670 MHz) */
+		/* gpu_level=N: start at speed N of the table instead (alioth: 1 = 370 ... 4 = 670 MHz; gpu_opp=1: 1 = 305 ...
+		 * 7 = 670 MHz) */
 		uint32_t level = 0;
 		if (PE_parse_boot_argn("gpu_level", &level, sizeof(level)) && level >= 1 && level < speed_count) {
 			vote[2] = level;
@@ -2639,6 +2660,11 @@ step_core_power(void)
 	if (!rail_vote(0, cx, cx_levels, mx, mx_levels, &perf.gmu[0].vote) ||
 	    !rail_vote(48, cx, cx_levels, mx, mx_levels, &perf.gmu[1].vote)) {  /* "minimum SVS", the vendor's choice */
 		return false;
+	}
+	if (alioth) {
+		printf("adreno: %u: the speeds and supply levels: %s\n", step, alioth_dt ?
+		    "the phone's own (gpu_opp=1: gpu-opp-table_v2, 305-670 MHz at LOW_SVS-NOM_L1)" :
+		    "the old table (370-670 MHz at MIN_SVS-NOM; gpu_opp=1 takes the phone's own)");
 	}
 	for (unsigned i = 0; i < perf.gpu_levels; i++) {
 		printf("adreno: %u: 3D core level %u: %u kHz, rail vote %#x\n", step, i, perf.gpu[i].khz, perf.gpu[i].vote);
