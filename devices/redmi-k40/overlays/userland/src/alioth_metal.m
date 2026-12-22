@@ -3668,6 +3668,13 @@ mesa_available(void)
 			setenv("HAKIOS_FD_GMEM_SEARCH", "0", 0);
 			rw_print("metal_gmem_search=0: freedreno's own choice of bins, as before 11-17\n");
 		}
+		/* (2026-12-23, the default) bins end where the CCU's colour cache begins in GMEM
+		 * (tools/mesa/metal/fd6-gmem-ccu.patch says why: Yamanote Rush's strips). metal_gmem_ccu=0
+		 * (HAKIOS_FD_GMEM_CCU=0): bins up to the whole GMEM, under the cache, as before */
+		if (bootarg_off(args, "metal_gmem_ccu") && getenv("HAKIOS_FD_GMEM_CCU") == NULL) {
+			setenv("HAKIOS_FD_GMEM_CCU", "0", 0);
+			rw_print("metal_gmem_ccu=0: bins up to the whole GMEM, under the CCU's colour cache (as before 12-23)\n");
+		}
 		/* (11-17) metal_ir3_threads=N: N shader compile threads (ir3q; freedreno's own is half the processors
 		 * online, 3) -- tools/mesa/ir3-compile-threads.patch, HAKIOS_IR3_THREADS; a launch's first frames
 		 * wait for that queue. THE DEFAULT is one fewer than the processors online (6 of 7): rounds b70/b71, every
