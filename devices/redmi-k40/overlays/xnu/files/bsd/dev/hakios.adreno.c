@@ -2669,6 +2669,25 @@ step_core_power(void)
 			return false;
 		}
 	}
+	{
+		/*
+		 * (2026-12-23) boot-arg gpu_rail_top=N (an experiment, off): the top speed (alioth 670 MHz) at RPMh level N
+		 * instead of the table's (NOM 256, gpu_opp=1 NOM_L1 320) -- only upward, at most TURBO_L1 (416). The margin
+		 * test for Yamanote Rush's rare GPU hang (a fixed-function deadlock in identical frames, once in thousands):
+		 * if more supply at the same speed makes it go away, the cause is electrical (droop; the vendor's ACD).
+		 */
+		uint32_t top = 0, last = perf.gpu_levels - 1;
+
+		if (PE_parse_boot_argn("gpu_rail_top", &top, sizeof(top)) && top > speeds[last].level && top <= 416) {
+			if (rail_vote(top, gfx, gfx_levels, mx, mx_levels, &perf.gpu[last].vote)) {
+				printf("adreno: %u: gpu_rail_top=%u: the top speed (%u kHz) at RPMh level %u instead of %u\n", step, top,
+				    perf.gpu[last].khz, top, speeds[last].level);
+			} else {
+				printf("adreno: %u: gpu_rail_top=%u: RPMh has no such level; the table's stays\n", step, top);
+				(void)rail_vote(speeds[last].level, gfx, gfx_levels, mx, mx_levels, &perf.gpu[last].vote);
+			}
+		}
+	}
 	perf.gmu_levels = 2;
 	perf.gmu[1].khz = 200000;
 	if (!rail_vote(0, cx, cx_levels, mx, mx_levels, &perf.gmu[0].vote) ||
@@ -2900,18 +2919,26 @@ static const struct {
 	{ 0xa610, 0x434, 0, "VFD.busy" }, { 0xa611, 0x436, 1, "VFD>UCHE" }, { 0xa612, 0x438, 2, "VFD>VPCalloc" },
 	{ 0xa613, 0x43a, 3, "VFD>SPinfo" }, { 0xa614, 0x43c, 4, "VFD>SPattr" }, { 0xa615, 0x43e, 5, "VFD<UCHE" },
 	{ 0xa616, 0x440, 18, "VFDP>VFD" }, { 0xa617, 0x442, 21, "VFDP<PC" },
-	{ 0xbe10, 0x444, 0, "HLSQ.busy" }, { 0xbe11, 0x446, 2, "HLSQ>SPstate" }, { 0xbe12, 0x448, 3, "HLSQ>SPfs" },
-	{ 0xbe13, 0x44a, 16, "HLSQ.wave-noquad" }, { 0xbe14, 0x44c, 17, "HLSQ.wave-noprimbase" }, { 0xbe15, 0x44e, 18, "HLSQ>VPC" },
-	{ 0x9604, 0x450, 1, "VPC.work" }, { 0x9605, 0x452, 3, "VPC>VFDwack" }, { 0x9606, 0x454, 4, "VPC>HLSQprim" },
+	/*
+	 * (10:4x, the second map) The first hang map (HWCG run) read 100 % on VFD>VPCalloc, VPC.ramfull, HLSQ>SPfs,
+	 * TSE>LRZbary, RB>HLSQ, RB<LRZtile with the SP busy and no wave: the slots that stayed 0 now ask the next
+	 * question -- does HLSQ wait for a VS/FS mode switch (DRAW_MODE_SWITCH_VSFS_SYNC), for FS programming
+	 * (FS_DATA_WAIT_PROGRAMMING), with an empty FS / VS batch; is the VPC's local memory full waiting for
+	 * interpolation to end (LM_FULL_WAIT_FOR_INTP_END), its WIT full; does the RB starve for bary planes; is LRZ
+	 * busy, stalled on the RB's bary planes.
+	 */
+	{ 0xbe10, 0x444, 0, "HLSQ.busy" }, { 0xbe11, 0x446, 20, "HLSQ.vsfs-sync" }, { 0xbe12, 0x448, 3, "HLSQ>SPfs" },
+	{ 0xbe13, 0x44a, 11, "HLSQ.fs-waitprog" }, { 0xbe14, 0x44c, 14, "HLSQ.fsbatch0" }, { 0xbe15, 0x44e, 15, "HLSQ.vsbatch0" },
+	{ 0x9604, 0x450, 24, "VPC.lmfull-intp" }, { 0x9605, 0x452, 22, "VPC.witfull" }, { 0x9606, 0x454, 4, "VPC>HLSQprim" },
 	{ 0x9607, 0x456, 5, "VPC>PC" }, { 0x9608, 0x458, 6, "VPC>SPlm" }, { 0x9609, 0x45a, 23, "VPC.ramfull" },
 	{ 0x8610, 0x466, 2, "TSE>RAS" }, { 0x8611, 0x468, 3, "TSE>LRZbary" }, { 0x8612, 0x46a, 4, "TSE>LRZz" },
 	{ 0x8613, 0x46c, 5, "TSE<PC" },
 	{ 0x8614, 0x46e, 0, "RAS.busy" }, { 0x8615, 0x470, 2, "RAS>LRZ" }, { 0x8616, 0x472, 3, "RAS<TSE" },
 	{ 0x8617, 0x474, 11, "RAS.lrzif" },
-	{ 0x8618, 0x4ea, 2, "LRZ>RB" }, { 0x8619, 0x4ec, 4, "LRZ>VPC" }, { 0x861a, 0x4ee, 5, "LRZ>flag" },
-	{ 0x861b, 0x4f0, 24, "LRZ>RBz" },
-	{ 0x8e10, 0x4d6, 1, "RB>HLSQ" }, { 0x8e11, 0x4d8, 2, "RB.fifo0" }, { 0x8e12, 0x4da, 3, "RB.fifo1" },
-	{ 0x8e13, 0x4dc, 4, "RB.fifo2" }, { 0x8e14, 0x4de, 5, "RB<SP" }, { 0x8e15, 0x4e0, 6, "RB<LRZtile" },
+	{ 0x8618, 0x4ea, 0, "LRZ.busy" }, { 0x8619, 0x4ec, 2, "LRZ>RB" }, { 0x861a, 0x4ee, 25, "LRZ>RBbary" },
+	{ 0x861b, 0x4f0, 4, "LRZ>VPC" },
+	{ 0x8e10, 0x4d6, 1, "RB>HLSQ" }, { 0x8e11, 0x4d8, 0, "RB.busy" }, { 0x8e12, 0x4da, 3, "RB.fifo1" },
+	{ 0x8e13, 0x4dc, 9, "RB<baryplane" }, { 0x8e14, 0x4de, 5, "RB<SP" }, { 0x8e15, 0x4e0, 6, "RB<LRZtile" },
 	{ 0x8e16, 0x4e2, 8, "RB<zplane" }, { 0x8e17, 0x4e4, 38, "RB>VPC" },
 };
 #define HANG_MAP_N              (sizeof(hang_map) / sizeof(hang_map[0]))
@@ -3377,6 +3404,80 @@ core_clock_gating(void)
 	    rd(gpu.base + RBBM_CLOCK_CNTL), rd(gpu.base + GPU_WORD(0x00b0)));
 }
 
+/*
+ * (2026-12-23) Boot-arg gpu_reg=OFF:VALUE[,OFF:VALUE...] (an experiment, nothing by default): up to 8 of the 3D
+ * core's registers (OFF in a6xx.xml's words, hex or decimal, below 0x10000) written last at every start of the core.
+ * For trying the values of registers only the kernel writes (PC_DBG_ECO_CNTL 0x9e00 and its prim-FIFO threshold, ...)
+ * without a new kernel; Mesa's restore IB rewrites the ones it owns at every submission, so those do not stick.
+ */
+static uint32_t
+reg_number(const char **at)
+{
+	const char *p = *at;
+	uint32_t v = 0, base = 10;
+
+	if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+		base = 16;
+		p += 2;
+	}
+	for (;; p++) {
+		uint32_t d;
+
+		if (*p >= '0' && *p <= '9') {
+			d = (uint32_t)(*p - '0');
+		} else if (base == 16 && *p >= 'a' && *p <= 'f') {
+			d = (uint32_t)(*p - 'a' + 10);
+		} else if (base == 16 && *p >= 'A' && *p <= 'F') {
+			d = (uint32_t)(*p - 'A' + 10);
+		} else {
+			break;
+		}
+		v = v * base + d;
+	}
+	*at = p;
+	return v;
+}
+
+static void
+core_reg_overrides(void)
+{
+	char text[160];
+	const char *p = text;
+	unsigned n = 0;
+
+	if (!PE_parse_boot_arg_str("gpu_reg", text, sizeof(text))) {
+		return;
+	}
+	text[sizeof(text) - 1] = 0;
+	while (*p != 0 && n < 8) {
+		const char *was = p;
+		uint32_t off = reg_number(&p), value;
+
+		if (p == was || *p != ':') {
+			printf("adreno: %u: gpu_reg: cannot read \"%s\"; stopped\n", step, was);
+			return;
+		}
+		p++;
+		value = reg_number(&p);
+		if (off == 0 || off >= 0x10000) {
+			printf("adreno: %u: gpu_reg: %#x is not a 3D core register; left out\n", step, off);
+		} else {
+			uint32_t before = rd(gpu.base + GPU_WORD(off));
+
+			put(&gpu, "gpu_reg", GPU_WORD(off), value);
+			printf("adreno: %u: gpu_reg: register %#x was %#x, now %#x (reads %#x)\n", step, off, before, value,
+			    rd(gpu.base + GPU_WORD(off)));
+			n++;
+		}
+		while (*p != 0 && *p != ',') {
+			p++;
+		}
+		if (*p == ',') {
+			p++;
+		}
+	}
+}
+
 /* ---- step 20: the 3D core's registers, its command processor started, its first command ------------------- */
 
 static bool
@@ -3465,6 +3566,7 @@ step_core_start(void)
 		printf("adreno: %u: gpu_hang_map=1: %u counters of the PC, VFD, HLSQ, VPC, TSE, RAS, LRZ and RB set (pc_perfctr_pc_sel "
 		    "0 reads %#x)\n", step, (unsigned)HANG_MAP_N, rd(gpu.base + GPU_WORD(hang_map[0].select)));
 	}
+	core_reg_overrides();   /* (boot-arg gpu_reg=OFF:VALUE[,...], an experiment's register values; last, so they stand) */
 	/*
 	 * adreno_blind=1: the command processor is started with its microcode at an address where
 	 * nothing is. All it can do then is ask the SMMU for it, and the SMMU's record of the refusal
@@ -5354,9 +5456,12 @@ hang_map_line(const char *head, const uint64_t *now, const uint64_t *before)
 		printf("adreno: %s: none of the %u block counters moved\n", head, (unsigned)HANG_MAP_N);
 		return;
 	}
-	/* (long printf lines get cut: pieces of at most ~450 characters, split after a comma) */
-	for (unsigned piece = 0; *part != 0 && piece < 6; piece++) {
-		char *cut = strlen(part) > 450 ? strchr(part + 400, ',') : NULL;
+	/*
+	 * (long printf lines get cut -- the first map's lines lost everything past ~400 bytes: pieces of at most ~280
+	 * characters of counters, split after a comma, ~350 with the head)
+	 */
+	for (unsigned piece = 0; *part != 0 && piece < 12; piece++) {
+		char *cut = strlen(part) > 280 ? strchr(part + 240, ',') : NULL;
 
 		if (cut != NULL) {
 			*cut = 0;
