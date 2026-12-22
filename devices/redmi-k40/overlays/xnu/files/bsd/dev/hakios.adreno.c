@@ -5232,6 +5232,79 @@ gpu_hang_progress(uint64_t now)
 	hang_said_at = now;
 }
 
+/*
+ * (2026-12-23) boot-arg gpu_perf_s=N (1-60; off by default): A PROFILE OF THE SHADER PROCESSORS. Every N s while the
+ * core has work, the twelve SP counters the hang watch reads -- 20-23: cycles busy, with the ALUs working, stalled on
+ * the VPC, on the RB; 12-19: gpu_hang_sp= (by default stalled on the TP, wave context cycles, FS / VS stage wave
+ * cycles, waves waiting / idle / in a long sync / at a join) -- since the last line, with the time and the core's
+ * speed. Yamanote Rush's scene pass took as long with 16 % fewer fragment-shader instructions (ZALL, 12-23): what do
+ * its shaders spend their cycles on? A line after the counters went back (the core started again) is left out.
+ */
+static uint32_t
+gpu_perf_window_s(void)
+{
+	static uint32_t seconds = UINT32_MAX;
+
+	if (seconds == UINT32_MAX) {
+		uint32_t value = 0;
+
+		PE_parse_boot_argn("gpu_perf_s", &value, sizeof(value));
+		seconds = value > 60 ? 60 : value;
+		if (seconds != 0) {
+			printf("adreno: gpu_perf_s=%u: the shader processors' counters every %u s while the GPU has work\n", seconds,
+			    seconds);
+		}
+	}
+	return seconds;
+}
+
+static uint64_t perf_said_at;
+static uint64_t perf_counted[12];       /* (the SP counters 20-23, then 12-19, at the last line) */
+
+static void
+gpu_perf_line(uint64_t now)
+{
+	uint32_t n = gpu_perf_window_s();
+	uint64_t window, ns, counted[12];
+	bool back = false;
+
+	if (n == 0) {
+		return;
+	}
+	nanoseconds_to_absolutetime((uint64_t)n * NSEC_PER_SEC, &window);
+	if (perf_said_at != 0 && now - perf_said_at < window) {
+		return;
+	}
+	for (unsigned i = 0; i < 12; i++) {
+		unsigned c = i < 4 ? 20 + i : 12 + (i - 4);
+
+		counted[i] = (uint64_t)rd(gpu.base + RBBM_PERFCTR_SP(c) + 4) << 32 | rd(gpu.base + RBBM_PERFCTR_SP(c));
+		back = back || counted[i] < perf_counted[i];
+	}
+	if (perf_said_at != 0 && !back) {
+		char more[400];
+		size_t at = 0;
+
+		absolutetime_to_nanoseconds(now - perf_said_at, &ns);
+		more[0] = 0;
+		for (unsigned i = 0; i < 8 && at < sizeof(more); i++) {
+			uint32_t sel = hang_sp_sel[i];
+			char other[24];
+
+			if (sel >= 27) {
+				snprintf(other, sizeof(other), "countable %u", sel);
+			}
+			at += (size_t)snprintf(more + at, sizeof(more) - at, "%s%s %llu", i != 0 ? ", " : "",
+			    sel < 27 ? hang_sp_names[sel] : other, counted[4 + i] - perf_counted[4 + i]);
+		}
+		printf("adreno: gpu perf: %llu ms at %u MHz: busy %llu cycles, ALUs working %llu, stalled on the VPC %llu, on the "
+		    "RB %llu; %s\n", ns / NSEC_PER_MSEC, core_khz / 1000, counted[0] - perf_counted[0],
+		    counted[1] - perf_counted[1], counted[2] - perf_counted[2], counted[3] - perf_counted[3], more);
+	}
+	memcpy(perf_counted, counted, sizeof(perf_counted));
+	perf_said_at = now;
+}
+
 bool
 hakios_gpu_hung(void)
 {
@@ -5252,6 +5325,7 @@ hakios_gpu_hung(void)
 		now_seen[1] = rd(gpu.base + CP_RB_RPTR);
 		now_seen[2] = rd(gpu.base + CP_IB1_BASE);
 		now_seen[3] = rd(gpu.base + CP_IB1_REM_SIZE);
+		gpu_perf_line(now);                     /* (gpu_perf_s: the SP counters every N s) */
 		if (hang_still_since == 0 || memcmp(now_seen, hang_seen, sizeof(hang_seen)) != 0) {
 			memcpy(hang_seen, now_seen, sizeof(hang_seen));
 			hang_still_since = now;
