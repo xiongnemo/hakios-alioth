@@ -323,6 +323,16 @@ struct rwa_device {
     * tiled; rwa_texture_create says why). The default since 2026-12-23 (owner: what is fixed is the default);
     * HAKIOS_METAL_MSAA_UBWC=1 (alioth_metal.m metal_msaa_ubwc=1): compressed, as before */
    bool msaa_no_ubwc;
+
+   /* (2026-12-22, issue #11) HAKIOS_METAL_STENCIL_CLAMP=0 (alioth_metal.m metal_stencil_clamp=0): a stencil
+    * reference above 255 masked to its low byte, as until 12-22. By default it is clamped to 255, as Apple's Metal
+    * does (measured, metal2vulkan; System Check metal.stencil.ref): 259 tests and writes as 255, not 3. */
+   bool stencil_ref_mask;
+   /* (2026-12-22, issue #11) HAKIOS_METAL_STENCIL_TWOFACE=1 (metal_stencil_twoface=1): the back face's stencil state
+    * enabled whenever the stencil is (rwa_depth_stencil_create), so that back-facing triangles always test against the
+    * draw's BACK reference (-setStencilFrontReferenceValue:backReferenceValue:) -- what turnip and the other Metal
+    * layers program. Off: only when the two faces' descriptors differ, as before. */
+   bool stencil_twoface;
 };
 
 /* (2026-12-09, W10 P0.3) every entry of rwa_device.held unknown: the next bind of each slot is made, and not the same */
@@ -1743,6 +1753,10 @@ device_switches(struct rwa_device *device)
    device->mixed_sizes = e && e[0] == '1';
    e = getenv("HAKIOS_METAL_MSAA_UBWC");     /* (2026-12-23: rwa_device.msaa_no_ubwc, off with "1" only) */
    device->msaa_no_ubwc = !(e && e[0] == '1');
+   e = getenv("HAKIOS_METAL_STENCIL_CLAMP");     /* (2026-12-22: rwa_device.stencil_ref_mask, on with "0" only) */
+   device->stencil_ref_mask = e && e[0] == '0';
+   e = getenv("HAKIOS_METAL_STENCIL_TWOFACE");   /* (2026-12-22: rwa_device.stencil_twoface) */
+   device->stencil_twoface = e && e[0] == '1';
 }
 
 struct rwa_device *
@@ -7447,8 +7461,13 @@ rwa_depth_stencil_create(struct rwa_device *device,
     */
    dsa.stencil[0].enabled = stencil_face_does_anything(&state->front) ||
                             stencil_face_does_anything(&state->back);
+   /* (2026-12-22, issue #11) metal_stencil_twoface=1 (rwa_device.stencil_twoface): the second bit whenever the first.
+    * The reference is the draw's and not the state's -- two faces alike here may still be drawn with two references
+    * -- and fd6 gives back faces their own reference (RB_STENCILREF.BFREF) only with STENCIL_ENABLE_BF set
+    * (fd6_zsa.cc), which this bit is. */
    dsa.stencil[1].enabled = dsa.stencil[0].enabled &&
-                            memcmp(&state->front, &state->back, sizeof(state->front)) != 0;
+                            (device->stencil_twoface ||
+                             memcmp(&state->front, &state->back, sizeof(state->front)) != 0);
 
    struct rwa_depth_stencil *ds = calloc(1, sizeof(*ds));
    if (!ds) {
@@ -10783,11 +10802,16 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    }
    /* Metal keeps the reference value on the encoder and not in the state object, so it
     * is set per draw. Gallium's is one byte per face, which is the stencil buffer's
-    * width; Metal's is a uint32 and only those bits can match anything.
+    * width; Metal's is a uint32.
+    *
+    * (2026-12-22, issue #11) CLAMPED to 255, as Apple's Metal does (measured: metal2vulkan; System Check
+    * metal.stencil.ref) -- a reference of 259 tests and replaces as 255. It was masked to the low byte, which made 259
+    * a 3. HAKIOS_METAL_STENCIL_CLAMP=0 (rwa_device.stencil_ref_mask): masked, as before.
     */
+   unsigned ref_front = draw->stencil_reference[0], ref_back = draw->stencil_reference[1];
    struct pipe_stencil_ref sref = {
-      .ref_value = { (uint8_t)(draw->stencil_reference[0] & 0xff),
-                     (uint8_t)(draw->stencil_reference[1] & 0xff) } };
+      .ref_value = { (uint8_t)(device->stencil_ref_mask ? ref_front & 0xff : MIN2(ref_front, 255u)),
+                     (uint8_t)(device->stencil_ref_mask ? ref_back & 0xff : MIN2(ref_back, 255u)) } };
    if (!device->bound.stencil_ref_set || memcmp(&device->bound.stencil_ref, &sref, sizeof(sref))) {
       pipe->set_stencil_ref(pipe, sref);
       device->bound.stencil_ref = sref;
@@ -11337,6 +11361,80 @@ rwa_texture_discard(struct rwa_device *device, struct rwa_texture *texture, char
    if (texture->imported || !device->pipe->invalidate_resource)
       return 0;     /* (someone else's memory is kept; a driver without the call stores everything) */
    device->pipe->invalidate_resource(device->pipe, texture->res);
+   return 0;
+}
+
+/*
+ * (2026-12-22, issue #11) air_metal.h. A NEW TEXTURE READ AS ZEROS. Apple's new textures read as zeros before their
+ * first write (measured: metal2vulkan fresh_contents.rs); ours get memory freedreno's BO cache or the kernel's kept
+ * buffers held for an earlier owner, with that owner's pixels in it -- only memory new from the kernel is zeroed.
+ * Every level and slice of the resource is set to zero bytes, which every format reads as zero (0.0, 0, depth 0,
+ * stencil 0):
+ *   - by the GPU, Gallium's clear_texture, where fd6 can: one sample, its 2D engine in a batch of its own, flushed by
+ *     itself (fd6_blitter.cc fd6_clear_texture; a separate stencil plane too); several samples, u_blitter's clear draw
+ *     (fd6 hands them to u_default_clear_texture). Either is ordered before any later use of the texture by
+ *     freedreno's tracking of the batch that writes it, and marks the resource written, so a read through a map
+ *     blits it instead of handing back a staging buffer nobody filled (freedreno_resource.c drops PIPE_MAP_READ for
+ *     a resource never written);
+ *   - by the processor through a map, for a compressed format (fd6's 2D engine is not asked to write blocks) and on a
+ *     screen with no clear_texture.
+ * A texture over someone else's memory (an IOSurface) is left as it is. 0, or -1 and why.
+ */
+int
+rwa_texture_zero(struct rwa_texture *texture, char *why, size_t why_size)
+{
+   static const uint8_t zero[16];   /* one texel or block of any format here, as zero bytes */
+
+   if (!texture || !texture->res) {
+      say(why, why_size, "no texture to set to zero");
+      return -1;
+   }
+   if (texture->imported)
+      return 0;
+
+   struct pipe_context *pipe = texture->device->pipe;
+   struct pipe_resource *res = texture->res;
+   bool by_map = util_format_is_compressed(res->format) || !pipe->clear_texture;
+
+   if (by_map && res->nr_samples > 1) {
+      say(why, why_size, "a %u-sample %s texture cannot be set to zero: this screen has no clear_texture and a "
+                         "multisample texture is not mapped", res->nr_samples, texture->format_name);
+      return -1;
+   }
+   for (unsigned level = 0; level <= res->last_level; level++) {
+      unsigned w = u_minify(res->width0, level), h = u_minify(res->height0, level);
+      unsigned layers = res->target == PIPE_TEXTURE_3D ? u_minify(res->depth0, level) : res->array_size;
+      struct pipe_box box;
+
+      if (!by_map) {
+         /* (clear_texture's box takes the slices in z for every target, a 1D array's too, as st/mesa gives them) */
+         u_box_3d(0, 0, 0, w, h, layers, &box);
+         pipe->clear_texture(pipe, res, level, &box, zero);
+         continue;
+      }
+      /* (a slice at a time, in y for a 1D array as a map takes it: texture_box says why) */
+      for (unsigned z = 0; z < layers; z++) {
+         struct pipe_transfer *xfer = NULL;
+         uint8_t *map;
+
+         if (res->target == PIPE_TEXTURE_1D_ARRAY)
+            u_box_2d(0, z, w, 1, &box);
+         else
+            u_box_3d(0, 0, z, w, h, 1, &box);
+         map = pipe->texture_map(pipe, res, level, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE, &box, &xfer);
+         if (!map || !xfer) {
+            say(why, why_size, "level %u slice %u of a %s texture could not be mapped to set it to zero", level, z,
+                texture->format_name);
+            return -1;
+         }
+         size_t row = util_format_get_stride(res->format, box.width);
+         unsigned rows = util_format_get_nblocksy(res->format, box.height);
+
+         for (unsigned y = 0; y < rows; y++)
+            memset(map + (size_t)y * xfer->stride, 0, row);
+         pipe->texture_unmap(pipe, xfer);
+      }
+   }
    return 0;
 }
 

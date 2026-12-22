@@ -694,6 +694,9 @@ static struct {
 	int (*texture_swizzle)(struct rwa_texture *, const unsigned char *, char *, size_t);
 	/* (the K40's, 11-16) an attachment's contents let go: a pass's DontCare store (air_metal.h rwa_texture_discard) */
 	int (*texture_discard)(struct rwa_device *, struct rwa_texture *, char *, size_t);
+	/* (2026-12-22, issue #11) a new texture set to zero bytes (air_metal.h rwa_texture_zero); looked up, not
+	 * required: metal_zero_new=1 uses it */
+	int (*texture_zero)(struct rwa_texture *, char *, size_t);
 	/* (the K40's, 11-16) occlusion queries for Metal's visibility results (air_metal.h rwa_query_*) */
 	struct rwa_query *(*query_begin)(struct rwa_device *, unsigned, char *, size_t);
 	int (*query_end)(struct rwa_query *, char *, size_t);
@@ -896,6 +899,37 @@ alioth_lazy_memoryless(void)
 		    strstr(args, "metal_lazy_memoryless=0") != NULL);
 	});
 	return lazy;
+}
+
+/*
+ * (2026-12-22, issue #11) boot-arg metal_zero_new=1, off by default: NEW TEXTURES AND BUFFERS READ AS ZEROS before
+ * their first write, as Apple's do (measured: metal2vulkan fresh_contents.rs). Ours are given memory freedreno's BO
+ * cache or the kernel's kept buffers (gpu_keep) held for an earlier owner, its pixels still in it; only memory new from
+ * the kernel is zeroed. A texture of -newTextureWithDescriptor: is cleared by the GPU when made (air_metal.c
+ * rwa_texture_zero, under the library's lock; a compressed one through a map), a buffer of -newBufferWithLength: is
+ * zeroed by the processor. Not covered: memoryless textures (nothing may read them), textures over IOSurfaces or
+ * buffers (their memory is the surface's or the buffer's), and the no-copy buffers of metal_nocopy=1 (the caller's own
+ * pages).
+ */
+static BOOL
+alioth_zero_new(void)
+{
+	static dispatch_once_t once;
+	static BOOL on;
+
+	dispatch_once(&once, ^{
+		char args[1024] = "";
+		size_t len = sizeof(args) - 1;
+		const char *at;
+
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 &&
+		    (at = strstr(args, "metal_zero_new=1")) != NULL && (at == args || at[-1] == ' ')) {
+			on = YES;
+			rw_print("metal_zero_new=1: new textures and buffers are set to zero before they are handed "
+			    "out\n");
+		}
+	});
+	return on;
 }
 
 static BOOL
@@ -2738,6 +2772,7 @@ GPU_LOCKED(int, texture_copy, (struct rwa_texture *d, unsigned dl, unsigned ds, 
 GPU_LOCKED(int, buffer_wait, (struct rwa_buffer *b, unsigned fw, char *w, size_t ws), (b, fw, w, ws))
 GPU_LOCKED(int, texture_swizzle, (struct rwa_texture *t, const unsigned char *s, char *w, size_t ws), (t, s, w, ws))
 GPU_LOCKED(int, texture_discard, (struct rwa_device *d, struct rwa_texture *t, char *w, size_t ws), (d, t, w, ws))
+GPU_LOCKED(int, texture_zero, (struct rwa_texture *t, char *w, size_t ws), (t, w, ws))
 GPU_LOCKED(struct rwa_query *, query_begin, (struct rwa_device *d, unsigned b, char *w, size_t ws), (d, b, w, ws))
 GPU_LOCKED(int, query_end, (struct rwa_query *q, char *w, size_t ws), (q, w, ws))
 GPU_LOCKED(int, query_result, (struct rwa_query *q, unsigned wait, uint64_t *r, char *w, size_t ws), (q, wait, r, w, ws))
@@ -2923,6 +2958,25 @@ mesa_available(void)
 			setenv("HAKIOS_METAL_PACKED16_HIGH", "1", 0);
 			rw_print("metal_packed16_high=1: the packed 16-bit formats (40-43) with red and blue in each other's "
 			    "place, as before 12-22\n");
+		}
+		/* (2026-12-22, issue #11) two stencil switches of the library's (air_metal.c rwa_device):
+		 *   metal_stencil_clamp=0    a stencil reference above 255 masked to its low byte again, as until
+		 *                            12-22 (HAKIOS_METAL_STENCIL_CLAMP); by default it is clamped to 255,
+		 *                            Apple's measured behaviour (System Check metal.stencil.ref)
+		 *   metal_stencil_twoface=1  the back face's stencil state enabled whenever the stencil is, so that
+		 *                            back-facing triangles test against the draw's back reference
+		 *                            (HAKIOS_METAL_STENCIL_TWOFACE); off: only when the faces' descriptors
+		 *                            differ */
+		if (bootarg_off(args, "metal_stencil_clamp") && getenv("HAKIOS_METAL_STENCIL_CLAMP") == NULL) {
+			setenv("HAKIOS_METAL_STENCIL_CLAMP", "0", 0);
+			rw_print("metal_stencil_clamp=0: stencil references above 255 masked to their low byte, as "
+			    "before 12-22\n");
+		}
+		if ((at = strstr(args, "metal_stencil_twoface=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_METAL_STENCIL_TWOFACE") == NULL) {
+			setenv("HAKIOS_METAL_STENCIL_TWOFACE", "1", 0);
+			rw_print("metal_stencil_twoface=1: both stencil faces always enabled, back faces test the back "
+			    "reference\n");
 		}
 		/* (11-17) metal_gmem_search=0: freedreno's own choice of bins, not the fewest that fit
 		 * (tools/mesa/metal/fd-gmem-bins.patch, HAKIOS_FD_GMEM_SEARCH) */
@@ -3213,6 +3267,7 @@ mesa_available(void)
 	*(void **)&mesa.submit_mark = dlsym(mesa.handle, "rwa_submit_mark");
 	*(void **)&mesa.texture_swizzle = dlsym(mesa.handle, "rwa_texture_swizzle");
 	*(void **)&mesa.texture_discard = dlsym(mesa.handle, "rwa_texture_discard");
+	*(void **)&mesa.texture_zero = dlsym(mesa.handle, "rwa_texture_zero");      /* (2026-12-22, metal_zero_new=1) */
 	*(void **)&mesa.query_begin = dlsym(mesa.handle, "rwa_query_begin");
 	*(void **)&mesa.query_end = dlsym(mesa.handle, "rwa_query_end");
 	*(void **)&mesa.query_result = dlsym(mesa.handle, "rwa_query_result");
@@ -3281,6 +3336,7 @@ mesa_available(void)
 	GPU_LOCK_WRAP(flush);
 	GPU_LOCK_WRAP(texture_swizzle);
 	GPU_LOCK_WRAP(texture_discard);
+	GPU_LOCK_WRAP(texture_zero);    /* (2026-12-22: unlike texture_create it clears through the context) */
 	GPU_LOCK_WRAP(query_begin);
 	GPU_LOCK_WRAP(query_end);
 	GPU_LOCK_WRAP(query_result);
@@ -5792,6 +5848,11 @@ alioth_metal_plugin_strict_once(void)
 		rw_print("%s\n", why);
 		return nil;
 	}
+	/* (2026-12-22, issue #11) metal_zero_new=1: its memory set to zero before anyone sees it (alioth_zero_new) */
+	if (!lazy && alioth_zero_new() && mesa.texture_zero != NULL &&
+	    mesa.texture_zero(texture, why, sizeof(why)) != 0) {
+		RW_AGAIN("metal_zero_new=1: a new texture was not set to zero: %s\n", why);
+	}
 	if (!lazy) {
 		/* (2026-12-13, S2.4) for ca_frames=1's long-frame line: the texture, its bytes as a packed one, the time */
 		alioth_frame_count(FC_TEXTURES, 1);
@@ -7315,14 +7376,22 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
  * Metal would ask about storage modes is answered by the buffer itself. */
 - (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options
 {
+	AliothMetalBuffer *buffer = [[AliothMetalBuffer alloc] initWithDevice:self gpu:_gpu length:length];
+
 	(void)options;   /* every allocation here is CPU-visible; the buffer says so honestly */
-	return [[AliothMetalBuffer alloc] initWithDevice:self gpu:_gpu length:length];
+	/* (2026-12-22, issue #11) metal_zero_new=1: zeros, written by the processor outside the library's lock
+	 * (alioth_zero_new). -newBufferWithBytes: below fills its own at once and is not zeroed first. */
+	if (buffer != nil && alioth_zero_new() && [buffer contents] != NULL) {
+		memset([buffer contents], 0, length);
+	}
+	return buffer;
 }
 
 - (id)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(NSUInteger)options
 {
-	AliothMetalBuffer *buffer = [self newBufferWithLength:length options:options];
+	AliothMetalBuffer *buffer = [[AliothMetalBuffer alloc] initWithDevice:self gpu:_gpu length:length];
 
+	(void)options;
 	if (buffer != nil && bytes != NULL && [buffer contents] != NULL) {
 		memcpy([buffer contents], bytes, length);
 	}
@@ -8281,7 +8350,12 @@ alioth_surface_plane(void *surface, NSUInteger plane, uint8_t **base, size_t *ro
 - (void)aliothNoTileOnly { _noTileOnly = YES; }
 
 /* (the K40's, 11-17) boot-arg metal_tile_depth=0: a memoryless multisample depth/stencil texture gets all its samples
- * in memory, as before */
+ * in memory, as before.
+ * (2026-12-22, issue #11) metal_ds_real=1 is the same under the name the issue's notes use: a real N-sample texture
+ * (texture_create of the shape as asked) instead of a one-sample one used as N samples only in the tiles. Such a
+ * texture has nowhere to keep its samples -- nor its separate stencil plane -- when freedreno ends the pass's batch
+ * partway and starts another (System Check metal.stencil.levels' cut ways); other Metal layers give memoryless
+ * attachments real memory, or store and load them at any split. Colour stays resolved in the tiles. */
 static BOOL
 alioth_tile_depth_on(void)
 {
@@ -8291,10 +8365,18 @@ alioth_tile_depth_on(void)
 	dispatch_once(&once, ^{
 		char args[1024] = "";
 		size_t len = sizeof(args) - 1;
+		const char *at;
 
-		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 && strstr(args, "metal_tile_depth=0") != NULL) {
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
+			return;
+		}
+		if (strstr(args, "metal_tile_depth=0") != NULL) {
 			on = NO;
 			rw_print("metal_tile_depth=0: memoryless multisample depth/stencil textures get every sample in memory\n");
+		} else if ((at = strstr(args, "metal_ds_real=1")) != NULL && (at == args || at[-1] == ' ')) {
+			on = NO;
+			rw_print("metal_ds_real=1: memoryless multisample depth/stencil textures get every sample in "
+			    "memory\n");
 		}
 	});
 	return on;
