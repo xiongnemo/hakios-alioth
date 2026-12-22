@@ -6189,17 +6189,19 @@ function_constant_index(struct air_ctx *c, const struct air_global *g)
  * function's builder matters (see materialise_globals).
  */
 /* The 64-bit `constexpr sampler` word, field by field (nir_air.h has where the
- * layout comes from and why it took three sources). Bit 63 marks the one-word
- * form; the two-word form of AIR 2.6 carries a LOD bias in the second word's
- * low 16 bits and no module of this corpus uses it, so it is reported rather
- * than decoded.
+ * layout comes from and why it took three sources, and (2026-12-22) a fourth).
+ * Bit 63 marks the one-word form and carries nothing; the two-word form's
+ * second word carries the LOD bias, a half, in its bits 0-15. Address code 0 is
+ * clamp-to-border: clamp_to_zero with a transparent black border, the border
+ * colour otherwise; codes 4-7 are not the word's (AIR_SAMPLER_ADDRESS_INVALID,
+ * refused by check_sampler_words). Every other field as it stands, a value the
+ * word does not hold included: check_sampler_words says which.
  */
 struct air_sampler_state
-air_decode_sampler_state(uint64_t w)
+air_decode_sampler_words(uint64_t w, uint64_t w1)
 {
 #define FIELD(lo, n) ((unsigned)((w >> (lo)) & ((1ull << (n)) - 1)))
    struct air_sampler_state s = {
-      .address = { FIELD(0, 3), FIELD(3, 3), FIELD(6, 3) },
       .mag_filter = FIELD(9, 2),
       .min_filter = FIELD(11, 2),
       .mip_filter = FIELD(13, 2),
@@ -6210,9 +6212,100 @@ air_decode_sampler_state(uint64_t w)
       .lod_max = FIELD(40, 16),
       .border_color = FIELD(56, 2),
       .reduction = FIELD(58, 2),
+      .lod_bias = (uint16_t)(w1 & 0xffff),
    };
+   for (unsigned i = 0; i < 3; i++) {
+      unsigned code = FIELD(3 * i, 3);
+      s.address[i] = code >= 4 ? AIR_SAMPLER_ADDRESS_INVALID
+                   : code == 0 && s.border_color != 0 ? AIR_SAMPLER_CLAMP_TO_BORDER
+                   : (enum air_sampler_address)code;
+   }
 #undef FIELD
    return s;
+}
+
+struct air_sampler_state
+air_decode_sampler_state(uint64_t w)
+{
+   return air_decode_sampler_words(w, 0);
+}
+
+/*
+ * (2026-12-22) A `constexpr sampler`'s words that Apple's encoder would not have written, refused by name rather than
+ * sampled as something else (metal2vulkan's from_words refuses the same): an address code of 4 to 7, a filter or mip
+ * filter of 3, a compare function past 8 never, a border colour or reduction of 3, a set bit among 60-62 of the first
+ * word or 16-63 of the second. Bit 63 of the first marks the one-word form and is not looked at.
+ */
+static bool
+check_sampler_words(struct air_ctx *c, const char *name, uint64_t w, uint64_t w1)
+{
+   static const char *const axis[3] = { "an s address code", "a t address code", "an r address code" };
+   const struct air_sampler_state s = air_decode_sampler_words(w, w1);
+   const char *what = NULL;
+   unsigned v = 0;
+
+   for (unsigned i = 0; i < 3 && !what; i++) {
+      if (s.address[i] == AIR_SAMPLER_ADDRESS_INVALID) {
+         what = axis[i];
+         v = (unsigned)(w >> (3 * i)) & 7;
+      }
+   }
+   if (what) {
+      /* said above */
+   } else if (s.mag_filter > AIR_SAMPLER_BICUBIC || s.min_filter > AIR_SAMPLER_BICUBIC) {
+      what = "a filter";
+      v = MAX2(s.mag_filter, s.min_filter);
+   } else if (s.mip_filter > AIR_SAMPLER_MIP_LINEAR) {
+      what = "a mip filter";
+      v = s.mip_filter;
+   } else if (s.compare_func > 8) {
+      what = "a compare function";
+      v = s.compare_func;
+   } else if (s.border_color > 2) {
+      what = "a border colour";
+      v = s.border_color;
+   } else if (s.reduction > 2) {
+      what = "a reduction";
+      v = s.reduction;
+   }
+   if (what)
+      return air_error(c, "interface: the inline sampler %s holds %s of %u, which a sampler's word does not hold "
+                          "(0x%016llx)", name, what, v, (unsigned long long)w);
+   if ((w >> 60) & 7)
+      return air_error(c, "interface: the inline sampler %s sets bits %#x of 60-62, which a sampler's word keeps "
+                          "zero (0x%016llx)", name, (unsigned)((w >> 60) & 7), (unsigned long long)w);
+   if (w1 >> 16)
+      return air_error(c, "interface: the inline sampler %s's second word is 0x%016llx: past its LOD bias in bits "
+                          "0-15 it is zero", name, (unsigned long long)w1);
+   return true;
+}
+
+/* (2026-12-22) A `constexpr sampler` global's words: an i64 is the one-word form (*w1 = 0), a [2 x i64] the two-word
+ * form (AIR 2.7 on; nir_air.h) -- the global's type says which, as in metal2vulkan. A zeroinitializer is zeros. False
+ * for anything else. */
+static bool
+inline_sampler_words(const struct air_global *g, uint64_t *w0, uint64_t *w1)
+{
+   const struct air_type *t = g->value_type;
+   const struct air_constant *k = air_value_as_constant(g->init);
+
+   *w0 = *w1 = 0;
+   if (!g->init)
+      return true;   /* (a declaration: as before, the zero word) */
+   if (t && t->kind == AIR_TYPE_INT && t->bits == 64)
+      return air_const_uint(g->init, w0);
+   if (!k || !t || t->kind != AIR_TYPE_ARRAY || t->count != 2 || !t->elem || t->elem->kind != AIR_TYPE_INT ||
+       t->elem->bits != 64)
+      return false;
+   if (k->ckind == AIR_CONST_NULL)
+      return true;
+   if (k->ckind == AIR_CONST_DATA && k->data && k->num_elems == 2) {
+      *w0 = k->data[0];
+      *w1 = k->data[1];
+      return true;
+   }
+   return k->ckind == AIR_CONST_AGGREGATE && k->num_elems == 2 && air_const_uint(k->elems[0], w0) &&
+          air_const_uint(k->elems[1], w1);
 }
 
 /*
@@ -6351,11 +6444,16 @@ plan_globals(struct air_ctx *c)
          pl->class = AIR_PTR_SAMPLER;
          pl->binding = next;
 
-         uint64_t word = 0;
-         if (g->init && !air_const_uint(g->init, &word)) {
-            air_error(c, "interface: an inline sampler whose state is not a constant");
+         /* (2026-12-22) one word or two (inline_sampler_words), and refused when a field holds what Apple's encoder
+          * does not write (check_sampler_words) -- it was decoded as it stood before, address code 4 as
+          * clamp_to_border and code 0 with an opaque border as clamp_to_zero, and the two-word form refused */
+         uint64_t word = 0, word1 = 0;
+         if (!inline_sampler_words(g, &word, &word1)) {
+            air_error(c, "interface: an inline sampler whose state is not a constant i64 or [2 x i64]");
             return;
          }
+         if (!check_sampler_words(c, name, word, word1))
+            return;
          struct air_shader_info *info = c->info;
          info->resources = reralloc(c->mem_ctx, info->resources, struct air_resource,
                                     info->num_resources + 1);
@@ -6363,7 +6461,7 @@ plan_globals(struct air_ctx *c)
             .kind = AIR_RESOURCE_SAMPLER, .index = next, .read = true,
             .param = ~0u, .name = name,
             .inline_sampler = true, .sampler_state = word,
-            .sampler = air_decode_sampler_state(word),
+            .sampler = air_decode_sampler_words(word, word1),
             /* not through add_resource, so the "no group" value has to be
              * written here: a zeroed field would read as group 0, and a zeroed
              * argbuf_set as "member 0 of the set at Metal index 0" */

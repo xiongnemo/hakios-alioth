@@ -3819,8 +3819,8 @@ static bool compare_function_from_metal(unsigned f, unsigned *out, const char *w
  * rwa_sampler_state carries no border colour, so clamp_to_border gets Metal's own
  * default, MTLSamplerBorderColorTransparentBlack -- the same thing clamp_to_zero reads.
  * A driver that wants opaque black or white has nothing in this contract to say it
- * with, and sampler_state_from_air refuses a shader's word that asks for one rather
- * than quietly sampling the wrong colour.
+ * with. (2026-12-22) A shader's own word that asks for one gets it all the same: its
+ * one caller writes the colour into the Gallium state afterwards (own_sampler_extras).
  */
 static bool
 sampler_state_from_metal(const struct rwa_sampler_state *st, struct pipe_sampler_state *out,
@@ -3953,17 +3953,16 @@ sampler_state_from_air(const struct air_sampler_state *a, unsigned index,
              a->address[i]);
          return false;
       }
-      /* The word has a border colour and this contract has not, so a border that is
-       * not Metal's default has nowhere to go. Refused rather than sampled as
-       * transparent black: no module of the corpus attests clamp_to_border at all
-       * (docs/air.md 3.3 lists it among the decoded and unexercised fields), so this
-       * is a shader nobody has seen asking for a colour nobody can bind.
+      /* (2026-12-22) AIR_SAMPLER_CLAMP_TO_BORDER is address code 0 with an opaque
+       * border (nir_air.h): the colour has no field in this contract, so the one
+       * caller, bind_stage's inline sampler, writes it into the Gallium state itself
+       * (own_sampler_extras). It was refused here -- and never reached, because code
+       * 0 with an opaque border was decoded as clamp_to_zero and sampled transparent
+       * black. A colour past 2 the translator refuses already; said here too.
        */
-      if (a->address[i] == AIR_SAMPLER_CLAMP_TO_BORDER && a->border_color != 0) {
-         say(why, why_size, "the shader's own sampler at index %u clamps to a border colour "
-                            "%u (opaque black or white), and nothing in this contract can "
-                            "bind one: Metal's default, transparent black, is the only "
-                            "border a sampler here has", index, a->border_color);
+      if (a->address[i] == AIR_SAMPLER_CLAMP_TO_BORDER && a->border_color > 2) {
+         say(why, why_size, "the shader's own sampler at index %u clamps to border colour %u, "
+                            "and Metal's are 0 to 2", index, a->border_color);
          return false;
       }
    }
@@ -4092,6 +4091,31 @@ sampler_state_from_air(const struct air_sampler_state *a, unsigned index,
       .lod_max = _mesa_half_to_float(a->lod_max),
    };
    return true;
+}
+
+/*
+ * (2026-12-22) What the shader's own word says and MTLSamplerDescriptor's terms (rwa_sampler_state) have no field for,
+ * written into the Gallium state sampler_state_from_metal made of it:
+ *  - the border colour of address code 0 with an opaque border (AIR_SAMPLER_CLAMP_TO_BORDER, nir_air.h): opaque
+ *    black (0, 0, 0, 1) or opaque white (1, 1, 1, 1), as floats -- what a texture of a normalised or float format
+ *    reads; a pure-integer texture sampled through it reads the driver's conversion of those words (freedreno's a6xx
+ *    builds its border entry from border_color_format's channels, fd6_texture.cc setup_border_color: with
+ *    PIPE_FORMAT_NONE, as here, all four as floats, every representation filled);
+ *  - the two-word form's LOD bias (a half), added to the computed LOD as Metal's bias() is, within the +-15 freedreno
+ *    takes (its max_texture_lod_bias; A6XX_TEX_SAMP_0_LOD_BIAS is a fixed-point field of the sampler word).
+ * A word in the one-word form with a transparent border changes nothing here: the state is what it was.
+ */
+static void
+own_sampler_extras(const struct air_sampler_state *a, struct pipe_sampler_state *st)
+{
+   if ((a->address[0] == AIR_SAMPLER_CLAMP_TO_BORDER || a->address[1] == AIR_SAMPLER_CLAMP_TO_BORDER ||
+        a->address[2] == AIR_SAMPLER_CLAMP_TO_BORDER) && a->border_color != 0) {
+      const float rgb = a->border_color == 2 ? 1.0f : 0.0f;
+      st->border_color.f[0] = st->border_color.f[1] = st->border_color.f[2] = rgb;
+      st->border_color.f[3] = 1.0f;
+   }
+   if (a->lod_bias)
+      st->lod_bias = CLAMP(_mesa_half_to_float(a->lod_bias), -15.0f, 15.0f);
 }
 
 struct rwa_sampler *
@@ -6126,6 +6150,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
                if (!sampler_state_from_air(&r->sampler, r->index, &as_metal, why, why_size) ||
                    !sampler_state_from_metal(&as_metal, &st, why, why_size))
                   return -1;
+               own_sampler_extras(&r->sampler, &st);   /* (2026-12-22) border colour, LOD bias */
                /* One state object and not two, unlike an API sampler: this word
                 * belongs to this shader, so whether a shadow instruction reads it is
                 * already known and the other object would never be bound.

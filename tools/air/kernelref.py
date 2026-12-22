@@ -868,9 +868,14 @@ def run_one(case, tools, tol):
                     a.loc, (73 if "uint" in a.type_name else 70, 8, 8))
                 bpp = TEXEL_BYTES[fmt]
                 path = os.path.join(work, "t%d" % a.loc)
+                given = ((spec or {}).get("texdata") or {}).get(a.loc)   # (2026-12-22) kernelchecks.py's texels
+                if given is not None and len(given) != w * h * bpp:
+                    return "FAIL", "kernelchecks.py gives texture %d %d bytes for %dx%d of format %d" % (
+                        a.loc, len(given), w, h, fmt)
                 with open(path, "wb") as f:
                     # (--corpus: a pattern, so that a kernel that clears its texture is seen doing it)
-                    f.write(bytes((i * 29 + 7) & 0xff for i in range(w * h * bpp)) if case.get("corpus") else
+                    f.write(given if given is not None else
+                            bytes((i * 29 + 7) & 0xff for i in range(w * h * bpp)) if case.get("corpus") else
                             bytes(w * h * bpp))
                 usage = {"r": 1, "w": 2, "rw": 3}[a.access]
                 res[a.i] = dict(path=path, w=w, h=h, fmt=fmt, bpp=bpp)
@@ -1064,6 +1069,9 @@ def suite():
         # (12-18) a depth/stencil texture's stencil aspect through an MTLPixelFormatX32_Stencil8 view, read as
         # texture2d<uint> (kernelchecks.py stencil_view: kernelrun's z: resource, the stencil in .r)
         dict(file=fx("stencil_view.ll"), fn="sv", fixture=True),
+        # (2026-12-22) inline samplers: address code 0 with an opaque border, the two-word form (kernelchecks.py
+        # inline_sampler: each one's border, edge or texel)
+        dict(file=fx("inline_sampler.ll"), fn="is", fixture=True),
     ]
 
 
