@@ -3953,6 +3953,27 @@ mesa_available(void)
 				         "the console\n", flags);
 			}
 		}
+		/* (2026-12-23) boot-arg metal_ir3_debug=FLAGS (a test road): the shader compiler's own IR3_SHADER_DEBUG for this
+		 * process, e.g. nopreamble (no shader preamble: what a draw computes once for all its pixels is computed by each
+		 * again), nouboopt, nofp16, spillall. Yamanote Rush's GPU hang leaves the shader processors' waves resident with
+		 * no ALU work and nothing waiting on memory; a preamble's waves wait for its first wave -- this turns preambles
+		 * off to see. ir3's disk cache keys its entries on these flags, the library's translation cache is before ir3 */
+		if ((at = strstr(args, "metal_ir3_debug=")) != NULL && (at == args || at[-1] == ' ')) {
+			char flags[64];
+			size_t n = 0;
+
+			at += strlen("metal_ir3_debug=");
+			while (n + 1 < sizeof(flags) && at[n] != '\0' && at[n] != ' ') {
+				flags[n] = at[n];
+				n++;
+			}
+			flags[n] = '\0';
+			if (n != 0 && getenv("IR3_SHADER_DEBUG") == NULL) {
+				setenv("IR3_SHADER_DEBUG", flags, 0);
+				rw_print("metal_ir3_debug=%s: the shader compiler's IR3_SHADER_DEBUG for this process (a test road)\n",
+				    flags);
+			}
+		}
 	}
 	mesa.handle = dlopen("/redwood/lib/libhakios.air.dylib", RTLD_NOW);
 	if (mesa.handle == NULL) {
