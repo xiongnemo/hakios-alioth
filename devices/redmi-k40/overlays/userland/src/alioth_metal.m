@@ -1430,6 +1430,14 @@ alioth_pass_census(MTLRenderPassDescriptor *descriptor, unsigned tileMask)
  */
 enum { CENSUS_MADE, CENSUS_UPLOAD, CENSUS_DRAW, CENSUS_KINDS };
 
+/* (2026-12-22, #11) what the census asks of a sampler and a depth/stencil state (AliothMetalSampler,
+ * AliothMetalDepthStencilState, below) */
+@protocol AliothCensusState
+@optional
+- (MTLSamplerDescriptor *)aliothDescriptor;
+- (const char *)aliothSummary;
+@end
+
 static NSUInteger alioth_texel_bytes(NSUInteger format);
 
 static BOOL
@@ -1577,11 +1585,49 @@ alioth_census_upload(id texture, MTLRegion region, NSUInteger level, const void 
 	rw_print("texture census: upload: %s\n", line);
 }
 
+/* (2026-12-22, #11) the fragment samplers bound (filters: N nearest, L linear, - no mip; the s,t address modes as
+ * MTLSamplerAddressMode's numbers, 0 clamp-to-edge .. 2 repeat), and the depth/stencil state with its reference --
+ * Maps' satellite tiles came out in hard-edged blocks with diagonal edges and a checkerboard: nearest filtering, or a
+ * stencil that keeps tile levels apart, would each give that. An inline `constexpr sampler` is in the shader, not
+ * here */
+static void
+alioth_census_state(char *line, size_t size, size_t *used, char *key, size_t ksize, size_t *k, const id *samplers,
+    unsigned nsamplers, id depth, const unsigned *reference)
+{
+	static const char filter[] = "NLB", mip[] = "-NL";
+	unsigned shown = 0;
+
+	for (unsigned i = 0; i < nsamplers; i++) {
+		MTLSamplerDescriptor *d = [samplers[i] respondsToSelector:@selector(aliothDescriptor)] ?
+		    [(id<AliothCensusState>)samplers[i] aliothDescriptor] : nil;
+
+		if (d == nil) {
+			continue;
+		}
+		char one[64];
+		snprintf(one, sizeof(one), " [%u] min %c mag %c mip %c addr %lu,%lu", i, filter[[d minFilter] % 3],
+		    filter[[d magFilter] % 3], mip[[d mipFilter] % 3], (unsigned long)[d sAddressMode],
+		    (unsigned long)[d tAddressMode]);
+		alioth_census_add(line, size, used, "%s%s", shown++ == 0 ? "; samplers" : "", one);
+		alioth_census_add(key, ksize, k, "%s", one);
+	}
+	if (shown == 0) {
+		alioth_census_add(line, size, used, "; no sampler bound");
+	}
+	if (depth != nil && [depth respondsToSelector:@selector(aliothSummary)]) {
+		const char *summary = [(id<AliothCensusState>)depth aliothSummary];
+
+		alioth_census_add(line, size, used, "; %s, stencil reference %u/%u", summary, reference[0],
+		    reference[1]);
+		alioth_census_add(key, ksize, k, "; %s", summary);
+	}
+}
+
 /* a draw: the pipeline's label, its MTLPrimitiveType (0 point, 1 line, 2 line strip, 3 triangle, 4 triangle strip), the
- * fragment textures bound, the colour attachments */
+ * fragment textures bound, the colour attachments; and the samplers and the depth/stencil state (above) */
 static void
 alioth_census_draw(id pipeline, NSUInteger primitive, const id *textures, unsigned count, const id *color,
-    unsigned colors)
+    unsigned colors, const id *samplers, unsigned nsamplers, id depth, const unsigned *reference)
 {
 	char key[600], line[900];
 	size_t k = 0, used = 0;
@@ -1611,6 +1657,7 @@ alioth_census_draw(id pipeline, NSUInteger primitive, const id *textures, unsign
 		alioth_census_add(line, sizeof(line), &used, " [%u] ", i);
 		alioth_census_texture(color[i], YES, line, sizeof(line), &used);
 	}
+	alioth_census_state(line, sizeof(line), &used, key, sizeof(key), &k, samplers, nsamplers, depth, reference);
 	if (alioth_census_fresh(CENSUS_DRAW, key, k)) {
 		rw_print("texture census: draw: %s\n", line);
 	}
@@ -4478,6 +4525,8 @@ alioth_keep_release(struct alioth_keep *k)
 	NSMutableDictionary *_clamped;          /* ... and the samplers made for those ranges, by "min max" */
 }
 @property (readonly) struct rwa_sampler *mesaSampler;
+/* (2026-12-22, #11) the descriptor it was made from, for metal_stats=1's census */
+@property (readonly) MTLSamplerDescriptor *aliothDescriptor;
 /* (the K40's) this sampler with its lod range replaced by a binding's -- itself when the range is its own */
 - (id)aliothWithLodMin:(float)lodMin max:(float)lodMax;
 @end
@@ -4485,8 +4534,10 @@ alioth_keep_release(struct alioth_keep *k)
 @interface AliothMetalDepthStencilState : _MTLDepthStencilState {
 	struct rwa_depth_stencil *_state;
 	BOOL _readsDepth, _writesDepth, _readsStencil, _writesStencil;
+	char _summary[160];                     /* (2026-12-22, #11) the descriptor in short, for the census */
 }
 @property (readonly) struct rwa_depth_stencil *mesaDepthStencil;
+@property (readonly) const char *aliothSummary;
 - (instancetype)initWithAliothDevice:(AliothMetalDevice *)device
 				state:(struct rwa_depth_stencil *)state
 			   descriptor:(MTLDepthStencilDescriptor *)descriptor;
@@ -8818,6 +8869,7 @@ alioth_view_shape(struct rwa_texture_shape *shape, const struct rwa_texture_shap
 }
 
 - (struct rwa_sampler *)mesaSampler { return _sampler; }
+- (MTLSamplerDescriptor *)aliothDescriptor { return _descriptor; }
 
 /* (2026-12-10, W11 A2) metal_draw_lean=1: -runDraw:'s read of a sampler's rwa_sampler (set once in -init; no subclass) */
 static struct rwa_sampler *
@@ -8924,8 +8976,26 @@ alioth_rwa_sampler(id s)
 			_writesStencil = YES;
 		}
 	}
+	/* (2026-12-22, #11) in short, for metal_stats=1's census: MTLCompareFunction and MTLStencilOperation numbers
+	 * (compare 0 never .. 7 always; operation 0 keep, 1 zero, 2 replace, 3 increment-clamp, 4 decrement-clamp,
+	 * 5 invert, 6 increment-wrap, 7 decrement-wrap) */
+	size_t at = (size_t)snprintf(_summary, sizeof(_summary), "depth %lu%s",
+	    (unsigned long)[descriptor depthCompareFunction], _writesDepth ? " w" : "");
+	for (unsigned i = 0; i < 2 && at < sizeof(_summary); i++) {
+		MTLStencilDescriptor *f = faces[i];
+
+		if (f != nil) {
+			at += (size_t)snprintf(_summary + at, sizeof(_summary) - at,
+			    ", %s stencil %lu %lu/%lu/%lu r%02lx w%02lx", i == 0 ? "front" : "back",
+			    (unsigned long)[f stencilCompareFunction], (unsigned long)[f stencilFailureOperation],
+			    (unsigned long)[f depthFailureOperation], (unsigned long)[f depthStencilPassOperation],
+			    (unsigned long)[f readMask], (unsigned long)[f writeMask]);
+		}
+	}
 	return self;
 }
+
+- (const char *)aliothSummary { return _summary; }
 
 - (void)dealloc
 {
@@ -13820,7 +13890,8 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 		_complained = YES;
 	}
 	/* (2026-12-12, S2.1, metal_stats=1) which textures this pipeline is drawn with, once per shape */
-	alioth_census_draw(_pipeline, primitive, _fragmentTextures, _fragmentTextureCount, _color, _colorCount);
+	alioth_census_draw(_pipeline, primitive, _fragmentTextures, _fragmentTextureCount, _color, _colorCount,
+	    _fragmentSamplers, RW_MAX_BUFFERS, _depthStencilState, _stencilReference);
 	work->render = _pipeline;
 	work->colorCount = _colorCount;
 	for (unsigned i = 0; i < _colorCount; i++) {
