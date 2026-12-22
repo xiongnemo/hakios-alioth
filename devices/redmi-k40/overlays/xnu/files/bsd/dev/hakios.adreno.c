@@ -2355,7 +2355,10 @@ programmed:
  */
 #define HFI_BW_TABLE            3
 #define HFI_PERF_TABLE          4
+#define HFI_ACD_TABLE           7               /* (gpu_acd) vendor's H2F_MSG_ACD_TBL, Linux's HFI_H2F_MSG_ACD */
 #define HFI_START               10
+#define HFI_FEATURE_CTRL        11              /* (gpu_acd) a feature on or off: feature, enable, data */
+#define HFI_FEATURE_ACD         12
 #define HFI_CORE_FW_START       14
 #define HFI_GX_BW_PERF_VOTE     30
 #define HFI_PREPARE_SLUMBER     33
@@ -2375,6 +2378,11 @@ struct hfi_perf_table {
 struct hfi_bw_table {
 	uint32_t header, levels, cnoc_commands, ddr_commands, cnoc_wait, ddr_wait;
 	uint32_t cnoc_address[6], cnoc_data[2][6], ddr_address[8], ddr_data[16][8];
+};
+/* (gpu_acd) vendor's hfi_acd_table_cmd = Linux's a6xx_hfi_acd_table: 16 levels x a stride of at most 2 */
+struct hfi_acd_table {
+	uint32_t header, version, enable_by_level, stride, levels;
+	uint32_t data[16 * 2];
 };
 
 static uint32_t hfi_number;
@@ -2627,6 +2635,22 @@ step_core_power(void)
 		{ 0, 0 }, { 305000, 64 }, { 400000, 128 }, { 441600, 144 }, { 490000, 192 }, { 525000, 224 },
 		{ 587000, 256 }, { 670000, 320 }
 	};
+	/*
+	 * (2026-12-23) boot-arg gpu_acd=1 (an experiment, off; with gpu_opp=1 only): THE VENDOR'S ADAPTIVE CLOCKING. The
+	 * phone's qcom,gpu-pwrlevels-3 (speed bin 2) gives every level a qcom,acd-level -- the ACD block's setting, which
+	 * the GMU's firmware programs and which stretches the 3D core's clock when its supply droops -- 0xa02b5ffd for 305
+	 * to 490 MHz, 0x802b5ffd for 525 to 670 MHz (the same values in all of the phone's bins). Linux sends none for the
+	 * A650 (its ACD is for later GPUs); the vendor's driver sends them as an ACD table (H2F_MSG_ACD_TBL: version 1,
+	 * stride 1, a bit per level of the speed table, index 0 being "off") and turns the feature on (H2F_MSG_FEATURE_CTRL,
+	 * HFI_FEATURE_ACD), after the speed and bus tables, before "start the core firmware". The vendor also tells the
+	 * always-on processor ("{class: gpu, res: acd, ...}"), which may then trim the supply's margin; this does NOT: the
+	 * supply stays as without ACD, so ACD only adds. Refused by the GMU: said, and the core goes on without it.
+	 */
+	static const uint32_t alioth_dt_acd[] = {
+		0, 0xa02b5ffd, 0xa02b5ffd, 0xa02b5ffd, 0xa02b5ffd, 0x802b5ffd, 0x802b5ffd, 0x802b5ffd
+	};
+	static struct hfi_acd_table acd;
+	uint32_t acd_wanted = 0;
 	uint32_t opp = 0;
 	const bool alioth = umi_a650 && hakios_board_is_alioth();
 	const bool alioth_dt = alioth && PE_parse_boot_argn("gpu_opp", &opp, sizeof(opp)) && opp == 1;
@@ -2739,8 +2763,37 @@ step_core_power(void)
 	announce("send the GMU its tables (speeds and supply levels, bus votes), \"start\", and the speed wanted; "
 	    "from here on it casts votes in RPMh by itself");
 	if (!hfi_send("the table of speeds", HFI_PERF_TABLE, &perf.header, sizeof(perf) / 4) ||
-	    !hfi_send("the table of bus votes", HFI_BW_TABLE, &bw.header, sizeof(bw) / 4) ||
-	    !hfi_send("\"start the core firmware\"", HFI_CORE_FW_START, core_start, 2) ||
+	    !hfi_send("the table of bus votes", HFI_BW_TABLE, &bw.header, sizeof(bw) / 4)) {
+		return false;
+	}
+	if (PE_parse_boot_argn("gpu_acd", &acd_wanted, sizeof(acd_wanted)) && acd_wanted != 0) {
+		if (!alioth_dt) {
+			printf("adreno: %u: gpu_acd=%u: the ACD levels are those of the phone's own table: needs gpu_opp=1; no ACD\n",
+			    step, acd_wanted);
+		} else {
+			uint32_t feature[4] = { 0, HFI_FEATURE_ACD, 1, 0 };
+
+			bzero(&acd, sizeof(acd));
+			acd.version = 1;
+			acd.stride = 1;
+			for (unsigned i = 1; i < speed_count && i < 16; i++) {
+				if (alioth_dt_acd[i] != 0) {
+					acd.enable_by_level |= 1u << i;
+					acd.data[acd.levels++] = alioth_dt_acd[i];
+				}
+			}
+			printf("adreno: %u: gpu_acd=1: the ACD table: levels %#x (%u of them), %#x at the lowest, %#x at the top\n", step,
+			    acd.enable_by_level, acd.levels, acd.data[0], acd.data[acd.levels - 1]);
+			if (hfi_send("the ACD table (gpu_acd=1)", HFI_ACD_TABLE, &acd.header, sizeof(acd) / 4) &&
+			    hfi_send("\"ACD on\" (gpu_acd=1)", HFI_FEATURE_CTRL, feature, 4)) {
+				printf("adreno: %u: gpu_acd=1: THE GMU TOOK THE ACD TABLE AND TURNED ACD ON (the supply's margin as "
+				    "without it: the always-on processor is not told)\n", step);
+			} else {
+				printf("adreno: %u: gpu_acd=1: the GMU did not take ACD; the core goes on without it\n", step);
+			}
+		}
+	}
+	if (!hfi_send("\"start the core firmware\"", HFI_CORE_FW_START, core_start, 2) ||
 	    !hfi_send("the speed wanted", HFI_GX_BW_PERF_VOTE, vote, 4)) {
 		return false;
 	}
