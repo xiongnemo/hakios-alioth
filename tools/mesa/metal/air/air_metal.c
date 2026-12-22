@@ -328,10 +328,12 @@ struct rwa_device {
     * reference above 255 masked to its low byte, as until 12-22. By default it is clamped to 255, as Apple's Metal
     * does (measured, metal2vulkan; System Check metal.stencil.ref): 259 tests and writes as 255, not 3. */
    bool stencil_ref_mask;
-   /* (2026-12-22, issue #11) HAKIOS_METAL_STENCIL_TWOFACE=1 (metal_stencil_twoface=1): the back face's stencil state
-    * enabled whenever the stencil is (rwa_depth_stencil_create), so that back-facing triangles always test against the
-    * draw's BACK reference (-setStencilFrontReferenceValue:backReferenceValue:) -- what turnip and the other Metal
-    * layers program. Off: only when the two faces' descriptors differ, as before. */
+   /* (2026-12-22, issue #11) the back face's stencil state enabled whenever the stencil is (rwa_depth_stencil_create),
+    * so that back-facing triangles always test against the draw's BACK reference
+    * (-setStencilFrontReferenceValue:backReferenceValue:) -- what turnip and the other Metal layers program. The
+    * default since 2026-12-23 (System Check 47 metal.stencil.ref and metal.apple.stencil.refs passed with it on the
+    * phone); HAKIOS_METAL_STENCIL_TWOFACE=0 (alioth_metal.m metal_stencil_twoface=0): only when the two faces'
+    * descriptors differ, as before. */
    bool stencil_twoface;
 };
 
@@ -1755,8 +1757,8 @@ device_switches(struct rwa_device *device)
    device->msaa_no_ubwc = !(e && e[0] == '1');
    e = getenv("HAKIOS_METAL_STENCIL_CLAMP");     /* (2026-12-22: rwa_device.stencil_ref_mask, on with "0" only) */
    device->stencil_ref_mask = e && e[0] == '0';
-   e = getenv("HAKIOS_METAL_STENCIL_TWOFACE");   /* (2026-12-22: rwa_device.stencil_twoface) */
-   device->stencil_twoface = e && e[0] == '1';
+   e = getenv("HAKIOS_METAL_STENCIL_TWOFACE");   /* (rwa_device.stencil_twoface; 2026-12-23: off with "0" only) */
+   device->stencil_twoface = !(e && e[0] == '0');
 }
 
 struct rwa_device *
@@ -7461,7 +7463,7 @@ rwa_depth_stencil_create(struct rwa_device *device,
     */
    dsa.stencil[0].enabled = stencil_face_does_anything(&state->front) ||
                             stencil_face_does_anything(&state->back);
-   /* (2026-12-22, issue #11) metal_stencil_twoface=1 (rwa_device.stencil_twoface): the second bit whenever the first.
+   /* (2026-12-22, issue #11; the default since 12-23, rwa_device.stencil_twoface) the second bit whenever the first.
     * The reference is the draw's and not the state's -- two faces alike here may still be drawn with two references
     * -- and fd6 gives back faces their own reference (RB_STENCILREF.BFREF) only with STENCIL_ENABLE_BF set
     * (fd6_zsa.cc), which this bit is. */
@@ -11435,6 +11437,210 @@ rwa_texture_zero(struct rwa_texture *texture, char *why, size_t why_size)
          pipe->texture_unmap(pipe, xfer);
       }
    }
+   return 0;
+}
+
+/*
+ * (2026-12-23, System Check 47 metal.apple.ds.copy and metal.apple.stencil.masks) What one aspect of a depth/stencil
+ * texture's texel is in Metal's blit layout, and whether this texture has it: the bytes a texel takes (0 and why when
+ * it is refused). A Stencil8 attachment is a Depth32Float_Stencil8 underneath (texture_of_shape) whose depth is no
+ * aspect of it.
+ */
+static unsigned
+aspect_bytes(const struct rwa_texture *texture, unsigned aspect, char *why, size_t why_size)
+{
+   enum pipe_format format = texture->res->format;
+
+   if (!format_is_depth_stencil(format)) {
+      say(why, why_size, "%s is a colour format and has no depth or stencil aspect; its texels go through "
+                         "rwa_texture_read and _write", texture->format_name);
+      return 0;
+   }
+   if (texture->res->nr_samples > 1 || texture->tile_only_samples > 1) {
+      say(why, why_size, "an aspect of a multisample %s texture: Metal copies none to or from a buffer",
+          texture->format_name);
+      return 0;
+   }
+   if (aspect == RWA_ASPECT_STENCIL) {
+      if (!format_has_stencil(format)) {
+         say(why, why_size, "the stencil of a %s texture, which has only a depth aspect", texture->format_name);
+         return 0;
+      }
+      return 1;
+   }
+   if (aspect != RWA_ASPECT_DEPTH) {
+      say(why, why_size, "aspect %u is neither the depth (%u) nor the stencil (%u)", aspect, RWA_ASPECT_DEPTH,
+          RWA_ASPECT_STENCIL);
+      return 0;
+   }
+   if (!format_has_depth(format) || texture->shape.pixel_format == METAL_STENCIL8) {
+      say(why, why_size, "the depth of a %s texture, which has only a stencil aspect", texture->format_name);
+      return 0;
+   }
+   switch (format) {
+   case PIPE_FORMAT_Z16_UNORM:
+      return 2;
+   case PIPE_FORMAT_Z32_FLOAT:
+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
+      return 4;
+   default:
+      say(why, why_size, "the depth of %s (%s here), which Metal's blits on this device have no layout for",
+          texture->format_name, util_format_short_name(format));
+      return 0;
+   }
+}
+
+/*
+ * (2026-12-23) air_metal.h. Both directions in one: the texture mapped a slice at a time (freedreno's transfer helper
+ * maps a Z32_FLOAT_S8X24_UINT -- kept as a depth resource and a separate stencil one -- one slice per map, interleaving
+ * the two for it and taking them apart again at the unmap), and each row's aspect copied by Mesa's own packers:
+ *   - a format of one aspect (Z16_UNORM, Z32_FLOAT, S8_UINT) is Metal's layout byte for byte;
+ *   - Z32_FLOAT_S8X24_UINT's depth is the float of each 8-byte texel and its stencil the low byte of the next word
+ *     (util_format's z32_float_s8x24_uint packers write only their own word, so the other aspect stays).
+ * A write of one aspect of a combined format maps for READ and WRITE, so that the other aspect of the region comes
+ * back as it was; of a one-aspect format, for WRITE alone (the region is all replaced).
+ */
+static int
+texture_aspect_copy(struct rwa_texture *texture, unsigned level, unsigned layer, const unsigned origin[3],
+                    const unsigned size[3], unsigned aspect, uint8_t *bytes, size_t stride, size_t image, bool write,
+                    char *why, size_t why_size)
+{
+   struct pipe_context *pipe = texture->device->pipe;
+   enum pipe_format format = texture->res->format;
+   struct pipe_box box;
+
+   if (!bytes) {
+      say(why, why_size, "no bytes to copy an aspect of a texture %s", write ? "from" : "into");
+      return -1;
+   }
+   unsigned per = aspect_bytes(texture, aspect, why, why_size);
+   if (!per || !texture_box(texture, level, layer, origin, size, &box, why, why_size))
+      return -1;
+
+   size_t row = stride ? stride : (size_t)box.width * per;
+   if (row < (size_t)box.width * per) {
+      say(why, why_size, "%zu bytes per row for %u texels of %u bytes each", row, box.width, per);
+      return -1;
+   }
+   size_t slice = image ? image : row * box.height;
+   bool both = format_has_depth(format) && format_has_stencil(format);
+   bool whole = !both || util_format_get_blocksize(format) == per;   /* (this aspect is the texel, byte for byte) */
+   const struct util_format_unpack_description *unpack = util_format_unpack_description(format);
+   const struct util_format_pack_description *pack = util_format_pack_description(format);
+
+   if (!whole && (aspect == RWA_ASPECT_DEPTH ? !unpack->unpack_z_float || !pack->pack_z_float
+                                             : !unpack->unpack_s_8uint || !pack->pack_s_8uint)) {
+      say(why, why_size, "Mesa has no packer for the %s aspect of %s", aspect == RWA_ASPECT_DEPTH ? "depth" : "stencil",
+          texture->format_name);
+      return -1;
+   }
+   unsigned usage = !write ? PIPE_MAP_READ : both ? PIPE_MAP_READ | PIPE_MAP_WRITE
+                                                  : PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE;
+
+   for (int z = 0; z < box.depth; z++) {
+      struct pipe_box one = box;
+      struct pipe_transfer *xfer = NULL;
+
+      one.z = box.z + z;
+      one.depth = 1;
+      uint8_t *map = pipe->texture_map(pipe, texture->res, res_level(texture, level), usage, &one, &xfer);
+      if (!map || !xfer) {
+         say(why, why_size, "the GPU driver would not map a %ux%u region of this %s texture for the processor",
+             box.width, box.height, texture->format_name);
+         return -1;
+      }
+      for (int y = 0; y < box.height; y++) {
+         uint8_t *texels = map + (size_t)y * xfer->stride;
+         uint8_t *caller = bytes + (size_t)z * slice + (size_t)y * row;
+
+         if (whole) {
+            /* (a one-aspect format, or a stencil of S8_UINT: the bytes are Metal's) */
+            if (write)
+               memcpy(texels, caller, (size_t)box.width * per);
+            else
+               memcpy(caller, texels, (size_t)box.width * per);
+         } else if (aspect == RWA_ASPECT_DEPTH) {
+            if (write)
+               pack->pack_z_float(texels, 0, (const float *)caller, 0, box.width, 1);
+            else
+               unpack->unpack_z_float((float *)caller, 0, texels, 0, box.width, 1);
+         } else {
+            if (write)
+               pack->pack_s_8uint(texels, 0, caller, 0, box.width, 1);
+            else
+               unpack->unpack_s_8uint(caller, 0, texels, 0, box.width, 1);
+         }
+      }
+      pipe->texture_unmap(pipe, xfer);
+   }
+   return 0;
+}
+
+int
+rwa_texture_aspect_read(struct rwa_texture *texture, unsigned level, unsigned layer, const unsigned origin[3],
+                        const unsigned size[3], unsigned aspect, void *bytes, size_t stride, size_t image,
+                        char *why, size_t why_size)
+{
+   if (!texture || !texture->res) {
+      say(why, why_size, "no texture to read an aspect of");
+      return -1;
+   }
+   return texture_aspect_copy(texture, level, layer, origin, size, aspect, bytes, stride, image, false, why,
+                              why_size);
+}
+
+int
+rwa_texture_aspect_write(struct rwa_texture *texture, unsigned level, unsigned layer, const unsigned origin[3],
+                         const unsigned size[3], unsigned aspect, const void *bytes, size_t stride, size_t image,
+                         char *why, size_t why_size)
+{
+   if (!texture || !texture->res) {
+      say(why, why_size, "no texture to write an aspect of");
+      return -1;
+   }
+   return texture_aspect_copy(texture, level, layer, origin, size, aspect, (uint8_t *)bytes, stride, image, true,
+                              why, why_size);
+}
+
+/*
+ * (2026-12-23) air_metal.h. freedreno 25.0.7 clears a new UBWC resource's flags itself, but lazily: realloc_bo sets
+ * needs_ubwc_clear for every new one (its memory may be a recycled BO, whose flags the hardware misreads), and the
+ * first batch that WRITES the resource clears them in its prologue (fd_batch_write_prep, fd6_clear_ubwc) -- before
+ * that batch's tile loads, so a pass that loads a new texture is safe. A read before any write is not: sampled, read
+ * back, or a copy's source, it decodes the earlier owner's flags. So here the resource is written once, at once: its
+ * first texel set to zero bytes by clear_texture (fd6's 2D engine in a batch of its own, flushed; u_blitter's clear for
+ * a multisample one), which is a write freedreno clears the flags before. Whether it is UBWC at all is the screen's
+ * answer (PIPE_RESOURCE_PARAM_MODIFIER: DRM_FORMAT_MOD_QCOM_COMPRESSED); any other texture is left alone.
+ */
+int
+rwa_texture_ubwc_clear(struct rwa_texture *texture, char *why, size_t why_size)
+{
+   static const uint8_t zero[16];   /* (one texel of any format here, as rwa_texture_zero's) */
+
+   if (!texture || !texture->res) {
+      say(why, why_size, "no texture to clear the UBWC flags of");
+      return -1;
+   }
+   struct rwa_device *device = texture->device;
+   struct pipe_resource *res = texture->res;
+   uint64_t modifier = 0;
+
+   if (texture->imported || device->software || !device->screen->resource_get_param || !device->pipe->clear_texture ||
+       util_format_is_compressed(res->format))
+      return 0;
+#ifdef DRM_FORMAT_MOD_QCOM_COMPRESSED
+   if (!device->screen->resource_get_param(device->screen, device->pipe, res, 0, 0, 0, PIPE_RESOURCE_PARAM_MODIFIER,
+                                           0, &modifier) ||
+       modifier != DRM_FORMAT_MOD_QCOM_COMPRESSED)
+      return 0;
+
+   struct pipe_box box;
+
+   u_box_3d(0, 0, 0, 1, 1, 1, &box);
+   device->pipe->clear_texture(device->pipe, res, 0, &box, zero);
+#else
+   (void)modifier;
+#endif
    return 0;
 }
 

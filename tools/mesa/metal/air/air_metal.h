@@ -1581,6 +1581,27 @@ int rwa_texture_discard(struct rwa_device *device, struct rwa_texture *texture, 
  * caller holds whatever lock it holds for the context. 0, or -1 and why. */
 int rwa_texture_zero(struct rwa_texture *texture, char *why, size_t why_size);
 
+/* (2026-12-23) ONE ASPECT OF A DEPTH/STENCIL TEXTURE to or from the caller's bytes, as Metal's blit encoder lays it out
+ * in a buffer (MTLBlitOptionDepthFromDepthStencil / ...StencilFromDepthStencil): RWA_ASPECT_DEPTH a 4-byte float per
+ * texel (Depth16Unorm: its 2-byte word), RWA_ASPECT_STENCIL a byte per texel. Rows `stride` bytes apart (0: packed),
+ * slices `image` apart (0: rows x height). rwa_texture_read and _write refuse these formats because they cannot name
+ * an aspect; this names it. A write keeps the other aspect of a combined format as it was (a read-modify-write of the
+ * region). One-sample textures only. Uses the context, as rwa_texture_read does. 0, or -1 and why. */
+#define RWA_ASPECT_DEPTH 1u
+#define RWA_ASPECT_STENCIL 2u
+int rwa_texture_aspect_read(struct rwa_texture *texture, unsigned level, unsigned layer, const unsigned origin[3],
+                            const unsigned size[3], unsigned aspect, void *bytes, size_t stride, size_t image,
+                            char *why, size_t why_size);
+int rwa_texture_aspect_write(struct rwa_texture *texture, unsigned level, unsigned layer, const unsigned origin[3],
+                             const unsigned size[3], unsigned aspect, const void *bytes, size_t stride, size_t image,
+                             char *why, size_t why_size);
+
+/* (2026-12-23) A new texture with UBWC compression: its compression flags cleared now, not at its first write -- so
+ * that a read before any write decodes cleared flags rather than an earlier owner's. Done by a GPU write freedreno
+ * clears the flags before: its first texel (level 0, slice 0) set to zero bytes, whose contents were undefined. Any
+ * other texture (uncompressed, imported) is left alone. Uses the context. 0, or -1 and why. */
+int rwa_texture_ubwc_clear(struct rwa_texture *texture, char *why, size_t why_size);
+
 /* (the K40's, 11-16) OCCLUSION: Metal's visibility results (setVisibilityResultMode:offset:). A query counts the
  * samples that pass the depth and stencil tests in the draws made on the device between its begin and its end
  * (Gallium PIPE_QUERY_OCCLUSION_COUNTER; `boolean`: PIPE_QUERY_OCCLUSION_PREDICATE, any or none). The result is read

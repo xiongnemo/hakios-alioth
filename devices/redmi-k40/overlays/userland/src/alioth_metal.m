@@ -695,8 +695,16 @@ static struct {
 	/* (the K40's, 11-16) an attachment's contents let go: a pass's DontCare store (air_metal.h rwa_texture_discard) */
 	int (*texture_discard)(struct rwa_device *, struct rwa_texture *, char *, size_t);
 	/* (2026-12-22, issue #11) a new texture set to zero bytes (air_metal.h rwa_texture_zero); looked up, not
-	 * required: metal_zero_new=1 uses it */
+	 * required: metal_zero_new (on by default since 12-23) uses it */
 	int (*texture_zero)(struct rwa_texture *, char *, size_t);
+	/* (2026-12-23) one aspect of a depth/stencil texture to or from bytes (air_metal.h rwa_texture_aspect_read and
+	 * _write): metal_ds_blit=1's blits; and a new UBWC texture's flags cleared at once (rwa_texture_ubwc_clear):
+	 * metal_ubwc_clear=1. Looked up, not required */
+	int (*texture_aspect_read)(struct rwa_texture *, unsigned, unsigned, const unsigned *, const unsigned *,
+	    unsigned, void *, size_t, size_t, char *, size_t);
+	int (*texture_aspect_write)(struct rwa_texture *, unsigned, unsigned, const unsigned *, const unsigned *,
+	    unsigned, const void *, size_t, size_t, char *, size_t);
+	int (*texture_ubwc_clear)(struct rwa_texture *, char *, size_t);
 	/* (the K40's, 11-16) occlusion queries for Metal's visibility results (air_metal.h rwa_query_*) */
 	struct rwa_query *(*query_begin)(struct rwa_device *, unsigned, char *, size_t);
 	int (*query_end)(struct rwa_query *, char *, size_t);
@@ -902,17 +910,48 @@ alioth_lazy_memoryless(void)
 }
 
 /*
- * (2026-12-22, issue #11) boot-arg metal_zero_new=1, off by default: NEW TEXTURES AND BUFFERS READ AS ZEROS before
- * their first write, as Apple's do (measured: metal2vulkan fresh_contents.rs). Ours are given memory freedreno's BO
- * cache or the kernel's kept buffers (gpu_keep) held for an earlier owner, its pixels still in it; only memory new from
- * the kernel is zeroed. A texture of -newTextureWithDescriptor: is cleared by the GPU when made (air_metal.c
- * rwa_texture_zero, under the library's lock; a compressed one through a map), a buffer of -newBufferWithLength: is
- * zeroed by the processor. Not covered: memoryless textures (nothing may read them), textures over IOSurfaces or
- * buffers (their memory is the surface's or the buffer's), and the no-copy buffers of metal_nocopy=1 (the caller's own
- * pages).
+ * (2026-12-22, issue #11) NEW TEXTURES AND BUFFERS READ AS ZEROS before their first write, as Apple's do (measured:
+ * metal2vulkan fresh_contents.rs). Ours are given memory freedreno's BO cache or the kernel's kept buffers (gpu_keep)
+ * held for an earlier owner, its pixels still in it; only memory new from the kernel is zeroed. A texture of
+ * -newTextureWithDescriptor: is cleared by the GPU when made (air_metal.c rwa_texture_zero, under the library's lock;
+ * a compressed one through a map), a buffer of -newBufferWithLength: is zeroed by the processor. Not covered:
+ * memoryless textures (nothing may read them), textures over IOSurfaces or buffers (their memory is the surface's or
+ * the buffer's), and the no-copy buffers of metal_nocopy=1 (the caller's own pages).
+ * (2026-12-23) THE DEFAULT: System Check 47's metal.fresh.contents passed with it on the phone (owner: a fix the phone
+ * proved is the default). Boot-arg metal_zero_new=0: new memory handed out as it comes, as before.
  */
 static BOOL
 alioth_zero_new(void)
+{
+	static dispatch_once_t once;
+	static BOOL on = YES;
+
+	dispatch_once(&once, ^{
+		char args[1024] = "";
+		size_t len = sizeof(args) - 1;
+
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 && bootarg_off(args, "metal_zero_new")) {
+			on = NO;
+			rw_print("metal_zero_new=0: new textures and buffers are handed out as their memory comes, "
+			    "not set to zero (as before 12-23)\n");
+		}
+	});
+	return on;
+}
+
+/*
+ * (2026-12-23, System Check 47 metal.apple.ds.copy and metal.apple.stencil.masks) boot-arg metal_ds_blit=1, off by
+ * default: the blit encoder copies DEPTH AND STENCIL between textures and buffers, an aspect at a time, as Metal lays
+ * them out -- the depth a 4-byte float per texel (2 bytes of Depth16Unorm), the stencil a byte per texel. Which aspect:
+ * MTLBlitOptionDepthFromDepthStencil (1) or MTLBlitOptionStencilFromDepthStencil (2) for Depth32Float_Stencil8, the one
+ * the format has for the others (a Stencil8 attachment is a Depth32Float_Stencil8 underneath, its stencil the copy's).
+ * Off: the options are dropped and the copy goes through -getBytes: / -replaceRegion:, which the library refuses for a
+ * depth or stencil texture, so nothing is written (the 0xEE of the cases' buffers stayed) -- as before. A copy between
+ * two such textures is the GPU's already (rwa_texture_copy: freedreno's z/s blit moves both planes); with this switch
+ * the processor's road for it (metal_gpu_t2t=0) copies each aspect too instead of refusing the format.
+ */
+static BOOL
+alioth_ds_blit_on(void)
 {
 	static dispatch_once_t once;
 	static BOOL on;
@@ -923,10 +962,40 @@ alioth_zero_new(void)
 		const char *at;
 
 		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 &&
-		    (at = strstr(args, "metal_zero_new=1")) != NULL && (at == args || at[-1] == ' ')) {
+		    (at = strstr(args, "metal_ds_blit=1")) != NULL && (at == args || at[-1] == ' ')) {
 			on = YES;
-			rw_print("metal_zero_new=1: new textures and buffers are set to zero before they are handed "
-			    "out\n");
+			rw_print("metal_ds_blit=1: blits copy the depth and stencil of depth/stencil textures, an "
+			    "aspect at a time\n");
+		}
+	});
+	return on;
+}
+
+/*
+ * (2026-12-23) boot-arg metal_ubwc_clear=1, off by default: a new texture with UBWC compression gets its compression
+ * flags cleared when it is made (air_metal.c rwa_texture_ubwc_clear), not at its first GPU write. freedreno 25.0.7
+ * already clears them before any write (realloc_bo sets needs_ubwc_clear for every new UBWC resource, and the first
+ * batch that writes it runs fd6_clear_ubwc in its prologue, before that batch's tile loads) -- so a pass that loads a
+ * new texture is covered; what is not is a READ before any write (sampled, -getBytes:, a copy's source), which decodes
+ * the earlier owner's flags. metal_zero_new (on by default) clears the whole texture and so its flags too; this is the
+ * cheaper road for metal_zero_new=0, and a second for every texture it does not reach.
+ */
+static BOOL
+alioth_ubwc_clear_on(void)
+{
+	static dispatch_once_t once;
+	static BOOL on;
+
+	dispatch_once(&once, ^{
+		char args[1024] = "";
+		size_t len = sizeof(args) - 1;
+		const char *at;
+
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 &&
+		    (at = strstr(args, "metal_ubwc_clear=1")) != NULL && (at == args || at[-1] == ' ')) {
+			on = YES;
+			rw_print("metal_ubwc_clear=1: a new UBWC texture's compression flags are cleared when it is "
+			    "made\n");
 		}
 	});
 	return on;
@@ -2773,6 +2842,13 @@ GPU_LOCKED(int, buffer_wait, (struct rwa_buffer *b, unsigned fw, char *w, size_t
 GPU_LOCKED(int, texture_swizzle, (struct rwa_texture *t, const unsigned char *s, char *w, size_t ws), (t, s, w, ws))
 GPU_LOCKED(int, texture_discard, (struct rwa_device *d, struct rwa_texture *t, char *w, size_t ws), (d, t, w, ws))
 GPU_LOCKED(int, texture_zero, (struct rwa_texture *t, char *w, size_t ws), (t, w, ws))
+GPU_LOCKED(int, texture_aspect_read, (struct rwa_texture *t, unsigned l, unsigned s, const unsigned *o,
+    const unsigned *z, unsigned a, void *b, size_t st, size_t im, char *w, size_t ws),
+    (t, l, s, o, z, a, b, st, im, w, ws))
+GPU_LOCKED(int, texture_aspect_write, (struct rwa_texture *t, unsigned l, unsigned s, const unsigned *o,
+    const unsigned *z, unsigned a, const void *b, size_t st, size_t im, char *w, size_t ws),
+    (t, l, s, o, z, a, b, st, im, w, ws))
+GPU_LOCKED(int, texture_ubwc_clear, (struct rwa_texture *t, char *w, size_t ws), (t, w, ws))
 GPU_LOCKED(struct rwa_query *, query_begin, (struct rwa_device *d, unsigned b, char *w, size_t ws), (d, b, w, ws))
 GPU_LOCKED(int, query_end, (struct rwa_query *q, char *w, size_t ws), (q, w, ws))
 GPU_LOCKED(int, query_result, (struct rwa_query *q, unsigned wait, uint64_t *r, char *w, size_t ws), (q, wait, r, w, ws))
@@ -2963,20 +3039,21 @@ mesa_available(void)
 		 *   metal_stencil_clamp=0    a stencil reference above 255 masked to its low byte again, as until
 		 *                            12-22 (HAKIOS_METAL_STENCIL_CLAMP); by default it is clamped to 255,
 		 *                            Apple's measured behaviour (System Check metal.stencil.ref)
-		 *   metal_stencil_twoface=1  the back face's stencil state enabled whenever the stencil is, so that
-		 *                            back-facing triangles test against the draw's back reference
-		 *                            (HAKIOS_METAL_STENCIL_TWOFACE); off: only when the faces' descriptors
-		 *                            differ */
+		 *   metal_stencil_twoface=0  the back face's stencil state enabled only when the faces' descriptors
+		 *                            differ, as until 12-23 (HAKIOS_METAL_STENCIL_TWOFACE=0). By default
+		 *                            (2026-12-23: System Check 47 metal.stencil.ref and
+		 *                            metal.apple.stencil.refs passed with it on the phone) it is enabled
+		 *                            whenever the stencil is, so that back-facing triangles test against
+		 *                            the draw's back reference */
 		if (bootarg_off(args, "metal_stencil_clamp") && getenv("HAKIOS_METAL_STENCIL_CLAMP") == NULL) {
 			setenv("HAKIOS_METAL_STENCIL_CLAMP", "0", 0);
 			rw_print("metal_stencil_clamp=0: stencil references above 255 masked to their low byte, as "
 			    "before 12-22\n");
 		}
-		if ((at = strstr(args, "metal_stencil_twoface=1")) != NULL && (at == args || at[-1] == ' ') &&
-		    getenv("HAKIOS_METAL_STENCIL_TWOFACE") == NULL) {
-			setenv("HAKIOS_METAL_STENCIL_TWOFACE", "1", 0);
-			rw_print("metal_stencil_twoface=1: both stencil faces always enabled, back faces test the back "
-			    "reference\n");
+		if (bootarg_off(args, "metal_stencil_twoface") && getenv("HAKIOS_METAL_STENCIL_TWOFACE") == NULL) {
+			setenv("HAKIOS_METAL_STENCIL_TWOFACE", "0", 0);
+			rw_print("metal_stencil_twoface=0: the back stencil face enabled only when the faces differ, "
+			    "back faces may test the front reference (as before 12-23)\n");
 		}
 		/* (11-17) metal_gmem_search=0: freedreno's own choice of bins, not the fewest that fit
 		 * (tools/mesa/metal/fd-gmem-bins.patch, HAKIOS_FD_GMEM_SEARCH) */
@@ -3267,7 +3344,10 @@ mesa_available(void)
 	*(void **)&mesa.submit_mark = dlsym(mesa.handle, "rwa_submit_mark");
 	*(void **)&mesa.texture_swizzle = dlsym(mesa.handle, "rwa_texture_swizzle");
 	*(void **)&mesa.texture_discard = dlsym(mesa.handle, "rwa_texture_discard");
-	*(void **)&mesa.texture_zero = dlsym(mesa.handle, "rwa_texture_zero");      /* (2026-12-22, metal_zero_new=1) */
+	*(void **)&mesa.texture_zero = dlsym(mesa.handle, "rwa_texture_zero");      /* (2026-12-22, metal_zero_new) */
+	*(void **)&mesa.texture_aspect_read = dlsym(mesa.handle, "rwa_texture_aspect_read");   /* (2026-12-23) */
+	*(void **)&mesa.texture_aspect_write = dlsym(mesa.handle, "rwa_texture_aspect_write");
+	*(void **)&mesa.texture_ubwc_clear = dlsym(mesa.handle, "rwa_texture_ubwc_clear");
 	*(void **)&mesa.query_begin = dlsym(mesa.handle, "rwa_query_begin");
 	*(void **)&mesa.query_end = dlsym(mesa.handle, "rwa_query_end");
 	*(void **)&mesa.query_result = dlsym(mesa.handle, "rwa_query_result");
@@ -3337,6 +3417,9 @@ mesa_available(void)
 	GPU_LOCK_WRAP(texture_swizzle);
 	GPU_LOCK_WRAP(texture_discard);
 	GPU_LOCK_WRAP(texture_zero);    /* (2026-12-22: unlike texture_create it clears through the context) */
+	GPU_LOCK_WRAP(texture_aspect_read);     /* (2026-12-23: maps through the context) */
+	GPU_LOCK_WRAP(texture_aspect_write);
+	GPU_LOCK_WRAP(texture_ubwc_clear);
 	GPU_LOCK_WRAP(query_begin);
 	GPU_LOCK_WRAP(query_end);
 	GPU_LOCK_WRAP(query_result);
@@ -4206,6 +4289,7 @@ enum {
 	NSUInteger sourceSlice, sourceLevel, destinationSlice, destinationLevel;
 	MTLOrigin sourceOrigin, destinationOrigin;
 	MTLSize size;
+	NSUInteger options;             /* (2026-12-23) a buffer/texture copy's MTLBlitOption: metal_ds_blit=1's */
 }
 @end
 
@@ -5848,10 +5932,22 @@ alioth_metal_plugin_strict_once(void)
 		rw_print("%s\n", why);
 		return nil;
 	}
-	/* (2026-12-22, issue #11) metal_zero_new=1: its memory set to zero before anyone sees it (alioth_zero_new) */
-	if (!lazy && alioth_zero_new() && mesa.texture_zero != NULL &&
-	    mesa.texture_zero(texture, why, sizeof(why)) != 0) {
-		RW_AGAIN("metal_zero_new=1: a new texture was not set to zero: %s\n", why);
+	/* (2026-12-22, issue #11; the default since 12-23) its memory set to zero before anyone sees it
+	 * (alioth_zero_new) */
+	BOOL zeroed = NO;
+
+	if (!lazy && alioth_zero_new() && mesa.texture_zero != NULL) {
+		if (mesa.texture_zero(texture, why, sizeof(why)) != 0) {
+			RW_AGAIN("metal_zero_new: a new texture was not set to zero: %s\n", why);
+		} else {
+			zeroed = YES;
+		}
+	}
+	/* (2026-12-23) metal_ubwc_clear=1: its UBWC flags cleared now, where the whole of it was not
+	 * (alioth_ubwc_clear_on) */
+	if (!lazy && !zeroed && alioth_ubwc_clear_on() && mesa.texture_ubwc_clear != NULL &&
+	    mesa.texture_ubwc_clear(texture, why, sizeof(why)) != 0) {
+		RW_AGAIN("metal_ubwc_clear=1: a new texture's UBWC flags were not cleared: %s\n", why);
 	}
 	if (!lazy) {
 		/* (2026-12-13, S2.4) for ca_frames=1's long-frame line: the texture, its bytes as a packed one, the time */
@@ -7379,7 +7475,7 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 	AliothMetalBuffer *buffer = [[AliothMetalBuffer alloc] initWithDevice:self gpu:_gpu length:length];
 
 	(void)options;   /* every allocation here is CPU-visible; the buffer says so honestly */
-	/* (2026-12-22, issue #11) metal_zero_new=1: zeros, written by the processor outside the library's lock
+	/* (2026-12-22, issue #11; the default since 12-23) zeros, written by the processor outside the library's lock
 	 * (alioth_zero_new). -newBufferWithBytes: below fills its own at once and is not zeroed first. */
 	if (buffer != nil && alioth_zero_new() && [buffer contents] != NULL) {
 		memset([buffer contents], 0, length);
@@ -8355,28 +8451,27 @@ alioth_surface_plane(void *surface, NSUInteger plane, uint8_t **base, size_t *ro
  * (texture_create of the shape as asked) instead of a one-sample one used as N samples only in the tiles. Such a
  * texture has nowhere to keep its samples -- nor its separate stencil plane -- when freedreno ends the pass's batch
  * partway and starts another (System Check metal.stencil.levels' cut ways); other Metal layers give memoryless
- * attachments real memory, or store and load them at any split. Colour stays resolved in the tiles. */
+ * attachments real memory, or store and load them at any split. Colour stays resolved in the tiles.
+ * (2026-12-23) THE DEFAULT: System Check 47's metal.stencil.levels passed with it on the phone (owner: a fix the phone
+ * proved is the default). Boot-arg metal_ds_real=0: the one-sample tile-only texture again, as from 11-17 to 12-23;
+ * metal_tile_depth=0 asks for the default and changes nothing now. */
 static BOOL
 alioth_tile_depth_on(void)
 {
 	static dispatch_once_t once;
-	static BOOL on = YES;
+	static BOOL on = NO;
 
 	dispatch_once(&once, ^{
 		char args[1024] = "";
 		size_t len = sizeof(args) - 1;
-		const char *at;
 
 		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
 			return;
 		}
-		if (strstr(args, "metal_tile_depth=0") != NULL) {
-			on = NO;
-			rw_print("metal_tile_depth=0: memoryless multisample depth/stencil textures get every sample in memory\n");
-		} else if ((at = strstr(args, "metal_ds_real=1")) != NULL && (at == args || at[-1] == ' ')) {
-			on = NO;
-			rw_print("metal_ds_real=1: memoryless multisample depth/stencil textures get every sample in "
-			    "memory\n");
+		if (bootarg_off(args, "metal_ds_real") && strstr(args, "metal_tile_depth=0") == NULL) {
+			on = YES;
+			rw_print("metal_ds_real=0: a memoryless multisample depth/stencil texture is one sample used "
+			    "as all its samples in the tiles only, as before 12-23\n");
 		}
 	});
 	return on;
@@ -8414,6 +8509,7 @@ alioth_tile_depth_on(void)
 				 * it. Flutter's Impeller makes a full-screen 4x Depth32Float_Stencil8 one: 55 MB from the kernel,
 				 * ~60 ms at every launch (b46), 13.7 MB this way. Not when a pass resolves its depth
 				 * (-aliothNoTileOnly). metal_tile_depth=0: as before. The library makes any other shape as asked.
+				 * (2026-12-23: only with metal_ds_real=0 now -- alioth_tile_depth_on)
 				 */
 				BOOL tile = !_noTileOnly && mesa.texture_create_tile_only != NULL && alioth_tile_depth_on();
 				/* (2026-12-22, issue #11) metal_memoryless_pool=1: the memory of one of its shape that went, if kept */
@@ -11259,6 +11355,31 @@ alioth_texel_bytes(NSUInteger format)
 	}
 }
 
+/* (2026-12-23, metal_ds_blit=1) the aspects of Metal's depth and stencil formats: 1 depth, 2 stencil, 3 both; 0 for
+ * any other format. (Depth24Unorm_Stencil8 and X24_Stencil8 are macOS's: no texture here has them.) */
+static unsigned
+alioth_ds_aspects(NSUInteger format)
+{
+	switch (format) {
+	case MTLPixelFormatDepth16Unorm: case MTLPixelFormatDepth32Float:
+		return 1;
+	case MTLPixelFormatStencil8: case MTLPixelFormatX32_Stencil8:
+		return 2;
+	case MTLPixelFormatDepth32Float_Stencil8:
+		return 3;
+	default:
+		return 0;
+	}
+}
+
+/* (2026-12-23) the bytes a texel of one aspect takes in a blit's buffer, as Metal lays it out: a depth of
+ * Depth16Unorm 2, any other depth a 4-byte float, a stencil 1 */
+static NSUInteger
+alioth_ds_aspect_bytes(NSUInteger format, unsigned aspect)
+{
+	return aspect == 2 ? 1 : format == MTLPixelFormatDepth16Unorm ? 2 : 4;
+}
+
 /* a texture's region through the processor, slice by slice of a 3D region: what texture_read/write take is 2D */
 static void
 alioth_texture_out(id texture, void *bytes, NSUInteger stride, NSUInteger image, MTLOrigin origin, MTLSize size,
@@ -11348,6 +11469,119 @@ alioth_half_texels16(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t
 			b[y * bw + x] = out;
 		}
 	}
+}
+
+/*
+ * (2026-12-23, metal_ds_blit=1: alioth_ds_blit_on says why) A copy between two depth/stencil textures by the processor,
+ * each aspect the two share (air_metal.c rwa_texture_aspect_read, then _write). Only when the GPU's road --
+ * rwa_texture_copy, freedreno's z/s blit of both planes -- was not taken: metal_gpu_t2t=0, or a texture not the
+ * library's. 1 done, -1 failed and why.
+ */
+- (int)aliothDepthStencilCopy:(AliothMetalBlit *)b from:(struct rwa_texture *)t why:(char *)why size:(size_t)size
+{
+	NSUInteger format = [(id<MTLTexture>)b->source pixelFormat], to = [(id<MTLTexture>)b->destination pixelFormat];
+	id other = b->destination;
+	struct rwa_texture *d = [other respondsToSelector:@selector(mesaTexture)] ? [other mesaTexture] : NULL;
+	unsigned both = alioth_ds_aspects(format) & alioth_ds_aspects(to);
+	const unsigned so[3] = { (unsigned)b->sourceOrigin.x, (unsigned)b->sourceOrigin.y,
+	    (unsigned)b->sourceOrigin.z };
+	const unsigned dor[3] = { (unsigned)b->destinationOrigin.x, (unsigned)b->destinationOrigin.y,
+	    (unsigned)b->destinationOrigin.z };
+	const unsigned z[3] = { (unsigned)b->size.width, (unsigned)b->size.height,
+	    (unsigned)MAX(b->size.depth, 1) };
+
+	if (d == NULL || both == 0) {
+		snprintf(why, size, "a texture-to-texture copy from pixel format %lu to %lu: no depth or stencil "
+			 "aspect the two share", (unsigned long)format, (unsigned long)to);
+		return -1;
+	}
+	for (unsigned aspect = 1; aspect <= 2; aspect++) {
+		NSUInteger row = b->size.width * alioth_ds_aspect_bytes(format, aspect);
+		void *staging;
+		int rc;
+
+		if (!(both & aspect)) {
+			continue;
+		}
+		if ((staging = malloc(row * MAX(b->size.height, 1) * z[2])) == NULL) {
+			snprintf(why, size, "no memory for a depth/stencil copy of %lux%lu",
+				 (unsigned long)b->size.width, (unsigned long)b->size.height);
+			return -1;
+		}
+		rc = mesa.texture_aspect_read(t, (unsigned)b->sourceLevel, (unsigned)b->sourceSlice, so, z,
+		    aspect, staging, row, 0, why, size);
+		if (rc == 0) {
+			rc = mesa.texture_aspect_write(d, (unsigned)b->destinationLevel,
+			    (unsigned)b->destinationSlice, dor, z, aspect, staging, row, 0, why, size);
+		}
+		free(staging);
+		if (rc != 0) {
+			return -1;
+		}
+	}
+	return 1;
+}
+
+/*
+ * (2026-12-23, metal_ds_blit=1: alioth_ds_blit_on says why) A copy between a buffer and a depth or stencil texture, or
+ * between two such textures, by the processor an aspect at a time (air_metal.c rwa_texture_aspect_read / _write; the
+ * library maps the texture, and freedreno orders that against the GPU's work on it). The buffer's side is waited for
+ * by the caller, as for any copy here. 1 done (or declined with a line, as Metal's validation would stop it), 0 not
+ * such a copy, -1 failed and why.
+ */
+- (int)aliothDepthStencilBlit:(AliothMetalBlit *)b why:(char *)why size:(size_t)size
+{
+	BOOL in = b->kind == ALIOTH_BLIT_BUFFER_TO_TEXTURE;
+	id texture = in ? b->destination : b->source;
+	NSUInteger format = [(id<MTLTexture>)texture pixelFormat];
+	unsigned has = alioth_ds_aspects(format), aspect = has;
+	struct rwa_texture *t = [texture respondsToSelector:@selector(mesaTexture)] ? [texture mesaTexture] : NULL;
+
+	if (has == 0) {
+		return 0;
+	}
+	if (mesa.texture_aspect_read == NULL || mesa.texture_aspect_write == NULL) {
+		snprintf(why, size, "a blit of a depth/stencil texture (pixel format %lu), and this compiler library "
+			 "has no rwa_texture_aspect_read / _write", (unsigned long)format);
+		return -1;
+	}
+	if (t == NULL) {
+		snprintf(why, size, "a blit of a depth/stencil texture (pixel format %lu) that has no memory of the "
+			 "library's", (unsigned long)format);
+		return -1;
+	}
+	if (b->kind == ALIOTH_BLIT_TEXTURE_TO_TEXTURE) {
+		return [self aliothDepthStencilCopy:b from:t why:why size:size];
+	}
+	/* which aspect: the format's one, or for Depth32Float_Stencil8 the option -- exactly one of the two, which
+	 * Metal's validation insists on */
+	if (has == 3) {
+		aspect = (unsigned)(b->options & (MTLBlitOptionDepthFromDepthStencil |
+		    MTLBlitOptionStencilFromDepthStencil));
+		if (aspect != 1 && aspect != 2) {
+			RW_ONCE("a blit between a buffer and a Depth32Float_Stencil8 texture with options 0x%lx: "
+				"Metal takes exactly one of MTLBlitOptionDepthFromDepthStencil and "
+				"...StencilFromDepthStencil for that format; not copied\n", (unsigned long)b->options);
+			return 1;
+		}
+	}
+
+	MTLOrigin at = in ? b->destinationOrigin : b->sourceOrigin;
+	const unsigned origin[3] = { (unsigned)at.x, (unsigned)at.y, (unsigned)at.z };
+	const unsigned z[3] = { (unsigned)b->size.width, (unsigned)b->size.height,
+	    (unsigned)MAX(b->size.depth, 1) };
+	int rc;
+
+	if (in) {
+		rc = mesa.texture_aspect_write(t, (unsigned)b->destinationLevel, (unsigned)b->destinationSlice,
+		    origin, z, aspect, alioth_gpu_bytes(b->source) + b->sourceOffset, b->sourceBytesPerRow,
+		    b->sourceBytesPerImage, why, size);
+	} else {
+		rc = mesa.texture_aspect_read(t, (unsigned)b->sourceLevel, (unsigned)b->sourceSlice, origin, z,
+		    aspect, alioth_gpu_bytes(b->destination) + b->destinationOffset, b->destinationBytesPerRow,
+		    b->destinationBytesPerImage, why, size);
+	}
+	return rc == 0 ? 1 : -1;
 }
 
 /* One blit record, by the processor (see AliothMetalBlit). NO and the reason when it cannot be done. */
@@ -11490,6 +11724,19 @@ alioth_half_texels16(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t
 	}
 	/* (12-09, metal_nocopy=1: a no-copy buffer's bytes here are its GPU copy -- alioth_gpu_bytes -- as the GPU's own
 	 * work in this buffer sees them; the caller's pages get them back after it, AliothMirror) */
+	/* (2026-12-23) metal_ds_blit=1: a depth or stencil texture's side an aspect at a time (alioth_ds_blit_on) */
+	if (alioth_ds_blit_on() && (b->kind == ALIOTH_BLIT_BUFFER_TO_TEXTURE ||
+	    b->kind == ALIOTH_BLIT_TEXTURE_TO_BUFFER || b->kind == ALIOTH_BLIT_TEXTURE_TO_TEXTURE)) {
+		int ds = [self aliothDepthStencilBlit:b why:why size:size];
+
+		if (ds < 0) {
+			[self failWith:why];
+			return NO;
+		}
+		if (ds > 0) {
+			return YES;
+		}
+	}
 	switch (b->kind) {
 	case ALIOTH_BLIT_FILL:
 		memset(alioth_gpu_bytes(b->destination) + b->destinationOffset, b->value, b->length);
@@ -15902,9 +16149,18 @@ alioth_listener_queue(id listener)
       destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level destinationOrigin:(MTLOrigin)origin
 	       options:(NSUInteger)options
 {
-	(void)options;  /* (depth or stencil from a combined format: one aspect here) */
-	[self copyFromBuffer:source sourceOffset:offset sourceBytesPerRow:stride sourceBytesPerImage:image sourceSize:size
-		   toTexture:texture destinationSlice:slice destinationLevel:level destinationOrigin:origin];
+	AliothMetalBlit *b = [self record:ALIOTH_BLIT_BUFFER_TO_TEXTURE from:source to:texture];
+
+	b->sourceOffset = offset;
+	b->sourceBytesPerRow = stride;
+	b->sourceBytesPerImage = image;
+	b->size = size;
+	b->destinationSlice = slice;
+	b->destinationLevel = level;
+	b->destinationOrigin = origin;
+	/* (2026-12-23) depth or stencil of a combined format: which aspect, kept for metal_ds_blit=1
+	 * (alioth_ds_blit_on); the other options (a PVRTC row-linear and the like) mean nothing here */
+	b->options = options;
 }
 
 - (void)copyFromTexture:(id)texture sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level
@@ -15928,9 +16184,16 @@ destinationBytesPerImage:(NSUInteger)image
       destinationOffset:(NSUInteger)offset destinationBytesPerRow:(NSUInteger)stride
 destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 {
-	(void)options;
-	[self copyFromTexture:texture sourceSlice:slice sourceLevel:level sourceOrigin:origin sourceSize:size
-		     toBuffer:buffer destinationOffset:offset destinationBytesPerRow:stride destinationBytesPerImage:image];
+	AliothMetalBlit *b = [self record:ALIOTH_BLIT_TEXTURE_TO_BUFFER from:texture to:buffer];
+
+	b->sourceSlice = slice;
+	b->sourceLevel = level;
+	b->sourceOrigin = origin;
+	b->size = size;
+	b->destinationOffset = offset;
+	b->destinationBytesPerRow = stride;
+	b->destinationBytesPerImage = image;
+	b->options = options;   /* (2026-12-23: the aspect, for metal_ds_blit=1, as the copy into a texture above) */
 }
 
 - (void)copyFromTexture:(id)source sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel
