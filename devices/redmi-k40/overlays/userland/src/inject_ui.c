@@ -310,7 +310,8 @@ cv_cache_create(const void *allocator, const void *cache_attributes, void *conte
  * CFBundleGetFunctionPointerForName -- and in an application with OpenGL ES of its own (app_gl) got NULL every time:
  * "Cannot get OpenGLES function pointer!", libmpv's "not supported", and the application ended. What the two calls
  * answer for OpenGLES's bundle is said here, the first times (only a log; in an application with app_gl, or with it
- * wanted lazily). Boot-arg appgl_bundle=1 (off until tried): a bundle not found for "com.apple.opengles" is made from
+ * wanted lazily). appgl_bundle (the default since 12-23, appgl_bundle=0: off): a bundle not found for
+ * "com.apple.opengles" is made from
  * OpenGLES.framework's path, and a name that bundle answers NULL for is looked up in OpenGLES's own image (dlopen
  * RTLD_NOLOAD, dlsym) -- whose gl* exports go through the table libhakios.gl.dylib puts in the thread's slot, the
  * same functions the application's own gl* calls reach -- and, with OpenGL ES of its own loaded, then in Mesa
@@ -341,7 +342,8 @@ gl_bundle_fix(void)
 		size_t size = sizeof(arguments) - 1;
 
 		(void)sysctlbyname("kern.bootargs", arguments, &size, NULL, 0);
-		appgl_bundle = strstr(arguments, "appgl_bundle=1") != NULL;
+		/* (12-23: the default -- #16's reporter saw video play with it; appgl_bundle=0 turns it off) */
+		appgl_bundle = strstr(arguments, "appgl_bundle=0") == NULL;
 	}
 	return appgl_bundle == 1;
 }
@@ -371,8 +373,8 @@ gl_bundle_with_identifier(CFStringRef identifier)
 	}
 	if (told++ < 3) {
 		say("OpenGLES's bundle asked for by its identifier: %p%s\n", (void *)found, found != NULL ? "" :
-		    bundle != NULL ? ", NOT FOUND: made from its path (appgl_bundle=1)" :
-		    ", NOT FOUND (appgl_bundle=1 would make it from its path)");
+		    bundle != NULL ? ", NOT FOUND: made from its path (appgl_bundle)" :
+		    ", NOT FOUND (appgl_bundle=0: not made from its path)");
 	}
 	return bundle;
 }
@@ -428,14 +430,14 @@ gl_bundle_function(CFBundleRef bundle, CFStringRef name)
 			from = "Mesa's own";
 		}
 		if (missed_told++ < 8) {
-			say("OpenGLES's bundle: %s -> NULL (its executable loaded: %s); appgl_bundle=1: %s %p\n",
+			say("OpenGLES's bundle: %s -> NULL (its executable loaded: %s); appgl_bundle: %s %p\n",
 			    fn, CFBundleIsExecutableLoaded(bundle) ? "yes" : "no", from, p);
 		}
 		return p;
 	}
 	if (missed_told++ < 8) {
-		say("OpenGLES's bundle: %s -> NULL (its executable loaded: %s; appgl_bundle=1 would ask "
-		    "OpenGLES's image, then Mesa)\n", fn, CFBundleIsExecutableLoaded(bundle) ? "yes" : "no");
+		say("OpenGLES's bundle: %s -> NULL (its executable loaded: %s; appgl_bundle=0: OpenGLES's image "
+		    "and Mesa not asked)\n", fn, CFBundleIsExecutableLoaded(bundle) ? "yes" : "no");
 	}
 	return p;
 }
