@@ -15,6 +15,7 @@
 #                                      (2026-12-22) the tree against the base with the phone's switches (below)
 #   inline-sampler.txt, samplers-corpus.txt
 #                                      (2026-12-22) tools/air/inline_sampler.sh; the corpus's inline sampler words
+#   corpus-fc0.txt                     (2026-12-22) the corpus report with every function constant 0, specialised
 # usage: check.sh BASEREV
 set -uo pipefail
 . "$(dirname "$(readlink -f "$0")")/env.sh"
@@ -94,6 +95,15 @@ chmod +x "$MC_WORK/air2nir-phone" "$MC_WORK/air2nir-phone-base"
 bash "$HERE/corpus-report.sh" "$MC_WORK/air2nir-phone" "$O/corpus-phone.txt"
 bash "$HERE/corpus-report.sh" "$MC_WORK/air2nir-phone-base" "$O/corpus-phone-base.txt"
 bash "$HERE/nirdiff.sh" "$MC_WORK/air2nir-phone-base" "$MC_WORK/air2nir-phone" "$O/nirdiff-phone.txt"
+
+# (2026-12-22) every function constant 0, as a pipeline's specialisation (AIR_FC set and empty: air2nir.c apply_fc_env
+# gives no values, specialize on) -- informational: what the corpus report refuses only for want of a pipeline's
+# constants (a resource index the static initializers compute, "(metal_fc_locations=1 works it out)") translated as a
+# pipeline with constants is (report.py's section 1). Writes corpus-fc0.txt.
+step "every function constant 0, as a pipeline's specialisation (AIR_FC=)"
+printf '#!/bin/bash\nexport AIR_FC=\nexec %q "$@"\n' "$AIR2NIR_REL" > "$MC_WORK/air2nir-fc0"
+chmod +x "$MC_WORK/air2nir-fc0"
+bash "$HERE/corpus-report.sh" "$MC_WORK/air2nir-fc0" "$O/corpus-fc0.txt"
 
 # (2026-12-22) inline samplers: tools/air/inline_sampler.sh (the decode of the fixture's four words, and seven words
 # Apple's encoder does not write refused), and every inline sampler of the corpus as the tree decodes it, the distinct

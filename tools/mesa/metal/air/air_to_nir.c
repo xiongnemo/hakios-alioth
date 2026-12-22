@@ -3717,6 +3717,8 @@ load_through_choice(struct air_ctx *c, struct air_val *v, const struct air_type 
    return nir_bcsel(&c->b, v->def, a, b);
 }
 
+static bool store_through_choice(struct air_ctx *c, const struct air_val *p, nir_def *v, unsigned align);
+
 static bool
 gep_into(struct air_ctx *c, struct air_val *base, const struct air_inst *in,
          struct air_val **out)
@@ -4871,9 +4873,11 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       if (val_is_pointerish(sv))
          return air_error(c, "instruction: a store of a pointer into memory, which this "
                              "frontend has no address to write");
-      if (p->kind == AIR_VAL_PTR_SELECT)
-         return air_error(c, "instruction: a store through a chosen pointer, which would "
-                             "have to write both of them");
+      if (p->kind == AIR_VAL_PTR_SELECT) {
+         /* (2026-12-22) both sides in one place: a store at the offset chosen (store_through_choice) */
+         nir_def *v = air_get_ssa(c, in->operands[0]);
+         return v && store_through_choice(c, p, v, in->align);
+      }
       if (odd_vector(in->operands[0]->type) && sv->kind == AIR_VAL_AGG && p->kind == AIR_VAL_PTR) {
          /* (W10 P3.3) lane by lane, as the load above; a lane that is undefined is not written */
          const struct air_type *et = in->operands[0]->type->elem;
@@ -5777,6 +5781,62 @@ ptr_offset_is_runtime(enum air_ptr_class k)
 {
    return k == AIR_PTR_UBO || k == AIR_PTR_SSBO || k == AIR_PTR_SHARED || k == AIR_PTR_SCRATCH ||
           k == AIR_PTR_CONSTANT_DATA;
+}
+
+/* (2026-12-22) a pointer chosen at run time (AIR_VAL_PTR_SELECT, nested or not) whose every side is in one place: that
+ * place, at the byte offset chosen between theirs (a bcsel, as a pointer phi's offset register is chosen by its edge);
+ * false when two sides are in different places or one is not a run-time byte offset (a texture, an argument buffer) */
+static bool
+choice_in_one_place(struct air_ctx *c, const struct air_val *p, struct air_ptr *out)
+{
+   if (p->kind == AIR_VAL_PTR) {
+      *out = p->ptr;
+      return ptr_offset_is_runtime(p->ptr.class);
+   }
+   struct air_ptr a, b;
+   if (p->kind != AIR_VAL_PTR_SELECT || !choice_in_one_place(c, p->elems[0], &a) ||
+       !choice_in_one_place(c, p->elems[1], &b) || !same_place(&a, &b))
+      return false;
+   *out = a;
+   if (!same_ptr(&a, &b))
+      out->offset = nir_bcsel(&c->b, p->def, ptr_offset(c, a), ptr_offset(c, b));
+   return true;
+}
+
+/*
+ * (2026-12-22) A STORE THROUGH A POINTER CHOSEN AT RUN TIME (`store %v, select(%c, %p, %q)`): 144 of the corpus's
+ * functions (Espresso's conv_* kernels the most of them) were refused for one, "which would have to write both of
+ * them". A load through such a pointer loads both sides and selects the values (load_through_choice); a store cannot
+ * write both. It need not when both sides are in ONE place -- one device buffer, one threadgroup block, the scratch
+ * every alloca shares -- at two offsets: the store goes there, at the offset chosen between the two, which is the
+ * store the program made and nothing more. Two places (two buffers, a buffer and threadgroup memory) are refused as
+ * before, named: writing the side not chosen would be a write the program did not make, of memory another invocation
+ * may be writing. Only a function that was refused before reaches this, so no translation made before changes.
+ */
+static bool
+store_through_choice(struct air_ctx *c, const struct air_val *p, nir_def *v, unsigned align)
+{
+   static const char *const kind[] = {
+      [AIR_PTR_NONE] = "null", [AIR_PTR_UBO] = "constant buffer", [AIR_PTR_SSBO] = "device buffer",
+      [AIR_PTR_SHARED] = "threadgroup memory", [AIR_PTR_SCRATCH] = "private memory",
+      [AIR_PTR_CONSTANT_DATA] = "constant data", [AIR_PTR_FUNCTION_CONSTANT] = "function constant",
+      [AIR_PTR_TEXTURE] = "texture", [AIR_PTR_SAMPLER] = "sampler", [AIR_PTR_ARGBUF] = "argument buffer",
+      [AIR_PTR_TEXTURE_TABLE] = "texture array",
+   };
+   struct air_ptr one;
+   if (choice_in_one_place(c, p, &one))
+      return air_store_ptr(c, one, v, align);
+   /* the two sides of the outermost choice, for the message (a nested choice says "chosen") */
+   const struct air_val *s[2] = { p->elems[0], p->elems[1] };
+   const char *what[2];
+   unsigned bind[2];
+   for (unsigned i = 0; i < 2; i++) {
+      bool plain = s[i]->kind == AIR_VAL_PTR && s[i]->ptr.class < ARRAY_SIZE(kind);
+      what[i] = s[i]->kind != AIR_VAL_PTR ? "a chosen pointer" : plain ? kind[s[i]->ptr.class] : "a pointer";
+      bind[i] = s[i]->kind == AIR_VAL_PTR ? s[i]->ptr.binding : 0;
+   }
+   return air_error(c, "instruction: a store through a pointer chosen between two places (%s %u, %s %u), which "
+                       "would have to write both of them", what[0], bind[0], what[1], bind[1]);
 }
 
 /*

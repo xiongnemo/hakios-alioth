@@ -494,6 +494,24 @@ def main():
         R.append('')
         R += class_lines(cl, n, 'air2nir error')
         R.append('')
+        # (2026-12-22) every function constant 0, as a pipeline's specialisation (check.sh's corpus-fc0.txt)
+        z_fns, _ = corpus(os.path.join(C, 'corpus-fc0.txt'))
+        if z_fns:
+            z_ok = {k for k, f in z_fns.items() if f.get('translate') == 'ok'}
+            fcl = {k for k, f in tree_fns.items() if f.get('translate') == 'fail' and
+                   'computes from function constants' in f.get('error', '')}
+            R.append('With every function constant 0, as a pipeline\'s specialisation (AIR_FC=, informational): '
+                     'translated %d (%+d against the above); of the %d refused above for a resource index the static '
+                     'initializers compute from function constants, %d translate' % (
+                         len(z_ok), len(z_ok) - len(t_ok), len(fcl), len(fcl & z_ok)))
+            headline.append('every function constant 0, specialised (AIR_FC=): %d translated; %d of the %d refused for '
+                            'a computed resource index translate' % (len(z_ok), len(fcl & z_ok), len(fcl)))
+            zerr = [('%s:%s' % k, z_fns[k].get('error', '?')) for k in sorted(fcl - z_ok) if k in z_fns]
+            zc, zn = classes(zerr, norm_reason, 8)
+            if zc:
+                R.append('')
+                R += class_lines(zc, zn, 'air2nir error with every constant 0 (of those)')
+            R.append('')
         gates.append((not lost, 'lost', 'LOST %d of the base\'s %d translated (gained %d)' % (len(lost), len(b_ok), len(gained))))
 
         R.append('## 2. NIR: every function both translate, base against tree')
