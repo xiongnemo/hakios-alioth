@@ -949,23 +949,23 @@ alioth_zero_new(void)
  * depth or stencil texture, so nothing is written (the 0xEE of the cases' buffers stayed) -- as before. A copy between
  * two such textures is the GPU's already (rwa_texture_copy: freedreno's z/s blit moves both planes); with this switch
  * the processor's road for it (metal_gpu_t2t=0) copies each aspect too instead of refusing the format.
+ * (2026-12-23) THE DEFAULT: System Check 49 on the phone (night4, w23-gmemccu + metal_ds_blit=1) passed
+ * metal.apple.ds.copy with it, where the build without it failed (32 of 32 texels wrong); the graphics gate with it
+ * on had no failure the base did not have. Boot-arg metal_ds_blit=0: the options dropped, as before.
  */
 static BOOL
 alioth_ds_blit_on(void)
 {
 	static dispatch_once_t once;
-	static BOOL on;
+	static BOOL on = YES;
 
 	dispatch_once(&once, ^{
 		char args[1024] = "";
 		size_t len = sizeof(args) - 1;
-		const char *at;
 
-		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 &&
-		    (at = strstr(args, "metal_ds_blit=1")) != NULL && (at == args || at[-1] == ' ')) {
-			on = YES;
-			rw_print("metal_ds_blit=1: blits copy the depth and stencil of depth/stencil textures, an "
-			    "aspect at a time\n");
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 && bootarg_off(args, "metal_ds_blit")) {
+			on = NO;
+			rw_print("metal_ds_blit=0: depth/stencil blit options dropped, the copy refused as before 12-23\n");
 		}
 	});
 	return on;
@@ -3703,6 +3703,18 @@ mesa_available(void)
 				rw_print("metal_loop_cap=%s: every shader loop left after %s turns in all (a diagnostic)\n", v,
 				    strcmp(v, "1") == 0 ? "1024" : v);
 			}
+		}
+		/* (2026-12-23, off until measured) metal_half_f32=1|2: a shader's half arithmetic done in 32 bits, the
+		 * converts between the two gone where values chain (air_finalize.c half_f32 says why: YR/Toon's 597 converts);
+		 * 1 from where a float was narrowed to half, 2 also from half texture reads and fragment inputs;
+		 * HAKIOS_AIR_HALF_F32 */
+		if ((at = strstr(args, "metal_half_f32=")) != NULL && (at == args || at[-1] == ' ') &&
+		    (at[15] == '1' || at[15] == '2') && getenv("HAKIOS_AIR_HALF_F32") == NULL) {
+			char v[2] = { at[15], '\0' };
+
+			setenv("HAKIOS_AIR_HALF_F32", v, 0);
+			rw_print("metal_half_f32=%s: half arithmetic done in 32 bits%s\n", v,
+			    v[0] == '2' ? ", from half texture reads and fragment inputs too" : "");
 		}
 		/* (11-17) metal_ir3_threads=N: N shader compile threads (ir3q; freedreno's own is half the processors
 		 * online, 3) -- tools/mesa/ir3-compile-threads.patch, HAKIOS_IR3_THREADS; a launch's first frames
