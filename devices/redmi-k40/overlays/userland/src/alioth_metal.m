@@ -14438,7 +14438,15 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
  */
 - (void)setColorStoreAction:(NSUInteger)action atIndex:(NSUInteger)index
 {
-	(void)action; (void)index;
+	/* (2026-12-22, diagnosis: Yamanote's strips) a late colour store action is said, the first 4 of a process: a
+	 * StoreAndMultisampleResolve (3) given here to a pass resolved in the tiles asks for samples this road never
+	 * writes (metal_tile_unresolve=1 copies the resolve back before a later Load) */
+	static int said;
+
+	if (index < 8 && __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 4) {
+		rw_print("a late colour store action %lu for attachment %lu (%s)\n", (unsigned long)action,
+		    (unsigned long)index, (_tileMask & (1u << index)) != 0 ? "resolved in the tiles" : "stored");
+	}
 }
 /* (the K40's, 11-16) a store action given late (MTLStoreActionUnknown at the start) counts for -endEncoding's discard */
 - (void)setDepthStoreAction:(NSUInteger)action                 { _depthStore = action; }
