@@ -1,0 +1,22 @@
+ir3: a pre-fetched texture sample takes its own sampler, not the one at its texture's index (hakios, 2026-12-22)
+
+A fragment shader's first texture samples whose coordinate is a varying as it is become pre-fetches
+(ir3_nir_lower_tex_prefetch), done by the hardware before the shader starts from SP_FS_PREFETCH_CMD's SAMP_ID and
+TEX_ID. get_tex_samp_tex_src fills those two from info.tex_idx and info.samp_idx -- and set samp_idx from
+tex->texture_index. GL never notices: its sampler and texture indices are one. Metal's are not: a function with
+[[texture(0)]] and [[sampler(1)]] (setFragmentSamplerState:atIndex:1) had its pre-fetched sample read sampler 0 --
+on the K40's Metal driver the default sampler of an empty slot, unnormalised, so every pixel read texel 0 -- while
+its other samples, encoded with the immediate sampler below, read sampler 1. System Check's Scene, build 40: "the
+source as it is" 0 0 0, the bloom's blur with its first tap missing (0.1816 for 0.25, 1 - 0.2734375 of it), and
+everything downstream; "the bloom texture as it is", texture 1 with sampler 1, right by the coincidence.
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -3612,7 +3612,7 @@
+          sampler = ir3_COV(b, sampler, TYPE_U32, TYPE_U16);
+       } else {
+          sampler = create_immed_typed(b, tex->sampler_index, TYPE_U16);
+-         info.samp_idx = tex->texture_index;
++         info.samp_idx = tex->sampler_index;
+       }
+
+       info.samp_tex = ir3_collect(b, texture, sampler);

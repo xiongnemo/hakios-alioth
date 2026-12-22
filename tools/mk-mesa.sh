@@ -54,7 +54,15 @@ cd "$B"
 # the rest): the sources are taken from the archive again and everything is built anew, about a minute.
 PATCHES=$(cat "$ROOT"/tools/mesa/*.patch | sha256sum | cut -d' ' -f1)
 if [ ! -d mesa-$VERSION ] || [ "$(cat mesa-$VERSION/.hakios-patches 2>/dev/null)" != "$PATCHES" ]; then
-	[ -f mesa-$VERSION.tar.xz ] || curl -sL --fail -o mesa-$VERSION.tar.xz https://archive.mesa3d.org/mesa-$VERSION.tar.xz
+	# (2026-12-22: retried, and said when it fails -- CI keeps no copy of this archive, so every run downloads it,
+	# and a failed download ended the build without a word under set -e: the kit's "the user space did not build"
+	# with an empty log, on branches w22-toon, w22-flathalf and w22-oldmeta. CI now keeps it in its download cache
+	# and says where with MESA_ARCHIVE_DIR)
+	[ -f mesa-$VERSION.tar.xz ] ||
+		{ [ -n "$MESA_ARCHIVE_DIR" ] && cp "$MESA_ARCHIVE_DIR/mesa-$VERSION.tar.xz" . 2>/dev/null; } ||
+		curl -sSL --fail --retry 5 --retry-delay 15 --retry-all-errors -o mesa-$VERSION.tar.xz \
+			https://archive.mesa3d.org/mesa-$VERSION.tar.xz ||
+		{ echo "mk-mesa.sh: mesa-$VERSION.tar.xz could not be downloaded"; exit 1; }
 	echo "$SHA256  mesa-$VERSION.tar.xz" | sha256sum -c --quiet
 	rm -rf mesa-$VERSION build-*
 	tar xJf mesa-$VERSION.tar.xz
@@ -104,8 +112,11 @@ BUILD=build-${DRIVERS//,/-}
 	-Dosmesa=true -Dllvm=disabled -Dshared-glapi=enabled -Dgles1=enabled -Dgles2=enabled -Dopengl=true \
 	-Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=enabled -Dvalgrind=disabled \
 	-Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= -Dgallium-vdpau=disabled -Dgallium-va=disabled \
-	-Dgallium-xa=disabled -Dlmsensors=disabled -Dbuild-tests=false > meson-setup.log
-ninja -C $BUILD > ninja.log
+	-Dgallium-xa=disabled -Dlmsensors=disabled -Dbuild-tests=false > meson-setup.log ||
+	{ echo "mk-mesa.sh: meson setup failed:"; tail -40 meson-setup.log; exit 1; }
+# (2026-12-22: a failed compile now shows its errors -- they used to stay in ninja.log on the CI runner)
+ninja -C $BUILD > ninja.log ||
+	{ echo "mk-mesa.sh: the build failed:"; grep -E -A3 'error:|FAILED:' ninja.log | head -60; tail -15 ninja.log; exit 1; }
 # air_run draws with a translated Metal shader and reads the pixels back; it is
 # the only way to find out whether the Adreno takes work that did not come from
 # the window server. Built only when asked, since it is a test program.

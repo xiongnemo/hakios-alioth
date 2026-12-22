@@ -2234,18 +2234,19 @@ texture_type_name(unsigned type)
  * five-bit fields by a bit, and re-rendering the measured screen through it puts
  * horizontal striping across every icon. The real screen has none.
  *
- * THE RIGHT COLUMN IS THE ONE TAKEN, and it was a boot that chose it. The left column
- * was an inference -- from Metal's packed 32-bit names, whose layouts other standards
- * fix, and from its array names -- and the inference was wrong. Apple's own compositor,
- * drawing its own home screen through these formats, is what said so: see
- * packed16_served below for the pixel and the arithmetic.
+ * (2026-12-22, issue #11) THE LEFT COLUMN IS THE ONE TAKEN: colours from the LOW end,
+ * which is also Gallium's rule, so Metal's name and Gallium's are the same letters in the
+ * same order. Until then the right column was served, chosen from one boot of the port
+ * this library came from; packed16_served below has the evidence for each, and what the
+ * right column is still there for (HAKIOS_METAL_PACKED16_HIGH=1).
  *
  * The half that is decidable HERE is still measured, and still worth measuring, because
  * it is the half that catches a typo rather than a convention: `air_metal_test
  * --pixel-formats` writes a word with exactly one field set, draws a shader that samples
- * it, and reads which channel came back 1. 15 probes, 15 in the channel the table
- * claims. What that cannot see is which of the two columns Apple meant, because both
- * ends of it are ours -- and that is exactly the part the screen settled.
+ * it, and reads which channel came back 1, then renders it back and compares the word.
+ * And since 12-22 it samples the words an Apple GPU itself wrote for four clears
+ * (metal2vulkan's measurement, packed16_served) and asks for the clear colours back:
+ * that half is Apple's end of the question, and the right column fails it.
  */
 struct rwa_pixel_format {
    unsigned mtl;
@@ -2273,12 +2274,14 @@ static const struct rwa_pixel_format rwa_pixel_formats[] = {
 
    /* The packed 16-bit four, by the reading argued above: the first channel of the
     * Metal name is at the least significant bits, which is also Gallium's rule, so the
-    * two names are the same letters in the same order.
+    * two names are the same letters in the same order. (2026-12-22, issue #11: this is
+    * now true of the table again; it was the mirror, rwa_packed16_high below, from the
+    * boot packed16_served describes until then.)
     */
-   {  40, "MTLPixelFormatB5G6R5Unorm",     PIPE_FORMAT_R5G6B5_UNORM },
-   {  41, "MTLPixelFormatA1BGR5Unorm",     PIPE_FORMAT_A1R5G5B5_UNORM },
-   {  42, "MTLPixelFormatABGR4Unorm",      PIPE_FORMAT_A4R4G4B4_UNORM },
-   {  43, "MTLPixelFormatBGR5A1Unorm",     PIPE_FORMAT_R5G5B5A1_UNORM },
+   {  40, "MTLPixelFormatB5G6R5Unorm",     PIPE_FORMAT_B5G6R5_UNORM },
+   {  41, "MTLPixelFormatA1BGR5Unorm",     PIPE_FORMAT_A1B5G5R5_UNORM },
+   {  42, "MTLPixelFormatABGR4Unorm",      PIPE_FORMAT_A4B4G4R4_UNORM },
+   {  43, "MTLPixelFormatBGR5A1Unorm",     PIPE_FORMAT_B5G5R5A1_UNORM },
    {  53, "MTLPixelFormatR32Uint",         PIPE_FORMAT_R32_UINT },
    {  54, "MTLPixelFormatR32Sint",         PIPE_FORMAT_R32_SINT },
    {  55, "MTLPixelFormatR32Float",        PIPE_FORMAT_R32_FLOAT },
@@ -2488,42 +2491,64 @@ clear_value(enum pipe_format format, const float *rgba, union pipe_color_union *
 }
 
 /*
- * THE FOUR PACKED 16-BIT FORMATS ARE OFF BY DEFAULT, and that is not timidity: the
- * table above says which pipe_format each Metal name means under the reading taken,
- * and `air_metal_test --pixel-formats` measures that THIS LIBRARY implements that
- * reading exactly -- 15 probes, a word with one field set, a real draw, 15 in the
- * channel the reading claims. What no measurement on this machine can reach is whether
- * the reading is APPLE's. Nothing here states the bit positions: Apple's own
- * MTLPixelFormat.h carries no comment on them and Metal.framework's binary carries the
- * names and the values and no layout. The remaining support is an inference from the
- * packed 32-bit formats whose layouts other standards fix -- RGB9E5Float, RG11B10Float,
- * RGB10A2Unorm, all of which put the FIRST-NAMED channel in the LOW bits -- and an
- * inference is not a measurement.
+ * THE FOUR PACKED 16-BIT FORMATS, AND WHAT SAYS WHICH COLUMN IS APPLE'S. What decides it
+ * is where Apple's own GPU puts each field of the word, because the bytes a program
+ * hands -replaceRegion: are laid out for that GPU. Nothing on the device states it
+ * (MTLPixelFormat.h has no comment on the bit positions, Metal.framework carries the
+ * names and the values and no layout), so the evidence is from outside, and it is of
+ * four kinds, which do not all point one way:
  *
- * The experiment that settles it needs Apple's own code to display a word this library
- * wrote, which is a boot and not a test here: under the other reading red and blue are
- * exchanged, so a surface this port draws cyan would be yellow and the other way round.
- * SERVED BY DEFAULT NOW, and the order is the MIRROR of what it was. The boot that
- * served them under the first reading drew the home screen's wallpaper layer -- flat,
- * unblended, the bottom of the stack and 8 004 sampled pixels of it -- as exactly
- * (255, 12, 12) where the wallpaper is blue. That is the sign this file wrote down in
- * advance: under the other reading red and blue are exchanged. Inverting that pixel
- * through our own packing and back out through each candidate layout, the only
- * readings that make it a blue are the ones with red and blue exchanged, and of those
- * only the PURE EXCHANGE -- same field offsets, same widths -- leaves the rest of the
- * picture clean: moving the one-bit alpha as well misaligns the five-bit fields and
- * shows as visible striping across the icons, which the real screen does not have.
- * Re-rendered through the exchange, the whole page reads as iOS: a solid blue ground,
- * white labels, a blue-to-violet Weather icon with a white cloud (logs/packed.png).
+ *  1. MoltenVK, Vulkan on Apple's GPUs (github.com/KhronosGroup/MoltenVK, file
+ *     MoltenVK/MoltenVK/GPUObjects/MVKPixelFormats.mm, lines 754-764 at commit
+ *     5189f8de): VK_FORMAT_R5G6B5_UNORM_PACK16 is B5G6R5Unorm, R5G5B5A1_UNORM_PACK16 is
+ *     A1BGR5Unorm, R4G4B4A4_UNORM_PACK16 is ABGR4Unorm and A1R5G5B5_UNORM_PACK16 is
+ *     BGR5A1Unorm, each with NO swizzle (the B-first and A-first Vulkan spellings of each
+ *     are the same Metal format through a swizzle). Vulkan's PACK16 names put the first
+ *     component in the MOST significant bits, so those four are Gallium's B5G6R5_UNORM,
+ *     A1B5G5R5_UNORM, A4B4G4R4_UNORM and B5G5R5A1_UNORM: the LEFT column. A mapping, and
+ *     one every Vulkan program on an Apple GPU goes through.
+ *  2. metal2vulkan (github.com/steelbrain/metal2vulkan, commit f6a96b7): the words an
+ *     Apple M4 under macOS 27.0.1 wrote for four clears, its runtime's test
+ *     metal_clears_are_reproduced (crates/metal2vulkan-runtime/src/clear_value.rs, lines
+ *     1006-1010), and the field table its probes measured (crates/metal2vulkan/src/metal/
+ *     format/word.rs, lines 109-113). A clear of (0.5, 0.25, 0.75, a) stored
+ *        B5G6R5Unorm 0x8217   blue 23 in bits 0-4, green 16 in 5-10, red 16 in 11-15
+ *        A1BGR5Unorm 0x822e   alpha 0 in bit 0, blue 23 in 1-5, green 8 in 6-10, red 16 in 11-15
+ *        ABGR4Unorm  0x84b1   alpha 1 in 0-3, blue 11 in 4-7, green 4 in 8-11, red 8 in 12-15
+ *        BGR5A1Unorm 0xc117   blue 23 in 0-4, green 8 in 5-9, red 16 in 10-14, alpha 1 in 15
+ *     A MEASUREMENT of Apple's GPU, and the LEFT column for all four. air_metal_test
+ *     --pixel-formats samples those four words and wants the clear colours back.
+ *  3. This port, issue #11 (2026-12-22): Apple Maps' satellite tiles -- plain
+ *     MTLPixelFormatB5G6R5Unorm textures, 256x256, ShaderRead, the identity swizzle,
+ *     filled by -replaceRegion: -- came out with red and blue exchanged under the right
+ *     column (the reporter exchanged them in a screenshot and got ordinary imagery, while
+ *     the labels and controls, drawn from other textures, came out wrong by it). A
+ *     processor's bytes in Apple's layout read through ours: the LEFT column, for 40.
+ *  4. AGAINST: one boot of the port this library came from served the left column and
+ *     drew the home screen's wallpaper layer -- flat, unblended, the bottom of the stack,
+ *     8 004 sampled pixels -- as (255, 12, 12) where the wallpaper is blue; only the pure
+ *     exchange of red and blue made the picture right (logs/packed.png there), and the
+ *     right column was taken for all four from it. That texture was NOT over an
+ *     IOSurface: no import here or there pairs 40-43 with a FourCC (alioth_drawable.m's
+ *     rwd_formats; a 43 asked for over a surface is refused). It was a texture
+ *     CoreAnimation's compositor draws into and samples -- on this port, with ca_metal=1,
+ *     backboardd's BGR5A1Unorm 565x1221 and 776x24 textures, usage ShaderRead |
+ *     RenderTarget, drawn by pipelines labelled com.apple.coreanimation.draw.PL555Xm_*,
+ *     never written by the processor. A texture only this GPU writes and reads comes out
+ *     the same under either column as long as the write and the read agree, so that
+ *     boot's exchange came from something else in its path, which is not known; it does
+ *     not say where Apple's bytes put red.
  *
- * So Gallium's names and Metal's run in OPPOSITE directions over the colour channels,
- * with the alpha where the name puts it -- Metal's B5G6R5 is Gallium's R5G6B5, Metal's
- * BGR5A1 is Gallium's R5G5B5A1. All four of the first mappings were made by one rule
- * and one measurement falsified the rule, so all four move together.
+ * So the table is the left column (2026-12-22), behind nothing: 1-3 are about bytes
+ * Apple's code lays out, and they agree. What 4 leaves open is a render-then-sample path
+ * of this GPU that disagrees with itself for these formats (freedreno applies a format's
+ * swap in some places and not others: "CCU ignores swap and always uses WZYX when
+ * tiled", fd6_format_table.c fd6_pipe2swap); if a home screen drawn with ca_metal=1
+ * comes out with red and blue exchanged, HAKIOS_METAL_PACKED16_HIGH=1 (boot-arg
+ * metal_packed16_high=1, alioth_metal.m) serves the right column again, all four, for
+ * the comparison -- and Maps' tiles exchanged with it.
  *
- * `RWA_PACKED16=0` declines them again, which is how the boot before this one ran and
- * is what to set if they ever need taking out of the picture; nothing else is a knob
- * here.
+ * `RWA_PACKED16=0` declines all four, as before; it wins over the other switch.
  *
  * Read once, because a texture is created per frame and getenv is not free.
  */
@@ -2538,11 +2563,34 @@ packed16_served(void)
    return on != 0;
 }
 
+/* (2026-12-22) The right column, as served until then: HAKIOS_METAL_PACKED16_HIGH=1. */
+static const struct rwa_pixel_format rwa_packed16_high[] = {
+   {  40, "MTLPixelFormatB5G6R5Unorm",     PIPE_FORMAT_R5G6B5_UNORM },
+   {  41, "MTLPixelFormatA1BGR5Unorm",     PIPE_FORMAT_A1R5G5B5_UNORM },
+   {  42, "MTLPixelFormatABGR4Unorm",      PIPE_FORMAT_A4R4G4B4_UNORM },
+   {  43, "MTLPixelFormatBGR5A1Unorm",     PIPE_FORMAT_R5G5B5A1_UNORM },
+};
+
+static bool
+packed16_high(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *v = getenv("HAKIOS_METAL_PACKED16_HIGH");
+      on = v && *v == '1';
+   }
+   return on != 0;
+}
+
 static const struct rwa_pixel_format *
 pixel_format(unsigned mtl)
 {
-   if (mtl >= 40 && mtl <= 43 && !packed16_served())
-      return NULL;
+   if (mtl >= 40 && mtl <= 43) {
+      if (!packed16_served())
+         return NULL;
+      if (packed16_high())
+         return &rwa_packed16_high[mtl - 40];
+   }
    for (unsigned i = 0; i < ARRAY_SIZE(rwa_pixel_formats); i++)
       if (rwa_pixel_formats[i].mtl == mtl)
          return &rwa_pixel_formats[i];
@@ -8899,6 +8947,8 @@ translate_disk(struct rwa_device *device, void *mem_ctx, const void *bitcode, si
          _mesa_sha1_update(&sha, "fc-locations", 12);
       if (air_split_locals_enabled())    /* (2026-12-21, metal_split_locals=1: the same) */
          _mesa_sha1_update(&sha, "split-locals", 12);
+      if (air_fp_contract_enabled())     /* (2026-12-22, metal_fp_contract=1: the same) */
+         _mesa_sha1_update(&sha, "fp-contract", 11);
       if (air_simd32_width()) {          /* (W10 P3.5, metal_simd32=1: the same, with the cluster's width) */
          char k[16];
          _mesa_sha1_update(&sha, k, (size_t)snprintf(k, sizeof(k), "simd32-%u", air_simd32_width()));

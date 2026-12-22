@@ -806,6 +806,16 @@ static uint64_t alioth_pass_counts[4];
 /* (the K40's, 11-16) memoryless textures made without memory, and of them given memory at a first real use (counted
  * whatever metal_stats says; said in its window line) */
 static uint64_t alioth_memoryless_counts[2];
+/* (2026-12-22, issue #11) metal_memoryless_pool=1 (alioth_mlpool_take below): in the window, [0] memoryless textures given
+ * memory out of the pool, [1] its bytes, [2] memory given back to the pool, [3] memory the pool let go of (idle, over its
+ * bound, memory pressure); and for the process, never zeroed, [0] taken out of it and [1] those bytes */
+static uint64_t alioth_mlpool_counts[4];
+static uint64_t alioth_mlpool_totals[2];
+#define ALIOTH_MLPOOL_SLOTS 4                   /* textures' memory kept at most ... */
+#define ALIOTH_MLPOOL_BYTES (256ull << 20)      /* ... and bytes (alioth_shape_bytes) ... */
+#define ALIOTH_MLPOOL_IDLE_MS 2000ull           /* ... and how long unused */
+static BOOL alioth_mlpool_on(void);
+static unsigned alioth_mlpool_held_now(uint64_t *bytes);
 /* (the K40's, 11-17) works in the window: taken from the pool, made fresh because it was empty (+[AliothMetalWork
  * allocWithZone:]) -- the run thread keeps more buffers in flight, so more works alive at once */
 static uint64_t alioth_work_counts[2];
@@ -843,7 +853,9 @@ enum { BC_DRAWS, BC_CB, BC_CB_SAME, BC_CB_SKIPPED, BC_COPY_OFFSET, BC_COPY_OFFSE
 enum { CA_PASS_MRT2, CA_PASS_MRT3, CA_PASS_MEMORYLESS, CA_YCBCR, CA_YCBCR_PIXELS, CA_YCBCR_T, CA_WAITSUB, CA_WAITSUB_T,
 	CA_WAITSUB_MAX, CA_N };
 static uint64_t alioth_ca_counts[CA_N];
-static uint64_t alioth_memoryless_bytes;        /* (counted whatever metal_stats says; never zeroed) */
+/* (counted whatever metal_stats says; never zeroed: a running total of memory made, NOT what is held -- a texture that
+ * goes gives its memory back and is not taken off; 12-22: memory the pool gave again is not in it, alioth_mlpool_totals) */
+static uint64_t alioth_memoryless_bytes;
 static unsigned (*alioth_render_kinds)(struct rwa_device *, uint64_t *, unsigned);
 enum { RK_PIPELINES, RK_FBFETCH, RK_FBFETCH_ABOVE0, RK_MRT2, RK_MRT3, RK_N };   /* (air_metal.h's RWA_RK_*) */
 
@@ -1086,12 +1098,14 @@ alioth_ca_line(double seconds)
 	}
 	rw_print("stats: ca: render pipelines so far %llu: %llu read the framebuffer (%llu an attachment above 0), %llu with 2 "
 	    "colour attachments, %llu with 3 or more; render passes %.1f/s with 2 colour attachments, %.1f/s with 3 or more, "
-	    "%.1f/s with a memoryless one; memoryless textures given memory so far %.1f MB; YCbCr copies %.1f/s (%.2f Mpx/s), "
+	    "%.1f/s with a memoryless one; memoryless textures given memory so far %.1f MB (and kept memory again so far "
+	    "%.1f MB, metal_memoryless_pool=1); YCbCr copies %.1f/s (%.2f Mpx/s), "
 	    "%.2f ms of the processor each; flushes that waited (-commitAndWaitUntilSubmitted) %.1f/s, %.3f ms each, the "
 	    "longest %.2f ms\n", (unsigned long long)rk[RK_PIPELINES], (unsigned long long)rk[RK_FBFETCH],
 	    (unsigned long long)rk[RK_FBFETCH_ABOVE0], (unsigned long long)rk[RK_MRT2], (unsigned long long)rk[RK_MRT3],
 	    c[CA_PASS_MRT2] / seconds, c[CA_PASS_MRT3] / seconds, c[CA_PASS_MEMORYLESS] / seconds,
-	    __atomic_load_n(&alioth_memoryless_bytes, __ATOMIC_RELAXED) / 1048576.0, c[CA_YCBCR] / seconds,
+	    __atomic_load_n(&alioth_memoryless_bytes, __ATOMIC_RELAXED) / 1048576.0,
+	    __atomic_load_n(&alioth_mlpool_totals[1], __ATOMIC_RELAXED) / 1048576.0, c[CA_YCBCR] / seconds,
 	    c[CA_YCBCR_PIXELS] / seconds / 1e6, c[CA_YCBCR] ? alioth_ms(c[CA_YCBCR_T]) / (double)c[CA_YCBCR] : 0.0,
 	    c[CA_WAITSUB] / seconds, c[CA_WAITSUB] ? alioth_ms(c[CA_WAITSUB_T]) / (double)c[CA_WAITSUB] : 0.0,
 	    alioth_ms(c[CA_WAITSUB_MAX]));
@@ -1189,10 +1203,31 @@ alioth_stats_commit(void)
 	}
 	if (passes[0] != 0) {
 		rw_print("stats: %llu render passes, %llu of them multisample: %llu resolved in the tiles, %llu by a blit; "
-		         "memoryless textures so far %llu, %llu of them given memory at a first use\n",
+		         "memoryless textures so far %llu, %llu of them given memory at a first use (%llu of those the memory of "
+		         "one that went, metal_memoryless_pool=1)\n",
 		         (unsigned long long)passes[0], (unsigned long long)passes[1], (unsigned long long)passes[2],
 		         (unsigned long long)passes[3], (unsigned long long)alioth_memoryless_counts[0],
-		         (unsigned long long)alioth_memoryless_counts[1]);
+		         (unsigned long long)alioth_memoryless_counts[1],
+		         (unsigned long long)__atomic_load_n(&alioth_mlpool_totals[0], __ATOMIC_RELAXED));
+	}
+	/* (2026-12-22, issue #11) metal_memoryless_pool=1's window: reuses, memory given back and let go of, what it holds */
+	if (alioth_mlpool_on()) {
+		uint64_t ml[4], held_bytes = 0;
+
+		for (unsigned i = 0; i < 4; i++) {
+			ml[i] = __atomic_exchange_n(&alioth_mlpool_counts[i], 0, __ATOMIC_RELAXED);
+		}
+		unsigned held = alioth_mlpool_held_now(&held_bytes);
+
+		if (ml[0] + ml[2] + ml[3] != 0 || held != 0) {
+			rw_print("stats: memoryless pool: %llu memoryless textures given kept memory (%.1f MB not allocated again), "
+			         "%llu gave theirs back, %llu let go of (unused %llu ms, over %u or %llu MB, memory pressure); %u "
+			         "kept now (%.1f MB); so far %llu reused (%.1f MB)\n", (unsigned long long)ml[0],
+			         ml[1] / 1048576.0, (unsigned long long)ml[2], (unsigned long long)ml[3], ALIOTH_MLPOOL_IDLE_MS,
+			         ALIOTH_MLPOOL_SLOTS, ALIOTH_MLPOOL_BYTES >> 20, held, held_bytes / 1048576.0,
+			         (unsigned long long)__atomic_load_n(&alioth_mlpool_totals[0], __ATOMIC_RELAXED),
+			         __atomic_load_n(&alioth_mlpool_totals[1], __ATOMIC_RELAXED) / 1048576.0);
+		}
 	}
 	alioth_ca_line(alioth_ms(now - since) / 1000.0);        /* (2026-12-12, S2.0 d) */
 	uint64_t reused = __atomic_exchange_n(&alioth_work_counts[0], 0, __ATOMIC_RELAXED);
@@ -2758,6 +2793,16 @@ mesa_available(void)
 			setenv("HAKIOS_AIR_SPLIT_LOCALS", "1", 0);
 			rw_print("metal_split_locals=1: locals used as 32-bit words are arrays of their own, not scratch\n");
 		}
+		/* (2026-12-22) metal_fp_contract=1: a float add / subtract / multiply / divide Metal compiled in its fast mode
+		 * (nnan ninf nsz, no contract) is not `exact` in NIR, so a multiply is fused into the add after it and
+		 * constants are gathered (air_to_nir.c fp_contract_licensed, HAKIOS_AIR_FP_CONTRACT) -- a different last bit,
+		 * so off by default; Yamanote Rush's YR/Toon -3.3 % instructions, its 67 modules -3.4 %. Part of the
+		 * translation cache's key */
+		if ((at = strstr(args, "metal_fp_contract=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_AIR_FP_CONTRACT") == NULL) {
+			setenv("HAKIOS_AIR_FP_CONTRACT", "1", 0);
+			rw_print("metal_fp_contract=1: fast-math float operators may be fused and reassociated\n");
+		}
 		/* (11-18) metal_air_disk=0: no translation cache on disk (air_metal.c translate_disk, HAKIOS_AIR_DISK) --
 		 * every launch translates its pipelines' AIR again, as before */
 		if (strstr(args, "metal_air_disk=0") != NULL && getenv("HAKIOS_AIR_DISK") == NULL) {
@@ -2769,6 +2814,17 @@ mesa_available(void)
 		if (strstr(args, "metal_air_cache=0") != NULL && getenv("HAKIOS_AIR_CACHE") == NULL) {
 			setenv("HAKIOS_AIR_CACHE", "0", 0);
 			rw_print("metal_air_cache=0: every render pipeline's stages translated from their AIR again\n");
+		}
+		/* (2026-12-22, issue #11) metal_packed16_high=1: Metal's four packed 16-bit formats (B5G6R5Unorm 40,
+		 * A1BGR5Unorm 41, ABGR4Unorm 42, BGR5A1Unorm 43) served with their colour channels named from the HIGH end
+		 * again, as until 12-22 (air_metal.c packed16_served, HAKIOS_METAL_PACKED16_HIGH): the comparison road for
+		 * a home screen drawn with ca_metal=1 whose 43 textures come out with red and blue exchanged. By default
+		 * they are Apple's layout (MoltenVK's and an Apple M4's): Maps' satellite tiles (40) need it */
+		if ((at = strstr(args, "metal_packed16_high=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_METAL_PACKED16_HIGH") == NULL) {
+			setenv("HAKIOS_METAL_PACKED16_HIGH", "1", 0);
+			rw_print("metal_packed16_high=1: the packed 16-bit formats (40-43) with red and blue in each other's "
+			    "place, as before 12-22\n");
 		}
 		/* (11-17) metal_gmem_search=0: freedreno's own choice of bins, not the fewest that fit
 		 * (tools/mesa/metal/fd-gmem-bins.patch, HAKIOS_FD_GMEM_SEARCH) */
@@ -3316,6 +3372,262 @@ alioth_shape_bytes(const struct rwa_texture_shape *s)
 		total += (uint64_t)MAX(s->width >> level, 1u) * MAX(s->height >> level, 1u) * MAX(s->depth >> level, 1u) * texel;
 	}
 	return total * MAX(s->array_length, 1u) * faces * MAX(s->sample_count, 1u);
+}
+
+/*
+ * (2026-12-22, issue #11) boot-arg metal_memoryless_pool=1, off by default: A MEMORYLESS TEXTURE'S MEMORY KEPT FOR THE
+ * NEXT ONE OF ITS SHAPE. A memoryless texture is given memory at its first real use (-mesaTexture, metal_lazy_memoryless)
+ * and gave it back at -dealloc. Apple Maps makes a 4x multisample 1125x2436 colour target and its depth/stencil
+ * (MTLPixelFormatBGRA8Unorm_sRGB 81 and Depth32Float_Stencil8 260, memoryless) again and again -- what costs nothing on
+ * Apple's GPU -- and here each was a new allocation of the GPU's memory from the kernel, ~42 MB for the colour one alone:
+ * the "stats: ca:" line's "memoryless textures given memory so far" (a running total, never given back) went from 2,927
+ * to 141,472 MB in a few minutes of Maps (issue #11). With the switch, the memory of one that goes is kept here, up to
+ * ALIOTH_MLPOOL_SLOTS of them and ALIOTH_MLPOOL_BYTES (counted as alioth_shape_bytes counts, every sample: an upper
+ * bound for a tile-only depth texture, which has one), and the next memoryless texture of the same device, the same shape
+ * (format, type, size, levels, samples, usage) and the same kind of memory (tile-only or not) takes it instead of new
+ * memory. Its old contents are let go of first (rwa_texture_discard: nothing is restored from it into the tiles) -- a
+ * memoryless texture's contents are undefined at the start of a pass anyway, and Metal lets nothing load them.
+ *
+ * Why that is safe: a texture's -dealloc comes after every command buffer that used it is gone (each keeps what it uses
+ * until its own -dealloc, alioth_keep_release; this driver's command buffers retain their references even when asked
+ * not to), so the work that used the memory was handed to the GPU before any work that takes it again -- and all of this
+ * process's GPU work goes through the library's one Gallium context, which runs it in order. Only textures that are
+ * nothing but their memory go back: no attachment views, not over an IOSurface, a no-copy buffer or a heap, no
+ * swizzle (a lazy one never has one). Memory not taken again within ALIOTH_MLPOOL_IDLE_MS is let go of, as is everything
+ * at the system's memory-pressure warning. Off by default because it is new and has not run on the phone.
+ */
+struct alioth_mlpool_slot {
+	struct rwa_device *device;
+	struct rwa_texture *texture;
+	struct rwa_texture_shape shape;
+	BOOL tile_only;
+	uint64_t bytes, since;          /* (alioth_shape_bytes; mach time given back) */
+};
+static struct alioth_mlpool_slot alioth_mlpool[ALIOTH_MLPOOL_SLOTS];
+static unsigned alioth_mlpool_n;
+static uint64_t alioth_mlpool_held;
+static uint64_t alioth_mlpool_idle_ticks;
+static int alioth_mlpool_timer;         /* 1 while a trim of idle memory is scheduled */
+static os_unfair_lock alioth_mlpool_lock = OS_UNFAIR_LOCK_INIT;
+
+static void alioth_mlpool_trim(BOOL all, const char *why);
+
+static BOOL
+alioth_mlpool_on(void)
+{
+	static dispatch_once_t once;
+	static BOOL on;
+
+	dispatch_once(&once, ^{
+		char args[1024] = "";
+		size_t len = sizeof(args) - 1;
+		const char *at;
+		mach_timebase_info_data_t tb;
+
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0 ||
+		    (at = strstr(args, "metal_memoryless_pool=1")) == NULL || (at != args && at[-1] != ' ')) {
+			return;
+		}
+		mach_timebase_info(&tb);
+		alioth_mlpool_idle_ticks = ALIOTH_MLPOOL_IDLE_MS * 1000000ull * tb.denom / tb.numer;
+		/* the system's memory pressure: everything kept let go of (the source lives as long as the process) */
+		dispatch_source_t pressure = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+		    DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+
+		if (pressure != NULL) {
+			dispatch_source_set_event_handler(pressure, ^{
+				alioth_mlpool_trim(YES, "memory pressure");
+			});
+			dispatch_resume(pressure);
+		}
+		on = YES;
+		rw_print("metal_memoryless_pool=1: a memoryless texture's memory is kept when it goes and given to the next one "
+		    "of its shape (up to %u, %llu MB, %llu ms unused)\n", ALIOTH_MLPOOL_SLOTS, ALIOTH_MLPOOL_BYTES >> 20,
+		    ALIOTH_MLPOOL_IDLE_MS);
+	});
+	return on;
+}
+
+static BOOL
+alioth_shape_same(const struct rwa_texture_shape *a, const struct rwa_texture_shape *b)
+{
+	return a->pixel_format == b->pixel_format && a->type == b->type && a->width == b->width && a->height == b->height &&
+	    a->depth == b->depth && a->array_length == b->array_length && a->mip_levels == b->mip_levels &&
+	    a->sample_count == b->sample_count && a->usage == b->usage;
+}
+
+/* slot i out of the pool, the lock held: its texture into gone[*n] */
+static void
+alioth_mlpool_remove_locked(unsigned i, struct rwa_texture **gone, unsigned *n)
+{
+	if (gone != NULL) {
+		gone[(*n)++] = alioth_mlpool[i].texture;
+	}
+	alioth_mlpool_held -= alioth_mlpool[i].bytes;
+	memmove(&alioth_mlpool[i], &alioth_mlpool[i + 1], (alioth_mlpool_n - i - 1) * sizeof(alioth_mlpool[0]));
+	alioth_mlpool_n--;
+}
+
+/* the slots unused for ALIOTH_MLPOOL_IDLE_MS (every slot: all) out of the pool, the lock held */
+static void
+alioth_mlpool_expire_locked(uint64_t now, BOOL all, struct rwa_texture **gone, unsigned *n)
+{
+	for (unsigned i = alioth_mlpool_n; i-- > 0;) {
+		if (all || now - alioth_mlpool[i].since >= alioth_mlpool_idle_ticks) {
+			alioth_mlpool_remove_locked(i, gone, n);
+		}
+	}
+}
+
+/* textures taken out of the pool let go of: outside its lock (the library takes its own) */
+static void
+alioth_mlpool_free(struct rwa_texture **gone, unsigned n)
+{
+	for (unsigned i = 0; i < n; i++) {
+		mesa.texture_destroy(gone[i]);
+	}
+	if (n != 0) {
+		__atomic_fetch_add(&alioth_mlpool_counts[3], n, __ATOMIC_RELAXED);
+	}
+}
+
+/* what the pool holds now: how many, and their bytes */
+static unsigned
+alioth_mlpool_held_now(uint64_t *bytes)
+{
+	unsigned n;
+
+	os_unfair_lock_lock(&alioth_mlpool_lock);
+	n = alioth_mlpool_n;
+	*bytes = alioth_mlpool_held;
+	os_unfair_lock_unlock(&alioth_mlpool_lock);
+	return n;
+}
+
+/* a trim of idle memory in ALIOTH_MLPOOL_IDLE_MS, unless one is scheduled already */
+static void
+alioth_mlpool_schedule(void)
+{
+	int idle = 0;
+
+	if (__atomic_compare_exchange_n(&alioth_mlpool_timer, &idle, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)ALIOTH_MLPOOL_IDLE_MS * (int64_t)NSEC_PER_MSEC),
+		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			alioth_mlpool_trim(NO, "idle");
+		});
+	}
+}
+
+/* idle memory let go of (all: everything, the memory-pressure handler's); the scheduled trim schedules the next while
+ * anything is kept -- the flag cleared before the pool is looked at again, so that memory given back meanwhile is
+ * either seen here or schedules its own */
+static void
+alioth_mlpool_trim(BOOL all, const char *why)
+{
+	struct rwa_texture *gone[ALIOTH_MLPOOL_SLOTS];
+	unsigned n = 0, left;
+
+	os_unfair_lock_lock(&alioth_mlpool_lock);
+	alioth_mlpool_expire_locked(mach_absolute_time(), all, gone, &n);
+	os_unfair_lock_unlock(&alioth_mlpool_lock);
+	alioth_mlpool_free(gone, n);
+	if (n != 0 && all) {
+		rw_print("metal_memoryless_pool=1: %s: the memory of %u memoryless textures let go of\n", why, n);
+	}
+	if (!all) {
+		__atomic_store_n(&alioth_mlpool_timer, 0, __ATOMIC_RELEASE);
+		os_unfair_lock_lock(&alioth_mlpool_lock);
+		left = alioth_mlpool_n;
+		os_unfair_lock_unlock(&alioth_mlpool_lock);
+		if (left != 0) {
+			alioth_mlpool_schedule();
+		}
+	}
+}
+
+/* the memory of a memoryless texture of this device, shape and kind that went, or NULL (make new) */
+static struct rwa_texture *
+alioth_mlpool_take(struct rwa_device *device, const struct rwa_texture_shape *shape, BOOL tile_only)
+{
+	struct rwa_texture *gone[ALIOTH_MLPOOL_SLOTS], *t = NULL;
+	uint64_t now = mach_absolute_time(), bytes = 0;
+	unsigned n = 0;
+
+	os_unfair_lock_lock(&alioth_mlpool_lock);
+	alioth_mlpool_expire_locked(now, NO, gone, &n);
+	for (unsigned i = alioth_mlpool_n; i-- > 0;) {        /* (the newest first) */
+		struct alioth_mlpool_slot *s = &alioth_mlpool[i];
+
+		if (s->device == device && s->tile_only == tile_only && alioth_shape_same(&s->shape, shape)) {
+			t = s->texture;
+			bytes = s->bytes;
+			alioth_mlpool_remove_locked(i, NULL, NULL);
+			break;
+		}
+	}
+	os_unfair_lock_unlock(&alioth_mlpool_lock);
+	alioth_mlpool_free(gone, n);
+	if (t != NULL) {
+		char why[256] = { 0 };
+
+		/* (what it held is nobody's: not restored into the tiles by the next pass that draws on it) */
+		if (mesa.texture_discard != NULL) {
+			(void)mesa.texture_discard(device, t, why, sizeof(why));
+		}
+		__atomic_fetch_add(&alioth_mlpool_counts[0], 1, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&alioth_mlpool_counts[1], bytes, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&alioth_mlpool_totals[0], 1, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&alioth_mlpool_totals[1], bytes, __ATOMIC_RELAXED);
+		RW_ONCE("metal_memoryless_pool=1: a memoryless texture (MTLPixelFormat %u, %ux%u, %u samples) given the memory "
+		    "of one of its shape that went, not new memory\n", shape->pixel_format, shape->width, shape->height,
+		    shape->sample_count);
+	}
+	return t;
+}
+
+/* a memoryless texture's memory kept for the next one of its shape: YES, or NO (the caller lets it go) */
+static BOOL
+alioth_mlpool_put(struct rwa_device *device, struct rwa_texture *texture, const struct rwa_texture_shape *shape,
+		  BOOL tile_only)
+{
+	struct rwa_texture *gone[ALIOTH_MLPOOL_SLOTS];
+	uint64_t now = mach_absolute_time(), bytes = alioth_shape_bytes(shape);
+	unsigned n = 0;
+
+	if (device == NULL || texture == NULL || bytes > ALIOTH_MLPOOL_BYTES) {
+		return NO;
+	}
+	os_unfair_lock_lock(&alioth_mlpool_lock);
+	alioth_mlpool_expire_locked(now, NO, gone, &n);
+	/* room for it: the oldest let go of first */
+	while (alioth_mlpool_n > 0 && (alioth_mlpool_n == ALIOTH_MLPOOL_SLOTS || alioth_mlpool_held + bytes > ALIOTH_MLPOOL_BYTES)) {
+		alioth_mlpool_remove_locked(0, gone, &n);
+	}
+	alioth_mlpool[alioth_mlpool_n++] = (struct alioth_mlpool_slot){ .device = device, .texture = texture,
+		.shape = *shape, .tile_only = tile_only, .bytes = bytes, .since = now };
+	alioth_mlpool_held += bytes;
+	os_unfair_lock_unlock(&alioth_mlpool_lock);
+	alioth_mlpool_free(gone, n);
+	__atomic_fetch_add(&alioth_mlpool_counts[2], 1, __ATOMIC_RELAXED);
+	alioth_mlpool_schedule();       /* (its trim, if none is scheduled) */
+	return YES;
+}
+
+/* a device that goes: the memory kept of its textures let go of first, while the device is there to take it */
+static void
+alioth_mlpool_forget(struct rwa_device *device)
+{
+	struct rwa_texture *gone[ALIOTH_MLPOOL_SLOTS];
+	unsigned n = 0;
+
+	os_unfair_lock_lock(&alioth_mlpool_lock);
+	for (unsigned i = alioth_mlpool_n; i-- > 0;) {
+		if (alioth_mlpool[i].device == device) {
+			alioth_mlpool_remove_locked(i, gone, &n);
+		}
+	}
+	os_unfair_lock_unlock(&alioth_mlpool_lock);
+	alioth_mlpool_free(gone, n);
 }
 
 /*
@@ -4081,6 +4393,7 @@ alioth_keep_release(struct alioth_keep *k)
 	struct rwa_texture_shape _shape;
 	BOOL _lazy;                /* (the K40's, 11-16) memoryless: _texture made at the first -mesaTexture */
 	BOOL _noTileOnly;          /* (the K40's, 11-17) a pass resolves its depth: its samples are kept in memory */
+	BOOL _lazyTileOnly;        /* (2026-12-22) memoryless, and its memory made by texture_create_tile_only (the pool's key) */
 	BOOL _imported;            /* (the K40's, 11-16) over an IOSurface the kernel gave the GPU (a drawable's) */
 	int _responsibleProcess;   /* as on the buffer: accounting, not behaviour */
 	id _parent;                /* (the K40's) a view's texture, retained: -parentTexture */
@@ -4634,6 +4947,7 @@ alioth_metal_plugin_strict_once(void)
 - (void)dealloc
 {
 	if (_mesa != NULL) {
+		alioth_mlpool_forget(_mesa);    /* (2026-12-22, metal_memoryless_pool=1: what it kept of this device's) */
 		mesa.device_close(_mesa);
 	}
 	if (_gpu != IO_OBJECT_NULL) {
@@ -7524,6 +7838,12 @@ alioth_present_after_gpu(void)
 
 - (void)dealloc
 {
+	/* (2026-12-22, issue #11) metal_memoryless_pool=1: a memoryless texture that is nothing but its memory gives it back
+	 * to the pool for the next one of its shape (alioth_mlpool_put says why that is safe), before anything goes */
+	BOOL poolable = _lazy && _texture != NULL && _attachmentViews == nil && _parent == nil && !_imported &&
+	    !_swizzled && _shadowSurface == NULL && _peekSurface == NULL && _ycbcrSurface == NULL && _mirrorBytes == NULL &&
+	    _mirrorBuffer == nil && _heap == nil && alioth_mlpool_on();
+
 	/* (12-09, metal_nocopy=1) out of its no-copy buffer's set before anything of it goes: another thread's command buffer
 	 * may be looking through that set (alioth_mirror_settle) */
 	[_mirrorBuffer aliothMirrorRemove:self];
@@ -7537,7 +7857,7 @@ alioth_present_after_gpu(void)
 		[_heap aliothGiveBack:_heapBytes];
 		[_heap release];
 	}
-	if (_texture != NULL) {
+	if (_texture != NULL && !(poolable && alioth_mlpool_put([_owner mesaDevice], _texture, &_shape, _lazyTileOnly))) {
 		mesa.texture_destroy(_texture);
 	}
 	[_parent release];
@@ -7879,16 +8199,25 @@ alioth_tile_depth_on(void)
 				 * ~60 ms at every launch (b46), 13.7 MB this way. Not when a pass resolves its depth
 				 * (-aliothNoTileOnly). metal_tile_depth=0: as before. The library makes any other shape as asked.
 				 */
-				t = !_noTileOnly && mesa.texture_create_tile_only != NULL && alioth_tile_depth_on()
-				    ? mesa.texture_create_tile_only([_owner mesaDevice], &_shape, why, sizeof(why))
-				    : mesa.texture_create([_owner mesaDevice], &_shape, why, sizeof(why));
+				BOOL tile = !_noTileOnly && mesa.texture_create_tile_only != NULL && alioth_tile_depth_on();
+				/* (2026-12-22, issue #11) metal_memoryless_pool=1: the memory of one of its shape that went, if kept */
+				BOOL pooled = (t = alioth_mlpool_on() ? alioth_mlpool_take([_owner mesaDevice], &_shape, tile) : NULL) != NULL;
+
+				if (t == NULL) {
+					t = tile ? mesa.texture_create_tile_only([_owner mesaDevice], &_shape, why, sizeof(why))
+						 : mesa.texture_create([_owner mesaDevice], &_shape, why, sizeof(why));
+				}
 				if (t == NULL) {
 					RW_AGAIN("a memoryless texture's memory, made at its first use: %s\n", why);
 				} else {
+					_lazyTileOnly = tile;
 					__atomic_store_n(&_texture, t, __ATOMIC_RELEASE);
 					__atomic_fetch_add(&alioth_memoryless_counts[1], 1, __ATOMIC_RELAXED);
-					/* (2026-12-12, S2.0 d) and its memory, for the "stats: ca:" line */
-					__atomic_fetch_add(&alioth_memoryless_bytes, alioth_shape_bytes(&_shape), __ATOMIC_RELAXED);
+					/* (2026-12-12, S2.0 d) and its memory, for the "stats: ca:" line -- (12-22) new memory only: what
+					 * the pool gave is counted there (alioth_mlpool_totals) */
+					if (!pooled) {
+						__atomic_fetch_add(&alioth_memoryless_bytes, alioth_shape_bytes(&_shape), __ATOMIC_RELAXED);
+					}
 					[self aliothAccount];   /* (2026-12-10, W10 P7.1: its memory exists from now) */
 				}
 			}
