@@ -64,9 +64,11 @@ The Sims 3 Ambitions（模拟人生 3 梦想大道，OpenGL ES 1，PVRTC 纹理�
 <p>
   <img src="docs/alioth/screenshots/games/yamanote-rush-title.png" width="260" alt="Yamanote Rush：标题画面">
   <img src="docs/alioth/screenshots/games/yamanote-rush.png" width="260" alt="Yamanote Rush：驾驶室里，停在原宿站，准备发车">
+  <img src="docs/alioth/screenshots/games/yamanote-rush-result.png" width="260" alt="Yamanote Rush：跑完一趟后的乘务日志，背景是模糊的场景">
 </p>
 
-Yamanote Rush（App Store 上的 Metal 游戏）：标题画面，以及停在原宿站的驾驶室。能进游戏、能开车，带上 2026-12-23
+Yamanote Rush（App Store 上的 Metal 游戏）：标题画面、停在原宿站的驾驶室，以及跑完一趟后的乘务日志（背景是模糊的
+场景）。能进游戏、能开车、能跑完一趟，带上 2026-12-23
 的修复（w23-cand 分支，检查过了再合进 alioth）画面是对的；振动反馈也正常，列车压过铁轨时的震动和应有的一样。
 还没做到的：每秒 17 到 29 帧（目标是 60），玩几分钟后
 GPU 仍会卡住、游戏画面变黑。Metal 在这个移植上怎么工作、还缺什么：见下面的 [Metal](#metal)。

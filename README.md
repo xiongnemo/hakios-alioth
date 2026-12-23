@@ -71,9 +71,11 @@ town; 62 fps.
 <p>
   <img src="docs/alioth/screenshots/games/yamanote-rush-title.png" width="260" alt="Yamanote Rush: the title screen">
   <img src="docs/alioth/screenshots/games/yamanote-rush.png" width="260" alt="Yamanote Rush: in the cab at Harajuku, ready to depart">
+  <img src="docs/alioth/screenshots/games/yamanote-rush-result.png" width="260" alt="Yamanote Rush: the driver's log after the run, over the blurred scene">
 </p>
 
-Yamanote Rush (App Store), a Metal game: the title screen, and in the cab at Harajuku. It starts and drives, drawn
+Yamanote Rush (App Store), a Metal game: the title screen, in the cab at Harajuku, and the driver's log at the end of
+a run (over the blurred scene). It starts, drives and finishes a run, drawn
 right with the 2026-12-23 fixes (branch w23-cand, to be merged into alioth after their checks), and its vibration
 works: the rails rumble under the train as they should. Not there yet: 17 to
 29 frames a second (the aim is 60), and after a few minutes the GPU still hangs and the game's picture goes black.
