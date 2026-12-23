@@ -3962,6 +3962,36 @@ mesa_available(void)
 				         "the console\n", flags);
 			}
 		}
+		/* (2026-12-24) boot-args metal_fd_magic=NAME=VALUE[:NAME=VALUE...] and metal_fd_regs=0xREG=VALUE[:...] (test roads
+		 * for Yamanote Rush's GPU hang, tools/mesa/metal/fd-hakios-regs.patch): the GPU's "magic" register values replaced
+		 * by name (HAKIOS_FD_MAGIC; PC_POWER_CNTL, PC_MODE_CNTL, VPC_DBG_ECO_CNTL, ...) and registers written last in every
+		 * command stream's static state (HAKIOS_FD_REGS); freedreno's log of each replaced value to the console */
+		{
+			static const char *const roads[][2] = {
+				{ "metal_fd_magic=", "HAKIOS_FD_MAGIC" },
+				{ "metal_fd_regs=", "HAKIOS_FD_REGS" },
+			};
+
+			for (unsigned r = 0; r < sizeof(roads) / sizeof(roads[0]); r++) {
+				char value[160];
+				size_t n = 0;
+
+				if ((at = strstr(args, roads[r][0])) == NULL || (at != args && at[-1] != ' ')) {
+					continue;
+				}
+				at += strlen(roads[r][0]);
+				while (n + 1 < sizeof(value) && at[n] != '\0' && at[n] != ' ') {
+					value[n] = at[n];
+					n++;
+				}
+				value[n] = '\0';
+				if (n != 0 && getenv(roads[r][1]) == NULL) {
+					setenv(roads[r][1], value, 0);
+					setenv("MESA_LOG_FILE", "/dev/console", 0);
+					rw_print("%s%s: %s for this process (a test road)\n", roads[r][0], value, roads[r][1]);
+				}
+			}
+		}
 		/* (2026-12-23) boot-arg metal_ir3_debug=FLAGS (a test road): the shader compiler's own IR3_SHADER_DEBUG for this
 		 * process, e.g. nopreamble (no shader preamble: what a draw computes once for all its pixels is computed by each
 		 * again), nouboopt, nofp16, spillall. Yamanote Rush's GPU hang leaves the shader processors' waves resident with
