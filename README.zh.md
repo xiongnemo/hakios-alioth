@@ -15,12 +15,15 @@
 HakiOS 本身（整个项目和它支持的其他手机）在 [oosexgang/hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel)；这台手机的代码在
 [devices/redmi-k40/](devices/redmi-k40/)。
 
-**启动 iOS 有两种办法。** 连电脑（tethered），什么都不刷：引导程序从电脑通过 `fastboot boot` 进入内存，iOS 运行
-一个会话，重启后手机回到它自己的 Android，数据原封不动。或者**不用电脑**（untethered，2026-12-23 起）：在 `boot_a`
-里 Android 自己的启动镜像上加一小段“尾巴”、UEFI、引导程序和 iOS 包（[双启动](docs/alioth/dualboot.md)）；每次开机
-照常是 Android，用 [iOS Boot](https://github.com/xiongnemo/alioth-boot-switch) 这个 App 重启一次就进 iOS。只写这一个分区，
-App（或者 `fastboot flash boot_a` 写回备份）可以把它写回原样。两种办法里系统镜像都放在手机自己的存储里，做成 Android
-的 DSU 镜像：一个由 Android 自己管理的文件，不用重新分区（见「能用的」里的「安装」）；不用电脑启动时必须有它。
+**默认不刷写任何东西（在内存里启动）。** 引导程序从电脑通过 `fastboot boot` 进入内存，iOS 在内存里运行一个会话，
+重启后手机回到它自己的 Android，数据原封不动；kit 的 `start.bat` 就是这样启动 iOS 的。系统镜像也可以放在手机自己的
+存储里，做成 Android 的 DSU 镜像：一个由 Android 自己管理的文件，不用重新分区（见「能用的」里的「安装」）。
+
+**也可以不用电脑**（untethered，2026-12-23 起，可选）：装了 DSU 以后，在 `boot_a` 里 Android 自己的启动镜像上加一小段
+“尾巴”、UEFI、引导程序和 iOS 包（[双启动](docs/alioth/dualboot.md)）。每次开机照常是 Android，用
+[iOS Boot](https://github.com/xiongnemo/alioth-boot-switch) 这个 App 重启一次就进 iOS；iOS 仍然在内存里运行。只写 `boot_a`
+这一个分区，而且只在 App 装上它的时候写一次；App（或者 `fastboot flash boot_a` 写回备份）可以把原来的写回去。
+
 iOS 把这台手机当作 iPhone X（`iPhone10,3`）。
 
 ## 截图

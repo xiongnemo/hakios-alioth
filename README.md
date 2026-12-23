@@ -20,15 +20,18 @@ to this phone, built on the Mi 10 port of the same SoC family
 whole and its other phones, is at [oosexgang/hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel); this phone's code is in
 [devices/redmi-k40/](devices/redmi-k40/).
 
-**Two ways to start iOS.** Tethered, with nothing flashed: the loader goes into RAM through `fastboot boot` from a
-computer, iOS runs for one session, and a reboot brings the phone back to its own Android with its data untouched.
-Or **without a computer** (untethered, since 2026-12-23): Android's own boot image in `boot_a` gets a small tail,
-the UEFI, the loader and the iOS bundle added ([dual boot](docs/alioth/dualboot.md)); every start is still Android,
-and the [iOS Boot](https://github.com/xiongnemo/alioth-boot-switch) app restarts the phone into iOS once. That is the
-one partition written, and the app (or `fastboot flash boot_a` of the backup) writes it back. Either way the system
-image is kept on the phone itself as an Android DSU image -- a file Android keeps in its own storage, with no
-repartitioning (see What works, Install); the untethered start needs it. iOS sees the phone as an iPhone X
-(`iPhone10,3`).
+**By default nothing is flashed (a RAM boot).** The loader goes into RAM through `fastboot boot` from a computer, iOS
+runs from RAM for one session, and a reboot brings the phone back to its own Android with its data untouched; the
+kit's `start.bat` starts iOS this way. The system image can also be kept on the phone itself, as an Android DSU image
+-- a file Android keeps in its own storage, with no repartitioning (see What works, Install).
+
+**Optionally, without a computer** (untethered, since 2026-12-23): with the DSU install, Android's own boot image in
+`boot_a` gets a small tail, the UEFI, the loader and the iOS bundle added ([dual boot](docs/alioth/dualboot.md)).
+Every start is still Android, and the [iOS Boot](https://github.com/xiongnemo/alioth-boot-switch) app restarts the
+phone into iOS once; iOS still runs from RAM. `boot_a` is the one partition written, once, when the app installs it;
+the app (or `fastboot flash boot_a` of the backup) writes the original back.
+
+iOS sees the phone as an iPhone X (`iPhone10,3`).
 
 ## Screenshots
 
