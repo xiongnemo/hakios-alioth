@@ -5555,6 +5555,9 @@ fb_help(void)
 		"oem verify          CRC-32 of the last download",
 		"oem clearscreen     the screen black",
 		"oem memmap          the firmware's memory map -> oem log",
+#if defined(LOADER_BOOTPART)
+		"oem handoff         what boot_a's dual-boot tail saw",
+#endif
 #if defined(LOADER_ALIOTH)
 		"oem usb-own         the loader's own USB link (faster)",
 #endif
@@ -5574,6 +5577,9 @@ fb_help(void)
 
 #include "dsu.c"                /* (2026-12-01) "oem dsu": the system image from Android's DSU, read only */
 /* (slot.c -- a flags-only slot switch -- is NOT included: on this phone it is no slot switch; see efi_main) */
+#if defined(LOADER_BOOTPART)
+static void bootpart_command(void);     /* "oem handoff" (bootpart.c, included after flashboot.c) */
+#endif
 
 /*
  * One command from the host. While a kernel runs on another core (running_live) only what does
@@ -5972,6 +5978,10 @@ fb_command(char *cmd)
 			fb_reply("OKAY", "watchdog test: not petting any more");
 			for (;;) {
 			}
+#if defined(LOADER_BOOTPART)
+		} else if (starts_with(cmd, "oem handoff")) {
+			bootpart_command();       /* the boot_a tail's record (dual boot), read only */
+#endif
 		} else if (starts_with(cmd, "oem memmap")) {
 			/* the firmware's memory map into the log (then "oem log" and fetch it) */
 			completed_log_len = 0;
@@ -6255,6 +6265,9 @@ ramfb_phone_screen(void)
 }
 
 #include "flashboot.c"
+#if defined(LOADER_BOOTPART)
+#include "bootpart.c"           /* (2026-12-14) dual boot from boot_a: the tail's record, the iOS bundle (off by default) */
+#endif
 
 efi_status EFIAPI
 efi_main(efi_handle image, efi_system_table *st)
@@ -6317,6 +6330,10 @@ efi_main(efi_handle image, efi_system_table *st)
 #endif
 
 	int have_payload = parse_payload(&pi, 0);
+#if defined(LOADER_BOOTPART)
+	bootpart_scan();                /* the tail's record and the bundle's place, before anything is read into the window */
+	bootpart_print_handoff();
+#endif
 	if (have_payload && pi.usb_mode && usb_start()) {
 #if defined(LOADER_ALIOTH)
 		/* the host's downloads off 0xf0000000, which splits the 11 GB block the kernel's window can now be */
@@ -6325,6 +6342,11 @@ efi_main(efi_handle image, efi_system_table *st)
 		flush_log();
 		usb_command_loop();
 	}
+#if defined(LOADER_BOOTPART)
+	/* (dual boot) a payload from boot_a's tail: the iOS bundle from boot_a into the window, or a reset into Android */
+	bootpart_one_shot(have_payload, &pi);
+	have_payload = parse_payload(&pi, 0);
+#endif
 
 	/*
 	 * One-shot mode: run the kernel that came with the image, then reset. A payload with the loader alone

@@ -1,0 +1,32 @@
+# The dual-boot tail (devices/redmi-k40/dualboot/, docs/alioth/dualboot.md) without a phone: its decision on made-up
+# device trees, tools/mkdualboot.py and dualboot/check.py on a made-up boot image (and what mkdualboot must refuse),
+# and the tail's own bytes run in Unicorn (the qemu CPU) at EL1 with every access checked for alignment. Inputs are
+# made up only -- nothing of Xiaomi's, Google's or Apple's. Started by hand too (Actions > dualboot-check).
+name: dualboot-check
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'devices/redmi-k40/dualboot/**'
+      - 'devices/redmi-k40/tools/mkdualboot.py'
+      - '.github/workflows/dualboot-check.yml'
+concurrency:
+  group: dualboot-check-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  dualboot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools (LLVM, dtc, Unicorn)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm device-tree-compiler python3-venv > /dev/null
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q unicorn==2.1.4
+          clang --version | head -1
+      - name: Host tests
+        env:
+          PYTHON_UNICORN: /tmp/venv/bin/python
+        run: bash devices/redmi-k40/dualboot/test/run.sh
