@@ -14817,22 +14817,31 @@ enum { ALIOTH_TILE_NO, ALIOTH_TILE_DIRECT, ALIOTH_TILE_PROXY };
  * away (arm F, 22:4x). With this switch a texture resolved in the tiles remembers its resolve texture
  * (-aliothSamplesIn), and a later pass that loads it first copies that picture back into every sample (the resolve
  * blit the other way: Gallium's blit of one sample into many writes them all), then goes on as before.
+ *
+ * (2026-12-23, DEFAULT ON; metal_tile_unresolve=0 goes back) Yamanote Rush in rain (Today's run): its opaque pass (4x
+ * RG11B10Float, store MultisampleResolve) is resolved in the tiles, and the sky pass and the rain pass after it LOAD the
+ * samples; the rain pass ADDS the wet-ground reflection (blend One/One). The stale samples carried the previous frame's
+ * reflection, so it added up frame after frame to inf/NaN: black blots with white bloom edges, and a white haze where
+ * the cab, the tracks and the platform should be. With this switch (phone, run 202104) the scene is right in rain.
+ * Metal leaves the samples undefined after a resolve-only store, but Unity on this device loads them as an
+ * immediate-mode GPU keeps them; this driver's own rule is that colour attachments are always stored. System Check
+ * metal.msaa.reload.
  */
 static BOOL
 alioth_tile_unresolve_on(void)
 {
 	static dispatch_once_t once;
-	static BOOL on;
+	static BOOL on = YES;
 
 	dispatch_once(&once, ^{
 		char args[1024] = "";
 		size_t len = sizeof(args) - 1;
 
-		on = sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 &&
-		    strstr(args, "metal_tile_unresolve=1") != NULL;
-		if (on) {
-			rw_print("metal_tile_unresolve=1: a pass that loads a multisample texture resolved in the "
-			    "tiles before first copies its resolve texture back into the samples\n");
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 &&
+		    strstr(args, "metal_tile_unresolve=0") != NULL) {
+			on = NO;
+			rw_print("metal_tile_unresolve=0: a pass that loads a multisample texture resolved in the tiles "
+			    "before starts from its stale samples (as before 2026-12-23)\n");
 		}
 	});
 	return on;
