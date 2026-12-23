@@ -61,6 +61,15 @@ Terraria 1.2：标题画面，以及在世界里，60 帧。
 The Sims 3 Ambitions（模拟人生 3 梦想大道，OpenGL ES 1，PVRTC 纹理由处理器解码）：标题画面、创建人物、
 在家里、小镇，62 帧。
 
+<p>
+  <img src="docs/alioth/screenshots/games/yamanote-rush.png" width="260" alt="Yamanote Rush：驾驶室里，停在原宿站，准备发车">
+</p>
+
+Yamanote Rush（App Store 上的 Metal 游戏）跑在本移植自己的 Metal 驱动上：着色器从 Apple 的格式翻译过来，
+由 Mesa 的 freedreno ir3 为 Adreno 650 编译。能进游戏、能开车，带上 2026-12-23 的修复（w23-cand 分支，检查过了
+再合进 alioth）画面是对的。还没做到的：每秒 17 到 29 帧（目标是 60），玩几分钟后 GPU 仍会卡住、画面变黑。
+这两件都在修。
+
 ### 图形
 
 <p>

@@ -68,6 +68,16 @@ Terraria 1.2: title screen, and in a world at 60 fps.
 The Sims 3 Ambitions (OpenGL ES 1, PVRTC textures decoded on the CPU): title screen, Create a Sim, at home, the
 town; 62 fps.
 
+<p>
+  <img src="docs/alioth/screenshots/games/yamanote-rush.png" width="260" alt="Yamanote Rush: in the cab at Harajuku, ready to depart">
+</p>
+
+Yamanote Rush (App Store), a Metal game, on the port's own Metal driver: its shaders are translated from Apple's
+format and compiled by Mesa's freedreno ir3 for the Adreno 650. It starts and drives, drawn right with the
+2026-12-23 fixes (branch w23-cand, to be merged into alioth after their checks). Not there yet: 17 to 29 frames a
+second (the aim is 60), and after a few minutes the GPU still hangs and the picture goes black. Both are being
+worked on.
+
 ### Graphics
 
 <p>
