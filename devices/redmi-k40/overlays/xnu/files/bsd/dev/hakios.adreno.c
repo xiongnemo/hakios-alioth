@@ -4903,6 +4903,9 @@ ring_switch(struct gpu_space *to)
 
 /* (hakios_gpu_recover()) the space of the client whose work hung the GPU: refused (hakios_gpu_space_faulted()) */
 static struct gpu_space *gpu_failed_space;
+/* (gpu_hang_forgive) the client last forgiven, and when: a second hang of its within a minute is not forgiven */
+static struct gpu_space *gpu_forgiven_space;
+static uint64_t gpu_forgiven_at;
 
 void
 hakios_gpu_space_free(void *opaque)
@@ -4928,6 +4931,9 @@ hakios_gpu_space_free(void *opaque)
 	}
 	if (gpu_failed_space == space) {
 		gpu_failed_space = NULL;        /* (its client is gone: one made later at this memory is not it) */
+	}
+	if (gpu_forgiven_space == space) {
+		gpu_forgiven_space = NULL;      /* (the same) */
 	}
 	for (uint32_t i = 0; i < space->table_count; i++) {
 		bzero(space->tables[i].table, 4096);
@@ -5497,11 +5503,14 @@ static uint32_t gpu_recoveries, gpu_failed_after, gpu_failed_upto;
 static bool gpu_failed_any;
 
 /*
- * (2026-12-23) boot-arg gpu_hang_forgive=1 (off by default): THE CLIENT WHOSE WORK HUNG THE GPU GOES ON after it is
- * brought back -- only the submissions that were lost fail -- as Linux's msm does (a fault is counted against the
- * submit queue, nothing is refused). Yamanote Rush's hang (12-23 runs) comes on a random frame of a static scene after
- * minutes of the same frames, and the game stayed frozen only because every submission it made after the reset was
- * refused. The 3-a-minute limit above stays: a client that hangs the GPU every frame is still left as before.
+ * (2026-12-23) boot-arg gpu_hang_forgive: THE CLIENT WHOSE WORK HUNG THE GPU GOES ON after it is brought back -- only
+ * the submissions that were lost fail -- as Linux's msm does (a fault is counted against the submit queue, nothing is
+ * refused). Yamanote Rush's hang (12-23 runs) comes on a random frame of a static scene after minutes of the same
+ * frames, and the game stayed frozen only because every submission it made after the reset was refused. The
+ * 3-a-minute limit above stays, and a client is forgiven at most once a minute: one that hangs the GPU again within a
+ * minute of being forgiven is refused as before (else it alone would use up the three and leave the GPU hung for
+ * every app). On by default since 2026-12-24 (docs/alioth/boot-args.md says what the phone showed);
+ * gpu_hang_forgive=0 refuses the client at its first hang, as before.
  */
 static bool
 gpu_hang_forgive(void)
@@ -5509,7 +5518,7 @@ gpu_hang_forgive(void)
 	static int forgive = -1;
 
 	if (forgive < 0) {
-		uint32_t value = 0;
+		uint32_t value = 1;
 
 		PE_parse_boot_argn("gpu_hang_forgive", &value, sizeof(value));
 		forgive = value != 0;
@@ -5784,7 +5793,7 @@ hakios_gpu_recover(void)
 	uint64_t began = mach_absolute_time(), minute, ns;
 	uint32_t done;
 	struct gpu_space *blamed;
-	bool ok;
+	bool ok, forgiven = false;
 
 	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &minute);
 	hakios_gpu_hangs++;                     /* (kern.hakios.gpu_hangs, for System Check) */
@@ -5847,7 +5856,18 @@ hakios_gpu_recover(void)
 		}
 		gpu_failed_after = done;
 		gpu_failed_upto = gpu_fence;
-		gpu_failed_space = gpu_hang_forgive() ? NULL : blamed;  /* (gpu_hang_forgive=1: above) */
+		/*
+		 * (gpu_hang_forgive: above) -- but not twice within a minute for the same client: a client that hangs the GPU
+		 * again so soon is refused as before, so that it alone cannot use up the three recoveries a minute and leave
+		 * the GPU hung for every app
+		 */
+		forgiven = gpu_hang_forgive() && blamed != NULL &&
+		    !(blamed == gpu_forgiven_space && began - gpu_forgiven_at < minute);
+		if (forgiven) {
+			gpu_forgiven_space = blamed;
+			gpu_forgiven_at = began;
+		}
+		gpu_failed_space = forgiven ? NULL : blamed;
 		gpu_failed_any = true;
 		*word = gpu_fence;              /* (every waiter let go: what it waited for will not come) */
 		to_memory((vm_offset_t)word, 4);
@@ -5861,8 +5881,9 @@ hakios_gpu_recover(void)
 	lck_mtx_unlock(&gpu_gov_mtx);
 	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
 	printf("adreno: %s after %llu ms; submissions %u to %u are lost%s\n", ok ? "THE GPU IS BACK" : "THE GPU DID NOT COME BACK",
-	    ns / NSEC_PER_MSEC, done + 1, gpu_fence, ok && gpu_hang_forgive() && blamed != NULL ?
-	    "; its client goes on (gpu_hang_forgive=1)" : "");
+	    ns / NSEC_PER_MSEC, done + 1, gpu_fence, forgiven ? "; its client goes on (gpu_hang_forgive)" :
+	    ok && gpu_hang_forgive() && blamed != NULL ?
+	    "; its client hung it a second time within a minute: refused from now on (gpu_hang_forgive)" : "");
 	return ok;
 }
 
