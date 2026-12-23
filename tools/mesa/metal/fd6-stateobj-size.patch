@@ -1,0 +1,91 @@
+freedreno a6xx (the Metal tree only): a program's stateobjs, and a compute shader's, sized for the shader's immediates
+-- the fixed 0x1000 bytes they had, plus what fd6_emit_shader writes that grows with the shader (its immediates up to
+its constlen with the CP_LOAD_STATE6 header, its constant-data UBO ranges, its primitive map). No stateobj gets
+smaller than it was; one gets bigger only by what its shaders need.
+
+Why (12-23, System Check 55's metal.stress, SIGSEGV 10 s in, "address 0x1"): build 55's mesh_big, a generated
+fragment shader of ~9,000 instructions with ~1,000 distinct float literals, compiles to constlen 260 (the ir3 stats
+line: "FS mesh_big (compiled): 9080 instr ... constlen 260"), nearly all of it immediates -- ~1,000 dwords in one
+CP_LOAD_STATE6, more than the draw pass's 0x1000-byte program stateobj holds after the VS. OUT_PKTBUF then called
+fd_ringbuffer_grow on that OBJECT ring (rwa_render_draw -> fd_draw_vbo -> fd6_draw_vbos -> get_program_state ->
+ir3_cache_lookup -> fd6_program_create -> setup_stateobj -> fd6_emit_shader(fs) -> fd6_emit_immediates ->
+ir3_emit_immediates -> fd6_emit_const_user -> fd_ringbuffer_sp_grow). An object ring cannot grow: the release build
+has no assert, so fd_ringbuffer_sp_grow read the ring's u.pipe as u.submit, took *(pipe + 8) = pipe->id (FD_PIPE_3D,
+1) as the pipe, and faulted loading pipe->dev from address 0x1 (after finalize_current_cmd had already appended to
+u.cmds, which is u.reloc_bos for an object ring). The 0x1000 had room for perf_arrays' constlen 168, the largest
+before. The same can happen to a compute shader (0x1000 too; compute constlen up to 256).
+
+Upstream main fixed the program stateobj on 2026-01-27: 670ded35 "freedreno/a6xx: Better program state size calc"
+(issue 14731: "Except when the shader had a very large # of immediates, in which case we were under-allocating (and
+crashing)"), which sizes the stateobj from the shaders alone; 25.0.7 has the fixed 0x1000. This keeps the 0x1000 and
+adds the part that grows, so nothing that fit before is sized differently by more than a few dwords.
+
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_compute.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_compute.cc
+@@ -169,7 +169,9 @@ fd6_launch_grid(struct fd_context *ctx, const struct pipe_grid_info *info) in_dt
+       if (!cs->v)
+          return;
+ 
+-      cs->stateobj = fd_ringbuffer_new_object(ctx->pipe, 0x1000);
++      /* (hakios: and what grows with the shader, as a program's -- fd6_xs_stateobj_extra_dwords) */
++      cs->stateobj = fd_ringbuffer_new_object(
++         ctx->pipe, 0x1000 + 4 * fd6_xs_stateobj_extra_dwords(cs->v));
+       cs_program_emit<CHIP>(ctx, cs->stateobj, cs->v);
+ 
+       cs->user_consts_cmdstream_size = fd6_user_consts_cmdstream_size<CHIP>(cs->v);
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_program.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_program.cc
+@@ -1408,8 +1408,17 @@ fd6_program_create(void *data, const struct ir3_shader_variant *bs,
+    state->ds = ds;
+    state->gs = gs;
+    state->fs = fs;
+-   state->binning_stateobj = fd_ringbuffer_new_object(ctx->pipe, 0x1000);
+-   state->stateobj = fd_ringbuffer_new_object(ctx->pipe, 0x1000);
++
++   /* (hakios: the fixed 0x1000 bytes and what grows with the shaders -- fd6_xs_stateobj_extra_dwords; the binning
++    * pass writes the binning VS, or the VS, and no FS) */
++   unsigned geom_extra =
++      MAX2(fd6_xs_stateobj_extra_dwords(vs), fd6_xs_stateobj_extra_dwords(state->bs)) +
++      fd6_xs_stateobj_extra_dwords(hs) + fd6_xs_stateobj_extra_dwords(ds) +
++      fd6_xs_stateobj_extra_dwords(gs);
++   state->binning_stateobj =
++      fd_ringbuffer_new_object(ctx->pipe, 0x1000 + 4 * geom_extra);
++   state->stateobj = fd_ringbuffer_new_object(
++      ctx->pipe, 0x1000 + 4 * (geom_extra + fd6_xs_stateobj_extra_dwords(fs)));
+ 
+    if (hs) {
+       /* Allocate the fixed-size tess factor BO globally on the screen.  This
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_program.h
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_program.h
+@@ -90,6 +90,31 @@ template <chip CHIP>
+ void fd6_emit_shader(struct fd_context *ctx, struct fd_ringbuffer *ring,
+                      const struct ir3_shader_variant *so) assert_dt;
+ 
++/* (hakios, the K40's Metal, 12-23 -- tools/mesa/metal/fd6-stateobj-size.patch) the dwords fd6_emit_shader writes for
++ * a stage that grow with the shader: its immediates, as ir3_emit_immediates writes them (up to its constlen, with the
++ * CP_LOAD_STATE6 packet's 4 dwords), its constant-data UBO ranges and its primitive map. A program's and a compute
++ * shader's stateobj were a fixed 0x1000 bytes; an object ring cannot grow (fd_ringbuffer_sp_grow takes its u.pipe for
++ * a u.submit and reads the address 0x1), so a fragment shader with ~1,000 immediates (constlen 260: System Check
++ * 55's mesh_big) ran past its end at the first draw. Upstream fixed it in main on 2026-01-27 (670ded35, "freedreno/
++ * a6xx: Better program state size calc", issue 14731) by sizing from the shaders alone; here the fixed 0x1000 stays
++ * and this is added to it, so no stateobj gets smaller than it was. Compute's stateobj (also 0x1000) gets the same.
++ */
++static inline unsigned
++fd6_xs_stateobj_extra_dwords(const struct ir3_shader_variant *v)
++{
++   if (!v)
++      return 0;
++
++   const struct ir3_const_state *const_state = ir3_const_state(v);
++   int32_t base = const_state->allocs.max_const_offset_vec4;
++   int32_t size = DIV_ROUND_UP(const_state->immediates_count, 4);
++
++   /* (as ir3_emit_immediates: truncated to the constants the shader uses) */
++   size = MIN2(size + base, (int32_t)v->constlen) - base;
++
++   return 4 + MAX2(size, 0) * 4 + 4 * const_state->ubo_state.num_enabled + v->input_size;
++}
++
+ struct fd_ringbuffer *fd6_program_interp_state(struct fd6_emit *emit) assert_dt;
+ 
+ template <chip CHIP>
