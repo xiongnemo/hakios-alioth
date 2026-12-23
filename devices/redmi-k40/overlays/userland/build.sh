@@ -493,6 +493,21 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 				[ "$(basename "$p")" = air-ir3.patch ] || cat "$p"; done; cat ../tools/mesa/metal/*.patch \
 				../tools/mesa/hakios-drm/* ../tools/mesa/metal/air/*) | sha256sum)" ] || bash ../tools/mk-mesa-metal.sh
 			cp $MM/libhakios.air.dylib $MM/air_metal_test obj/
+			# (2026-12-23) TURNIP=1 too: Turnip, Mesa's Vulkan driver, from the same tree (tools/mk-mesa-metal.sh says
+			# how; an experiment, off by default) as lib/libvulkan_freedreno.dylib, and bin/tu_probe, which loads it and
+			# tries it step by step (src/tu_probe.c, its shaders compiled here by glslangValidator). Nothing else loads it.
+			if [ "${TURNIP:-}" = 1 ]; then
+				[ -f $MM/libvulkan_freedreno.dylib ] && [ "$(cat $MM/built-from.turnip 2>/dev/null)" = "$( (for p in \
+					../tools/mesa/*.patch; do [ "$(basename "$p")" = air-ir3.patch ] || cat "$p"; done
+					cat ../tools/mesa/metal/*.patch ../tools/mesa/turnip/*.patch ../tools/mesa/hakios-drm/* \
+					../tools/mesa/metal/air/*) | sha256sum)" ] || TURNIP=1 bash ../tools/mk-mesa-metal.sh
+				cp $MM/libvulkan_freedreno.dylib obj/
+				[ -f $MM/libvulkan_freedreno.nm ] && cp $MM/libvulkan_freedreno.nm obj/libvulkan_freedreno.dylib.nm
+				for s in vert frag; do
+					glslangValidator -V --quiet --vn tu_probe_$s -o obj/tu_probe_$s.h src/tu_probe.$s
+				done
+				$DYN -Iobj -I../xnu-deps/build/mesa-metal/mesa-25.0.7/include -o obj/tu_probe src/tu_probe.c
+			fi
 			$DYN -dynamiclib -install_name /redwood/lib/libhakios.metal.dylib -framework Foundation -framework IOKit \
 				-framework Metal -lobjc -Wno-deprecated-declarations -o obj/libhakios.metal.dylib \
 				src/alioth_metal.m src/alioth_drawable.m src/alioth_mps.m
@@ -625,6 +640,11 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		cp obj/libhakios.air.dylib obj/libhakios.metal.dylib root/lib/
 		cp obj/air_metal_test root/bin/
 		if [ -f obj/ca_metal_probe ]; then cp obj/ca_metal_probe root/bin/; fi
+		# (2026-12-23, TURNIP=1: Turnip and its probe, an experiment; see above)
+		if [ "${TURNIP:-}" = 1 ] && [ -f obj/libvulkan_freedreno.dylib ]; then
+			cp obj/libvulkan_freedreno.dylib root/lib/
+			if [ -f obj/tu_probe ]; then cp obj/tu_probe root/bin/; fi
+		fi
 		# (2026-12-13) the Metal plug-in, which the system image's /System/Library/Extensions/AliothMetal.bundle links
 		# to (below); Metal opens it only where the kernel names it (boot-arg metal_plugin=1)
 		if [ -f obj/AliothMetal ]; then
