@@ -4002,6 +4002,17 @@ mesa_available(void)
 			setenv("HAKIOS_IR3_STATS", "1", 0);
 			rw_print("metal_ir3_stats=1: a line for every program the shader compiler gives out (ir3[...] lines)\n");
 		}
+		/* (2026-12-23) boot-arg metal_stencil_toggle=1 (off): upstream Mesa's QCTDD05884411_stencil_toggle on the A650 --
+		 * a draw whose fragment shader discards (or alpha-tests) and writes depth/stencil into a D32S8 buffer with stencil
+		 * on gets LATE_Z instead of EARLY_Z_LATE_Z (tools/mesa/metal/fd6-stencil-toggle.patch, HAKIOS_FD6_STENCIL_TOGGLE).
+		 * Qualcomm's note: back-to-back EARLY_Z_LATE_Z draws on D32S8 that differ in stencil enable may hang the GPU.
+		 * Upstream sets it for every a6xx; our 25.0.7 has not got it */
+		if ((at = strstr(args, "metal_stencil_toggle=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    (at[strlen("metal_stencil_toggle=1")] == '\0' || at[strlen("metal_stencil_toggle=1")] == ' ') &&
+		    getenv("HAKIOS_FD6_STENCIL_TOGGLE") == NULL) {
+			setenv("HAKIOS_FD6_STENCIL_TOGGLE", "1", 0);
+			rw_print("metal_stencil_toggle=1: D32S8 with stencil and a discarding shader drawn LATE_Z (upstream's QCTDD05884411)\n");
+		}
 	}
 	mesa.handle = dlopen("/redwood/lib/libhakios.air.dylib", RTLD_NOW);
 	if (mesa.handle == NULL) {

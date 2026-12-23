@@ -1,0 +1,64 @@
+freedreno a6xx (the Metal tree only): HAKIOS_FD6_STENCIL_TOGGLE=1 -- upstream Mesa's QCTDD05884411_stencil_toggle. A draw
+whose fragment shader discards (or alpha-tests) and writes depth or stencil, with LRZ valid, gets EARLY_LRZ_LATE_Z here;
+on a D32S8 buffer with stencil on it gets LATE_Z instead. Unset: as before.
+
+Why (12-23): upstream sets the quirk for every a6xx (freedreno_devices.py; gallium's compute_ztest_mode and turnip's
+tu6_build_depth_plane_z_mode), after Qualcomm's note that back-to-back EARLY_Z_LATE_Z draws on D32S8 that differ in
+stencil enable may hang. Our 25.0.7 predates it. Yamanote Rush draws into D32S8; its own hang is not this one (it hung
+with LRZ off too, where this mode is never chosen), but the K40's Metal can reach the case. An experiment, off unless
+the variable is set (alioth_metal.m's boot-arg metal_stencil_toggle=1 sets it). Nothing compiled changes.
+
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
+@@ -15,6 +15,7 @@
+ #include "util/u_memory.h"
+ #include "util/u_string.h"
+ #include "util/u_viewport.h"
++#include <stdlib.h>
+ 
+ #include "freedreno_query_hw.h"
+ #include "freedreno_resource.h"
+@@ -77,6 +78,22 @@
+    return ring;
+ }
+ 
++/* (hakios, the K40's Metal, 12-23 -- tools/mesa/metal/fd6-stencil-toggle.patch) HAKIOS_FD6_STENCIL_TOGGLE=1: upstream
++ * Mesa's QCTDD05884411_stencil_toggle, which upstream sets for every a6xx and our 25.0.7 predates. Read once.
++ */
++static bool
++hakios_stencil_toggle(void)
++{
++   static int on = -1;
++
++   if (on < 0) {
++      const char *e = getenv("HAKIOS_FD6_STENCIL_TOGGLE");
++
++      on = e != NULL && e[0] == '1';
++   }
++   return on;
++}
++
+ static enum a6xx_ztest_mode
+ compute_ztest_mode(struct fd6_emit *emit, bool lrz_valid) assert_dt
+ {
+@@ -98,7 +115,19 @@
+        * that could discard samples that would otherwise only be
+        * hidden by a later draw.
+        */
+-      return lrz_valid ? A6XX_EARLY_LRZ_LATE_Z : A6XX_LATE_Z;
++      if (!lrz_valid)
++         return A6XX_LATE_Z;
++
++      /* (hakios, 12-23) upstream's QCTDD05884411_stencil_toggle: back-to-back EARLY_Z_LATE_Z draws on D32S8 that
++       * differ in stencil enable may hang the GPU, so such a draw with stencil on is drawn LATE_Z (upstream's
++       * compute_ztest_mode, where the mode is named EARLY_Z_LATE_Z and zsbuf is a struct, not a pointer)
++       */
++      if (hakios_stencil_toggle() && ctx->batch->framebuffer.zsbuf &&
++          ctx->batch->framebuffer.zsbuf->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT &&
++          zsa->base.stencil[0].enabled)
++         return A6XX_LATE_Z;
++
++      return A6XX_EARLY_LRZ_LATE_Z;
+    } else {
+       return A6XX_EARLY_Z;
+    }
