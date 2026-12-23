@@ -1,0 +1,90 @@
+ir3 (the Metal tree only): HAKIOS_IR3_FS_DBL_MAX=N -- a fragment shader runs at the doubled thread size (128 wide)
+only when its doubled register footprint fits in N vec4 of the register file; above that it runs 64 wide. Unset or 0:
+Mesa's own rule (the whole file, reg_size_vec4 = 64 on the A650). The variable is part of ir3's disk-cache key, so a
+program compiled under one value is never served under another.
+
+Why (12-23, Yamanote Rush's GPU hang on the K40 port): the game's scene shader YR/Toon has a 32-vec4 footprint, and
+Mesa runs it 128 wide (32 x 2 = 64 <= 64): one such wave needs the WHOLE register file. The hang's counters show the
+fragment waves never starting while the vertex side waits on the VPC, whose memory only fragment waves free. A test of
+the idea (FD_DEV_FEATURES=reg_size_vec4=63) proved nothing: ir3's disk cache does not key on the device's features, so
+the old 128-wide programs may have been served. This makes the same decision for fragment shaders only (compute, the
+register allocation's limits and the wave counts keep the real file size), keyed in the disk cache. An experiment, off
+unless the variable is set (alioth_metal.m's boot-arg metal_fs_dbl_max=N sets it).
+
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -159,6 +159,27 @@
+       FALLTHROUGH;
+    case MESA_SHADER_FRAGMENT: {
+       /* Check that doubling the threadsize wouldn't exceed the regfile size */
++      /* (hakios, the K40's Metal, 12-23 -- tools/mesa/metal/ir3-fs-dbl-max.patch) HAKIOS_IR3_FS_DBL_MAX=N: a fragment
++       * shader doubles only when its doubled footprint fits in N vec4 -- a 128-wide fragment wave that needs the whole
++       * file cannot start while any vertex wave holds registers (Yamanote Rush's hang on the A650).
++       */
++      if (v->type == MESA_SHADER_FRAGMENT) {
++         static int dbl_max = -1;
++
++         if (dbl_max < 0) {
++            const char *e = getenv("HAKIOS_IR3_FS_DBL_MAX");
++            int n = e != NULL ? atoi(e) : 0;
++
++            if (n < 0 || n > 1024)
++               n = 0;
++            if (n != 0)
++               fprintf(stderr, "ir3: HAKIOS_IR3_FS_DBL_MAX=%d: a fragment shader over %d vec4 runs 64 wide\n", n,
++                       n / 2);
++            dbl_max = n;
++         }
++         if (dbl_max != 0 && regs_count * 2 > (unsigned)dbl_max)
++            return false;
++      }
+       return regs_count * 2 <= compiler->reg_size_vec4;
+    }
+ 
+--- a/src/freedreno/ir3/ir3_disk_cache.c
++++ b/src/freedreno/ir3/ir3_disk_cache.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "nir_serialize.h"
++#include <stdlib.h>
+ 
+ #include <stdio.h>
+ 
+@@ -12,6 +13,18 @@
+ 
+ #define debug 0
+ 
++/* (hakios, the K40's Metal, 12-23) HAKIOS_IR3_FS_DBL_MAX changes the compiled programs
++ * (tools/mesa/metal/ir3-fs-dbl-max.patch): part of the cache's key, so no program is served under another value
++ */
++static uint64_t
++hakios_fs_dbl_key(void)
++{
++   const char *e = getenv("HAKIOS_IR3_FS_DBL_MAX");
++   int n = e != NULL ? atoi(e) : 0;
++
++   return n > 0 && n <= 1024 ? (uint64_t)n << 48 : 0;
++}
++
+ /*
+  * Shader disk-cache implementation.
+  *
+@@ -48,7 +61,8 @@
+       return;
+    char stamp[24];
+    snprintf(stamp, sizeof(stamp), "hakios-%08x", library_time);
+-   compiler->disk_cache = disk_cache_create(fd_dev_name(compiler->dev_id), stamp, ir3_shader_debug_hash_key());
++   compiler->disk_cache = disk_cache_create(fd_dev_name(compiler->dev_id), stamp, ir3_shader_debug_hash_key() ^
++                                        hakios_fs_dbl_key());
+    return;
+ #else
+    const char *renderer = fd_dev_name(compiler->dev_id);
+@@ -63,6 +77,7 @@
+    _mesa_sha1_format(timestamp, id_sha1);
+ 
+    uint64_t driver_flags = ir3_shader_debug_hash_key();
++   driver_flags ^= hakios_fs_dbl_key();
+    compiler->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
+ #endif
+ }

@@ -14,6 +14,7 @@
 
 #include "nir.h"
 #include "util/set.h"
+#include "util/hash_table.h"
 #include "nir_builder.h"
 #include "nir_air.h"
 
@@ -369,6 +370,382 @@ fs_takes_derivatives(nir_shader *nir)
    return false;
 }
 
+/*
+ * (2026-12-23) metal_loop_cap=N (HAKIOS_AIR_LOOP_CAP=N, 1 = 1024; a diagnostic, off by default): EVERY LOOP OF A
+ * SHADER LEFT AFTER N TURNS IN ALL -- Yamanote Rush's GPU hang. Its hang reports (RBBM_STATUS 0xe59485 / 0xe594a5,
+ * runs 041111 and 051445) have the shader processors, HLSQ, VPC, VFD and RB busy and the texture unit, UCHE, VBIF,
+ * CCU and 2D engine idle: a shader turning without touching memory, and never a fault. 5 of the game's 67 modules
+ * loop at all, both YR/Toon variants among them, and theirs is URP's Forward+ extra-light loop (ClusterNext), which
+ * ends only when the zbin header it reads is sane: a header whose top 16 bits are 0xffe0 or more never ends it. One
+ * counter for the whole invocation, so that nested loops leave too (each the next time round): N turns plus the
+ * depth at most. A capped pixel's picture is wrong (the lights it had left), but the frame ends and the GPU is not
+ * reset. After air_to_nir's cache on disk (air_metal.c translate_disk), so no key changes; ir3's own key is the
+ * final NIR's.
+ */
+static unsigned
+loop_cap(void)
+{
+   static int cap = -1;
+
+   if (cap < 0) {
+      const char *e = getenv("HAKIOS_AIR_LOOP_CAP");
+      long v = e ? strtol(e, NULL, 0) : 0;
+      cap = v <= 0 ? 0 : v == 1 ? 1024 : v > (1l << 24) ? (1 << 24) : (int)v;
+   }
+   return (unsigned)cap;
+}
+
+/*
+ * The shader is in SSA form here, so a new way out of a loop needs care: the loop is first put in LCSSA form (every
+ * value of the loop used after it goes through a phi in the block after it), then the early exit gives each of those
+ * phis an undefined value for its own edge -- what a capped pixel computes after the loop is garbage, which is the
+ * point; every other pixel's values are what they were. Inner loops first.
+ */
+static bool
+cap_loops_in(nir_builder *b, nir_function_impl *impl, struct exec_list *list, nir_variable *count, unsigned cap)
+{
+   bool progress = false;
+
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |= cap_loops_in(b, impl, &nif->then_list, count, cap);
+         progress |= cap_loops_in(b, impl, &nif->else_list, count, cap);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |= cap_loops_in(b, impl, &loop->body, count, cap);
+         if (nir_loop_has_continue_construct(loop))
+            continue;   /* (nir_convert_loop_to_lcssa takes none; the translator makes none) */
+         nir_convert_loop_to_lcssa(loop);
+         /* at the top of the body, which every turn passes, after its phis */
+         b->cursor = nir_after_phis(nir_loop_first_block(loop));
+         nir_def *n = nir_iadd_imm(b, nir_load_var(b, count), 1);
+         nir_store_var(b, count, n, 0x1);
+         nir_push_if(b, nir_uge(b, n, nir_imm_int(b, (int)cap)));
+         nir_jump(b, nir_jump_break);
+         nir_block *exit = nir_cursor_current_block(b->cursor);
+         nir_pop_if(b, NULL);
+         nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&loop->cf_node));
+         nir_foreach_phi(phi, after) {
+            nir_builder u = nir_builder_at(nir_before_impl(impl));
+            nir_def *undef = nir_undef(&u, phi->def.num_components, phi->def.bit_size);
+            nir_phi_src *src = nir_phi_instr_add_src(phi, exit, undef);
+            list_addtail(&src->src.use_link, &undef->uses);   /* (the phi is in the shader already) */
+         }
+         nir_metadata_preserve(impl, nir_metadata_none);   /* (the next loop's LCSSA wants fresh block indices) */
+         progress = true;
+      }
+   }
+   return progress;
+}
+
+static bool
+cap_loops(nir_shader *nir, unsigned cap)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      nir_variable *count = nir_local_variable_create(impl, glsl_uint_type(), "hakios_loop_cap");
+
+      b.cursor = nir_before_impl(impl);
+      nir_store_var(&b, count, nir_imm_int(&b, 0), 0x1);
+      if (cap_loops_in(&b, impl, &impl->body, count, cap))
+         progress = true;
+      nir_metadata_preserve(impl, nir_metadata_none);
+   }
+   return progress;
+}
+
+/*
+ * (2026-12-23) metal_half_f32=1 (HAKIOS_AIR_HALF_F32=1; off until measured): A SHADER'S HALF ARITHMETIC DONE IN
+ * 32 BITS. Unity's shaders mix half and float, and every change of type is a convert in AIR that the Adreno runs as
+ * an instruction of its own (cov): Yamanote Rush's YR/Toon fragment has 597 of them in 8,487 ir3 instructions
+ * (work out\toon-1223). Apple's GPU converts for free in the operand path; here each costs a slot. This pass gives
+ * every 16-bit float ALU instruction a 32-bit twin fed by its sources' twins: a value narrowed from 32 bits
+ * (f2f16 of a float) is its float itself, a value of 16 bits from elsewhere (a load, a varying, a texture, a phi) is
+ * widened once after it is made; comparisons and float -> integer converts read the twins. What still wants
+ * 16 bits (stores, outputs, phis, texture coordinates, other intrinsics) gets the twin narrowed again; the 16-bit
+ * originals are left dead. Half precision is a floor in Metal, not a promise of rounding, so 32-bit results
+ * are allowed; a half that overflowed to infinity in 16 bits may now be finite until it is stored as half.
+ * Twinning spreads only from where 32 bits come in (half_f32_some), so a shader that reads, computes and writes half
+ * stays half. Level 2 also starts it at a texture read or a fragment input of 16 bits, read as 32 instead.
+ * PC (ir3_compiler -g 650, the game's 67 modules, wsl/halff32-1223.sh): level 1 37,593 -> 36,895 instructions, level 2
+ * -> 36,297 (YR/Toon 8,487 -> 8,199, its converts 589 -> 400; e611c23b 1,538 -> 1,343; 5 small ones a few longer), no
+ * validation error. After air_to_nir's cache on disk (air_metal.c translate_disk), so no key changes; ir3's own key is
+ * the final NIR's.
+ */
+struct half_f32 {
+   nir_builder b;
+   struct hash_table *wide;     /* a 16-bit float def -> its 32-bit counterpart (a twin, its float, or a convert) */
+   struct set *real;            /* 16-bit defs whose counterpart is a twin or the float they were narrowed from */
+   struct set *twinned;         /* 16-bit defs whose instruction got a 32-bit twin (their other users narrowed) */
+};
+
+/* 1: twinning starts where a float was narrowed to half; 2: also where a texture or a fragment input is read as half */
+static int
+half_f32_level(void)
+{
+   static int level = -1;
+
+   if (level < 0) {
+      const char *e = getenv("HAKIOS_AIR_HALF_F32");
+      level = e && (e[0] == '1' || e[0] == '2') ? e[0] - '0' : 0;
+   }
+   return level;
+}
+
+static bool
+half_f32_on(void)
+{
+   return half_f32_level() > 0;
+}
+
+static bool
+half_f32_seeds(void)
+{
+   return half_f32_level() > 1;
+}
+
+static bool
+float_generic(nir_alu_type t)
+{
+   return nir_alu_type_get_base_type(t) == nir_type_float && nir_alu_type_get_type_size(t) == 0;
+}
+
+/* the 32-bit counterpart of a 16-bit float value: its twin, or a convert right after it is made */
+static nir_def *
+half_f32_get(struct half_f32 *st, nir_def *d)
+{
+   struct hash_entry *e = _mesa_hash_table_search(st->wide, d);
+
+   if (e != NULL)
+      return e->data;
+   nir_builder c = nir_builder_create(st->b.impl);
+   nir_instr *p = d->parent_instr;
+   c.cursor = p->type == nir_instr_type_phi ? nir_after_phis(p->block) : nir_after_instr(p);
+   nir_def *w;
+   nir_op from = p->type == nir_instr_type_alu ? nir_instr_as_alu(p)->op : nir_op_mov;
+   if (from == nir_op_b2f16 || from == nir_op_i2f16 || from == nir_op_u2f16) {
+      /* made from a boolean or an integer: made again in 32 bits */
+      nir_alu_instr *alu = nir_instr_as_alu(p);
+      w = nir_build_alu1(&c, from == nir_op_b2f16 ? nir_op_b2f32 : from == nir_op_i2f16 ? nir_op_i2f32 : nir_op_u2f32,
+                         nir_ssa_for_alu_src(&c, alu, 0));
+   } else {
+      w = nir_f2f32(&c, d);
+   }
+   _mesa_hash_table_insert(st->wide, d, w);
+   return w;
+}
+
+/* a value whose 32-bit form costs nothing: a constant (folded), or made from a boolean or an integer */
+static bool
+half_f32_known(struct half_f32 *st, nir_def *d)
+{
+   nir_instr *p = d->parent_instr;
+
+   if (_mesa_hash_table_search(st->wide, d) != NULL || p->type == nir_instr_type_load_const)
+      return true;
+   if (p->type != nir_instr_type_alu)
+      return false;
+   nir_op op = nir_instr_as_alu(p)->op;
+   return op == nir_op_b2f16 || op == nir_op_i2f16 || op == nir_op_u2f16;
+}
+
+/* one of the data sources already has a 32-bit form: twinning spreads only from where 32 bits came in, so a shader
+ * that reads half, computes in half and writes half stays as it is */
+static bool
+half_f32_some(struct half_f32 *st, nir_alu_instr *alu, unsigned first)
+{
+   for (unsigned i = first; i < nir_op_infos[alu->op].num_inputs; i++)
+      if (_mesa_set_search(st->real, alu->src[i].src.ssa) != NULL)
+         return true;
+   return false;
+}
+
+static void
+half_f32_twin_alu(struct half_f32 *st, nir_alu_instr *alu, unsigned first_data)
+{
+   const nir_op_info *info = &nir_op_infos[alu->op];
+   nir_builder *b = &st->b;
+   nir_alu_instr *w = nir_alu_instr_create(b->shader, alu->op);
+
+   w->exact = alu->exact;
+   w->fp_fast_math = alu->fp_fast_math;
+   for (unsigned i = 0; i < info->num_inputs; i++) {
+      nir_def *s = alu->src[i].src.ssa;
+
+      w->src[i].src = nir_src_for_ssa(i >= first_data ? half_f32_get(st, s) : s);
+      memcpy(w->src[i].swizzle, alu->src[i].swizzle, sizeof(w->src[i].swizzle));
+   }
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def_init(&w->instr, &w->def, alu->def.num_components, 32);
+   nir_builder_instr_insert(b, &w->instr);
+   _mesa_hash_table_insert(st->wide, &alu->def, &w->def);
+   _mesa_set_add(st->real, &alu->def);
+   _mesa_set_add(st->twinned, &alu->def);
+}
+
+static bool
+half_f32_alu(struct half_f32 *st, nir_alu_instr *alu)
+{
+   const nir_op_info *info = &nir_op_infos[alu->op];
+   nir_builder *b = &st->b;
+   bool all_float_in = info->num_inputs > 0;
+
+   for (unsigned i = 0; i < info->num_inputs; i++)
+      if (!float_generic(info->input_types[i]))
+         all_float_in = false;
+   b->cursor = nir_before_instr(&alu->instr);
+
+   /* narrowed from 32 bits: its 32-bit self (where twinning starts) */
+   if ((alu->op == nir_op_f2f16 || alu->op == nir_op_f2f16_rtne || alu->op == nir_op_f2f16_rtz ||
+        alu->op == nir_op_f2fmp) && nir_src_bit_size(alu->src[0].src) == 32) {
+      _mesa_hash_table_insert(st->wide, &alu->def, nir_ssa_for_alu_src(b, alu, 0));
+      _mesa_set_add(st->real, &alu->def);
+      return true;
+   }
+   /* float arithmetic with a source that has a 32-bit form */
+   if (alu->def.bit_size == 16 && float_generic(info->output_type) && all_float_in) {
+      if (!half_f32_some(st, alu, 0))
+         return false;
+      half_f32_twin_alu(st, alu, 0);
+      return true;
+   }
+   /* moves, vectors and selects of floats whose 32-bit forms cost nothing, one of them a real one */
+   if (alu->def.bit_size == 16 && (alu->op == nir_op_mov || alu->op == nir_op_bcsel || nir_op_is_vec(alu->op))) {
+      unsigned first = alu->op == nir_op_bcsel ? 1 : 0;
+
+      for (unsigned i = first; i < info->num_inputs; i++)
+         if (!half_f32_known(st, alu->src[i].src.ssa))
+            return false;
+      if (!half_f32_some(st, alu, first))
+         return false;
+      half_f32_twin_alu(st, alu, first);
+      return true;
+   }
+   /* comparisons and converts out of 16-bit floats: from the 32-bit forms, when one of them has a real one */
+   if (all_float_in && nir_src_bit_size(alu->src[0].src) == 16 && !float_generic(info->output_type)) {
+      if (!half_f32_some(st, alu, 0))
+         return false;
+      for (unsigned i = 0; i < info->num_inputs; i++)
+         nir_src_rewrite(&alu->src[i].src, half_f32_get(st, alu->src[i].src.ssa));
+      return true;
+   }
+   return false;
+}
+
+/* a 16-bit instruction made again in 32 bits (a clone with the wider result), where it starts twinning */
+static nir_def *
+half_f32_clone32(struct half_f32 *st, nir_instr *instr, nir_def *def)
+{
+   nir_instr *c = nir_instr_clone(st->b.shader, instr);
+   nir_def *w = nir_instr_def(c);
+
+   w->bit_size = 32;
+   st->b.cursor = nir_before_instr(instr);
+   nir_builder_instr_insert(&st->b, c);
+   _mesa_hash_table_insert(st->wide, def, w);
+   _mesa_set_add(st->real, def);
+   _mesa_set_add(st->twinned, def);
+   return w;
+}
+
+/* a texture read into 16 bits: read into 32 (the sampler returns 32 bits either way) */
+static bool
+half_f32_tex(struct half_f32 *st, nir_tex_instr *tex)
+{
+   if (tex->def.bit_size != 16 || nir_alu_type_get_base_type(tex->dest_type) != nir_type_float)
+      return false;
+   nir_def *w = half_f32_clone32(st, &tex->instr, &tex->def);
+   nir_instr_as_tex(w->parent_instr)->dest_type = nir_type_float32;
+   return true;
+}
+
+/* derivatives are intrinsics: twinned as the ALU is; a fragment input read as 16 bits is read as 32 (ir3
+ * interpolates in 32 bits and converts) */
+static bool
+half_f32_intrinsic(struct half_f32 *st, nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_ddx: case nir_intrinsic_ddx_fine: case nir_intrinsic_ddx_coarse:
+   case nir_intrinsic_ddy: case nir_intrinsic_ddy_fine: case nir_intrinsic_ddy_coarse:
+      break;
+   case nir_intrinsic_load_interpolated_input:
+   case nir_intrinsic_load_input:
+      if (!half_f32_seeds() || st->b.shader->info.stage != MESA_SHADER_FRAGMENT || intr->def.bit_size != 16 ||
+          nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr)) != nir_type_float)
+         return false;
+      nir_intrinsic_set_dest_type(nir_instr_as_intrinsic(half_f32_clone32(st, &intr->instr, &intr->def)->parent_instr),
+                                  nir_type_float32);
+      return true;
+   default:
+      return false;
+   }
+   if (intr->def.bit_size != 16 || _mesa_set_search(st->real, intr->src[0].ssa) == NULL)
+      return false;
+   nir_builder *b = &st->b;
+   nir_intrinsic_instr *w = nir_intrinsic_instr_create(b->shader, intr->intrinsic);
+
+   w->num_components = intr->num_components;
+   w->src[0] = nir_src_for_ssa(half_f32_get(st, intr->src[0].ssa));
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_init(&w->instr, &w->def, intr->def.num_components, 32);
+   nir_builder_instr_insert(b, &w->instr);
+   _mesa_hash_table_insert(st->wide, &intr->def, &w->def);
+   _mesa_set_add(st->real, &intr->def);
+   _mesa_set_add(st->twinned, &intr->def);
+   return true;
+}
+
+static bool
+half_f32(nir_shader *nir)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      struct half_f32 st = {
+         .b = nir_builder_create(impl),
+         .wide = _mesa_pointer_hash_table_create(NULL),
+         .real = _mesa_pointer_set_create(NULL),
+         .twinned = _mesa_pointer_set_create(NULL),
+      };
+      bool changed = false;
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_alu)
+               changed |= half_f32_alu(&st, nir_instr_as_alu(instr));
+            else if (instr->type == nir_instr_type_intrinsic)
+               changed |= half_f32_intrinsic(&st, nir_instr_as_intrinsic(instr));
+            else if (instr->type == nir_instr_type_tex && half_f32_seeds())
+               changed |= half_f32_tex(&st, nir_instr_as_tex(instr));
+         }
+      }
+      /* what still reads a twinned 16-bit value reads its twin narrowed; the original is then dead */
+      set_foreach(st.twinned, entry) {
+         nir_def *d = (nir_def *)entry->key;
+         nir_def *w = _mesa_hash_table_search(st.wide, d)->data;
+
+         if (list_is_empty(&d->uses))
+            continue;
+         nir_builder c = nir_builder_create(impl);
+         c.cursor = nir_after_instr(w->parent_instr);
+         nir_def_rewrite_uses(d, nir_f2f16(&c, w));
+      }
+      _mesa_hash_table_destroy(st.wide, NULL);
+      _mesa_set_destroy(st.real, NULL);
+      _mesa_set_destroy(st.twinned, NULL);
+      if (changed) {
+         nir_metadata_preserve(impl, nir_metadata_control_flow);
+         progress = true;
+      } else {
+         nir_metadata_preserve(impl, nir_metadata_all);
+      }
+   }
+   return progress;
+}
+
 void
 air_finalize_for_gallium(nir_shader *nir, bool fs_position_is_sysval, bool base_group)
 {
@@ -383,6 +760,10 @@ void
 air_finalize_for_gallium_io(nir_shader *nir, bool fs_position_is_sysval, bool base_group, bool lower_io)
 {
    NIR_PASS(_, nir, scratch_to_local_array);
+   if (loop_cap()) {                    /* (2026-12-23, metal_loop_cap=N: above) */
+      NIR_PASS(_, nir, cap_loops, loop_cap());
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   }
    /* A fragment shader's [[position]]: the frontend hands it over as a system-value
     * variable, because that is the one form both of the drivers behind this library can
     * be served from (the long version is beside air.position in air_to_nir.c and in
@@ -483,4 +864,10 @@ air_finalize_for_gallium_io(nir_shader *nir, bool fs_position_is_sysval, bool ba
    }
    if (nir->info.stage == MESA_SHADER_FRAGMENT && env_on("HAKIOS_AIR_QUAD_HELPERS") && fs_takes_derivatives(nir))
       nir->info.fs.needs_quad_helper_invocations = true;
+   if (half_f32_on()) {                 /* (2026-12-23, metal_half_f32=1: above) */
+      NIR_PASS(_, nir, half_f32);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
 }

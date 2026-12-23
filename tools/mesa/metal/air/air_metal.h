@@ -714,6 +714,30 @@ enum {
 };
 unsigned rwa_device_bind_counts(struct rwa_device *device, uint64_t *out, unsigned n);
 
+/* (2026-12-23, Yamanote Rush's frame rate) HAKIOS_METAL_DRAW_PHASES=1 (the K40's metal_draw_phases=1): where a draw's
+ * processor time goes inside rwa_render_draw, by phase, since the last call and zeroed, as RWA_DP_* in out[0 .. n-1]
+ * (a caller built against fewer entries asks for fewer); all 0 with the switch off. Summed under the caller's lock, so
+ * read under it. Answers how many it filled. The title screen spent 3.3 ms in this library for 60 draws and a scene's
+ * command buffer 17-22 ms for ~200; 60 frames a second leave ~20 us a draw. */
+enum {
+   RWA_DP_DRAWS,              /* draws timed to their end (one a check refused adds its time so far, not itself) */
+   RWA_DP_COMPILE_WAIT,       /* ns: a pipeline's first draw waiting for its stages' compile, the caller's lock out */
+   RWA_DP_CHECKS,             /* ns: the draw's counts, indices, vertex streams and attachments checked */
+   RWA_DP_BIND_CHECKS,        /* ns: every resource each stage declares checked bound (check_bindings, _lean) */
+   RWA_DP_FRAMEBUFFER,        /* ns: the attachments' surfaces and set_framebuffer_state */
+   RWA_DP_STATE,              /* ns: viewport, blend, depth/stencil, stencil reference, rasterizer (a variant made at
+                               * its first use), blend colour, scissor, the two shader states bound */
+   RWA_DP_VERTEX_BUFFERS,     /* ns: the vertex elements and buffers */
+   RWA_DP_STAGE_WALK,         /* ns: bind_stage's walk of both stages' resources -- the constant buffers set there
+                               * (set_constant_buffer, a copy's upload included), argument buffers' members looked up,
+                               * sampler views made at a first use, samplers chosen */
+   RWA_DP_STAGE_BIND,         /* ns: bind_stage's binds after the walk: shader buffers, images, views, samplers */
+   RWA_DP_DRAW_VBO,           /* ns: pipe->draw_vbo -- freedreno's state emit and the draw itself */
+   RWA_DP_REST,               /* ns: the pass's clears, the wait (none for keep_bound) and the unbinding */
+   RWA_DP_N
+};
+unsigned rwa_device_draw_phases(struct rwa_device *device, uint64_t *out, unsigned n);
+
 /* (2026-12-10, W10 P7.1) What this library refused or served short so far in this process, counted whatever any
  * switch says; the K40's metal_stats=1 says them on its "stats: refused:" line (looked up, not required). Fills up to
  * n, answers how many there are. */
@@ -1573,6 +1597,34 @@ unsigned rwa_draw_features(void);
  * (Gallium's invalidate_resource). A texture over an IOSurface is never let go (someone else shows it). 0, or -1
  * and why. */
 int rwa_texture_discard(struct rwa_device *device, struct rwa_texture *texture, char *why, size_t why_size);
+
+/* (2026-12-22, issue #11) A new texture's every level and slice set to zero bytes, which every format reads as zero:
+ * Apple's new textures read as zeros before their first write, and memory this library is given may hold an earlier
+ * owner's pixels. By the GPU (Gallium's clear_texture) where the screen can, by the processor through a map for a
+ * compressed format; ordered before any later use. A texture over an IOSurface is left alone. Uses the context: the
+ * caller holds whatever lock it holds for the context. 0, or -1 and why. */
+int rwa_texture_zero(struct rwa_texture *texture, char *why, size_t why_size);
+
+/* (2026-12-23) ONE ASPECT OF A DEPTH/STENCIL TEXTURE to or from the caller's bytes, as Metal's blit encoder lays it out
+ * in a buffer (MTLBlitOptionDepthFromDepthStencil / ...StencilFromDepthStencil): RWA_ASPECT_DEPTH a 4-byte float per
+ * texel (Depth16Unorm: its 2-byte word), RWA_ASPECT_STENCIL a byte per texel. Rows `stride` bytes apart (0: packed),
+ * slices `image` apart (0: rows x height). rwa_texture_read and _write refuse these formats because they cannot name
+ * an aspect; this names it. A write keeps the other aspect of a combined format as it was (a read-modify-write of the
+ * region). One-sample textures only. Uses the context, as rwa_texture_read does. 0, or -1 and why. */
+#define RWA_ASPECT_DEPTH 1u
+#define RWA_ASPECT_STENCIL 2u
+int rwa_texture_aspect_read(struct rwa_texture *texture, unsigned level, unsigned layer, const unsigned origin[3],
+                            const unsigned size[3], unsigned aspect, void *bytes, size_t stride, size_t image,
+                            char *why, size_t why_size);
+int rwa_texture_aspect_write(struct rwa_texture *texture, unsigned level, unsigned layer, const unsigned origin[3],
+                             const unsigned size[3], unsigned aspect, const void *bytes, size_t stride, size_t image,
+                             char *why, size_t why_size);
+
+/* (2026-12-23) A new texture with UBWC compression: its compression flags cleared now, not at its first write -- so
+ * that a read before any write decodes cleared flags rather than an earlier owner's. Done by a GPU write freedreno
+ * clears the flags before: its first texel (level 0, slice 0) set to zero bytes, whose contents were undefined. Any
+ * other texture (uncompressed, imported) is left alone. Uses the context. 0, or -1 and why. */
+int rwa_texture_ubwc_clear(struct rwa_texture *texture, char *why, size_t why_size);
 
 /* (the K40's, 11-16) OCCLUSION: Metal's visibility results (setVisibilityResultMode:offset:). A query counts the
  * samples that pass the depth and stencil tests in the draws made on the device between its begin and its end

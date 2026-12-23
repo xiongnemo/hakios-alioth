@@ -11,10 +11,12 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <IOKit/IOKitLib.h>
@@ -134,10 +136,23 @@ drmIoctl(int fd, unsigned long request, void *arg)
 	return 0;
 }
 
+#define HAKIOS_MSM_WAIT_FENCE   0x07            /* DRM_MSM_WAIT_FENCE: { u32 fence; u32 pad; timespec; u32 queue; } */
+static void rd_late(uint32_t fence);            /* (2026-12-23, hkdrm_rd=NAME: below, after rd_dump) */
+
 int
 drmCommandWrite(int fd, unsigned long index, const void *data, unsigned long size)
 {
 	(void)fd;
+	if (index == HAKIOS_MSM_WAIT_FENCE && data != NULL && size >= 4 && rd_wanted()) {
+		/* (a wait that ran out after a second or more: the GPU is stuck behind it) */
+		uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+		int error = call((unsigned)(DRM_COMMAND_BASE + index), (void *)(uintptr_t)data, size);
+
+		if (error == ETIMEDOUT && clock_gettime_nsec_np(CLOCK_MONOTONIC) - start >= 1000000000ull) {
+			rd_late(*(const uint32_t *)data);
+		}
+		return -error;
+	}
 	return -call((unsigned)(DRM_COMMAND_BASE + index), (void *)(uintptr_t)data, size);
 }
 
@@ -199,13 +214,15 @@ hakios_drm_first_fence_after(uint32_t after, uint32_t upto, uint32_t *first)
  * itself (fd_rd_output is set up, only turnip writes to it), and a whole marked buffer (MSM_SUBMIT_BO_DUMP) is too much
  * to copy at every submission: ring buffers come out of 4 MB heap blocks. So only what the command processor reads is
  * written: each submitted command buffer, and what it points to through CP_INDIRECT_BUFFER (and its _PFD and _CHAIN
- * forms) and CP_SET_DRAW_STATE's groups, followed RD_DEPTH levels deep, each range once. Shaders, descriptors and
+ * forms) and CP_SET_DRAW_STATE's groups, followed RD_DEPTH levels deep, each range once, and (12-23) what the
+ * CP_LOAD_STATE6 packets met there load from memory (rd_data: shaders, descriptors, constants). Vertex, index and
  * other buffers are not in it. The kernel's report of a hang (hakios.adreno.c hakios_gpu_report: "submission N", the
  * first command buffer's address and the words it had to go) then names the file and the packet. Diagnostic: off
  * without the boot-arg, and each submission of a named process costs a file.
  */
 #define HAKIOS_MSM_GET_PARAM    0x00
 #define HAKIOS_MSM_GEM_NEW      0x02
+#define HAKIOS_MSM_GEM_INFO     0x03
 #define RD_KEEP                 64
 #define RD_DEPTH                4
 #define RD_RANGES               4096
@@ -230,6 +247,7 @@ struct rd_submit {                      /* the start of drm_msm_gem_submit */
 };
 struct rd_buffer {                      /* a buffer of this process, by handle */
 	uint64_t size;                  /* from DRM_MSM_GEM_NEW; 0: not made here (a surface) */
+	uint64_t iova;                  /* the kernel's answer to MSM_INFO_GET_IOVA; 0: not asked yet */
 	void *cpu;                      /* this dump's own mapping of it, made when first read */
 };
 struct rd_range {
@@ -291,7 +309,25 @@ rd_buffer_made(uint32_t handle, uint64_t size)
 		rd_buffer_count = count;
 	}
 	rd_buffers[handle].size = size;
+	rd_buffers[handle].iova = 0;
 	rd_buffers[handle].cpu = NULL;
+}
+
+/*
+ * Where a buffer of the submission is for the GPU. (2026-12-23) The first files were wrong: Mesa's msm submission
+ * leaves every buffer's `presumed` 0 (softpin: the addresses are in the packets already), so a command buffer was
+ * looked for at its offset alone, found in the first buffer at least that large -- vertex data written as the
+ * command stream -- and the kernel's hang address matched no stream. The address the kernel gave (GEM_INFO) instead.
+ */
+static uint64_t
+rd_bo_base(uint32_t i)
+{
+	uint32_t handle = rd_bos[i].handle;
+
+	if (handle < rd_buffer_count && rd_buffers[handle].iova != 0) {
+		return rd_buffers[handle].iova;
+	}
+	return rd_bos[i].presumed;
 }
 
 /* (before the kernel closes it: this dump's mapping goes first) */
@@ -315,10 +351,14 @@ rd_at(uint64_t iova, uint32_t dwords)
 {
 	for (uint32_t i = 0; i < rd_nr_bos; i++) {
 		uint32_t handle = rd_bos[i].handle;
+		uint64_t base;
 		struct rd_buffer *b;
 
-		if (handle >= rd_buffer_count || (b = &rd_buffers[handle])->size == 0 || iova < rd_bos[i].presumed ||
-		    iova + (uint64_t)dwords * 4 > rd_bos[i].presumed + b->size) {
+		if (handle >= rd_buffer_count || (b = &rd_buffers[handle])->size == 0 || b->iova == 0) {
+			continue;       /* (not made here, or its address never asked: nothing of it can be placed) */
+		}
+		base = b->iova;
+		if (iova < base || iova + (uint64_t)dwords * 4 > base + b->size) {
 			continue;
 		}
 		if (b->cpu == NULL) {
@@ -329,9 +369,70 @@ rd_at(uint64_t iova, uint32_t dwords)
 			}
 			b->cpu = cpu;
 		}
-		return (const uint32_t *)((const char *)b->cpu + (iova - rd_bos[i].presumed));
+		return (const uint32_t *)((const char *)b->cpu + (iova - base));
 	}
 	return NULL;
+}
+
+/*
+ * (2026-12-23) What a CP_LOAD_STATE6 packet loads from memory (SS6_INDIRECT): data, written but never read as packets
+ * -- a shader's instructions (the GPU's own copy, to set beside a compile on the PC), texture descriptors, sampler
+ * states, constants, UBO and IBO descriptors. Yamanote Rush's hang (YR/CabGlass's first draw) needed the one texture
+ * descriptor and the fragment shader the GPU was given, which the first files did not hold.
+ */
+static void
+rd_data(uint64_t iova, uint32_t dwords)
+{
+	const uint32_t *w;
+
+	if (iova == 0 || dwords == 0 || rd_range_count == RD_RANGES) {
+		return;
+	}
+	for (uint32_t i = 0; i < rd_range_count; i++) {
+		if (rd_ranges[i].iova == iova && rd_ranges[i].dwords >= dwords) {
+			return;
+		}
+	}
+	if ((w = rd_at(iova, dwords)) != NULL) {
+		rd_ranges[rd_range_count++] = (struct rd_range){ iova, dwords, w };
+	}
+}
+
+/* A CP_LOAD_STATE6 (_GEOM 0x32, _FRAG 0x34, 0x36) packet's source words: its words per unit, by type and block */
+static void
+rd_load_state(const uint32_t *payload, uint32_t count)
+{
+	uint32_t d0 = payload[0], type = d0 >> 14 & 3, src = d0 >> 16 & 3, block = d0 >> 18 & 0xf, units = d0 >> 22;
+	uint32_t per;
+
+	/*
+	 * (2026-12-23) UBO descriptors given in the packet itself (SS6_DIRECT, ST6_UBO: freedreno's fd6_emit_ubos): the
+	 * buffers they name, up to 1024 vec4s each -- what a shader reads with ldc at an index of its own, which no other
+	 * packet loads. Yamanote Rush's hang turns in URP's Forward+ light loop, whose end is decided by urp_ZBins (UBO 2
+	 * of YR/Toon, 1024 vec4s) and urp_Tiles. The larger ones (Unity's constant ring, bound with all that is left of it,
+	 * 25000 vec4s) are skipped: the parts a shader reads at fixed offsets come in as SS6_INDIRECT constants above.
+	 */
+	if (src == 0 && type == 2 && block >= 8 && block <= 13 && count >= 3 + 2 * units) {
+		for (uint32_t i = 0; i < units; i++) {
+			uint32_t lo = payload[3 + 2 * i], hi = payload[4 + 2 * i], vec4s = hi >> 17;
+
+			if (vec4s != 0 && vec4s <= 1024) {
+				rd_data(lo | (uint64_t)(hi & 0x1ffff) << 32, vec4s * 4);
+			}
+		}
+		return;
+	}
+	if (src != 2 || count < 3 || units == 0) {      /* (only SS6_INDIRECT reads memory of its own) */
+		return;
+	}
+	if (block >= 8 && block <= 13) {                /* SB6_xS_SHADER: instructions, constants, UBO descriptors */
+		per = type == 0 ? 32 : type == 1 ? 4 : type == 2 ? 2 : 16;
+	} else if (block <= 5) {                        /* SB6_xS_TEX: sampler states (ST6_SHADER), texture descriptors */
+		per = type == 0 ? 4 : 16;
+	} else {                                        /* SB6_IBO, SB6_CS_IBO */
+		per = 16;
+	}
+	rd_data(payload[1] | (uint64_t)payload[2] << 32, units * per);
 }
 
 static void
@@ -379,6 +480,15 @@ rd_follow(uint64_t iova, uint32_t dwords, unsigned depth)
 					rd_follow(at, w[g] & 0xffff, depth + 1);
 				}
 			}
+		} else if (op == 0x32 || op == 0x34 || op == 0x36) {    /* CP_LOAD_STATE6_GEOM, _FRAG, CP_LOAD_STATE6 */
+			rd_load_state(&w[i + 1], count);
+		} else if (op == 0x46 && count == 4 && (w[i + 1] & 0x80000000u)) {
+			/*
+			 * (2026-12-23) CP_EVENT_WRITE with a value (TIMESTAMP): the word it writes when the event is reached --
+			 * freedreno's fences, and metal_draw_mark=1's marks (tools/mesa/metal/fd6-draw-mark.patch): the late copy
+			 * (rd_late) reads them again while the GPU is stuck, and the last one written tells how far it got.
+			 */
+			rd_data(w[i + 2] | (uint64_t)w[i + 3] << 32, 1);
 		}
 		i += 1 + count;
 	}
@@ -407,7 +517,7 @@ rd_dump(const struct rd_submit *submit)
 	rd_range_count = 0;
 	for (uint32_t i = 0; i < submit->nr_cmds; i++) {
 		if (cmds[i].submit_idx < rd_nr_bos) {
-			rd_follow(rd_bos[cmds[i].submit_idx].presumed + cmds[i].submit_offset, cmds[i].size / 4, 0);
+			rd_follow(rd_bo_base(cmds[i].submit_idx) + cmds[i].submit_offset, cmds[i].size / 4, 0);
 		}
 	}
 	snprintf(path, sizeof(path), "%s/hkrd-%u.rd", tmp != NULL && *tmp != '\0' ? tmp : "/var/tmp", submit->fence);
@@ -434,7 +544,7 @@ rd_dump(const struct rd_submit *submit)
 			if (cmds[i].submit_idx >= rd_nr_bos) {
 				continue;
 			}
-			at = rd_bos[cmds[i].submit_idx].presumed + cmds[i].submit_offset;
+			at = rd_bo_base(cmds[i].submit_idx) + cmds[i].submit_offset;
 			uint32_t where[3] = { (uint32_t)at, cmds[i].size / 4, (uint32_t)(at >> 32) };
 			rd_section(file, RD_CMDSTREAM_ADDR, where, sizeof(where));
 		}
@@ -448,6 +558,127 @@ rd_dump(const struct rd_submit *submit)
 	}
 	rd_bos = NULL;
 	rd_nr_bos = 0;
+	pthread_mutex_unlock(&rd_lock);
+}
+
+/*
+ * (2026-12-23) THE SAME FILES AGAIN WHEN A WAIT RUNS OUT: hkrd-FENCE-late.rd beside hkrd-FENCE.rd for this process's
+ * kept submissions up to RD_LATE_SPAN fences before the one waited for, each range read again from memory as it is
+ * now, while the GPU is stuck (a wait of 2 s that ran out; the kernel resets the core about 2 s later). Yamanote
+ * Rush's hang: the urp_ZBins headers in hkrd-32344.rd (taken just after the submission) were all sane, which leaves
+ * the loop no way to run on -- unless what the GPU reads changed after: the buffers, the shaders' instructions, the
+ * descriptors. tools/rd-diff.py compares the two files range by range. A range in no buffer any more (closed since)
+ * is written as it was, and counted.
+ */
+#define RD_LATE_SPAN            32
+static uint32_t rd_late_last;
+
+/* any buffer of this process, by address (the submission's list is gone by now) */
+static const uint32_t *
+rd_at_any(uint64_t iova, uint32_t dwords)
+{
+	for (uint32_t h = 0; h < rd_buffer_count; h++) {
+		struct rd_buffer *b = &rd_buffers[h];
+
+		if (b->size == 0 || b->iova == 0 || iova < b->iova || iova + (uint64_t)dwords * 4 > b->iova + b->size) {
+			continue;
+		}
+		if (b->cpu == NULL) {
+			void *cpu = hakios_drm_map(-1, h, b->size);
+
+			if (cpu == (void *)-1) {
+				return NULL;
+			}
+			b->cpu = cpu;
+		}
+		return (const uint32_t *)((const char *)b->cpu + (iova - b->iova));
+	}
+	return NULL;
+}
+
+static void
+rd_late_one(const char *dir, uint32_t f)
+{
+	char path[1024];
+	int in, out;
+	off_t size;
+	uint8_t *file;
+	uint64_t iova = 0;
+	unsigned gone = 0, ranges = 0;
+
+	snprintf(path, sizeof(path), "%s/hkrd-%u.rd", dir, f);
+	if ((in = open(path, O_RDONLY)) < 0) {
+		return;
+	}
+	size = lseek(in, 0, SEEK_END);
+	if (size <= 0 || size > (64 << 20) || (file = malloc((size_t)size)) == NULL) {
+		close(in);
+		return;
+	}
+	if (pread(in, file, (size_t)size, 0) != size) {
+		free(file);
+		close(in);
+		return;
+	}
+	close(in);
+	snprintf(path, sizeof(path), "%s/hkrd-%u-late.rd", dir, f);
+	if ((out = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644)) < 0) {
+		free(file);
+		return;
+	}
+	for (off_t at = 0; at + 8 <= size;) {
+		uint32_t type, len;
+
+		memcpy(&type, file + at, 4);
+		memcpy(&len, file + at + 4, 4);
+		if (at + 8 + (off_t)len > size) {
+			break;
+		}
+		const uint8_t *data = file + at + 8;
+		if (type == RD_GPUADDR && len >= 12) {
+			uint32_t w[3];
+
+			memcpy(w, data, 12);
+			iova = w[0] | (uint64_t)w[2] << 32;
+		}
+		if (type == RD_BUFFER_CONTENTS && len >= 4) {
+			const uint32_t *now = rd_at_any(iova, len / 4);
+
+			ranges++;
+			if (now != NULL) {
+				data = (const uint8_t *)now;
+			} else {
+				gone++;
+			}
+		}
+		rd_section(out, type, data, len);
+		at += 8 + len;
+	}
+	close(out);
+	free(file);
+	fprintf(stderr, "hkdrm_rd: %s: %u ranges read again, %u in no buffer now (written as they were)\n", path,
+	    ranges, gone);
+}
+
+static void
+rd_late(uint32_t fence)
+{
+	const char *tmp = getenv("TMPDIR");
+	const char *dir = tmp != NULL && *tmp != '\0' ? tmp : "/var/tmp";
+
+	pthread_mutex_lock(&rd_lock);
+	for (uint32_t k = 0; k < RD_KEEP && k < rd_kept_count; k++) {
+		uint32_t f = rd_kept[(rd_kept_count - 1 - k) % RD_KEEP];
+
+		if ((int32_t)(f - fence) > 0 || (int32_t)(fence - f) >= RD_LATE_SPAN ||
+		    (rd_late_last != 0 && (int32_t)(f - rd_late_last) <= 0)) {
+			continue;
+		}
+		rd_late_one(dir, f);
+	}
+	if (rd_late_last == 0 || (int32_t)(fence - rd_late_last) > 0) {
+		rd_late_last = fence;
+	}
 	pthread_mutex_unlock(&rd_lock);
 }
 
@@ -479,6 +710,15 @@ drmCommandWriteRead(int fd, unsigned long index, void *data, unsigned long size)
 		} else if (index == HAKIOS_MSM_GEM_NEW && size >= 16) {         /* { u64 size; u32 flags, handle; } */
 			pthread_mutex_lock(&rd_lock);
 			rd_buffer_made(((uint32_t *)data)[3], *(uint64_t *)data);
+			pthread_mutex_unlock(&rd_lock);
+		} else if (index == HAKIOS_MSM_GEM_INFO && size >= 16 &&       /* { u32 handle, info; u64 value; ... } */
+		    ((uint32_t *)data)[1] == 0x01) {                            /* MSM_INFO_GET_IOVA */
+			uint32_t handle = ((uint32_t *)data)[0];
+
+			pthread_mutex_lock(&rd_lock);
+			if (handle < rd_buffer_count && rd_buffers[handle].size != 0) {
+				rd_buffers[handle].iova = *(uint64_t *)((char *)data + 8);
+			}
 			pthread_mutex_unlock(&rd_lock);
 		} else if (index == HAKIOS_MSM_GET_PARAM && size >= 16) {       /* { u32 pipe, param; u64 value; } */
 			if (((uint32_t *)data)[1] == 0x01) {                    /* MSM_PARAM_GPU_ID */

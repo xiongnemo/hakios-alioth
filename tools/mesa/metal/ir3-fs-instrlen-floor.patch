@@ -1,0 +1,49 @@
+ir3 (the Metal tree only): HAKIOS_IR3_FS_INSTRLEN=N -- every fragment shader's INSTRLEN at least N units (of
+instr_align = 16 instructions on a6xx), its binary padded with NOPs to that length (ir3_collect_info already pads to
+instrlen; the binary is rzalloc'ed, and a zero instruction is a nop). An experiment, off unless the variable is set
+(the boot-arg exec_env passes it; with mesa_cache=0, as the disk cache's key does not hold it).
+
+Why (12-23, Yamanote Rush's GPU hang on the K40 port): at every hang ONE wave context is resident and "executable"
+(SP countables 8 and 84 = 1 a cycle) while no ALU works, nothing waits (wave wait, long and short sync 0), the TP and
+UCHE stall nothing -- and the sequencer works (countable 67): a wave that never gets its next instruction. Its scene
+shader YR/Toon is SP_FS_INSTRLEN 0x1cb (459 units, ~7,300 instructions, branch stack 3), far over the instruction
+cache (instr_cache_size 127), drawn among pipelines whose fragment shaders are 0x0c-0x51 units. Mesa works around a
+hardware bug for compute (fd6_compute.cc, turnip tu_dispatch; mesa issue 5892, MR 19023): "when prefetching a branch
+destination and there is a cache miss, when fetching from memory the HW bounds-checks the fetch against SP_CS_INSTRLEN,
+except when one of the two register contexts is active it accidentally fetches SP_FS_INSTRLEN from the other
+(inactive) context" -- nothing does the like for draws. If a fragment shader's fetch can be checked against the other
+context's (a short shader's) SP_FS_INSTRLEN, a branch target past it never arrives. With every fragment shader at
+least as long as the longest, no context holds a shorter one.
+
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -263,6 +263,29 @@
+
+    v->instrlen = DIV_ROUND_UP(instr_count, compiler->instr_align);
+
++   /* (hakios, the K40's Metal, 12-23 -- tools/mesa/metal/ir3-fs-instrlen-floor.patch) HAKIOS_IR3_FS_INSTRLEN=N: a
++    * fragment shader's INSTRLEN at least N units, the rest of it NOPs (below), so that no register context holds a
++    * fragment shader shorter than the longest one -- the a6xx instruction-fetch bounds check is suspected of reading
++    * the other context's SP_FS_INSTRLEN (Mesa's compute workaround, fd6_compute.cc, says it does for compute).
++    */
++   if (v->type == MESA_SHADER_FRAGMENT) {
++      static int fs_floor = -1;
++
++      if (fs_floor < 0) {
++         const char *e = getenv("HAKIOS_IR3_FS_INSTRLEN");
++         int n = e != NULL ? atoi(e) : 0;
++
++         if (n < 0 || n > 4096)
++            n = 0;
++         if (n != 0)
++            fprintf(stderr, "ir3: HAKIOS_IR3_FS_INSTRLEN=%d: every fragment shader padded with NOPs to at least "
++                    "%d x %u instructions\n", n, n, compiler->instr_align);
++         fs_floor = n;
++      }
++      if (v->instrlen < (unsigned)fs_floor)
++         v->instrlen = fs_floor;
++   }
++
+    /* Pad out with NOPs to instrlen, including at least 4 so that cffdump
+     * doesn't try to decode the following data as instructions (such as the
+     * next stage's shader in turnip)

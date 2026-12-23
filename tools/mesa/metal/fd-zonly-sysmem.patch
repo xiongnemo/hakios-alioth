@@ -1,0 +1,62 @@
+freedreno (the Metal tree only): HAKIOS_FDM_ZONLY_SYSMEM=1 -- a batch that draws into a depth (or depth/stencil) surface only, one sample, of 1 Mpx or more, rendered in sysmem (alioth_metal.m sets it for the boot-arg metal_zonly_sysmem=1). Off: as before.
+
+A shadow map. Yamanote's (Unity URP) is a 4096x2048 z32 pass of ~48 draws a frame; freedreno's autotune keeps it in
+GMEM (its samples-passed history says the pass is busy), where it is drawn as 33 bins of 384x688 -- each bin replays
+every draw that reaches it -- after a 0.6 ms binning pass, and each bin's depth is then written out (32 MB a frame).
+metal_gpu_trace=1 on the phone (12-23, 769 frames of the game): 7.35 ms a frame in GMEM; the same pass where the
+autotune had put it in sysmem: 2.3 ms. A pass without colour gains nothing from the tiles but the depth test's
+bandwidth, which LRZ and the depth cache cover in sysmem as well.
+
+This rule (fd_gmem_render_tiles, right after FD_DBG(SYSMEM)): a batch that draws, with HAKIOS_FDM_ZONLY_SYSMEM=1, no
+colour surface, a depth/stencil surface of one sample whose texture has one sample, a framebuffer of 1 Mpx (2^20
+pixels) or more, renders in sysmem -- unless hrs_gmem_needed (tools/mesa/fd-reopen-sysmem.patch) says it must stay in
+GMEM. The first four of each outcome and then every power of two are said through hakios_fd_trace (the boot-arg
+metal_fd_trace=1).
+
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -1060,6 +1060,44 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+    if (FD_DBG(SYSMEM))
+       sysmem = true;
+ 
++   /* (hakios, 12-23 -- the Metal tree only, tools/mesa/metal/fd-zonly-sysmem.patch) HAKIOS_FDM_ZONLY_SYSMEM=1
++    * (alioth_metal.m sets it for the boot-arg metal_zonly_sysmem=1): a batch that draws into a depth (or depth/
++    * stencil) surface only -- no colour surface, one sample -- of 1 Mpx or more, in sysmem. A shadow map: Yamanote's
++    * 4096x2048 z32 pass took 7.35 ms a frame in GMEM (33 bins of 384x688, each replaying the draws that reach it, a
++    * 0.6 ms binning pass, 32 MB of depth stored), 2.3 ms where the autotune had put it in sysmem (metal_gpu_trace=1,
++    * 12-23). A batch that must stay in GMEM (hrs_gmem_needed) stays. The first four of each outcome and then every
++    * power of two said through hakios_fd_trace (metal_fd_trace=1). Off: as before. */
++   if (!sysmem && !batch->nondraw && batch->num_draws && pfb->zsbuf && pfb->samples <= 1) {
++      static int zonly = -1;
++      extern void (*hakios_fd_trace)(const char *line);
++      bool colour = false;
++
++      if (zonly < 0) {
++         const char *e = getenv("HAKIOS_FDM_ZONLY_SYSMEM");
++
++         zonly = e != NULL && e[0] == '1';
++      }
++      for (unsigned i = 0; i < pfb->nr_cbufs; i++)
++         colour |= pfb->cbufs[i] != NULL;
++      if (zonly && !colour && pfb->zsbuf->nr_samples <= 1 && pfb->zsbuf->texture &&
++          pfb->zsbuf->texture->nr_samples <= 1 && (uint64_t)pfb->width * pfb->height >= (1u << 20)) {
++         static unsigned moved, kept;
++         enum fd_hakios_rs_why must = hrs_gmem_needed(batch);
++         unsigned n = must == FD_HRS_NONE ? ++moved : ++kept;
++
++         if (must == FD_HRS_NONE)
++            sysmem = true;
++         if (hakios_fd_trace && (n <= 4 || (n & (n - 1)) == 0)) {
++            char line[200];
++
++            snprintf(line, sizeof(line), "depth only: a %ux%u %s batch of %u draws: %s (%u such)", pfb->width,
++                     pfb->height, util_format_short_name(pipe_surface_format(pfb->zsbuf)), batch->num_draws,
++                     must == FD_HRS_NONE ? "rendered in sysmem" : "KEPT in GMEM (hrs_gmem_needed)", n);
++            hakios_fd_trace(line);
++         }
++      }
++   }
++
+    /* Layered rendering always needs bypass. */
+    for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
+       struct pipe_surface *psurf = pfb->cbufs[i];

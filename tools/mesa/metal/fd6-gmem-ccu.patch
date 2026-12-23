@@ -1,0 +1,30 @@
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_screen.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_screen.cc
+@@ -12,6 +12,7 @@
+ #include "drm-uapi/drm_fourcc.h"
+ #include "pipe/p_screen.h"
+ #include "util/format/u_format.h"
++#include <stdlib.h>
+ 
+ #include "fd6_blitter.h"
+ #include "fd6_context.h"
+@@ -178,6 +179,19 @@
+    } else {
+       gmem->depth_ccu_offset = 0;
+       gmem->color_ccu_offset = screen->gmemsize_bytes - color_cache_size_gmem;
++      /* (hakios, the K40's Metal, 2026-12-23) BINS END WHERE THE CCU'S COLOUR CACHE BEGINS. Left at the whole
++       * GMEM, layout_gmem() takes bins up to gmemsize_bytes, and a bin that fills it has its last
++       * color_cache_size_gmem bytes (48 KB on the A650) under the colour cache, which the 2D engine writes through
++       * -- fd6_resolve_tile()'s resolve of a format without an event blit (R11G11B10_FLOAT) among them. Yamanote
++       * Rush's second scene pass, 886x1918 at 4 samples with colour only, took 5x5 bins of 192x384 = exactly
++       * 1,179,648 bytes: the last 16 rows of every bin came out as 16x4 blocks of other pixels -- the strips of
++       * its first seconds, at every bin's edge (779x1688: 288x256 bins, the last 11 rows), gone once the game's
++       * dynamic resolution reached 673x1458, whose bins stop short of the cache. Turnip keeps its bins below
++       * the cache the same way (usable GMEM). HAKIOS_FD_GMEM_CCU=0 (boot-arg metal_gmem_ccu=0): as upstream.
++       */
++      const char *ccu = getenv("HAKIOS_FD_GMEM_CCU");
++      if (!(ccu && ccu[0] == '0'))
++         screen->gmemsize_bytes = gmem->color_ccu_offset;
+    }
+ 
+    /* Currently only FB_READ forces GMEM path, mostly because we'd have to

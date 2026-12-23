@@ -323,7 +323,44 @@ struct rwa_device {
     * tiled; rwa_texture_create says why). The default since 2026-12-23 (owner: what is fixed is the default);
     * HAKIOS_METAL_MSAA_UBWC=1 (alioth_metal.m metal_msaa_ubwc=1): compressed, as before */
    bool msaa_no_ubwc;
+
+   /* (2026-12-22, issue #11) HAKIOS_METAL_STENCIL_CLAMP=0 (alioth_metal.m metal_stencil_clamp=0): a stencil
+    * reference above 255 masked to its low byte, as until 12-22. By default it is clamped to 255, as Apple's Metal
+    * does (measured, metal2vulkan; System Check metal.stencil.ref): 259 tests and writes as 255, not 3. */
+   bool stencil_ref_mask;
+   /* (2026-12-22, issue #11) the back face's stencil state enabled whenever the stencil is (rwa_depth_stencil_create),
+    * so that back-facing triangles always test against the draw's BACK reference
+    * (-setStencilFrontReferenceValue:backReferenceValue:) -- what turnip and the other Metal layers program. The
+    * default since 2026-12-23 (System Check 47 metal.stencil.ref and metal.apple.stencil.refs passed with it on the
+    * phone); HAKIOS_METAL_STENCIL_TWOFACE=0 (alioth_metal.m metal_stencil_twoface=0): only when the two faces'
+    * descriptors differ, as before. */
+   bool stencil_twoface;
+   /* (2026-12-23, Yamanote Rush's missing UI) the vertex outputs moved to the slots the fragment stage reads them at,
+    * by the name both stages give them (link_varyings_by_name). The default since 2026-12-23 (the phone: the UI came
+    * back); HAKIOS_METAL_LINK_NAMES=0 (alioth_metal.m metal_link_names=0): each stage's own numbering, as before,
+    * and the pipelines that disagree said */
+   bool link_names;
+   /* (2026-12-23, Yamanote Rush's frame rate) HAKIOS_METAL_DRAW_PHASES=1 (alioth_metal.m metal_draw_phases=1): a
+    * draw's processor time inside rwa_render_draw summed by phase, RWA_DP_* (air_metal.h; [RWA_DP_DRAWS] a count, the
+    * rest ns), until rwa_device_draw_phases takes them. metal_stats=1 says 55-85 us a draw "in the library" in its
+    * scenes, and 60 frames a second leave ~20 us: this says which part. Off, a phase costs one branch (phase_mark).
+    * The clock is the one this file's other times read (os_time_get_nano: CLOCK_MONOTONIC, which Darwin's libc
+    * counts in whole microseconds) -- so a phase shorter than that is right as an average over many draws only, and
+    * an average over thousands is what the K40's line says. */
+   bool draw_phases;
+   uint64_t draw_phase[RWA_DP_N];
 };
+
+/* (2026-12-23) HAKIOS_METAL_DRAW_PHASES=1: the time since *mark added to phase `which` and the mark moved to now -- the
+ * caller tests rwa_device.draw_phases first, so that with the switch off a phase is one branch and no clock read */
+static inline void
+phase_mark(struct rwa_device *device, unsigned which, uint64_t *mark)
+{
+   uint64_t now = os_time_get_nano();
+
+   device->draw_phase[which] += now - *mark;
+   *mark = now;
+}
 
 /* (2026-12-09, W10 P0.3) every entry of rwa_device.held unknown: the next bind of each slot is made, and not the same */
 static void
@@ -1743,6 +1780,14 @@ device_switches(struct rwa_device *device)
    device->mixed_sizes = e && e[0] == '1';
    e = getenv("HAKIOS_METAL_MSAA_UBWC");     /* (2026-12-23: rwa_device.msaa_no_ubwc, off with "1" only) */
    device->msaa_no_ubwc = !(e && e[0] == '1');
+   e = getenv("HAKIOS_METAL_STENCIL_CLAMP");     /* (2026-12-22: rwa_device.stencil_ref_mask, on with "0" only) */
+   device->stencil_ref_mask = e && e[0] == '0';
+   e = getenv("HAKIOS_METAL_STENCIL_TWOFACE");   /* (rwa_device.stencil_twoface; 2026-12-23: off with "0" only) */
+   device->stencil_twoface = !(e && e[0] == '0');
+   e = getenv("HAKIOS_METAL_LINK_NAMES");     /* (2026-12-23: rwa_device.link_names) */
+   device->link_names = !(e && e[0] == '0');   /* (12-23: on unless "0") */
+   e = getenv("HAKIOS_METAL_DRAW_PHASES");    /* (2026-12-23: rwa_device.draw_phases, a diagnostic) */
+   device->draw_phases = e && e[0] == '1';
 }
 
 struct rwa_device *
@@ -4906,6 +4951,85 @@ varyings_agree(const struct air_shader_info *vinfo, const struct air_shader_info
    return true;
 }
 
+/*
+ * (2026-12-23, Yamanote Rush's title screen: a button's label, the scrolling board and a panel missing) THE TWO
+ * STAGES LINKED BY NAME -- docs/air.md's "a pipeline-time link step assigns the same VARYING_SLOT_VAR* to the same
+ * name on both sides", written down and never done. Each stage numbers its own varyings in the order it declares
+ * them (air_to_nir.c translate_input / translate_output), so a fragment stage that reads some of the vertex outputs
+ * with a gap between them reads the wrong ones. Unity's UI/Default with a RectMask2D (UNITY_UI_CLIP_RECT): the vertex
+ * stage writes COLOR0, TEXCOORD0, TEXCOORD1 (the world position) and TEXCOORD2 (the clip mask) at VAR0..VAR3, the
+ * fragment stage reads COLOR0, TEXCOORD0 and TEXCOORD2 -- at VAR2, where the vertex stage put the world position: the
+ * mask's arithmetic came out 0 and every clipped element was drawn with alpha 0. Metal links by the name both give it
+ * ([[user(...)]] / generated(...)), and so does this: each vertex output takes the slot of the fragment input of its
+ * name, the outputs no fragment input names the slots left over. On the pipeline's own clone of the vertex stage
+ * (translate_cached), before make_stage_cso lowers it. `apply` false: nothing changed, only counted. Returns how many
+ * outputs move (0: the two already agree), or -1 when they cannot be placed; `first` gets the first that moves.
+ */
+static int
+link_varyings_by_name(nir_shader *vs, struct air_shader_info *vinfo, const struct air_shader_info *finfo, bool apply,
+                      char *first, size_t first_size)
+{
+   int to[32];
+   bool taken[32] = { false };
+   int moved = 0;
+
+   for (unsigned s = 0; s < 32; s++)
+      to[s] = -1;
+   for (unsigned i = 0; i < finfo->num_varyings; i++) {
+      unsigned s = finfo->varyings[i].slot - VARYING_SLOT_VAR0;
+      if (s < 32)
+         taken[s] = true;
+   }
+   for (unsigned k = 0; k < vinfo->num_varyings; k++) {
+      const struct air_varying *out = &vinfo->varyings[k];
+      unsigned s = out->slot - VARYING_SLOT_VAR0;
+      if (s >= 32 || !out->link)
+         continue;
+      for (unsigned i = 0; i < finfo->num_varyings; i++) {
+         const struct air_varying *in = &finfo->varyings[i];
+         if (in->link && !strcmp(in->link, out->link) && in->slot - VARYING_SLOT_VAR0 < 32) {
+            to[s] = (int)(in->slot - VARYING_SLOT_VAR0);
+            break;
+         }
+      }
+   }
+   unsigned next = 0;
+   for (unsigned k = 0; k < vinfo->num_varyings; k++) {
+      unsigned s = vinfo->varyings[k].slot - VARYING_SLOT_VAR0;
+      if (s >= 32 || to[s] >= 0)
+         continue;
+      while (next < 32 && taken[next])
+         next++;
+      if (next >= 32)
+         return -1;
+      to[s] = (int)next;
+      taken[next] = true;
+   }
+   for (unsigned k = 0; k < vinfo->num_varyings; k++) {
+      unsigned s = vinfo->varyings[k].slot - VARYING_SLOT_VAR0;
+      if (s >= 32 || to[s] == (int)s)
+         continue;
+      if (moved++ == 0 && first)
+         snprintf(first, first_size, "%s from varying %u to %d", vinfo->varyings[k].link ? vinfo->varyings[k].link
+                  : "(unnamed)", s, to[s]);
+   }
+   if (!apply || moved == 0)
+      return moved;
+   nir_foreach_shader_out_variable(var, vs) {
+      if (var->data.location < VARYING_SLOT_VAR0 || var->data.location >= VARYING_SLOT_VAR0 + 32)
+         continue;
+      int t = to[var->data.location - VARYING_SLOT_VAR0];
+      if (t >= 0)
+         var->data.location = VARYING_SLOT_VAR0 + t;
+   }
+   for (unsigned k = 0; k < vinfo->num_varyings; k++) {
+      unsigned s = vinfo->varyings[k].slot - VARYING_SLOT_VAR0;
+      if (s < 32 && to[s] >= 0)
+         vinfo->varyings[k].slot = VARYING_SLOT_VAR0 + to[s];
+   }
+   return moved;
+}
+
 static struct rwa_compute *
 compute_create(struct rwa_device *device, const void *bitcode, size_t size,
                const char *entry, struct rwa_stage_constants *given, struct rwa_compute_info *info,
@@ -5912,6 +6036,10 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
    /* (the K40's, 11-16) a keep_bound draw's fragment or vertex stage: its views and samplers stay bound and are bound
     * only where they differ (rwa_device.kept); any other binding of those stages forgets what was kept first */
    int k = stage == PIPE_SHADER_FRAGMENT ? 0 : stage == PIPE_SHADER_VERTEX ? 1 : -1;
+   /* (2026-12-23) HAKIOS_METAL_DRAW_PHASES=1: a draw's stage timed in two, its walk of the resources (the constant
+    * buffers set inside it) and the binds after it (RWA_DP_STAGE_WALK, _BIND; rwa_render_draw times the rest) */
+   const bool phases = k >= 0 && device->draw_phases;
+   uint64_t mark = phases ? os_time_get_nano() : 0;
 
    if (k >= 0 && !keep)
       kept_drop_stage(device, (unsigned)k);
@@ -6237,6 +6365,8 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       }
       num_samplers = MAX2(num_samplers, i + 1);
    }
+   if (phases)
+      phase_mark(device, RWA_DP_STAGE_WALK, &mark);
 
    if (num_ssbo) {
       /* (2026-12-09, W10 P0.3) a draw's stage: whether the context holds these shader buffers already, the same
@@ -6333,6 +6463,8 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
 
    bound->num_ssbo = num_ssbo;
    bound->num_images = keep_images ? 0 : num_images;   /* (W11 A2: kept images are left bound, as kept views) */
+   if (phases)
+      phase_mark(device, RWA_DP_STAGE_BIND, &mark);
    return 0;
 }
 
@@ -7447,8 +7579,13 @@ rwa_depth_stencil_create(struct rwa_device *device,
     */
    dsa.stencil[0].enabled = stencil_face_does_anything(&state->front) ||
                             stencil_face_does_anything(&state->back);
+   /* (2026-12-22, issue #11; the default since 12-23, rwa_device.stencil_twoface) the second bit whenever the first.
+    * The reference is the draw's and not the state's -- two faces alike here may still be drawn with two references
+    * -- and fd6 gives back faces their own reference (RB_STENCILREF.BFREF) only with STENCIL_ENABLE_BF set
+    * (fd6_zsa.cc), which this bit is. */
    dsa.stencil[1].enabled = dsa.stencil[0].enabled &&
-                            memcmp(&state->front, &state->back, sizeof(state->front)) != 0;
+                            (device->stencil_twoface ||
+                             memcmp(&state->front, &state->back, sizeof(state->front)) != 0);
 
    struct rwa_depth_stencil *ds = calloc(1, sizeof(*ds));
    if (!ds) {
@@ -9682,6 +9819,26 @@ render_create(struct rwa_device *device,
             fragment_given->refused = 1;
          goto fail;
       }
+      /* (2026-12-23) the two stages linked by name (link_varyings_by_name): by default the vertex outputs are moved;
+       * with metal_link_names=0 (HAKIOS_METAL_LINK_NAMES=0) the pipelines whose stages disagree are only said (the
+       * first four, then every power of two) */
+      if (fragment_bitcode) {
+         static unsigned said;
+         char first[160] = "";
+         int moved = link_varyings_by_name(vs, &render->vinfo, &render->finfo, device->link_names, first,
+                                           sizeof(first));
+         if (moved != 0) {
+            unsigned n = __atomic_add_fetch(&said, 1, __ATOMIC_RELAXED);
+            if (n <= 4 || (n & (n - 1)) == 0)
+               console_line("metal: varyings by name: pipeline %s / %s (#%u): %d vertex output%s %s (first: %s)\n",
+                            vertex_entry ? vertex_entry : "(vertex)", fragment_entry ? fragment_entry : "(fragment)",
+                            n, moved < 0 ? 0 : moved, moved == 1 ? "" : "s",
+                            moved < 0 ? "cannot be placed in 32 slots, left as they were"
+                            : device->link_names ? "moved to the fragment stage's slots"
+                            : "in the wrong slot for the fragment stage, left there (metal_link_names=0)",
+                            first[0] ? first : "-");
+         }
+      }
       /*
        * The vertex attributes, which used to be the end of this road: a shader with a
        * [[stage_in]] input was refused by name because the contract carried no layout,
@@ -10111,6 +10268,17 @@ rwa_device_bind_counts(struct rwa_device *device, uint64_t *out, unsigned n)
    return filled;
 }
 
+/* (2026-12-23) air_metal.h; summed under the caller's lock (rwa_render_draw, bind_stage), so read under it */
+unsigned
+rwa_device_draw_phases(struct rwa_device *device, uint64_t *out, unsigned n)
+{
+   unsigned filled = MIN2(n, (unsigned)RWA_DP_N);
+
+   for (unsigned i = 0; i < filled; i++)
+      out[i] = device ? __atomic_exchange_n(&device->draw_phase[i], 0, __ATOMIC_RELAXED) : 0;
+   return filled;
+}
+
 /* (the K40's, 11-16) the caller's lock (air_metal.h) */
 void
 rwa_device_set_lock(struct rwa_device *device, void (*lock)(void *), void (*unlock)(void *), void *context)
@@ -10242,6 +10410,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       say(why, why_size, "a draw with no description");
       return -1;
    }
+   /* (2026-12-23) HAKIOS_METAL_DRAW_PHASES=1: this draw's phases timed, each from the end of the one before
+    * (rwa_device.draw_phases, RWA_DP_*; the two stages' binding is bind_stage's own two) */
+   const bool phases = device->draw_phases;
+   uint64_t mark = phases ? os_time_get_nano() : 0;
    /* (the K40's, 11-18) A pipeline's first draw waits for its stages' compile -- freedreno's initial variants, on the
     * ir3q threads -- WITHOUT the caller's lock. Inside the draw it waited holding it (ir3_get_shader, from fd6's
     * program emit), and every other thread's Metal call stood behind it: metal_stats "the library's lock held
@@ -10257,6 +10429,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       if (device->lock)
          device->lock(device->lock_context);
       render->stages_ready = true;
+      if (phases)
+         phase_mark(device, RWA_DP_COMPILE_WAIT, &mark);
    }
    /* The attachments of the pass must be the attachments the pipeline was compiled for:
     * Metal requires the render pass descriptor's colour formats to match the pipeline
@@ -10633,6 +10807,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       if (draw->render_height && draw->render_height < h)
          h = draw->render_height;
    }
+   if (phases)
+      phase_mark(device, RWA_DP_CHECKS, &mark);
 
 
    /* Everything each stage declares has to be bound, the same check a dispatch makes.
@@ -10657,6 +10833,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                                why_size)) != 0)
          return -1;
    }
+   if (phases)
+      phase_mark(device, RWA_DP_BIND_CHECKS, &mark);
 
    /* The framebuffer, from the caller's own textures. create_surface wants a context,
     * so it is a draw-time cost and not a pipeline one, and it is released again below
@@ -10699,6 +10877,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       fb.zsbuf = zsurf;
    }
    pipe->set_framebuffer_state(pipe, &fb);
+   if (phases)
+      phase_mark(device, RWA_DP_FRAMEBUFFER, &mark);
 
    /* The viewport, and now its z as well. Gallium's window depth is
     * clip_z/w * scale[2] + translate[2], and with clip_halfz (the rasterizer state
@@ -10783,11 +10963,16 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    }
    /* Metal keeps the reference value on the encoder and not in the state object, so it
     * is set per draw. Gallium's is one byte per face, which is the stencil buffer's
-    * width; Metal's is a uint32 and only those bits can match anything.
+    * width; Metal's is a uint32.
+    *
+    * (2026-12-22, issue #11) CLAMPED to 255, as Apple's Metal does (measured: metal2vulkan; System Check
+    * metal.stencil.ref) -- a reference of 259 tests and replaces as 255. It was masked to the low byte, which made 259
+    * a 3. HAKIOS_METAL_STENCIL_CLAMP=0 (rwa_device.stencil_ref_mask): masked, as before.
     */
+   unsigned ref_front = draw->stencil_reference[0], ref_back = draw->stencil_reference[1];
    struct pipe_stencil_ref sref = {
-      .ref_value = { (uint8_t)(draw->stencil_reference[0] & 0xff),
-                     (uint8_t)(draw->stencil_reference[1] & 0xff) } };
+      .ref_value = { (uint8_t)(device->stencil_ref_mask ? ref_front & 0xff : MIN2(ref_front, 255u)),
+                     (uint8_t)(device->stencil_ref_mask ? ref_back & 0xff : MIN2(ref_back, 255u)) } };
    if (!device->bound.stencil_ref_set || memcmp(&device->bound.stencil_ref, &sref, sizeof(sref))) {
       pipe->set_stencil_ref(pipe, sref);
       device->bound.stencil_ref = sref;
@@ -10892,6 +11077,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       pipe->bind_fs_state(pipe, render->fs_cso);
       device->bound.fs = render->fs_cso;
    }
+   if (phases)
+      phase_mark(device, RWA_DP_STATE, &mark);
 
    /*
     * The vertex state, bound on BOTH paths and never NULL.
@@ -10993,6 +11180,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       device->held_vb_known = true;
       pipe->set_vertex_buffers(pipe, nvb, vbs);
    }
+   if (phases)
+      phase_mark(device, RWA_DP_VERTEX_BUFFERS, &mark);
 
    struct rwa_bound fbound = { 0 }, vbound = { 0 };
    struct pipe_sampler_view *sw_fetch[8] = { 0 };   /* (12-09: softpipe's framebuffer fetch, below) */
@@ -11016,6 +11205,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       if (!render->generated_vertex)
          sw_bind_constant_data(device, PIPE_SHADER_VERTEX, render->sw_vs);
    }
+   if (phases)
+      mark = os_time_get_nano();   /* (2026-12-23: the stages' time is bind_stage's own two phases) */
 
    /* clear_color NULL is MTLLoadActionLoad: keep what the attachment holds. A pointer
     * to four floats is MTLLoadActionClear, and the union is filled from them -- as
@@ -11159,7 +11350,11 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          .stride = 0,
          .draw_count = 1,
       };
+      if (phases)
+         phase_mark(device, RWA_DP_REST, &mark);   /* (2026-12-23: the clears, and softpipe's fetch copies) */
       pipe->draw_vbo(pipe, &info, 0, indirect ? &ind : NULL, &sc, 1);
+      if (phases)
+         phase_mark(device, RWA_DP_DRAW_VBO, &mark);
    }
 
    /* Waited for here, on the same grounds as a dispatch: a picture that was never drawn
@@ -11197,6 +11392,10 @@ unbind:
     */
    if (!draw->keep_bound)
       pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
+   if (phases) {
+      phase_mark(device, RWA_DP_REST, &mark);   /* (2026-12-23: the wait, none for keep_bound, and the unbinding) */
+      device->draw_phase[RWA_DP_DRAWS]++;
+   }
    return rc;
 }
 
@@ -11337,6 +11536,284 @@ rwa_texture_discard(struct rwa_device *device, struct rwa_texture *texture, char
    if (texture->imported || !device->pipe->invalidate_resource)
       return 0;     /* (someone else's memory is kept; a driver without the call stores everything) */
    device->pipe->invalidate_resource(device->pipe, texture->res);
+   return 0;
+}
+
+/*
+ * (2026-12-22, issue #11) air_metal.h. A NEW TEXTURE READ AS ZEROS. Apple's new textures read as zeros before their
+ * first write (measured: metal2vulkan fresh_contents.rs); ours get memory freedreno's BO cache or the kernel's kept
+ * buffers held for an earlier owner, with that owner's pixels in it -- only memory new from the kernel is zeroed.
+ * Every level and slice of the resource is set to zero bytes, which every format reads as zero (0.0, 0, depth 0,
+ * stencil 0):
+ *   - by the GPU, Gallium's clear_texture, where fd6 can: one sample, its 2D engine in a batch of its own, flushed by
+ *     itself (fd6_blitter.cc fd6_clear_texture; a separate stencil plane too); several samples, u_blitter's clear draw
+ *     (fd6 hands them to u_default_clear_texture). Either is ordered before any later use of the texture by
+ *     freedreno's tracking of the batch that writes it, and marks the resource written, so a read through a map
+ *     blits it instead of handing back a staging buffer nobody filled (freedreno_resource.c drops PIPE_MAP_READ for
+ *     a resource never written);
+ *   - by the processor through a map, for a compressed format (fd6's 2D engine is not asked to write blocks) and on a
+ *     screen with no clear_texture.
+ * A texture over someone else's memory (an IOSurface) is left as it is. 0, or -1 and why.
+ */
+int
+rwa_texture_zero(struct rwa_texture *texture, char *why, size_t why_size)
+{
+   static const uint8_t zero[16];   /* one texel or block of any format here, as zero bytes */
+
+   if (!texture || !texture->res) {
+      say(why, why_size, "no texture to set to zero");
+      return -1;
+   }
+   if (texture->imported)
+      return 0;
+
+   struct pipe_context *pipe = texture->device->pipe;
+   struct pipe_resource *res = texture->res;
+   bool by_map = util_format_is_compressed(res->format) || !pipe->clear_texture;
+
+   if (by_map && res->nr_samples > 1) {
+      say(why, why_size, "a %u-sample %s texture cannot be set to zero: this screen has no clear_texture and a "
+                         "multisample texture is not mapped", res->nr_samples, texture->format_name);
+      return -1;
+   }
+   for (unsigned level = 0; level <= res->last_level; level++) {
+      unsigned w = u_minify(res->width0, level), h = u_minify(res->height0, level);
+      unsigned layers = res->target == PIPE_TEXTURE_3D ? u_minify(res->depth0, level) : res->array_size;
+      struct pipe_box box;
+
+      if (!by_map) {
+         /* (clear_texture's box takes the slices in z for every target, a 1D array's too, as st/mesa gives them) */
+         u_box_3d(0, 0, 0, w, h, layers, &box);
+         pipe->clear_texture(pipe, res, level, &box, zero);
+         continue;
+      }
+      /* (a slice at a time, in y for a 1D array as a map takes it: texture_box says why) */
+      for (unsigned z = 0; z < layers; z++) {
+         struct pipe_transfer *xfer = NULL;
+         uint8_t *map;
+
+         if (res->target == PIPE_TEXTURE_1D_ARRAY)
+            u_box_2d(0, z, w, 1, &box);
+         else
+            u_box_3d(0, 0, z, w, h, 1, &box);
+         map = pipe->texture_map(pipe, res, level, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE, &box, &xfer);
+         if (!map || !xfer) {
+            say(why, why_size, "level %u slice %u of a %s texture could not be mapped to set it to zero", level, z,
+                texture->format_name);
+            return -1;
+         }
+         size_t row = util_format_get_stride(res->format, box.width);
+         unsigned rows = util_format_get_nblocksy(res->format, box.height);
+
+         for (unsigned y = 0; y < rows; y++)
+            memset(map + (size_t)y * xfer->stride, 0, row);
+         pipe->texture_unmap(pipe, xfer);
+      }
+   }
+   return 0;
+}
+
+/*
+ * (2026-12-23, System Check 47 metal.apple.ds.copy and metal.apple.stencil.masks) What one aspect of a depth/stencil
+ * texture's texel is in Metal's blit layout, and whether this texture has it: the bytes a texel takes (0 and why when
+ * it is refused). A Stencil8 attachment is a Depth32Float_Stencil8 underneath (texture_of_shape) whose depth is no
+ * aspect of it.
+ */
+static unsigned
+aspect_bytes(const struct rwa_texture *texture, unsigned aspect, char *why, size_t why_size)
+{
+   enum pipe_format format = texture->res->format;
+
+   if (!format_is_depth_stencil(format)) {
+      say(why, why_size, "%s is a colour format and has no depth or stencil aspect; its texels go through "
+                         "rwa_texture_read and _write", texture->format_name);
+      return 0;
+   }
+   if (texture->res->nr_samples > 1 || texture->tile_only_samples > 1) {
+      say(why, why_size, "an aspect of a multisample %s texture: Metal copies none to or from a buffer",
+          texture->format_name);
+      return 0;
+   }
+   if (aspect == RWA_ASPECT_STENCIL) {
+      if (!format_has_stencil(format)) {
+         say(why, why_size, "the stencil of a %s texture, which has only a depth aspect", texture->format_name);
+         return 0;
+      }
+      return 1;
+   }
+   if (aspect != RWA_ASPECT_DEPTH) {
+      say(why, why_size, "aspect %u is neither the depth (%u) nor the stencil (%u)", aspect, RWA_ASPECT_DEPTH,
+          RWA_ASPECT_STENCIL);
+      return 0;
+   }
+   if (!format_has_depth(format) || texture->shape.pixel_format == METAL_STENCIL8) {
+      say(why, why_size, "the depth of a %s texture, which has only a stencil aspect", texture->format_name);
+      return 0;
+   }
+   switch (format) {
+   case PIPE_FORMAT_Z16_UNORM:
+      return 2;
+   case PIPE_FORMAT_Z32_FLOAT:
+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
+      return 4;
+   default:
+      say(why, why_size, "the depth of %s (%s here), which Metal's blits on this device have no layout for",
+          texture->format_name, util_format_short_name(format));
+      return 0;
+   }
+}
+
+/*
+ * (2026-12-23) air_metal.h. Both directions in one: the texture mapped a slice at a time (freedreno's transfer helper
+ * maps a Z32_FLOAT_S8X24_UINT -- kept as a depth resource and a separate stencil one -- one slice per map, interleaving
+ * the two for it and taking them apart again at the unmap), and each row's aspect copied by Mesa's own packers:
+ *   - a format of one aspect (Z16_UNORM, Z32_FLOAT, S8_UINT) is Metal's layout byte for byte;
+ *   - Z32_FLOAT_S8X24_UINT's depth is the float of each 8-byte texel and its stencil the low byte of the next word
+ *     (util_format's z32_float_s8x24_uint packers write only their own word, so the other aspect stays).
+ * A write of one aspect of a combined format maps for READ and WRITE, so that the other aspect of the region comes
+ * back as it was; of a one-aspect format, for WRITE alone (the region is all replaced).
+ */
+static int
+texture_aspect_copy(struct rwa_texture *texture, unsigned level, unsigned layer, const unsigned origin[3],
+                    const unsigned size[3], unsigned aspect, uint8_t *bytes, size_t stride, size_t image, bool write,
+                    char *why, size_t why_size)
+{
+   struct pipe_context *pipe = texture->device->pipe;
+   enum pipe_format format = texture->res->format;
+   struct pipe_box box;
+
+   if (!bytes) {
+      say(why, why_size, "no bytes to copy an aspect of a texture %s", write ? "from" : "into");
+      return -1;
+   }
+   unsigned per = aspect_bytes(texture, aspect, why, why_size);
+   if (!per || !texture_box(texture, level, layer, origin, size, &box, why, why_size))
+      return -1;
+
+   size_t row = stride ? stride : (size_t)box.width * per;
+   if (row < (size_t)box.width * per) {
+      say(why, why_size, "%zu bytes per row for %u texels of %u bytes each", row, box.width, per);
+      return -1;
+   }
+   size_t slice = image ? image : row * box.height;
+   bool both = format_has_depth(format) && format_has_stencil(format);
+   bool whole = !both || util_format_get_blocksize(format) == per;   /* (this aspect is the texel, byte for byte) */
+   const struct util_format_unpack_description *unpack = util_format_unpack_description(format);
+   const struct util_format_pack_description *pack = util_format_pack_description(format);
+
+   if (!whole && (aspect == RWA_ASPECT_DEPTH ? !unpack->unpack_z_float || !pack->pack_z_float
+                                             : !unpack->unpack_s_8uint || !pack->pack_s_8uint)) {
+      say(why, why_size, "Mesa has no packer for the %s aspect of %s", aspect == RWA_ASPECT_DEPTH ? "depth" : "stencil",
+          texture->format_name);
+      return -1;
+   }
+   unsigned usage = !write ? PIPE_MAP_READ : both ? PIPE_MAP_READ | PIPE_MAP_WRITE
+                                                  : PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE;
+
+   for (int z = 0; z < box.depth; z++) {
+      struct pipe_box one = box;
+      struct pipe_transfer *xfer = NULL;
+
+      one.z = box.z + z;
+      one.depth = 1;
+      uint8_t *map = pipe->texture_map(pipe, texture->res, res_level(texture, level), usage, &one, &xfer);
+      if (!map || !xfer) {
+         say(why, why_size, "the GPU driver would not map a %ux%u region of this %s texture for the processor",
+             box.width, box.height, texture->format_name);
+         return -1;
+      }
+      for (int y = 0; y < box.height; y++) {
+         uint8_t *texels = map + (size_t)y * xfer->stride;
+         uint8_t *caller = bytes + (size_t)z * slice + (size_t)y * row;
+
+         if (whole) {
+            /* (a one-aspect format, or a stencil of S8_UINT: the bytes are Metal's) */
+            if (write)
+               memcpy(texels, caller, (size_t)box.width * per);
+            else
+               memcpy(caller, texels, (size_t)box.width * per);
+         } else if (aspect == RWA_ASPECT_DEPTH) {
+            if (write)
+               pack->pack_z_float(texels, 0, (const float *)caller, 0, box.width, 1);
+            else
+               unpack->unpack_z_float((float *)caller, 0, texels, 0, box.width, 1);
+         } else {
+            if (write)
+               pack->pack_s_8uint(texels, 0, caller, 0, box.width, 1);
+            else
+               unpack->unpack_s_8uint(caller, 0, texels, 0, box.width, 1);
+         }
+      }
+      pipe->texture_unmap(pipe, xfer);
+   }
+   return 0;
+}
+
+int
+rwa_texture_aspect_read(struct rwa_texture *texture, unsigned level, unsigned layer, const unsigned origin[3],
+                        const unsigned size[3], unsigned aspect, void *bytes, size_t stride, size_t image,
+                        char *why, size_t why_size)
+{
+   if (!texture || !texture->res) {
+      say(why, why_size, "no texture to read an aspect of");
+      return -1;
+   }
+   return texture_aspect_copy(texture, level, layer, origin, size, aspect, bytes, stride, image, false, why,
+                              why_size);
+}
+
+int
+rwa_texture_aspect_write(struct rwa_texture *texture, unsigned level, unsigned layer, const unsigned origin[3],
+                         const unsigned size[3], unsigned aspect, const void *bytes, size_t stride, size_t image,
+                         char *why, size_t why_size)
+{
+   if (!texture || !texture->res) {
+      say(why, why_size, "no texture to write an aspect of");
+      return -1;
+   }
+   return texture_aspect_copy(texture, level, layer, origin, size, aspect, (uint8_t *)bytes, stride, image, true,
+                              why, why_size);
+}
+
+/*
+ * (2026-12-23) air_metal.h. freedreno 25.0.7 clears a new UBWC resource's flags itself, but lazily: realloc_bo sets
+ * needs_ubwc_clear for every new one (its memory may be a recycled BO, whose flags the hardware misreads), and the
+ * first batch that WRITES the resource clears them in its prologue (fd_batch_write_prep, fd6_clear_ubwc) -- before
+ * that batch's tile loads, so a pass that loads a new texture is safe. A read before any write is not: sampled, read
+ * back, or a copy's source, it decodes the earlier owner's flags. So here the resource is written once, at once: its
+ * first texel set to zero bytes by clear_texture (fd6's 2D engine in a batch of its own, flushed; u_blitter's clear for
+ * a multisample one), which is a write freedreno clears the flags before. Whether it is UBWC at all is the screen's
+ * answer (PIPE_RESOURCE_PARAM_MODIFIER: DRM_FORMAT_MOD_QCOM_COMPRESSED); any other texture is left alone.
+ */
+int
+rwa_texture_ubwc_clear(struct rwa_texture *texture, char *why, size_t why_size)
+{
+   static const uint8_t zero[16];   /* (one texel of any format here, as rwa_texture_zero's) */
+
+   if (!texture || !texture->res) {
+      say(why, why_size, "no texture to clear the UBWC flags of");
+      return -1;
+   }
+   struct rwa_device *device = texture->device;
+   struct pipe_resource *res = texture->res;
+   uint64_t modifier = 0;
+
+   if (texture->imported || device->software || !device->screen->resource_get_param || !device->pipe->clear_texture ||
+       util_format_is_compressed(res->format))
+      return 0;
+#ifdef DRM_FORMAT_MOD_QCOM_COMPRESSED
+   if (!device->screen->resource_get_param(device->screen, device->pipe, res, 0, 0, 0, PIPE_RESOURCE_PARAM_MODIFIER,
+                                           0, &modifier) ||
+       modifier != DRM_FORMAT_MOD_QCOM_COMPRESSED)
+      return 0;
+
+   struct pipe_box box;
+
+   u_box_3d(0, 0, 0, 1, 1, 1, &box);
+   device->pipe->clear_texture(device->pipe, res, 0, &box, zero);
+#else
+   (void)modifier;
+#endif
    return 0;
 }
 
