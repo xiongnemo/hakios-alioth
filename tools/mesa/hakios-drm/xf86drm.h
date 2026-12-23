@@ -15,6 +15,11 @@
 
 #include "drm-uapi/drm.h"
 
+/* (2026-12-23: Turnip, Mesa's Vulkan driver, is C++ and includes this too -- C names, as libdrm's own header gives) */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define DRM_NODE_PRIMARY        0
 #define DRM_NODE_RENDER         2
 #define DRM_CLOEXEC             O_CLOEXEC
@@ -53,6 +58,21 @@ int drmSyncobjHandleToFD(int fd, uint32_t handle, int *obj_fd);
 int drmSyncobjImportSyncFile(int fd, uint32_t handle, int sync_file_fd);
 int drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file_fd);
 
+/*
+ * (2026-12-23) The rest of libdrm's sync objects, which Mesa's Vulkan runtime (vk_drm_syncobj.c) and Turnip
+ * (tu_knl_drm.cc) call. The kernel has no sync objects: built with HAKIOS_DRM_TURNIP (Turnip, an experiment:
+ * tools/mk-mesa-metal.sh TURNIP=1) they are made in the process over the kernel's fences, hakios.drm.sync.c, the ones
+ * above as well; without it (freedreno's Gallium driver, which uses none of them) the ones above fail with ENOSYS and
+ * these are not there. Prototypes as libdrm's. drmGetCap() says no timelines: Turnip makes its own then.
+ */
+int drmSyncobjSignal(int fd, const uint32_t *handles, uint32_t handle_count);
+int drmSyncobjTimelineSignal(int fd, const uint32_t *handles, uint64_t *points, uint32_t handle_count);
+int drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles, int64_t timeout_nsec, unsigned flags,
+    uint32_t *first_signaled);
+int drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points, unsigned num_handles, int64_t timeout_nsec,
+    unsigned flags, uint32_t *first_signaled);
+int drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points, uint32_t handle_count);
+
 /* Not libdrm's: a buffer's memory in this process, in place of mmap() on the device (freedreno_bo.c is patched to call these). */
 void *hakios_drm_map(int fd, uint32_t handle, uint64_t size);
 void hakios_drm_unmap(int fd, uint32_t handle, void *address);
@@ -83,5 +103,22 @@ int hakios_drm_fence_times(int fd, uint32_t fence, uint64_t *start, uint64_t *en
  * `after` up to `upto` (0 and *first, or -1 when none of the last 256 is in that range) */
 uint32_t hakios_drm_last_fence(void);
 int hakios_drm_first_fence_after(uint32_t after, uint32_t upto, uint32_t *first);
+
+/*
+ * (2026-12-23, HAKIOS_DRM_TURNIP only) Between hakios.drm.c and hakios.drm.sync.c. A submission of Turnip's, Linux's
+ * struct drm_msm_gem_submit, goes through hakios_drm_sync_submit() (its sync objects, a submission of no command
+ * buffers, one of more than the kernel takes at once), which hands what goes to the kernel to
+ * hakios_drm_kernel_submit(): the kernel's call, the process's own fence noted, the .rd dump (hkdrm_rd=), as
+ * drmCommandWriteRead() does for freedreno. hakios_drm_kernel_wait(): wait at most ns nanoseconds for the kernel's
+ * fence (DRM_MSM_WAIT_FENCE). All three: 0, or an errno (ETIMEDOUT: not done in the time; EINVAL: a fence not given
+ * out yet; EIO: lost when the hung GPU was brought back).
+ */
+int hakios_drm_sync_submit(void *submit, unsigned long size);
+int hakios_drm_kernel_submit(void *submit, unsigned long size);
+int hakios_drm_kernel_wait(uint32_t fence, uint64_t ns);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

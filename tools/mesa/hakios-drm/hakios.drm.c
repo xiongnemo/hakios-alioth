@@ -451,6 +451,57 @@ rd_dump(const struct rd_submit *submit)
 	pthread_mutex_unlock(&rd_lock);
 }
 
+#ifdef HAKIOS_DRM_TURNIP
+/*
+ * (2026-12-23) Turnip, Mesa's Vulkan driver (an experiment: tools/mk-mesa-metal.sh TURNIP=1), has this file built into
+ * it with HAKIOS_DRM_TURNIP; freedreno's Gallium driver never sees what is below. Turnip's submissions carry DRM sync
+ * objects the kernel has not got: drmCommandWriteRead() hands them to hakios.drm.sync.c, which gives what goes to the
+ * kernel back to this, the kernel's call as freedreno's submissions make it, with the same two things after it.
+ */
+#include <time.h>
+
+#define HAKIOS_MSM_WAIT_FENCE   0x07
+
+int
+hakios_drm_kernel_submit(void *submit, unsigned long size)
+{
+	int error = call((unsigned)(DRM_COMMAND_BASE + HAKIOS_MSM_GEM_SUBMIT), submit, size);
+
+	if (error == 0 && size >= 2 * sizeof(uint32_t)) {
+		own_fence_note(((uint32_t *)submit)[1]);
+	}
+	if (error == 0 && size >= sizeof(struct rd_submit) && rd_wanted()) {
+		rd_dump(submit);
+	}
+	return error;
+}
+
+/*
+ * DRM_MSM_WAIT_FENCE for at most ns nanoseconds. The kernel takes an absolute time of mach_continuous_time(), which is
+ * CLOCK_MONOTONIC_RAW here (as freedreno's msm_priv.h, tools/mesa/freedreno-darwin.patch), and waits in milliseconds,
+ * never longer than its own patience (GPU_PATIENCE_MS) -- so the caller asks again for a long wait.
+ */
+int
+hakios_drm_kernel_wait(uint32_t fence, uint64_t ns)
+{
+	struct timespec now;
+	struct {                                /* Linux's drm_msm_wait_fence */
+		uint32_t fence, flags;
+		int64_t seconds, nanoseconds;
+		uint32_t queueid, pad;
+	} request = { .fence = fence };
+
+	clock_gettime(CLOCK_MONOTONIC_RAW, &now);
+	request.seconds = (int64_t)now.tv_sec + (int64_t)(ns / 1000000000u);
+	request.nanoseconds = (int64_t)now.tv_nsec + (int64_t)(ns % 1000000000u);
+	if (request.nanoseconds >= 1000000000) {
+		request.seconds++;
+		request.nanoseconds -= 1000000000;
+	}
+	return call((unsigned)(DRM_COMMAND_BASE + HAKIOS_MSM_WAIT_FENCE), &request, sizeof(request));
+}
+#endif
+
 int
 drmCommandWriteRead(int fd, unsigned long index, void *data, unsigned long size)
 {
@@ -467,6 +518,12 @@ drmCommandWriteRead(int fd, unsigned long index, void *data, unsigned long size)
 		((uint32_t *)data)[2] = 1;
 		return 0;
 	}
+#ifdef HAKIOS_DRM_TURNIP
+	/* (Turnip's submissions: through its sync objects, hakios.drm.sync.c, which calls hakios_drm_kernel_submit()) */
+	if (index == HAKIOS_MSM_GEM_SUBMIT && data != NULL) {
+		return -hakios_drm_sync_submit(data, size);
+	}
+#endif
 	int error = call((unsigned)(DRM_COMMAND_BASE + index), data, size);
 
 	if (error == 0 && index == HAKIOS_MSM_GEM_SUBMIT && data != NULL && size >= 2 * sizeof(uint32_t)) {
@@ -620,16 +677,20 @@ none(void)
 #define NONE(name, ...) int name(__VA_ARGS__) { return none(); }
 NONE(drmPrimeHandleToFD, __attribute__((unused)) int fd, __attribute__((unused)) uint32_t handle,
     __attribute__((unused)) uint32_t flags, __attribute__((unused)) int *prime_fd)
+#ifndef HAKIOS_DRM_TURNIP               /* (Turnip's are hakios.drm.sync.c's) */
 NONE(drmSyncobjCreate, __attribute__((unused)) int fd, __attribute__((unused)) uint32_t flags,
     __attribute__((unused)) uint32_t *handle)
 NONE(drmSyncobjDestroy, __attribute__((unused)) int fd, __attribute__((unused)) uint32_t handle)
 NONE(drmSyncobjReset, __attribute__((unused)) int fd, __attribute__((unused)) const uint32_t *handles,
     __attribute__((unused)) uint32_t count)
+#endif
 NONE(drmSyncobjFDToHandle, __attribute__((unused)) int fd, __attribute__((unused)) int obj_fd,
     __attribute__((unused)) uint32_t *handle)
 NONE(drmSyncobjHandleToFD, __attribute__((unused)) int fd, __attribute__((unused)) uint32_t handle,
     __attribute__((unused)) int *obj_fd)
+#ifndef HAKIOS_DRM_TURNIP
 NONE(drmSyncobjImportSyncFile, __attribute__((unused)) int fd, __attribute__((unused)) uint32_t handle,
     __attribute__((unused)) int sync_file_fd)
 NONE(drmSyncobjExportSyncFile, __attribute__((unused)) int fd, __attribute__((unused)) uint32_t handle,
     __attribute__((unused)) int *sync_file_fd)
+#endif
