@@ -281,6 +281,11 @@ fi
 log "5/5 the loader (with the identity from the IPSW), the boot image and the payload"
 (cd "$ROOT" && bash devices/redmi-k40/build-loader.sh > "$KIT/loader.log" 2>&1) || { tail -20 "$KIT/loader.log"; die "the loader did not build"; }
 O=$ROOT/out/redmi-k40
+# (2026-12-23, optional) the untethered start: the dual-boot loader -- the same identity, LOADER_BOOTPART=1, as
+# out/redmi-k40/loader-bootpart.efi beside loader.efi -- for the package's dualboot.py
+DUALBOOT=1
+(cd "$ROOT" && LOADER_BOOTPART=1 bash devices/redmi-k40/build-loader.sh >> "$KIT/loader.log" 2>&1) ||
+	{ tail -5 "$KIT/loader.log"; echo "assemble: the dual-boot loader did not build: this package cannot start iOS without a computer"; DUALBOOT=0; }
 python3 "$ROOT/xnuloader/mkpayload.py" -o "$O/usb-payload.bin" loader.efi="$O/loader.efi" --usb
 (cd "$ROOT" && UEFI_TARGET=alioth FD_BASE=0x9FC00000 FD_SIZE=0x300000 PAYLOAD_BASE=0xF0000000 \
 	UEFI_FD=devices/redmi-k40/prebuilt/SILICIUM_UEFI.fd DTB=devices/redmi-k40/prebuilt/device-tree.dtb \
@@ -357,6 +362,19 @@ if [ "$SETTINGS_KEEP" = 0 ]; then
 	echo "boot/settings.txt: ${SETTINGS_WORDS[*]:-(none)}"
 fi
 cp "$O/alioth-xnu.img" "$OUT/boot/alioth-boot.img"
+# the untethered start (dualboot.py make): what builds boot_a-dualboot.img from the phone's own boot_a -- the dual-boot
+# loader, the UEFI, the tail (the kit's prebuilt/, or built here), mkdualboot.py and check.py
+rm -rf "$OUT/boot/dualboot/tail.bin" "$OUT/boot/dualboot/loader-bootpart.efi"
+if [ $DUALBOOT = 1 ]; then
+	mkdir -p "$OUT/boot/dualboot"
+	cp "$O/loader-bootpart.efi" "$ROOT/devices/redmi-k40/prebuilt/SILICIUM_UEFI.fd" "$ROOT/devices/redmi-k40/tools/mkdualboot.py" \
+		"$ROOT/devices/redmi-k40/dualboot/check.py" "$OUT/boot/dualboot/"
+	if [ -f "$KIT/prebuilt/dualboot-tail.bin" ]; then
+		cp "$KIT/prebuilt/dualboot-tail.bin" "$OUT/boot/dualboot/tail.bin"
+	elif ! bash "$ROOT/devices/redmi-k40/dualboot/build-tail.sh" "$OUT/boot/dualboot/tail.bin" > /dev/null 2>&1; then
+		echo "assemble: no tail for the dual boot (a kit before 2026-12-23, and no llvm-objcopy here): dualboot.py cannot build the image"
+	fi
+fi
 echo "copying the system image ($(( $(stat -c %s "$U/system.apfs") >> 20 )) MB)"
 cp "$U/system.apfs" "$OUT/boot/system.apfs"
 # (keep-data mode, optional) the system image's CRC-32 -- zlib's, the one the loader's "oem verify" prints, in hex --
@@ -377,7 +395,7 @@ EOF
 P=$ROOT/devices/redmi-k40/kit/package
 cp "$P"/*.ps1 "$P"/*.bat "$P"/说明.txt "$P"/README.txt "$OUT/"
 # (macOS and Linux: start.sh, dsu.sh, fetch-log.sh -- issue #5, @quanliew28)
-cp "$P"/*.sh "$OUT/" && chmod +x "$OUT"/*.sh
+cp "$P"/*.sh "$P"/dualboot.py "$OUT/" && chmod +x "$OUT"/*.sh "$OUT"/dualboot.py
 cp "$P"/apps-说明.txt "$OUT/apps/说明.txt"
 cp "$PT"/adb.exe "$PT"/fastboot.exe "$PT"/AdbWinApi.dll "$PT"/AdbWinUsbApi.dll "$OUT/bin/" 2> /dev/null || true
 # the apps written for this port, from their releases on GitHub (installed at every boot from apps/): System Check

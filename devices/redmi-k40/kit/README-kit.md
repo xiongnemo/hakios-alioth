@@ -116,3 +116,27 @@ well; `start-keep-data.bat -KeepLogs` keeps them (up to 1 GB, `/private/var/log/
 and boots from RAM. To use the new one, `dsu.bat update` (更新DSU.bat): the loader writes the new system image into the
 installed DSU, only over the image's own place, reads it back, checks it, and the phone goes back to Android; iOS's
 data stays. (`dsu.bat remove` + `dsu.bat install` also works, and starts iOS's data from nothing.)
+
+## Starting without a computer (optional)
+
+With the DSU installed, iOS can also start from the phone alone ([the dual boot](../../../docs/alioth/dualboot.md)):
+`boot_a` keeps Android's own boot image and gets a small tail, the UEFI with the port's loader, and an iOS bundle --
+the package's kernel and root disk with the keep-data arguments and `boot/settings.txt` -- in its free space. Every
+start is still Android; the [iOS Boot app](https://github.com/xiongnemo/alioth-boot-switch/releases) (0.4 or newer)
+restarts into iOS once; shutting down or restarting iOS gives Android again.
+
+assemble also builds the dual-boot loader (`LOADER_BOOTPART=1`, the same iPhone identity) into `boot/dualboot/`,
+with the UEFI, the tail (`prebuilt/dualboot-tail.bin`), `mkdualboot.py` and `check.py`. Then:
+
+1. `dualboot.bat make` (`免电脑启动.bat`; macOS / Linux `python3 dualboot.py make`; it runs in WSL with the package's
+   adb.exe) checks root, slot a and the DSU (that it holds this package's system image), backs up `boot_a` once to
+   `/sdcard/Documents/iOSBoot/boot_a-original.img` exactly as the app does, builds `boot_a-dualboot.img` from that
+   backup, checks it with `check.py`, and puts it beside the backup. `--dry-run` writes nothing to the phone.
+2. In the app: **Install the dual boot** (it checks that the image was built from its backup and that `boot_a` is
+   still that backup, writes and reads back), then **Start iOS**.
+
+Undo: the app's **Restore boot_a**, or `fastboot flash boot_a boot\dualboot\boot_a-original.img`. Only `boot_a` is
+ever written. After a new package: `dsu.bat update`, `dualboot.bat make` again, Install. The loader keeps no log of an
+untethered start: when iOS does not come up, `start-keep-data.bat` (from the PC) shows why. Tried on one phone
+(2026-12-23) with an image the same tools built from the developer's own build; `dualboot.py` itself so far as a
+dry run.
