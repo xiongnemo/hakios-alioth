@@ -3675,6 +3675,15 @@ mesa_available(void)
 			setenv("HAKIOS_FD_GMEM_CCU", "0", 0);
 			rw_print("metal_gmem_ccu=0: bins up to the whole GMEM, under the CCU's colour cache (as before 12-23)\n");
 		}
+		/* (2026-12-24, the default) a framebuffer fetch in the tiles reads a colour buffer multisampled in the tiles
+		 * over a one-sample texture (a memoryless MSAA attachment resolved at the store) with the samples the bins
+		 * hold (tools/mesa/metal/fd6-fbread-msrtt.patch says why: Apple Maps' satellite view, issue #11).
+		 * metal_fbread_samples=0 (HAKIOS_FD_FBREAD_SAMPLES=0): the texture's one sample, as before */
+		if (bootarg_off(args, "metal_fbread_samples") && getenv("HAKIOS_FD_FBREAD_SAMPLES") == NULL) {
+			setenv("HAKIOS_FD_FBREAD_SAMPLES", "0", 0);
+			rw_print("metal_fbread_samples=0: a framebuffer fetch in the tiles reads an MSRTT colour buffer as one "
+			    "sample (as before 12-24)\n");
+		}
 		/* (2026-12-23, off until measured) metal_pred_max=N: a divergent leaf if whose arm has more than N NIR
 		 * instructions branched over instead of predicated (tools/mesa/metal/ir3-wide-if-branch.patch says why:
 		 * YR/Toon ran 2,344 predicated slots for every pixel); HAKIOS_IR3_PRED_MAX, Metal processes only */

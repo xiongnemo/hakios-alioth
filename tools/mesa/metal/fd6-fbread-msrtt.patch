@@ -1,0 +1,52 @@
+freedreno a6xx (the Metal tree only): a framebuffer fetch in the tiles reads a multisampled-render-to-texture colour
+buffer with the surface's samples, not its one-sample resource's -- HAKIOS_FD_FBREAD_SAMPLES=0 (boot-arg
+metal_fbread_samples=0): as upstream.
+
+patch_fb_read_gmem() points the shader's framebuffer read (txf_ms_fb, nir_lower_fb_read: frag coord + sample id) at
+the colour buffer in GMEM, whose bins hold pfb->samples samples a pixel (cbuf_cpp counts them: the descriptor's pitch
+is bin_w x blocksize x samples), but takes the sample count from the surface's resource. Under the Metal library a
+memoryless 4x colour attachment resolved at the store is a 4x surface over the ONE-sample resolve texture (MSRTT,
+resolved in the tiles), so the descriptor said one sample over 4x data: every fetch read the wrong texel of the bin.
+Apple Maps' satellite view draws in such a pass (1125x2436, 4x BGRA8 sRGB, D32F+S8; metal_fd_trace=1 2026-12-24:
+"fd6 msrtt batch ... b8g8r8a8_srgb over a x0 resource ... gmem_reason 0x26" = depth, stencil and FB_READ), with 3
+pipelines that read the framebuffer: whole triangles came out with coarse, magnified imagery and the roads as a veil
+(hakios-alioth #11); with every texture one sample (metal_max_samples=1 metal_samples_clamp=1) the view was right.
+A resource of its own samples (a real 4x texture) is as before; sysmem never sees an MSRTT batch.
+
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
+@@ -10,6 +10,7 @@
+ #define FD_BO_NO_HARDPIN 1
+ 
+ #include <stdio.h>
++#include <stdlib.h>
+ 
+ #include "pipe/p_state.h"
+ #include "util/format/u_format.h"
+@@ -402,6 +403,17 @@ patch_fb_read_gmem(struct fd_batch *batch)
+       struct pipe_resource *prsc = psurf->texture;
+       struct fd_resource *rsc = fd_resource(prsc);
+       enum pipe_format format = psurf->format;
++      /* (hakios, the K40's Metal, 2026-12-24) the samples the bins hold: an MSRTT surface (more samples than its
++       * resource, Metal's memoryless MSAA attachment resolved in the tiles) is pfb->samples in GMEM -- the
++       * resource's one sample made every fetch read the wrong texel (Apple Maps' satellite view, issue #11).
++       * HAKIOS_FD_FBREAD_SAMPLES=0: the resource's, as upstream. */
++      unsigned fb_samples = prsc->nr_samples;
++      {
++         const char *e = getenv("HAKIOS_FD_FBREAD_SAMPLES");
++
++         if (!(e && e[0] == '0') && psurf->nr_samples > MAX2(prsc->nr_samples, 1))
++            fb_samples = psurf->nr_samples;
++      }
+ 
+       uint8_t swiz[4];
+       fdl6_format_swiz(psurf->format, false, swiz);
+@@ -411,7 +423,7 @@ patch_fb_read_gmem(struct fd_batch *batch)
+       uint32_t descriptor[FDL6_TEX_CONST_DWORDS] = {
+             A6XX_TEX_CONST_0_FMT(fd6_texture_format(
+                   format, (enum a6xx_tile_mode)rsc->layout.tile_mode, false)) |
+-            A6XX_TEX_CONST_0_SAMPLES(fd_msaa_samples(prsc->nr_samples)) |
++            A6XX_TEX_CONST_0_SAMPLES(fd_msaa_samples(fb_samples)) |
+             A6XX_TEX_CONST_0_SWAP(WZYX) |
+             A6XX_TEX_CONST_0_TILE_MODE(TILE6_2) |
+             COND(util_format_is_srgb(format), A6XX_TEX_CONST_0_SRGB) |
