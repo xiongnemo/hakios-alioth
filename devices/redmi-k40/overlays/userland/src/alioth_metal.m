@@ -3992,6 +3992,18 @@ mesa_available(void)
 				}
 			}
 		}
+		/* (2026-12-24, the default) the primitive controller's PC_MODE_CNTL at 0xf, not the 0x1f Mesa copies from the
+		 * blob for every larger a6xx (0xf is Mesa's value for the A612; its meaning is not documented): Yamanote Rush's
+		 * GPU hang -- a vertex <-> fragment deadlock in the A650's primitive flow, 4 in 30 minutes on 2026-12-24 --
+		 * did not come with it, at the same frame rate. metal_pc_mode=0: 0x1f as before. A metal_fd_magic= on the line
+		 * replaces this default (name PC_MODE_CNTL there to keep it). */
+		if (getenv("HAKIOS_FD_MAGIC") == NULL) {
+			if (bootarg_off(args, "metal_pc_mode")) {
+				rw_print("metal_pc_mode=0: PC_MODE_CNTL 0x1f, the blob's value (as before 12-24)\n");
+			} else {
+				setenv("HAKIOS_FD_MAGIC", "PC_MODE_CNTL=0xf", 0);
+			}
+		}
 		/* (2026-12-23) boot-arg metal_ir3_debug=FLAGS (a test road): the shader compiler's own IR3_SHADER_DEBUG for this
 		 * process, e.g. nopreamble (no shader preamble: what a draw computes once for all its pixels is computed by each
 		 * again), nouboopt, nofp16, spillall. Yamanote Rush's GPU hang leaves the shader processors' waves resident with
