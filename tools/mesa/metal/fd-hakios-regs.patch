@@ -1,0 +1,129 @@
+freedreno (the Metal tree only): two test roads for a GPU hang, both off unless their variable is set --
+HAKIOS_FD_MAGIC=NAME=VALUE[:...] replaces this GPU's "magic" register values (a6xx.magic) by name, and
+HAKIOS_FD_REGS=0xREG=VALUE[:...] writes up to 16 registers last in every command stream's static state
+(boot-args metal_fd_magic= / metal_fd_regs=).
+
+Yamanote Rush hangs the A650 after minutes at 670 MHz (seconds at 370 MHz) in the same place: a vertex <-> fragment
+deadlock in the primitive flow (the VPC's local memory full waiting for interpolation, the HLSQ unable to start
+fragment waves, one vertex wave resident with no ALU work). The kernel-side registers and Mesa's own tunables tried
+so far did not change it (work notes: PC_DBG_ECO_CNTL's primitive FIFO, prim_alloc_threshold, reg_size_vec4, the
+fragment shader's width, LRZ, binning, GMEM). The magic values are the blob's, written as they are, their meanings
+mostly unknown (PC_POWER_CNTL and VFD_POWER_CNTL follow the SP count: 2 on the A650); these let a phone run try
+others without a build each time. Each replaced value is logged (mesa_log).
+
+--- a/src/freedreno/common/freedreno_dev_info.c
++++ b/src/freedreno/common/freedreno_dev_info.c
+@@ -4,7 +4,11 @@
+  *
+  */
+ 
++#include <stdlib.h>
++#include <string.h>
++
+ #include "freedreno_dev_info.h"
++#include "util/log.h"
+ #include "util/macros.h"
+ 
+ /**
+@@ -75,6 +79,55 @@ fd_dev_info_raw(const struct fd_dev_id *id)
+    return NULL;
+ }
+ 
++/* (hakios, the K40's Metal, 2026-12-24) HAKIOS_FD_MAGIC=NAME=VALUE[:NAME=VALUE...]: this GPU's "magic" register
++ * values (a6xx.magic: the blob's values, which Mesa writes as they are, meanings mostly unknown) replaced by name --
++ * a test road for finding what Yamanote Rush's GPU hang (a vertex <-> fragment deadlock in the A650's primitive flow)
++ * depends on, without a new build each time. A name that is not one of them is said and left out.
++ */
++static void
++hakios_magic_overrides(struct fd_dev_info *info)
++{
++   static const struct {
++      const char *name;
++      size_t offset;
++   } regs[] = {
++#define HK_MAGIC(n) { #n, offsetof(struct fd_dev_info, a6xx.magic.n) }
++      HK_MAGIC(PC_POWER_CNTL),     HK_MAGIC(TPL1_DBG_ECO_CNTL), HK_MAGIC(GRAS_DBG_ECO_CNTL),
++      HK_MAGIC(SP_CHICKEN_BITS),   HK_MAGIC(UCHE_CLIENT_PF),    HK_MAGIC(PC_MODE_CNTL),
++      HK_MAGIC(SP_DBG_ECO_CNTL),   HK_MAGIC(RB_DBG_ECO_CNTL),   HK_MAGIC(RB_DBG_ECO_CNTL_blit),
++      HK_MAGIC(HLSQ_DBG_ECO_CNTL), HK_MAGIC(RB_UNKNOWN_8E01),   HK_MAGIC(VPC_DBG_ECO_CNTL),
++      HK_MAGIC(UCHE_UNKNOWN_0E12), HK_MAGIC(RB_UNKNOWN_8E06),
++#undef HK_MAGIC
++   };
++   const char *p = getenv("HAKIOS_FD_MAGIC");
++
++   while (p && *p) {
++      const char *eq = strchr(p, '=');
++      char *end;
++      unsigned long value;
++      size_t len, i;
++
++      if (!eq)
++         break;
++      len = (size_t)(eq - p);
++      value = strtoul(eq + 1, &end, 0);
++      for (i = 0; i < ARRAY_SIZE(regs); i++) {
++         if (strlen(regs[i].name) == len && !strncmp(p, regs[i].name, len)) {
++            uint32_t *reg = (uint32_t *)((char *)info + regs[i].offset);
++
++            mesa_logi("HAKIOS_FD_MAGIC: %s %#x -> %#lx", regs[i].name, *reg, value);
++            *reg = (uint32_t)value;
++            break;
++         }
++      }
++      if (i == ARRAY_SIZE(regs))
++         mesa_logw("HAKIOS_FD_MAGIC: no magic register \"%.*s\": left out", (int)len, p);
++      p = strchr(end, ':');
++      if (p)
++         p++;
++   }
++}
++
+ const struct fd_dev_info
+ fd_dev_info(const struct fd_dev_id *id)
+ {
+@@ -83,6 +136,7 @@ fd_dev_info(const struct fd_dev_id *id)
+    if (orig) {
+       modified = *orig;
+       fd_dev_info_apply_dbg_options(&modified);
++      hakios_magic_overrides(&modified);
+    }
+ 
+    return modified;
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
+@@ -9,6 +9,8 @@
+ 
+ #define FD_BO_NO_HARDPIN 1
+ 
++#include <stdlib.h>
++
+ #include "pipe/p_state.h"
+ #include "util/format/u_format.h"
+ #include "util/u_helpers.h"
+@@ -1079,6 +1081,26 @@ fd6_emit_static_regs(struct fd_context *ctx, struct fd_ringbuffer *ring)
+    if (screen->info->a6xx.has_early_preamble) {
+       WRITE(REG_A6XX_SP_FS_CTRL_REG0, 0);
+    }
++
++   /* (hakios, the K40's Metal, 2026-12-24) HAKIOS_FD_REGS=0xREG=VALUE[:0xREG=VALUE...]: up to 16 registers written
++    * last in the static state of every command stream -- a test road for Yamanote Rush's GPU hang (registers the
++    * blob may set otherwise, values the magic table does not cover). Stops at the first item it cannot read.
++    */
++   {
++      const char *p = getenv("HAKIOS_FD_REGS");
++
++      for (unsigned n = 0; p && *p && n < 16; n++) {
++         char *end;
++         unsigned long reg = strtoul(p, &end, 0), value;
++
++         if (*end != '=' || reg == 0 || reg >= 0x10000)
++            break;
++         value = strtoul(end + 1, &end, 0);
++         OUT_PKT4(ring, (uint32_t)reg, 1);
++         OUT_RING(ring, (uint32_t)value);
++         p = (*end == ':') ? end + 1 : nullptr;
++      }
++   }
+ }
+ FD_GENX(fd6_emit_static_regs);
+ 
