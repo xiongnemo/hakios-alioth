@@ -4787,11 +4787,49 @@ space_load(struct gpu_space *to)
 	}
 }
 
+/*
+ * (2026-12-23) Boot-arg gpu_switch_wait=0: the old way of space_switch() below. A switch to another client's tables
+ * waits for the core to finish everything before it; it used to give up after 500 ms, and the submission that wanted
+ * the switch was then not given to the core at all (fence 0: "no other client's space for it", hakios.gpu.cpp's "the
+ * ring is full") -- its work never done, so never drawn, and the client's waits for it ran out. Half a second of work
+ * queued is not a hung GPU: System Check's long metal.stress (8 layers of a dense mesh, ~210 ms of GPU each, 3 in
+ * flight) had the core at it 500 ms when the render server's submission came, 274 s in, and four of its command
+ * buffers then failed ("the GPU did not finish the work within two seconds"; kern.hakios.gpu_hangs 0). By default
+ * the switch now waits as long as the core moves, and gives up only once the hang watch would call it hung
+ * (hakios_gpu_hung(): standing still gpu_hang_s, 2 s by default; the watch brings it back once the lock is free), or
+ * after 30 s in all. A submission not given to the core is counted (kern.hakios.gpu_dropped, for System Check).
+ */
+bool hakios_gpu_hung(void);
+static int gpu_switch_wait = -1;                /* -1: the boot-arg not read yet */
+
+static bool
+gpu_switch_waits(void)
+{
+	if (gpu_switch_wait < 0) {
+		uint32_t value = 1;
+
+		PE_parse_boot_argn("gpu_switch_wait", &value, sizeof(value));
+		gpu_switch_wait = value != 0;
+		if (!gpu_switch_wait) {
+			printf("adreno: gpu_switch_wait=0: a switch to another client's space gives up after 500 ms, and its "
+			    "submission is not done (the old way)\n");
+		}
+	}
+	return gpu_switch_wait != 0;
+}
+
+/* (2026-12-23) clients' submissions the kernel did not give to the core since the boot (hakios_gpu_submit_in: fence 0) */
+static uint32_t hakios_gpu_dropped;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_dropped, CTLFLAG_RD | CTLFLAG_LOCKED, &hakios_gpu_dropped, 0,
+    "GPU submissions not given to the GPU since the boot");
+static uint32_t gpu_switch_waited_long;         /* (switches that waited over 500 ms and then went ahead) */
+
 /* The 3D core's context translates through `to` from now on; false: the core did not become idle (nothing changed). */
 static bool
 space_switch(struct gpu_space *to)
 {
-	uint32_t waited = 0;
+	uint32_t waited = 0;            /* (in 100 us) */
+	bool hung = false;
 
 	if (to == (gpu_space_now != NULL ? gpu_space_now : &core_space)) {
 		return true;
@@ -4800,10 +4838,24 @@ space_switch(struct gpu_space *to)
 		sleep_us(100);
 		waited++;
 	}
+	if (!hakios_gpu_done(gpu_fence) && gpu_switch_waits()) {
+		/* (gpu_switch_wait: on while the core moves; the hang watch's look every 10 ms -- it says nothing until 1 s) */
+		while (!hakios_gpu_done(gpu_fence) && waited < 300000) {
+			if (waited % 100 == 0 && (hung = hakios_gpu_hung())) {
+				break;
+			}
+			sleep_us(100);
+			waited++;
+		}
+		if (hakios_gpu_done(gpu_fence) && gpu_switch_waited_long++ < 8) {
+			printf("adreno: gpu: the core had work for %u ms before another client's space: waited for it "
+			    "(gpu_switch_wait)\n", waited / 10);
+		}
+	}
 	if (!hakios_gpu_done(gpu_fence)) {
 		if (gpu_space_refused++ < 8) {
-			printf("adreno: gpu: the core is still at submission %u after 500 ms: no other client's space for it\n",
-			    gpu_fence);
+			printf("adreno: gpu: the core is still at submission %u after %u ms%s: no other client's space for it\n",
+			    gpu_fence, waited / 10, hung ? ", standing still (the hang watch's)" : "");
 		}
 		return false;
 	}
@@ -4930,9 +4982,22 @@ hakios_gpu_unmap_in(void *space, uint64_t address, uint64_t size)
 
 static uint32_t gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_t *words, uint32_t count);
 
+static uint32_t submit_in(void *space, const uint64_t *addresses, const uint32_t *words, uint32_t count);
+
 /* hakios_gpu_submit() in a client's space (NULL: the shared one): 0, as there, when it cannot be given to the core */
 uint32_t
 hakios_gpu_submit_in(void *space, const uint64_t *addresses, const uint32_t *words, uint32_t count)
+{
+	uint32_t fence = submit_in(space, addresses, words, count);
+
+	if (fence == 0 && gpu_kept) {
+		hakios_gpu_dropped++;           /* (kern.hakios.gpu_dropped; not once the GPU is given back at the end) */
+	}
+	return fence;
+}
+
+static uint32_t
+submit_in(void *space, const uint64_t *addresses, const uint32_t *words, uint32_t count)
 {
 	struct gpu_space *to = space != NULL ? space : &core_space;
 
