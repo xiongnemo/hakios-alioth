@@ -381,7 +381,8 @@ FFT-infra 的 QcomXnuUsbDebug（USB 设备驱动）和 [Mesa](https://mesa3d.org
 之间的语音信箱、DSP 的语音会话、听筒路由和「扬声器」按钮；默认关闭，`voice_audio`）。
 
 换过屏、带 FocalTech 触摸芯片的手机上的触摸：[@areltiyan](https://github.com/areltiyan)。他发现这块芯片的报告在 CRC 的位置是 00 00，并写了修复
-（`touch_crc0`，[issue #4](https://github.com/xiongnemo/hakios-alioth/issues/4)）。
+（`touch_crc0`，[issue #4](https://github.com/xiongnemo/hakios-alioth/issues/4)）；还有 [@songchiyu](https://github.com/songchiyu)。他发现这种芯片的空槽位全是 0，
+被当成一根按在 0, 0 的手指，并在输入路径上修好了（`touch_skip_zero`，[issue #18](https://github.com/xiongnemo/hakios-alioth/issues/18)）。
 
 在「设置」里选择和切换 Wi-Fi 网络：[SunStarJ](https://github.com/SunStarJ)。
 

@@ -426,7 +426,9 @@ the voice mailbox between the modem and the audio DSP, the DSP's voice sessions,
 off by default, `voice_audio`).
 
 Touch on a replacement screen with a FocalTech part: [@areltiyan](https://github.com/areltiyan), who found that its reports carry 00 00 where the
-CRC belongs and wrote the fix (`touch_crc0`, [issue #4](https://github.com/xiongnemo/hakios-alioth/issues/4)).
+CRC belongs and wrote the fix (`touch_crc0`, [issue #4](https://github.com/xiongnemo/hakios-alioth/issues/4)); and
+[@songchiyu](https://github.com/songchiyu), who found that such a part's empty report slots are zeros, read as a finger held
+at 0, 0, and fixed it in the input path (`touch_skip_zero`, [issue #18](https://github.com/xiongnemo/hakios-alioth/issues/18)).
 
 The compute DSP's FastRPC caller (`cdsp=1`; all six checks pass on the phone, 2026-12-13): the upstream HakiOS kernel's `drivers/board/fastrpc.c` and `scm.h`
 (vcvkk, APSL-2.0), whose file service, apps_mem mapping and TrustZone busy retry it follows.
