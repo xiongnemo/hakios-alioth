@@ -47,6 +47,27 @@ python3 xnuloader/mkpayload.py -o out/redmi-k40/run-payload.bin \
 
 The system image is `out/redmi-k40/userland-build/userland/system.apfs` (2.4 GB).
 
+### Mesa: OpenGL ES, the Metal driver, and Turnip (an experiment, off by default)
+
+`build-userland.sh` builds Mesa 25.0.7 for OpenGL ES (`tools/mk-mesa.sh`, `GL=1`, always on here). With `METAL=1` it
+also builds the Metal driver's half of Mesa, `libhakios.air.dylib`, in its own tree (`tools/mk-mesa-metal.sh`,
+`xnu-deps/build/mesa-metal`). Both use the patches in `tools/mesa/`. Both reach the GPU through `tools/mesa/hakios-drm`,
+which stands in for libdrm and talks to the kernel's HakiosGPU.
+
+`METAL=1 TURNIP=1` adds Turnip, Mesa's Vulkan driver for the Adreno. It is an experiment and is off by default.
+- **Turnip build.** The script applies `tools/mesa/turnip/turnip-darwin.patch` on top of the Metal tree and builds
+  `lib/libvulkan_freedreno.dylib`. The patch file says what it changes.
+- **Probe.** `bin/tu_probe` (`src/tu_probe.c`) loads the library and tries it one step at a time. It prints a PASS or
+  FAIL line for each step.
+- **Build needs.** You need `glslangValidator` (Debian: `glslang-tools`).
+- **Sync objects.** The kernel has no DRM sync objects, so Turnip makes them in the process
+  (`tools/mesa/hakios-drm/hakios.drm.sync.c`). They are tested on the PC by `tools/hkdrm-sync-test.sh`.
+- **Without `TURNIP=1`.** Nothing of this is built, and the Metal driver comes out the same as before.
+- **CI.** The dev workflow builds Turnip only when started by hand with `turnip=true`.
+- **Images.** To put the library and probe in an image built from such a kit, set `METAL=1 TURNIP=1` too.
+- **What it does not do yet.** Nothing in the system uses Turnip. It has no window-system support (no swapchain) and
+  has not been tried on the phone.
+
 ## Running (RAM only)
 
 With the phone in its bootloader (`adb reboot bootloader`):

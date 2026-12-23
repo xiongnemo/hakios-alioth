@@ -4,9 +4,17 @@
 # as the run's artifact for the computer that tests on the phone, so that it fetches rather than compiles
 # (work/tools/ci-fetch.ps1 there: the kernel as it is, the programs for build-userland.sh PREBUILT=1). Started by hand
 # too (Actions > dev > Run workflow). Nothing of iOS and no firmware is kept, as for the kit.
+# (2026-12-23) Started by hand with turnip=true: Turnip too, Mesa's Vulkan driver (TURNIP=1, tools/mk-mesa-metal.sh: an
+# experiment), libvulkan_freedreno.dylib and tu_probe in the artifact. Off by default, and a push never has it: without
+# it the run and its artifact are what they were.
 name: dev
 on:
   workflow_dispatch:
+    inputs:
+      turnip:
+        description: 'Turnip too (Mesa Vulkan driver, an experiment): libvulkan_freedreno.dylib, tu_probe'
+        type: boolean
+        default: false
   push:
     branches: [alioth]
     paths-ignore: ['**.md', 'docs/**']
@@ -39,7 +47,7 @@ jobs:
           sudo apt-get install -y -qq build-essential clang lld llvm flex bison m4 perl python3 python3-venv autoconf \
             automake libtool gawk git curl xz-utils lz4 meson ninja-build zip unzip cpio bc pkg-config python3-dev \
             uuid-dev libbsd-dev libbz2-dev libcrypt-dev libexpat1-dev libffi-dev libfl-dev liblz4-dev libmd-dev \
-            libncurses-dev libplist-dev libssl-dev libxml2-dev libxxhash-dev zlib1g-dev > /dev/null
+            libncurses-dev libplist-dev libssl-dev libxml2-dev libxxhash-dev zlib1g-dev glslang-tools > /dev/null
           # (XNU's build wants GNU awk: mawk breaks its system call table)
           sudo update-alternatives --set awk /usr/bin/gawk
           # 7-Zip 23 or newer reads APFS
@@ -100,14 +108,24 @@ jobs:
         with:
           path: ~/dl
           key: dl-7z2501-iostc210562a-ath11k7014-fbsd151-mesa2507-v1
+      # (2026-12-23, turnip=true) Turnip's sync objects tried on this machine first (tools/hkdrm-sync-test.sh): a few
+      # seconds, and what is wrong there shows before the hours of the build
+      - name: Turnip's sync objects (turnip=true)
+        if: github.event.inputs.turnip == 'true'
+        run: sh tools/hkdrm-sync-test.sh
       - name: The kernel and the programs (METAL=1)
         env:
           METAL: '1'
+          TURNIP: ${{ github.event.inputs.turnip == 'true' && '1' || '' }}
         run: |
           bash devices/redmi-k40/kit/build-kit.sh "$RUNNER_TEMP/dev" "dev-${GITHUB_SHA::7}"
           z=$(ls $RUNNER_TEMP/dev/alioth-kit-*.zip)
           ls -l "$z"
           unzip -l "$z" | grep -E 'kernel-k40.bin|libhakios.metal.dylib|libhakios.air.dylib' || { echo "no Metal driver in it"; exit 1; }
+          if [ "$TURNIP" = 1 ]; then
+            unzip -l "$z" | grep 'libvulkan_freedreno.dylib$' && unzip -l "$z" | grep 'tu_probe$' ||
+              { echo "no Turnip in it (libvulkan_freedreno.dylib and tu_probe)"; exit 1; }
+          fi
           echo "DEV_ZIP=$z" >> "$GITHUB_ENV"
       - name: Logs
         if: always()
@@ -118,6 +136,9 @@ jobs:
             ${{ runner.temp }}/dev*.log
             xnu-deps/*.log
             xnu-deps/build/mesa-metal/out/libhakios.air.nm
+            xnu-deps/build/mesa-metal/out/libvulkan_freedreno.undefined
+            xnu-deps/build/mesa-metal/meson-setup-turnip.log
+            xnu-deps/build/mesa-metal/ninja-turnip.log
           if-no-files-found: ignore
           retention-days: 7
       - uses: actions/upload-artifact@v4
