@@ -23,6 +23,15 @@ The boot-args added in November are listed in [boot-args.md](boot-args.md): the 
 
 The one-click release does all of this from a PC script; development runs do it step by step.
 
+**Without a computer** (since 2026-12-23, [dualboot.md](dualboot.md)): `boot_a` holds Android's own boot image with a
+tail in the kernel's unused first page, the UEFI and the loader in the kernel's slot, and the iOS bundle (kernel, root
+disk, arguments) in the partition's free space. On every start the tail reads the device tree ABL passes: only after
+Android's `reboot rtc` (`androidboot.alarmboot=true` and a software restart in `/chosen/pureason`) does it enter the
+UEFI instead of the kernel; the loader reads the bundle from `boot_a`, checks its SHA-256 and starts XNU with the
+system image from the DSU, as in step 2. Every other start is Android, unchanged. When iOS shuts down or restarts, the
+loader restarts the phone, which then starts Android. The [iOS Boot](https://github.com/xiongnemo/alioth-boot-switch)
+app (0.4) writes the image built on a PC, starts iOS, and writes the backup back.
+
 ## Kernel drivers
 
 | Part | How | State |
@@ -115,10 +124,11 @@ The one-click release does all of this from a PC script; development runs do it 
   `gsi_tool` through a pipe -- SELinux lets gsid read a pipe of the root shell, not a file of `/data/local/tmp` --
   padded to 4 GiB, with a 48 GiB writable `userdata_gsi` beside it; unencrypted on the storage, as libfiemap writes it
   beneath the encryption; one extent; no repartitioning). The data volume on `userdata_gsi` works since
-  then (HFS+, `var_hfs=`); next: on by default and in the kit. Starting without a computer is not possible this way yet: the free boot partition is the other
-  A/B slot's, and on this phone's bootloader a slot switch also swaps every `_a`/`_b` pair's partition type GUIDs
-  and the UFS boot LUN -- the boot firmware moves to slot b, which is not installed here. (A switch of the boot entries'
-  flags alone was tried: the bootloader refused it, and its own switch back then swapped the GUIDs the wrong way round,
-  so that nothing booted until the unit's partition table was written back from a copy.)
+  then (HFS+, `var_hfs=`); next: on by default and in the kit. Starting without a computer works since 2026-12-23
+  with the dual boot from `boot_a` (above), not with a slot switch: the free boot partition is the other A/B slot's,
+  and on this phone's bootloader a slot switch also swaps every `_a`/`_b` pair's partition type GUIDs and the UFS boot
+  LUN -- the boot firmware moves to slot b, which is not installed here. (A switch of the boot entries' flags alone
+  was tried: the bootloader refused it, and its own switch back then swapped the GUIDs the wrong way round, so that
+  nothing booted until the unit's partition table was written back from a copy.)
 - **Newer iOS**: staying on 16.5 for now. iOS 17 and 18 run on CPUs without pointer authentication in other
   projects, but none has Wi-Fi, Bluetooth and a stable Settings yet on this kind of phone.

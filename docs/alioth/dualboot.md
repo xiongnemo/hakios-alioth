@@ -1,9 +1,12 @@
 # Dual boot from boot_a: iOS without a computer, Android by default
 
-**Status (2026-12-14): built and tested on the PC only. Not tried on the phone. Nothing here has been flashed.**
-The tests so far are host tests (below); the next step is a RAM-only session (`fastboot boot`, nothing written).
+**Status (2026-12-23): works on the phone.** On one Redmi K40 (PixelOS, Magisk 31.1): the restart signal (12-15), the
+RAM-only sessions V2-V4b (12-23), then the image written into `boot_a` with the
+[iOS Boot](https://github.com/xiongnemo/alioth-boot-switch) app 0.4: a plain restart gave Android with Magisk as
+before, the app's "start iOS" brought iOS up with no computer attached, and shutting down in iOS gave Android again.
+Results: [On the phone](#on-the-phone-2026-12-23) below.
 
-Today iOS starts tethered: `fastboot boot` of our image (boot shim + Silicium UEFI + our loader) and a payload from the
+The tethered way stays: `fastboot boot` of our image (boot shim + Silicium UEFI + our loader) and a payload from the
 PC. This design puts the UEFI and the loader *inside Android's own boot image* in `boot_a`, so that:
 
 - every ordinary start is Android, exactly as before (same header, same Magisk ramdisk, same kernel bytes from 0x1000 on,
@@ -123,10 +126,34 @@ All of these are RAM-only: `fastboot boot` puts an image in RAM for one start.
 Reach fastboot with vol-down + power from power-off (`adb reboot bootloader` makes Android write `bootonce-bootloader`
 into misc).
 
+## On the phone (2026-12-23)
+
+One Redmi K40, PixelOS with Magisk 31.1, `boot_a` = the boot image read on 12-01 (SHA-256 `59ff3cba...`), the
+system image installed as a DSU.
+
+| Step | Result |
+|---|---|
+| 1. The signal (12-15) | `androidboot.alarmboot=true` only after `svc power reboot rtc`, gone at the next restart; `pureason` 0x00040041 after both kinds of restart (0x00080041 for the start before them); `decide.c` on the four device trees: Android, Android, iOS, Android. PixelOS does nothing with the alarm boot (it starts normally) |
+| V2 stock, RAM | Android in 21 s, Magisk root |
+| V3 combined, RAM | Android in 23 s, Magisk root; the same command line (49 arguments) and the same device tree as V2 |
+| V4 forced iOS, RAM | The tail took the iOS path; `oem handoff`: pureason 0x40041, rules 0x101, slot `_a`, the device tree and ABL's stack where expected, EL1; iOS then ran from the PC |
+| V4b forced iOS without USB mode, RAM | The loader read `boot_a`, found no bundle and restarted: Android after 46 s, `pureason` 0x00080041 |
+| Written with iOS Boot 0.4 | The app's checks (the image built from its backup, the same tail, rules and bundle as the manifest), the write, the read-back: all right |
+| A plain restart | Android in 33 s, Magisk root, no alarm boot, `pureason` 0x00040041 |
+| "Start iOS" in the app | The bundle (44.7 MB, the phone's daily arguments) read from `boot_a` and checked by the loader; iOS up from the phone alone, the system image from the DSU |
+| Shutting down in iOS | The screen went black and Android started (`pureason` 0x00080041, as V4b's restart). A charging cable was attached; the code path is the loader's restart when the kernel hands back, not the cable |
+
+The loader keeps no log of an untethered start (its log is in RAM and goes to a PC only in USB mode), so what it
+prints on the screen is the only record; the app makes the loader's own checks before it restarts, so that a missing
+or damaged bundle is reported in Android instead.
+
 ## Flashing, undoing, rescue
 
 - **Nothing is flashed without the phone owner's explicit decision**, and only after all of the above passed.
-- The one write: `fastboot flash boot_a boot_a-dualboot.img`, built from a boot_a read just before (check its SHA-256).
+- The one write: `fastboot flash boot_a boot_a-dualboot.img`, built from a boot_a read just before (check its SHA-256),
+  or from Android with the [iOS Boot](https://github.com/xiongnemo/alioth-boot-switch) app (0.4): it keeps a backup
+  of `boot_a`, writes the image only if its manifest names that backup as its input, reads it back, and starts iOS
+  with `svc power reboot rtc` after checking the bundle as the loader will.
 - **Undo:** vol-down + power → `fastboot flash boot_a <the boot_a read just before>`. ABL, its fastboot, the GPT,
   vbmeta, vendor_boot and dtbo are never touched, so this always works as long as only boot_a was written.
 - **Only if ABL ever refused to load boot_a** (then it marks boot_a UNBOOTABLE in the GPT and every start stops in
@@ -144,8 +171,9 @@ into misc).
   (there is no FDT inside it for magiskboot to split off, and none of its kernel hexpatches match what was added --
   `check.py` checks both) but writes zeros after the image's vbmeta, so the bundle is gone; the loader then says so
   and Android starts. An OTA moves Android to slot b and leaves boot_a unused.
-- `pureason` values were decoded from ABL's code, not yet measured after `reboot rtc`; if they differ, the rule says
-  Android (safe), and the session's step 1 shows it before any write.
-- Not covered by the host tests: ABL's real load address (the tail refuses copies that would overlap the kernel slot),
-  the Silicium UEFI started from a v3 boot's device tree (V4 checks), and the UFS read of the bundle (only after a
-  flash).
+- `pureason` values were first decoded from ABL's code; on the phone they were as decoded (above). If another ROM or
+  bootloader version gives other values, the rule says Android (safe).
+- Not covered by the host tests, covered on the phone since: ABL's real load address (the tail refuses copies that
+  would overlap the kernel slot), the Silicium UEFI started from a v3 boot's device tree (V4), and the UFS read of the
+  bundle (12-23, after the write).
+- iOS's own shutdown ends in Android, not in power-off: to power the phone off, do it from Android.

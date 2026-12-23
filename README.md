@@ -20,10 +20,14 @@ to this phone, built on the Mi 10 port of the same SoC family
 whole and its other phones, is at [oosexgang/hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel); this phone's code is in
 [devices/redmi-k40/](devices/redmi-k40/).
 
-**Nothing is flashed.** The loader goes into RAM through `fastboot boot`, iOS runs from RAM for one session, and a
-reboot brings the phone back to its own Android with its data untouched. The system image can also be kept on the
-phone itself, as an Android DSU image -- a file Android keeps in its own storage, with no repartitioning (see What
-works, Install) -- but starting iOS still takes the computer (a tethered boot). iOS sees the phone as an iPhone X
+**Two ways to start iOS.** Tethered, with nothing flashed: the loader goes into RAM through `fastboot boot` from a
+computer, iOS runs for one session, and a reboot brings the phone back to its own Android with its data untouched.
+Or **without a computer** (untethered, since 2026-12-23): Android's own boot image in `boot_a` gets a small tail,
+the UEFI, the loader and the iOS bundle added ([dual boot](docs/alioth/dualboot.md)); every start is still Android,
+and the [iOS Boot](https://github.com/xiongnemo/alioth-boot-switch) app restarts the phone into iOS once. That is the
+one partition written, and the app (or `fastboot flash boot_a` of the backup) writes it back. Either way the system
+image is kept on the phone itself as an Android DSU image -- a file Android keeps in its own storage, with no
+repartitioning (see What works, Install); the untethered start needs it. iOS sees the phone as an iPhone X
 (`iPhone10,3`).
 
 ## Screenshots
@@ -266,7 +270,8 @@ Each item has been checked on the phone.
 | Location | The modem's GPS (above), and Wi-Fi positioning through Apple's location service |
 | NFC | Reading cards: the phone's NXP SN100 through this port's own NCI driver (`nfc=2`, on by default since 2026-12-05) and the [NFC Reader](https://github.com/xiongnemo/ios-nfc-reader) app -- bank cards (EMV, every payment application on the card), China T-Union, Japan's IC cards (Suica, ICOCA, PASMO ... with station names), Opal, and Myki's number; each read from a real card (screenshots above). Read only: no card emulation, no payments (no Apple Pay), no writing to tags. Other apps read cards through Apple's Core NFC (`NFCTagReaderSession`: ISO 7816 and FeliCa tags), served by this port's stand-in for nfcd (on by default; `corenfc=0` turns it off) |
 | USB | The PC sees an iPhone: pairing ("Trust This Computer", asked again at every boot), files over AFC. USB host (OTG): wired keyboards and mice, through an adapter or a hub, plugged in and out while iOS runs -- typing, the pointer, Caps Lock's light, the volume keys; the phone switches between host and device by itself (`usb=3`). USB disks (`usbmsc=1`, read only): FAT32, NTFS, exFAT, HFS+ and APFS partitions mounted when plugged in -- a 128 GB SSD behind a hub, its FAT32 and NTFS read on 2026-12-03; a file manager such as Filza browses them (screenshots above); in the Files app a disk appears in "On My iPhone" (its folders) and, with `usb_live=1` started by hand, under Locations as a drive of its own, but neither lists its items yet (Not yet) |
-| Install | The system image on the phone's own storage as an Android DSU image: installed from Android (`gsi_tool`, root), unencrypted on the storage, no repartitioning, nothing of Android's moved, removed again with `gsi_tool wipe`; the loader reads it in 2.3 s instead of the 2.3 GB upload. The boot is still tethered: the loader itself goes in from the computer with `fastboot boot`. On the development phone with its tools; the kit's `start.bat` does not use it yet |
+| Install | The system image on the phone's own storage as an Android DSU image: installed from Android (`gsi_tool`, root), unencrypted on the storage, no repartitioning, nothing of Android's moved, removed again with `gsi_tool wipe`; the loader reads it in 2.3 s instead of the 2.3 GB upload. On the development phone with its tools; the kit's `start.bat` does not use it yet |
+| Starting without a computer | The dual boot from `boot_a` ([docs/alioth/dualboot.md](docs/alioth/dualboot.md)): the image is built on a PC from the phone's own `boot_a` (`tools/mkdualboot.py`; it holds Apple's files, so it is never published) and written with the [iOS Boot](https://github.com/xiongnemo/alioth-boot-switch) app 0.4, which then starts iOS with one restart (`svc power reboot rtc`). Tried on 2026-12-23: written with the app; a plain restart gave Android with Magisk as before; the app's "start iOS" brought iOS up from the phone alone, the system image from the DSU; shutting down in iOS gave Android again (a charging cable was attached; the loader restarts the phone when the kernel hands back) |
 | Apps | Unsigned, decrypted IPAs install from the PC at boot or with the on-phone installer; an app's data (a login, say) can be saved to the PC and is put back when it is installed at the next boot |
 | Terminal | [Term](https://github.com/xiongnemo/ios-terminal) (ours, Termux-like) or NewTerm, with bash and the Procursus packages in `/var/jb`: `apt update`, `apt install`, the usual command-line tools. With the HFS+ data volume below the prefix and what apt installs stay between boots. In images built with `JB_ROOT=1` (first run 2026-12-03) |
 | Data on the phone | With the DSU install, iOS's data volume (`/private/var`) can be an HFS+ volume on the phone's own storage instead of a RAM disk: about 48 GiB (Settings shows 52 GB), journaled, kept as it is written -- photos, apps and their data are there after a restart, with no save step. Off by default (`var_hfs=`, [boot-args](docs/alioth/boot-args.md#persistence-ios-s-data-on-android-s-dsu)); the first runs were on 2026-12-02, the kit does not use it yet. A system container an older build left without its access list is repaired at boot with `var_fix=1` (tried on 2026-12-13 on a container damaged on purpose) |
@@ -286,9 +291,10 @@ package manager's bash) and [NFC Reader](https://github.com/xiongnemo/ios-nfc-re
   default): the screens tried so far draw right (2026-12-14), but it is not yet as smooth as with OpenGL ES. Apple's Maps
   and Measure are left out of the system image.
 - **iOS's data on the storage by default**: the HFS+ data volume (What works, "Data on the phone") needs the DSU install and is still switched on by hand (`var_hfs=`); without it the data volume is a RAM disk, empty at every boot. Not yet in the kit.
-- **Starting without a computer** (an untethered boot): not yet. A way that leaves Android, its boot slot and the A/B
-  layout alone is being built: a small selector in front of Android's kernel in `boot_a` would start iOS for one boot
-  after Android's `reboot rtc` (the signal was checked on the phone on 2026-12-15). Nothing is flashed yet.
+- **The untethered start in the kit**: the dual-boot image is built by hand on a PC (above); the kit does not build it
+  yet. An untethered session keeps no log on the PC (there is none attached). Shutting down in iOS gives Android; to
+  power the phone off, do it from Android. A Magisk update that patches `boot_a`
+  again keeps the tail but drops the iOS bundle (then a restart into iOS gives Android, and the app says so).
 - USB disks in the Files app: a disk shows up under Locations as a drive of its own (2026-12-04, `usb_live=1`, started by hand) and "On My iPhone" lists its folders, but a disk's items are not listed: under the reads of Files' extension the drive drops off USB, the blocker now; mounting it by itself when it is plugged in is still to do. Filza browses the disks. Writing to them (`usbmsc_write=1`) not tried. A disk's Location left from an earlier boot is removed at the next start.
 - Cellular with a SIM (calls, SMS, mobile data) on our phone: the code is merged (above), but there is no SIM here to try it. NFC beyond reading cards: card emulation, Apple Pay, NDEF and ISO 15693 in Core NFC. The fingerprint sensor, the proximity sensor.
 - **AirDrop: not supported.** AirDrop's link between two devices is AWDL, Apple's own Wi-Fi peer-to-peer protocol,
@@ -417,7 +423,9 @@ in to an Apple account is not possible and not a goal.
 [hackios-xnu-kernel-umi](https://github.com/JopangJovan/hackios-xnu-kernel-umi) (the Mi 10 port),
 [Project Silicium](https://github.com/Project-Silicium/Mu-Silicium) (the UEFI stage), [ios-alioth](https://github.com/MrMoxing/ios-alioth)
 (the first boot package for this phone, which this started from), FFT-infra's QcomXnuUsbDebug (the USB device driver)
-and [Mesa](https://mesa3d.org/) (freedreno).
+and [Mesa](https://mesa3d.org/) (freedreno). The untethered start's layout in `boot_a` follows Project-Aloha's
+[DualBootKernelPatcher](https://github.com/Project-Aloha/DualBootKernelPatcher) (MIT; the tail, the packer and the
+checks here are our own code).
 
 Cellular on this phone: `Otávio Henrique` ([@otaviomoraiis](https://t.me/otaviomoraiis) on Telegram), whose SDX55 port (on kit-v1.7.2, from the
 Mi 10 / Mi 10S cellular bridge) is merged here (2026-12-05, off by default), the screenshots above included; and call audio

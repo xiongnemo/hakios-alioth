@@ -15,10 +15,13 @@
 HakiOS 本身（整个项目和它支持的其他手机）在 [oosexgang/hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel)；这台手机的代码在
 [devices/redmi-k40/](devices/redmi-k40/)。
 
-**不刷写任何东西。** 引导程序通过 `fastboot boot` 进入内存，iOS 在内存里运行一个会话，重启后手机回到它自己的
-Android，数据原封不动。系统镜像也可以放在手机自己的存储里，做成 Android 的 DSU 镜像：一个由 Android 自己管理的
-文件，不用重新分区（见「能用的」里的「安装」）。但启动 iOS 仍然需要电脑（tethered 启动）。iOS 把这台手机当作
-iPhone X（`iPhone10,3`）。
+**启动 iOS 有两种办法。** 连电脑（tethered），什么都不刷：引导程序从电脑通过 `fastboot boot` 进入内存，iOS 运行
+一个会话，重启后手机回到它自己的 Android，数据原封不动。或者**不用电脑**（untethered，2026-12-23 起）：在 `boot_a`
+里 Android 自己的启动镜像上加一小段“尾巴”、UEFI、引导程序和 iOS 包（[双启动](docs/alioth/dualboot.md)）；每次开机
+照常是 Android，用 [iOS Boot](https://github.com/xiongnemo/alioth-boot-switch) 这个 App 重启一次就进 iOS。只写这一个分区，
+App（或者 `fastboot flash boot_a` 写回备份）可以把它写回原样。两种办法里系统镜像都放在手机自己的存储里，做成 Android
+的 DSU 镜像：一个由 Android 自己管理的文件，不用重新分区（见「能用的」里的「安装」）；不用电脑启动时必须有它。
+iOS 把这台手机当作 iPhone X（`iPhone10,3`）。
 
 ## 截图
 
@@ -246,7 +249,8 @@ GLONASS、Galileo、QZSS）和各自的信号强度、它的定位结果，以�
 | 定位 | 基带的 GPS（见上），以及通过苹果定位服务的 Wi-Fi 定位 |
 | NFC | 读卡：手机的 NXP SN100，由这个移植自己的 NCI 驱动带起来（`nfc=2`，2026-12-05 起默认开启），配合 [NFC Reader](https://github.com/xiongnemo/ios-nfc-reader) 这个 App：银行卡（EMV，卡上的每个支付应用）、交通联合、日本交通 IC 卡（Suica、ICOCA、PASMO 等，带站名）、Opal，以及 Myki 的卡号；每一类都用真卡读过（截图见上）。只读：不能模拟卡、不能支付（没有 Apple Pay）、不能写标签。别的 App 可以通过苹果的 Core NFC 读卡（`NFCTagReaderSession`：ISO 7816 和 FeliCa 卡），由这个移植自己的 nfcd 替身提供（默认开启，`corenfc=0` 关闭） |
 | USB | 电脑把手机识别为 iPhone：配对（「信任此电脑」，每次启动都会再问）、通过 AFC 传文件。USB 主机模式（OTG）：通过转接器或 Hub 接有线键盘和鼠标，iOS 运行中可以插拔：能打字、有指针、大写锁定灯、音量键；手机自己在主机和设备之间切换（`usb=3`）。USB 硬盘（`usbmsc=1`，只读）：插上就挂载 FAT32、NTFS、exFAT、HFS+ 和 APFS 分区——2026-12-03 读了一块接在 Hub 后面的 128 GB SSD 上的 FAT32 和 NTFS；用 Filza 这类文件管理器能浏览（截图见上）；在「文件」里，盘出现在「我的 iPhone」里（能看到文件夹），开了 `usb_live=1` 并手动挂上后还会作为单独的位置出现，但两处都还列不出盘里的内容（见「还不能用的」） |
-| 安装 | 系统镜像放在手机自己的存储里，做成 Android 的 DSU 镜像：在 Android 里安装（`gsi_tool`，需要 root），在存储上不加密，不用重新分区，Android 的东西一样都不动，`gsi_tool wipe` 就能删掉；引导程序 2.3 秒读进来，不用再从电脑传 2.3 GB。启动仍然是 tethered 的：引导程序本身还是要从电脑 `fastboot boot` 进去。目前在开发用的手机上用开发工具完成，kit 的 `start.bat` 还没用上 |
+| 安装 | 系统镜像放在手机自己的存储里，做成 Android 的 DSU 镜像：在 Android 里安装（`gsi_tool`，需要 root），在存储上不加密，不用重新分区，Android 的东西一样都不动，`gsi_tool wipe` 就能删掉；引导程序 2.3 秒读进来，不用再从电脑传 2.3 GB。目前在开发用的手机上用开发工具完成，kit 的 `start.bat` 还没用上 |
+| 不用电脑启动 | 从 `boot_a` 双启动（[docs/alioth/dualboot.md](docs/alioth/dualboot.md)）：镜像在电脑上用手机自己的 `boot_a` 做（`tools/mkdualboot.py`；里面有苹果的文件，所以从不公开发布），用 [iOS Boot](https://github.com/xiongnemo/alioth-boot-switch) 0.4 写进去，然后由它重启一次进 iOS（`svc power reboot rtc`）。2026-12-23 试过：用 App 写入；普通重启照常是 Android，Magisk 正常；App 的「启动 iOS」只靠手机自己就把 iOS 带起来了，系统镜像来自 DSU；在 iOS 里关机，手机回到 Android（当时插着充电线；内核交还以后由引导程序重启） |
 | App | 未签名、已解密的 IPA 可以在启动时由电脑安装，或用手机上的安装器安装；App 的数据（比如登录状态）可以存到电脑上，下次启动装好它以后放回去 |
 | 终端 | [Term](https://github.com/xiongnemo/ios-terminal)（我们自己的，仿 Termux）或 NewTerm，加上 `/var/jb` 里的 bash 和 Procursus 软件包：`apt update`、`apt install`、常用命令行工具。有 HFS+ 数据卷时，前缀和 apt 装的东西重启以后都在。用 `JB_ROOT=1` 构建的镜像（2026-12-03 第一次跑） |
 | 数据存在手机上 | 装了 DSU 以后，iOS 的数据卷（`/private/var`）可以不用内存盘，而是手机自己存储上的 HFS+ 卷：约 48 GiB（「设置」里显示 52 GB），带日志，写进去就留着：照片、App 和它们的数据重启以后都在，不用另外保存。默认关闭（`var_hfs=`，见[开机参数](docs/alioth/boot-args.zh.md)）；2026-12-02 第一次跑通，kit 还没用上。旧版本留下的、丢了访问控制列表的系统容器，打开 `var_fix=1` 后会在开机时修好（2026-12-13 用故意弄坏的容器试过） |
@@ -265,8 +269,9 @@ IPA 在各个仓库的 Releases 页面。
 
 - 系统自己的程序（桌面）画图用的是 OpenGL ES。合成器可以改用 Metal（`ca_metal=1`，默认关）：试过的界面都画得对（2026-12-14），但还没有 OpenGL ES 时流畅。苹果地图和测距仪不在系统镜像里。
 - **iOS 的数据默认存在存储上**：HFS+ 数据卷（「能用的」里的「数据存在手机上」）需要先装 DSU，现在还要手动打开（`var_hfs=`）；不开的话数据卷是内存盘，每次开机都是空的。kit 里还没有。
-- **不用电脑启动**（untethered）：还不行。正在做一种不动 Android、不动它的 boot 槽位和 A/B 布局的办法：在 `boot_a` 里
-  Android 内核前面放一小段选择程序，Android 执行 `reboot rtc` 之后的那一次开机进 iOS（这个信号 2026-12-15 在手机上验证过）。还没有刷写任何东西。
+- **kit 里的不用电脑启动**：双启动镜像现在要在电脑上手动做（见上），kit 还不会做。不用电脑的那次 iOS 会话不会在电脑上
+  留日志（没接电脑）。在 iOS 里关机会回到 Android，真正关机要在 Android 里关。Magisk 更新时重新修补 `boot_a` 会保留尾巴，
+  但丢掉 iOS 包（这时重启进 iOS 只会得到 Android，App 会说出来）。
 - 「文件」里看 USB 硬盘：盘已经能作为单独的位置出现（2026-12-04，`usb_live=1`，目前要手动挂上），「我的 iPhone」里也能看到它的文件夹，但列不出盘里的内容：「文件」的扩展读盘时，硬盘会从 USB 上掉下来，这是现在的主要障碍；插上就自动挂上也还没做。Filza 能正常浏览。写盘（`usbmsc_write=1`）还没试。以前开机留下的位置，盘不在了的话下次开机会删掉。
 - 我们手机上插 SIM 卡的蜂窝网络（通话、短信、移动数据）：代码已经合并（见上），但没有 SIM 卡可试。读卡以外的 NFC：模拟卡、Apple Pay、Core NFC 里的 NDEF 和 ISO 15693。指纹、距离传感器。
 - **不支持 AirDrop。** AirDrop 两台设备之间的连接用的是 AWDL，苹果自己的 Wi-Fi 点对点协议，iPhone 上由博通的
@@ -373,7 +378,8 @@ IMEI、Wi-Fi 名称和密码、蓝牙和 MAC 地址。
 [HakiOS](https://github.com/oosexgang/hakios-os)（本项目所基于的内核、引导程序和用户空间）、
 [hackios-xnu-kernel-umi](https://github.com/JopangJovan/hackios-xnu-kernel-umi)（小米 10 移植）、
 [Project Silicium](https://github.com/Project-Silicium/Mu-Silicium)（UEFI 阶段）、[ios-alioth](https://github.com/MrMoxing/ios-alioth)（这台手机的第一个启动包，本项目从它起步）、
-FFT-infra 的 QcomXnuUsbDebug（USB 设备驱动）和 [Mesa](https://mesa3d.org/)（freedreno）。
+FFT-infra 的 QcomXnuUsbDebug（USB 设备驱动）和 [Mesa](https://mesa3d.org/)（freedreno）。不用电脑启动时 `boot_a` 里的布局参照了
+Project-Aloha 的 [DualBootKernelPatcher](https://github.com/Project-Aloha/DualBootKernelPatcher)（MIT；这里的尾巴、打包程序和检查都是我们自己写的）。
 
 这台手机上的蜂窝网络：`Otávio Henrique` ([@otaviomoraiis](https://t.me/otaviomoraiis) on Telegram)。他基于 kit-v1.7.2 做的 SDX55 移植（源自小米 10 /
 小米 10S 的蜂窝桥接）已经合并进本仓库（2026-12-05，默认关闭），上面的截图也来自他；还有通话声音（GitHub

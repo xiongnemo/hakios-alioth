@@ -20,6 +20,13 @@ Redmi K40 / POCO F3 / 小米 Mi 11X（`alioth`，骁龙 870 / SM8250）移植在
 
 一键发布包用电脑上的脚本完成这些步骤；开发时一步一步来。
 
+**不用电脑**（2026-12-23 起，[dualboot.md](dualboot.md)）：`boot_a` 里是 Android 自己的启动镜像，内核没用到的第一页里加了一段
+“尾巴”，内核的槽里放了 UEFI 和引导程序，分区的空闲处放了 iOS 包（内核、根盘、参数）。每次开机尾巴都会读 ABL 传来的设备树：
+只有 Android 执行 `reboot rtc` 之后（`androidboot.alarmboot=true`，并且 `/chosen/pureason` 说是软件重启），它才进 UEFI 而不是
+内核；引导程序从 `boot_a` 读出 iOS 包、核对 SHA-256，再像第 2 步那样用 DSU 里的系统镜像启动 XNU。其余每次开机都是 Android，
+一点不变。iOS 关机或重启时，引导程序会重启手机，于是回到 Android。[iOS Boot](https://github.com/xiongnemo/alioth-boot-switch)
+这个 App（0.4）负责写入电脑上做好的镜像、启动 iOS、写回备份。
+
 ## 内核驱动
 
 | 部分 | 怎么实现 | 状态 |
@@ -106,7 +113,8 @@ Redmi K40 / POCO F3 / 小米 Mi 11X（`alioth`，骁龙 870 / SM8250）移植在
 - **持久安装**：系统镜像已经装成 Android 的 DSU 镜像放在手机上（12 月 2 日：用 `gsi_tool` 通过管道安装——SELinux 允许
   gsid 读 root shell 的管道，不允许读 `/data/local/tmp` 里的文件——补齐到 4 GiB，旁边有一块 48 GiB 可写的 `userdata_gsi`；
   libfiemap 从加密层下面写进去，所以在存储上不加密；只有一段连续区域；不用重新分区）。之后数据卷已经放到了 `userdata_gsi`
-  上（HFS+，`var_hfs=`）；下一步是默认打开、放进 kit。这样还做不到不用电脑启动：空着能用的 boot 分区是另一个 A/B 槽位的，而这台手机的
+  上（HFS+，`var_hfs=`）；下一步是默认打开、放进 kit。不用电脑启动从 2026-12-23 起可以了，靠的是从 `boot_a` 双启动（见上），
+  不是切换槽位：空着能用的 boot 分区是另一个 A/B 槽位的，而这台手机的
   bootloader 切换槽位时，会把每一对 `_a`/`_b` 分区的类型 GUID 和 UFS 启动 LUN 一起换掉，启动固件也就换到了
   b 槽，而 b 槽的固件在这台手机上没有装。（试过只改 boot 两项的槽位标志：bootloader 不认，它自己再切回来时又把 GUID
   反着换了一遍，结果什么都起不来，直到用之前备份的分区表写回去才恢复。）
