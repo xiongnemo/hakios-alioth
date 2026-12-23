@@ -359,6 +359,7 @@ BTLEServer；`BTLE=0` 不放进去，见 `devices/redmi-k40/overlays/userland/bu
 
 | 参数 | 取值（默认关） | 作用 | 实测 |
 |---|---|---|---|
+| `usbsh_fork=0` | 0（2026-12-23 起默认 1） | usbsh 的 TCP 端口（2323，电脑经 usbmux 或 Wi-Fi 进来的路）每个连接用一个单独的进程服务；对方已经走掉时，一次写入最多卡 60 秒。设成 0 就和以前一样一个接一个地服务：一个一直不结束的连接（程序没跑完、断开的消息没到）会挡住其他所有连接，内核几分钟里一直记 `connection -> 2323 refused (Operation timed out)` | 旧的方式在 2026-12-23 的 Yamanote Rush 测试里三次不再应答；新的方式编译通过，还没在手机上跑过 |
 | `at_home=1` | 1（2026-11-26 起默认 1；0：和以前一样） | 辅助触控的「主屏幕」当主屏幕键用：assistivetouchd 里的 `libhakios.at.dylib` 通过 `/dev/hakios-touch` 发按键。iOS 自己用的虚拟 HID 设备这个内核做不出来 | 设置 → 辅助触控 → 主屏幕能回到主屏幕了（以前没反应） |
 | `dt_buttons=0` | 0–1（1，2026-12-05 起；引导程序那一行的参数） | 引导程序的设备树里加上和 iPhone X 一样的 `/buttons`（home-button-type 2）和带 `ttw-supported` 的 `multi-touch` 节点：MobileGestalt 的 HomeButtonType 为 2（侧边按钮，辅助功能里是「侧边按钮」页），DeviceSupportsTapToWake 为是（设置里的「轻点唤醒」）。`dt_buttons=0`：两个节点都不加，和以前一样 | 12-05（boot 234052）：MobileGestalt 的缓存重建后 HomeButtonType 2、DeviceSupportsTapToWake 1 |
 | `disp_census=1` | 1（关） | 只读：面板睡眠后 1 秒和 30 秒时，显示引擎从那以后给它送了多少帧（没有面板的 TE 时引擎可能还是大约每 218 毫秒发一帧）。"awake" 那行总会打出一次唤醒用了多久 | 2026-12-06 写好，还没在手机上跑过 |

@@ -833,11 +833,53 @@ read_line(int fd, char *buf, size_t size, int seconds)
 	return 1;
 }
 
+/* One TCP connection: the token first (10 s), then the shell until it hangs up. */
+static void
+serve_connection(int c, const char *token)
+{
+	char got[128];
+	/* (2026-12-23) a peer that went away without a word must not hold this process for ever on a write */
+	struct timeval send_limit = { .tv_sec = 60 };
+
+	(void)setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &send_limit, sizeof(send_limit));
+	if (read_line(c, got, sizeof(got), 10) && strcmp(got, token) == 0) {
+		port = c;
+		talking = 1;
+		hang_up = 0;
+		out("usbsh over the network: 'help' for commands, 'exit' to hang up\n");
+		prompt();
+		serve();
+		port = -1;
+	}
+	close(c);
+}
+
+/*
+ * (2026-12-23, boot-arg usbsh_fork=0 goes back) Every TCP connection served by a process of its own. One process
+ * served them one after another, so a connection that never ended -- a program that did not finish, a write to a peer
+ * that had gone, a session whose hang-up never arrived -- held all the others: the kernel's usbmux then logged
+ * "connection -> 2323 refused (Operation timed out)" for minutes, three times in Yamanote Rush runs that evening
+ * (the hang watch and the logs fetched at the end went with it). Children are reaped before each accept.
+ */
+static int
+usbsh_fork_on(void)
+{
+	char args[1024] = "";
+	size_t len = sizeof(args) - 1;
+
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 &&
+	    (strncmp(args, "usbsh_fork=0", 12) == 0 || strstr(args, " usbsh_fork=0") != NULL)) {
+		printf("usbsh: usbsh_fork=0: connections served one after another (as before 2026-12-23)\n");
+		return 0;
+	}
+	return 1;
+}
+
 /* -l PORT: the same over TCP, for whoever starts with the token. */
 static int
 listen_on(int tcp_port)
 {
-	char token[128] = "", got[128];
+	char token[128] = "";
 	int f = open("/redwood/fw/netsh-token", O_RDONLY), s, one = 1;
 	ssize_t n = f >= 0 ? read(f, token, sizeof(token) - 1) : -1;
 	struct sockaddr_in a = { .sin_len = sizeof(a), .sin_family = AF_INET, .sin_port = htons((uint16_t)tcp_port) };
@@ -861,7 +903,11 @@ listen_on(int tcp_port)
 	}
 	printf("usbsh: listening on TCP port %d\n", tcp_port);
 	network = 1;
+	int each = usbsh_fork_on();
+
 	for (;;) {
+		while (waitpid(-1, NULL, WNOHANG) > 0) {
+		}
 		int c = accept(s, NULL, NULL);
 
 		if (c < 0) {
@@ -870,16 +916,21 @@ listen_on(int tcp_port)
 			}
 			continue;
 		}
-		if (read_line(c, got, sizeof(got), 10) && strcmp(got, token) == 0) {
-			port = c;
-			talking = 1;
-			hang_up = 0;
-			out("usbsh over the network: 'help' for commands, 'exit' to hang up\n");
-			prompt();
-			serve();
-			port = -1;
+		if (each) {
+			pid_t child = fork();
+
+			if (child == 0) {
+				close(s);
+				serve_connection(c, token);
+				_exit(0);
+			}
+			if (child > 0) {
+				close(c);
+				continue;
+			}
+			printf("usbsh: fork: %s: this connection served here\n", strerror(errno));
 		}
-		close(c);
+		serve_connection(c, token);
 	}
 }
 
