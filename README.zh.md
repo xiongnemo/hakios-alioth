@@ -62,13 +62,13 @@ The Sims 3 Ambitions（模拟人生 3 梦想大道，OpenGL ES 1，PVRTC 纹理�
 在家里、小镇，62 帧。
 
 <p>
+  <img src="docs/alioth/screenshots/games/yamanote-rush-title.png" width="260" alt="Yamanote Rush：标题画面">
   <img src="docs/alioth/screenshots/games/yamanote-rush.png" width="260" alt="Yamanote Rush：驾驶室里，停在原宿站，准备发车">
 </p>
 
-Yamanote Rush（App Store 上的 Metal 游戏）跑在本移植自己的 Metal 驱动上：着色器从 Apple 的格式翻译过来，
-由 Mesa 的 freedreno ir3 为 Adreno 650 编译。能进游戏、能开车，带上 2026-12-23 的修复（w23-cand 分支，检查过了
-再合进 alioth）画面是对的。还没做到的：每秒 17 到 29 帧（目标是 60），玩几分钟后 GPU 仍会卡住、画面变黑。
-这两件都在修。
+Yamanote Rush（App Store 上的 Metal 游戏）：标题画面，以及停在原宿站的驾驶室。能进游戏、能开车，带上 2026-12-23
+的修复（w23-cand 分支，检查过了再合进 alioth）画面是对的。还没做到的：每秒 17 到 29 帧（目标是 60），玩几分钟后
+GPU 仍会卡住、游戏画面变黑。Metal 在这个移植上怎么工作、还缺什么：见下面的 [Metal](#metal)。
 
 ### 图形
 
@@ -276,6 +276,32 @@ Motion Test 合成一个，加上 Metal 和 GPS 页）、[Map](https://github.co
 [Term](https://github.com/xiongnemo/ios-terminal)（仿 Termux 的终端：额外按键、多会话、软件包管理器的 bash）和
 [NFC Reader](https://github.com/xiongnemo/ios-nfc-reader)（读银行卡和交通卡）。
 IPA 在各个仓库的 Releases 页面。
+
+## Metal
+
+iOS 自己的 Metal 框架不动，下面那层是这个移植自己的：
+
+- **设备。** 安装的 App 拿到的 `MTLDevice` 来自本移植的驱动（`/redwood/lib/libhakios.metal.dylib`）：命令缓冲区、
+  渲染和计算编码器、缓冲区、纹理、IOSurface 和 drawable。系统自己的程序仍用 OpenGL ES，除非 `ca_metal=1`
+  （默认关）。`metal_plugin=1`（默认关）时，Apple 自己的设备查找也能找到这个驱动。
+- **着色器。** App 的 Metal 着色器是 Apple 的 AIR（LLVM bitcode）。本移植把 AIR 翻译成 Mesa 的 NIR
+  （`tools/mesa/metal/air`），再由 Mesa 的 ir3 编译器（Linux 给 Adreno 用的那个）为 Adreno 650 编译。翻译结果
+  缓存在磁盘上。
+- **GPU 的活。** 编码器记下的东西在 Mesa 25.0.7 的 Gallium freedreno 驱动（`/redwood/lib/libhakios.air.dylib`）里
+  重放，由它写出 Adreno 的命令流，内核里的 GPU 驱动去执行。freedreno 按 Adreno 的设计分块（tile）在 GPU 自己的
+  内存（GMEM）里画。
+
+测过的：地图用 Metal 画，约 60 帧；SceneKit、SpriteKit、Core Image 和 Flutter 跑在它上面；System Check 的 Metal
+页在 2026-12-23 的测试版上 130 项过了 125 项（4 项跳过；metal.services 要 `metal_plugin=1` 才过）。Yamanote Rush
+能玩（见上面的游戏截图）。Metal 的开机参数（`metal_*`）在 [docs/alioth/boot-args.zh.md](docs/alioth/boot-args.zh.md)。
+
+还没做到的：
+
+- **重 3D 的速度。** Yamanote Rush 每秒 17 到 29 帧，卡在 GPU 上：它的场景用 4 倍多重采样，一帧约 44 ms，
+  因为场景里 270 万个三角形在每个分块里都要重新处理一遍；把三角形分到各块（binning）和阴影各约 7 ms。
+- **长时间玩时 GPU 卡住。** 玩 Yamanote Rush 3 到 11 分钟后，GPU 停在场景中间；计数器显示顶点和片元的工作在
+  互相等。内核会发现，GPU 恢复，系统照常；游戏画面一直黑着，直到把游戏关掉再打开。正在修。
+- **合成器用 Metal** 默认关（见下）。
 
 ## 还不能用的
 

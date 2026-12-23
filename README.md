@@ -69,14 +69,14 @@ The Sims 3 Ambitions (OpenGL ES 1, PVRTC textures decoded on the CPU): title scr
 town; 62 fps.
 
 <p>
+  <img src="docs/alioth/screenshots/games/yamanote-rush-title.png" width="260" alt="Yamanote Rush: the title screen">
   <img src="docs/alioth/screenshots/games/yamanote-rush.png" width="260" alt="Yamanote Rush: in the cab at Harajuku, ready to depart">
 </p>
 
-Yamanote Rush (App Store), a Metal game, on the port's own Metal driver: its shaders are translated from Apple's
-format and compiled by Mesa's freedreno ir3 for the Adreno 650. It starts and drives, drawn right with the
-2026-12-23 fixes (branch w23-cand, to be merged into alioth after their checks). Not there yet: 17 to 29 frames a
-second (the aim is 60), and after a few minutes the GPU still hangs and the picture goes black. Both are being
-worked on.
+Yamanote Rush (App Store), a Metal game: the title screen, and in the cab at Harajuku. It starts and drives, drawn
+right with the 2026-12-23 fixes (branch w23-cand, to be merged into alioth after their checks). Not there yet: 17 to
+29 frames a second (the aim is 60), and after a few minutes the GPU still hangs and the game's picture goes black.
+How Metal works on this port and what is missing: [Metal](#metal) below.
 
 ### Graphics
 
@@ -297,6 +297,36 @@ Apps written for this port: [System Check](https://github.com/xiongnemo/ios-syst
 Motion Test in one, with Metal and GPS tabs), [Map](https://github.com/xiongnemo/ios-map) (OpenStreetMap) and
 [Term](https://github.com/xiongnemo/ios-terminal) (a terminal in the manner of Termux: extra keys, sessions, the
 package manager's bash) and [NFC Reader](https://github.com/xiongnemo/ios-nfc-reader) (bank and transit cards). Their IPAs are on each repository's Releases page.
+
+## Metal
+
+iOS's own Metal framework stays; what is under it is this port's:
+
+- **The device.** Installed apps get an `MTLDevice` from the port's driver (`/redwood/lib/libhakios.metal.dylib`):
+  command buffers, render and compute encoders, buffers, textures, IOSurfaces and drawables. The system's own programs
+  stay on OpenGL ES unless `ca_metal=1` (off by default). With `metal_plugin=1` (off by default) Apple's own device
+  discovery finds the same driver.
+- **The shaders.** An app's Metal shaders come as Apple's AIR (LLVM bitcode). The port translates AIR into Mesa's NIR
+  (`tools/mesa/metal/air`), and Mesa's ir3 compiler -- the one Linux uses for Adreno GPUs -- compiles that for the
+  Adreno 650. Translations are kept in a cache on disk.
+- **The GPU work.** What the encoders record is replayed into Mesa 25.0.7's Gallium freedreno driver
+  (`/redwood/lib/libhakios.air.dylib`), which writes the Adreno's command streams; the kernel's GPU driver runs them.
+  freedreno draws in tiles in the GPU's own memory (GMEM), as Adreno GPUs are made to.
+
+Tested: Map draws with Metal at about 60 fps; SceneKit, SpriteKit, Core Image and Flutter run on it; System Check's
+Metal tab passed 125 of its 130 tests on a 2026-12-23 test build (4 skipped; metal.services fails unless
+`metal_plugin=1`). Yamanote Rush plays (Games, above). The Metal boot arguments (`metal_*`) are listed in
+[docs/alioth/boot-args.md](docs/alioth/boot-args.md).
+
+Not there yet:
+
+- **Speed in heavy 3D.** Yamanote Rush runs at 17 to 29 frames a second, held back by the GPU: its scene, drawn with
+  4x multisampling, takes about 44 ms a frame because its 2.7 million triangles are processed again for every tile;
+  sorting them into tiles (binning) and the shadow pass take about 7 ms each.
+- **A GPU hang in long play.** After 3 to 11 minutes of Yamanote Rush the GPU stops in the middle of the scene; its
+  counters show vertex and fragment work each waiting for the other. The kernel notices, the GPU recovers and the
+  system goes on; the game's picture stays black until the game is closed and opened again. Being worked on.
+- **The compositor on Metal** is off by default (below).
 
 ## Not yet
 
