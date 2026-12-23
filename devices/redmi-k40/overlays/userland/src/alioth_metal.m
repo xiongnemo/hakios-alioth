@@ -818,6 +818,9 @@ static void (*alioth_translation_times)(uint64_t[4]);
 static void (*alioth_translation_disk)(uint64_t[3]);    /* (11-18) rwa_translation_disk */
 /* (the K40's, 11-16) render passes in the window: all, multisample, resolved in the tiles, resolved by a blit */
 static uint64_t alioth_pass_counts[4];
+/* (2026-12-23, issue #11) metal_samples_clamp=1 in the window: textures and render pipelines made with fewer samples than
+ * asked, and resolves of a pass of such a texture done as a copy by a blit (alioth_samples_clamp) */
+static uint64_t alioth_clamp_counts[3];
 /* (the K40's, 11-16) memoryless textures made without memory, and of them given memory at a first real use (counted
  * whatever metal_stats says; said in its window line) */
 static uint64_t alioth_memoryless_counts[2];
@@ -1364,6 +1367,17 @@ alioth_stats_commit(void)
 		         (unsigned long long)alioth_memoryless_counts[1],
 		         (unsigned long long)__atomic_load_n(&alioth_mlpool_totals[0], __ATOMIC_RELAXED));
 	}
+	/* (2026-12-23, issue #11) metal_samples_clamp=1's window (alioth_samples_clamp): nothing without it */
+	uint64_t clamps[3];
+
+	for (unsigned i = 0; i < 3; i++) {
+		clamps[i] = __atomic_exchange_n(&alioth_clamp_counts[i], 0, __ATOMIC_RELAXED);
+	}
+	if (clamps[0] + clamps[1] + clamps[2] != 0) {
+		rw_print("stats: metal_samples_clamp=1: %llu textures and %llu render pipelines made with fewer samples than "
+		         "asked, %llu resolves of such a pass copied by a blit\n", (unsigned long long)clamps[0],
+		         (unsigned long long)clamps[1], (unsigned long long)clamps[2]);
+	}
 	/* (2026-12-22, issue #11) metal_memoryless_pool=1's window: reuses, memory given back and let go of, what it holds */
 	if (alioth_mlpool_on()) {
 		uint64_t ml[4], held_bytes = 0;
@@ -1750,9 +1764,10 @@ alioth_census_texture(id texture, BOOL sizes, char *line, size_t room, size_t *u
 	}
 }
 
-/* a texture made by -newTextureWithDescriptor: (lazy: a memoryless one whose memory comes at its first use) */
+/* a texture made by -newTextureWithDescriptor: (lazy: a memoryless one whose memory comes at its first use; asked: the
+ * sample count asked for when metal_samples_clamp=1 made it with fewer -- `d` is then the clamped copy -- else 0) */
 static void
-alioth_census_made(id texture, MTLTextureDescriptor *d, BOOL lazy)
+alioth_census_made(id texture, MTLTextureDescriptor *d, BOOL lazy, NSUInteger asked)
 {
 	char key[160], line[320];
 	size_t k = 0, used = 0;
@@ -1762,14 +1777,22 @@ alioth_census_made(id texture, MTLTextureDescriptor *d, BOOL lazy)
 	}
 	alioth_census_add(key, sizeof(key), &k, "%lu %lu %d ", (unsigned long)[d textureType], (unsigned long)[d usage],
 	    [d mipmapLevelCount] > 1);
+	if (asked != 0) {
+		alioth_census_add(key, sizeof(key), &k, "asked %lu ", (unsigned long)asked);
+	}
 	alioth_census_texture(texture, NO, key, sizeof(key), &k);
 	if (!alioth_census_fresh(CENSUS_MADE, key, k)) {
 		return;
 	}
 	alioth_census_texture(texture, YES, line, sizeof(line), &used);
-	alioth_census_add(line, sizeof(line), &used, ", type %lu, usage %#lx, %lu levels, %lu samples%s",
+	alioth_census_add(line, sizeof(line), &used, ", type %lu, usage %#lx, %lu levels, %lu samples",
 	    (unsigned long)[d textureType], (unsigned long)[d usage], (unsigned long)[d mipmapLevelCount],
-	    (unsigned long)[d sampleCount], lazy ? ", memory at its first use" : "");
+	    (unsigned long)[d sampleCount]);
+	/* (2026-12-23, issue #11) metal_samples_clamp=1: what was asked, beside what was made */
+	if (asked != 0) {
+		alioth_census_add(line, sizeof(line), &used, " (asked %lu, metal_samples_clamp=1)", (unsigned long)asked);
+	}
+	alioth_census_add(line, sizeof(line), &used, "%s", lazy ? ", memory at its first use" : "");
 	rw_print("texture census: made: %s\n", line);
 }
 
@@ -5785,12 +5808,130 @@ alioth_mirror_settle(id m)
 	[buffer aliothMirrorSettleTextures];
 }
 
+/*
+ * (2026-12-23, issue #11 -- Apple Maps: stencil-masked translucent wedges along triangle edges) boot-arg
+ * metal_samples_clamp=1, off by default, and only together with metal_max_samples=1 or =2 (alioth_max_samples): WHAT AN
+ * APPLICATION MAKES with more samples than that is made with that many. metal_max_samples alone changes only the answer
+ * of -supportsTextureSampleCount:, and Maps never asks: it makes its 4x 1125x2436 colour target (BGRA8Unorm_sRGB 81) and
+ * its 4x depth/stencil (Depth32Float_Stencil8 260) directly, and the reporter's census still said "4 samples" with
+ * metal_max_samples=1. The wedges look like per-sample stencil in partly covered pixels; at one sample no pixel is partly
+ * covered, so this is the test of that. Consistently, so that nothing disagrees with anything:
+ *   - TEXTURES (-newTextureWithDescriptor:, a heap's, over an IOSurface, over caller memory; and the size a heap is told
+ *     first, -heapTextureSizeAndAlignWithDescriptor:): made from a copy of the descriptor at the clamped sampleCount and,
+ *     at one sample, the type of one sample (MTLTextureType2DMultisample 4 -> 2D 2, 2DMultisampleArray 8 -> 2DArray 3:
+ *     the library refuses a multisample type of one sample, air_metal.c texture_of_shape). So -sampleCount, -textureType,
+ *     -storageMode (Shared at one sample), the census, the pass setup, the blits and the size counted all read what the
+ *     texture is. A view of such a texture asked as a multisample type is made as the one-sample type too.
+ *   - RENDER PIPELINES: sampleCount (rasterSampleCount) clamped the same way, so a pipeline and its attachments agree
+ *     (air_metal.c attachment_shape_fits refuses a draw where they do not).
+ *   - A PASS'S RESOLVE needs nothing new: an attachment of one sample does not fit the resolve in the tiles
+ *     (alioth_tile_resolve_fits wants more than one), so MultisampleResolve and StoreAndMultisampleResolve both take
+ *     the road that was already there, the resolve blit recorded at -endEncoding (rwa_texture_resolve: Gallium's blit,
+ *     which from one sample into one is a copy) -- the picture lands in the resolveTexture, and with
+ *     StoreAndMultisampleResolve the attachment keeps it too. A depth resolve the same (sample 0 of one sample is the
+ *     depth); a stencil resolve was never served. The pass census says "-> resolve by a blit". At 2 samples the
+ *     resolve stays in the tiles. The cost at one sample: a memoryless attachment is given memory (11 MB for Maps'
+ *     colour target) and the copy is one full-screen blit a pass.
+ *   - NOT TRANSLATED: a shader that reads a multisample texture (texture2d_ms, depth2d_ms) bound to a texture this made
+ *     2D is refused at its draw by the library's type check (air_metal.c texture_fits: "declares texture N as a ... and
+ *     the texture bound there is a ..."), and that draw is skipped. [[sample_id]] is only ever 0 and only bit 0 of a
+ *     [[sample_mask]] counts at one sample; alpha to coverage was not served before either. A visibility result in
+ *     counting mode counts samples (Gallium's occlusion counter), so it counts a quarter of what it did at 4x.
+ * Said once when armed (the first texture or pipeline of a process), then each texture and pipeline clamped (RW_AGAIN:
+ * the first, then every power of two with its count) and the first resolve made a copy; metal_stats=1 adds the census's
+ * "made: ... 1 samples (asked 4, metal_samples_clamp=1)" and a "stats: metal_samples_clamp=1:" window line. Without the
+ * boot-arg every function here gives back what it was given.
+ */
+static NSUInteger alioth_max_samples(void);
+
+/* the sample count metal_samples_clamp=1 makes everything at most: metal_max_samples' 1 or 2; 0: off */
+static NSUInteger
+alioth_samples_clamp(void)
+{
+	static NSUInteger to;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		static const char name[] = "metal_samples_clamp=1";
+		const size_t n = sizeof(name) - 1;
+		char args[1024] = "";
+		size_t len = sizeof(args) - 1;
+		const char *at = NULL;
+
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
+			return;
+		}
+		/* (a word of its own, as bootarg_off reads one) */
+		for (at = strstr(args, name); at != NULL; at = strstr(at + 1, name)) {
+			if ((at == args || at[-1] == ' ') && (at[n] == '\0' || at[n] == ' ')) {
+				break;
+			}
+		}
+		if (at == NULL) {
+			return;
+		}
+		if (alioth_max_samples() >= 4) {
+			rw_print("metal_samples_clamp=1 without metal_max_samples=1 or =2: nothing is clamped\n");
+			return;
+		}
+		to = alioth_max_samples();
+		rw_print("metal_samples_clamp=1: textures and render pipelines asked with more than %lu sample%s are made with "
+		    "%lu; a resolve from such a texture is a copy by a blit (issue #11, a test road)\n", (unsigned long)to,
+		    to == 1 ? "" : "s", (unsigned long)to);
+	});
+	return to;
+}
+
+/* MTLTextureType at `samples` samples: a multisample type of one sample is the one-sample type */
+static NSUInteger
+alioth_samples_type(NSUInteger type, NSUInteger samples)
+{
+	if (samples > 1) {
+		return type;
+	}
+	return type == MTLTextureType2DMultisample ? MTLTextureType2D :
+	    type == MTLTextureType2DMultisampleArray ? MTLTextureType2DArray : type;
+}
+
+/* the descriptor a texture is made from: `d` itself, or (metal_samples_clamp=1, more samples than metal_max_samples) an
+ * autoreleased copy at that count and its type, said and counted when `say`; *asked (may be NULL) the count asked then,
+ * else 0 */
+static MTLTextureDescriptor *
+alioth_samples_descriptor(MTLTextureDescriptor *d, NSUInteger *asked, BOOL say)
+{
+	NSUInteger to = alioth_samples_clamp(), samples;
+	MTLTextureDescriptor *own;
+
+	if (asked != NULL) {
+		*asked = 0;
+	}
+	if (to == 0 || d == nil || (samples = [d sampleCount]) <= to) {
+		return d;
+	}
+	own = [[d copy] autorelease];
+	[own setSampleCount:to];
+	[own setTextureType:(MTLTextureType)alioth_samples_type([d textureType], to)];
+	if (asked != NULL) {
+		*asked = samples;
+	}
+	if (say) {
+		__atomic_fetch_add(&alioth_clamp_counts[0], 1, __ATOMIC_RELAXED);
+		RW_AGAIN("metal_samples_clamp=1: a texture asked with %lu samples (MTLPixelFormat %lu, %lux%lu, type %lu) is made "
+		    "with %lu (type %lu)\n", (unsigned long)samples, (unsigned long)[d pixelFormat], (unsigned long)[d width],
+		    (unsigned long)[d height], (unsigned long)[d textureType], (unsigned long)[own sampleCount],
+		    (unsigned long)[own textureType]);
+	}
+	return own;
+}
+
 /* (12-09, metal_nocopy=1) a texture over `base + offset` of caller memory (rows of `row` bytes) -- a no-copy buffer's, or
  * pages of its own with their deallocator: an ordinary texture of the device's, marked as that memory's GPU copy */
 static id
-alioth_mirror_texture(id device, MTLTextureDescriptor *d, char *base, NSUInteger length, NSUInteger offset,
+alioth_mirror_texture(id device, MTLTextureDescriptor *given, char *base, NSUInteger length, NSUInteger offset,
     NSUInteger row, id buffer, void (^deallocator)(void *, NSUInteger))
 {
+	/* (2026-12-23, issue #11) metal_samples_clamp=1: at most metal_max_samples (alioth_samples_descriptor) */
+	MTLTextureDescriptor *d = alioth_samples_descriptor(given, NULL, YES);
 	NSUInteger format = [d pixelFormat], texel = alioth_texel_bytes(format), type = [d textureType];
 	NSUInteger w = [d width], h = MAX([d height], (NSUInteger)1);
 	BOOL zs = format >= 250 && format <= 262;       /* (Depth16Unorm .. X24_Stencil8: no texels to copy as bytes) */
@@ -6149,6 +6290,17 @@ alioth_metal_plugin_strict_once(void)
 	}
 
 	struct rwa_render_shape shape = { .sample_count = (unsigned)[descriptor sampleCount] };
+
+	/* (2026-12-23, issue #11) metal_samples_clamp=1: at most metal_max_samples, as its attachments are made at most that
+	 * (alioth_samples_descriptor says why) -- the library refuses a draw whose pipeline and attachments disagree */
+	if (shape.sample_count > 1 && alioth_samples_clamp() != 0 && shape.sample_count > alioth_samples_clamp()) {
+		NSString *label = [descriptor label];
+
+		__atomic_fetch_add(&alioth_clamp_counts[1], 1, __ATOMIC_RELAXED);
+		RW_AGAIN("metal_samples_clamp=1: a render pipeline asked with %u samples (%s) is made with %lu\n",
+		    shape.sample_count, label != nil ? [label UTF8String] : "no label", (unsigned long)alioth_samples_clamp());
+		shape.sample_count = (unsigned)alioth_samples_clamp();
+	}
 
 	/*
 	 * THE COLOUR ATTACHMENTS, each one's format AND ITS BLEND STATE.
@@ -6653,11 +6805,15 @@ alioth_metal_plugin_strict_once(void)
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
 	char why[256] = { 0 };
+	NSUInteger asked = 0;
 
 	if (_mesa == NULL) {
 		rw_print("a texture needs the compiler library\n");
 		return nil;
 	}
+	/* (2026-12-23, issue #11) metal_samples_clamp=1: more samples than metal_max_samples are made at that count, from a
+	 * copy of the descriptor that everything below reads (alioth_samples_descriptor); off, the descriptor itself */
+	descriptor = alioth_samples_descriptor(descriptor, &asked, YES);
 	struct rwa_texture_shape shape = {
 		.pixel_format = (unsigned)[descriptor pixelFormat],
 		.type = (unsigned)[descriptor textureType],
@@ -6725,7 +6881,7 @@ alioth_metal_plugin_strict_once(void)
 	if (made != nil && lazy) {
 		[made aliothSetLazy];
 		__atomic_fetch_add(&alioth_memoryless_counts[0], 1, __ATOMIC_RELAXED);
-		alioth_census_made(made, descriptor, YES);      /* (S2.1, metal_stats=1) */
+		alioth_census_made(made, descriptor, YES, asked);       /* (S2.1, metal_stats=1) */
 		return made;
 	}
 	[made aliothAccount];   /* (2026-12-10, W10 P7.1: the device's currentAllocatedSize) */
@@ -6739,7 +6895,7 @@ alioth_metal_plugin_strict_once(void)
 	if (made != nil && ycbcr) {
 		[made aliothSetAskedFormat:ALIOTH_YCBCR8_420_2P];
 	}
-	alioth_census_made(made, descriptor, NO);       /* (S2.1, metal_stats=1: the swizzle set, so it is said) */
+	alioth_census_made(made, descriptor, NO, asked);        /* (S2.1, metal_stats=1: the swizzle set, so it is said) */
 	return made;
 }
 
@@ -7528,6 +7684,8 @@ static BOOL alioth_ca_metal_armed;      /* (a tentative definition: the variable
  * answered no, so an application that picks the highest count it is told (Unity's MSAA setting) asks for fewer. A
  * 4x pass of 9 bytes a sample (RG11B10F + D32S8) fills the tiles 60 times at 886x1918; 2x about 30, 1x about 15.
  * Only the answer changes: a texture of more samples asked without the question is still made.
+ * (2026-12-23, issue #11) ... unless boot-arg metal_samples_clamp=1 is set too, which makes it with N samples, and its
+ * pipelines with N (alioth_samples_clamp, above).
  */
 static NSUInteger
 alioth_max_samples(void)
@@ -7611,15 +7769,19 @@ alioth_max_samples(void)
 {
 	NSUInteger texel = alioth_texel_bytes([d pixelFormat]);
 	NSUInteger faces = ([d textureType] == MTLTextureTypeCube || [d textureType] == MTLTextureTypeCubeArray) ? 6 : 1;
-	NSUInteger total = 0;
+	NSUInteger total = 0, samples = [d sampleCount];
 
 	if (texel == 0) {
 		texel = 4;      /* (a compressed or unusual format: an estimate rather than nothing) */
 	}
+	/* (2026-12-23, issue #11) metal_samples_clamp=1: the samples it will be made with (alioth_samples_descriptor) */
+	if (samples > 1 && alioth_samples_clamp() != 0) {
+		samples = MIN(samples, alioth_samples_clamp());
+	}
 	for (NSUInteger level = 0; level < MAX([d mipmapLevelCount], 1); level++) {
 		total += MAX([d width] >> level, 1) * MAX([d height] >> level, 1) * MAX([d depth] >> level, 1) * texel;
 	}
-	total *= MAX([d arrayLength], 1) * faces * MAX([d sampleCount], 1);
+	total *= MAX([d arrayLength], 1) * faces * MAX(samples, 1);
 	return (MTLSizeAndAlign){ (total + 4095) & ~(NSUInteger)4095, 4096 };
 }
 
@@ -7911,6 +8073,9 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 		rw_print("a drawable's texture needs the compiler library\n");
 		return nil;
 	}
+	/* (2026-12-23, issue #11) metal_samples_clamp=1: at most metal_max_samples (alioth_samples_descriptor; the import
+	 * itself takes one sample only) */
+	d = alioth_samples_descriptor(d, NULL, YES);
 	/* (the K40's) a plane of a surface of several -- a video frame's, through CVMetalTextureCache -- said as it comes
 	 * (CoreAnimation's drawables, BGRA8 and its sRGB view, are not) */
 	if (p != 0 || ([d pixelFormat] != MTLPixelFormatBGRA8Unorm && [d pixelFormat] != MTLPixelFormatBGRA8Unorm_sRGB)) {
@@ -9691,6 +9856,12 @@ alioth_view_shape(struct rwa_texture_shape *shape, const struct rwa_texture_shap
 			 (unsigned long)slices.length, mesa.texture_view == NULL ? "no rwa_texture_view" :
 			 "no rwa_texture_subview (views of the whole texture only)");
 		return nil;
+	}
+	/* (2026-12-23, issue #11) metal_samples_clamp=1: a texture of one sample (what it makes of a multisample one) asked
+	 * for as a multisample view is viewed as the one-sample type (alioth_samples_descriptor); off, the type asked */
+	if (_shape.sample_count <= 1 && (type == MTLTextureType2DMultisample || type == MTLTextureType2DMultisampleArray) &&
+	    alioth_samples_clamp() != 0) {
+		type = alioth_samples_type(type, 1);
 	}
 	shape.pixel_format = (unsigned)format;
 	shape.type = (unsigned)type;
@@ -14805,6 +14976,9 @@ alioth_pass_mixed(const id *color, unsigned count, id depth, unsigned rw, unsign
  * kept), a resolve texture of another format or size or without MTLTextureUsageRenderTarget, a parallel pass
  * (its later sub-encoders load the earlier ones' samples -- the parallel encoder asks to store them), 3D planes.
  * Boot-arg metal_tile_resolve=0: the old road.
+ * (2026-12-23, issue #11) Nor an attachment of ONE sample, which is what metal_samples_clamp=1 makes of a multisample
+ * one at metal_max_samples=1 (alioth_samples_descriptor): the `[texture sampleCount] > 1` below sends it to the resolve
+ * blit at -endEncoding, which from one sample into one is a copy into the resolveTexture.
  */
 enum { ALIOTH_TILE_NO, ALIOTH_TILE_DIRECT, ALIOTH_TILE_PROXY };
 
@@ -14976,6 +15150,18 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 					_proxyMask |= 1u << i;
 					_tileSamples = (unsigned)[[attachment texture] sampleCount];
 				}
+				/* (2026-12-23, issue #11) metal_samples_clamp=1 made the attachment one sample: its resolve is the
+				 * resolve blit at -endEncoding below, a copy (alioth_samples_descriptor says why) -- said once,
+				 * counted for metal_stats=1 */
+				if (road == ALIOTH_TILE_NO && [[attachment texture] sampleCount] <= 1 &&
+				    alioth_samples_clamp() != 0) {
+					__atomic_fetch_add(&alioth_clamp_counts[2], 1, __ATOMIC_RELAXED);
+					RW_ONCE("metal_samples_clamp=1: a pass's resolve from a one-sample attachment (MTLPixelFormat "
+					    "%lu, %lux%lu, store action %lu) into its resolveTexture is a copy by a blit at the "
+					    "pass's end\n", (unsigned long)[[attachment texture] pixelFormat],
+					    (unsigned long)[[attachment texture] width], (unsigned long)[[attachment texture] height],
+					    (unsigned long)store);
+				}
 				/* (2026-12-22, metal_tile_unresolve=1) resolved in the tiles: its samples are not
 				 * written, its newest picture is the resolve texture's (level and slice 0 only:
 				 * what the copy back takes) */
@@ -15072,6 +15258,10 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 			if ([za depthResolveFilter] != MTLMultisampleDepthResolveFilterSample0) {
 				RW_ONCE("a depth resolve asks for the minimum or maximum of the samples; "
 					"this driver resolves depth to sample 0\n");
+			}
+			/* (2026-12-23, issue #11) metal_samples_clamp=1 made the depth one sample: the same blit, a copy */
+			if ([ztex sampleCount] <= 1 && alioth_samples_clamp() != 0) {
+				__atomic_fetch_add(&alioth_clamp_counts[2], 1, __ATOMIC_RELAXED);
 			}
 		}
 		if (stex != nil && [sa loadAction] == MTLLoadActionClear) {
