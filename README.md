@@ -74,7 +74,8 @@ town; 62 fps.
 </p>
 
 Yamanote Rush (App Store), a Metal game: the title screen, and in the cab at Harajuku. It starts and drives, drawn
-right with the 2026-12-23 fixes (branch w23-cand, to be merged into alioth after their checks). Not there yet: 17 to
+right with the 2026-12-23 fixes (branch w23-cand, to be merged into alioth after their checks), and its vibration
+works: the rails rumble under the train as they should. Not there yet: 17 to
 29 frames a second (the aim is 60), and after a few minutes the GPU still hangs and the game's picture goes black.
 How Metal works on this port and what is missing: [Metal](#metal) below.
 
