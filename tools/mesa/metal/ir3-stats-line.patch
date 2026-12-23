@@ -1,0 +1,81 @@
+ir3 (the Metal tree only): HAKIOS_IR3_STATS=1 -- one console line for every program ir3 gives out (compiled, or
+served from its disk cache): stage, name, instruction count, register footprint (full, half, and the vec4 count the
+thread-size rule uses), branch stack, the thread size it runs at (64 or 128 wide), waves, constlen. Written to
+/dev/console in one write, as alioth_metal.m's own lines, so the kernel's log keeps it. Off unless the variable is set
+(alioth_metal.m's boot-arg metal_ir3_stats=1 sets it). A diagnostic: nothing compiled changes, so the disk cache's key
+does not either.
+
+Why (12-23): Yamanote Rush's GPU hang points at its 32-vec4 fragment shader running 128 wide; which programs of a
+process run 128 wide could only be read from an hkdrm_rd capture (SP_FS_CTRL_REG0), and System Check's own heavy
+shaders, which never hang, were never measured.
+
+--- a/src/freedreno/ir3/ir3_shader.c	2026-12-23 14:51:46.071742700 +1100
++++ b/src/freedreno/ir3/ir3_shader.c	2026-12-23 14:51:46.087997200 +1100
+@@ -25,6 +25,47 @@
+ 
+ #include "disasm.h"
+ 
++#include <fcntl.h>
++#include <unistd.h>
++#include "util/u_process.h"
++
++/* (hakios, the K40's Metal, 12-23 -- tools/mesa/metal/ir3-stats-line.patch) HAKIOS_IR3_STATS=1: one line for every
++ * program ir3 gives out, compiled or served from its disk cache, on the console (where the kernel's log keeps it, as
++ * the driver's own lines): stage, name, instructions, register footprint and the thread size it runs at. Which
++ * programs run 128 wide -- one wave of a 32-vec4 fragment shader takes the A650's whole register file (Yamanote Rush's
++ * GPU hang) -- could only be read from an hkdrm_rd capture before. A diagnostic: nothing compiled changes.
++ */
++static void
++hakios_stats_line(const struct ir3_shader_variant *v, bool cached)
++{
++   static int on = -1, console = -1;
++
++   if (on < 0) {
++      const char *e = getenv("HAKIOS_IR3_STATS");
++
++      on = e != NULL && atoi(e) > 0;
++      if (on)
++         console = open("/dev/console", O_WRONLY | O_NOCTTY);
++   }
++   if (!on || v == NULL)
++      return;
++
++   const struct ir3_info *i = &v->info;
++   unsigned regs = i->max_reg + 1 + (v->compiler->gen >= 6 ? (i->max_half_reg + 2) / 2 : 0);
++   const char *who = util_get_process_name();
++   char line[384];
++   int n = snprintf(line, sizeof(line),
++                    "ir3[%s %d]: %s %s (%s): %u instr, %u nops, full regs %d, half %d -> footprint %u vec4, "
++                    "branchstack %u, %s wide, %d waves, constlen %u, last baryf %u\n",
++                    who != NULL ? who : "?", (int)getpid(), _mesa_shader_stage_to_abbrev(v->type),
++                    v->name != NULL ? v->name : "-", cached ? "disk cache" : "compiled", i->instrs_count,
++                    i->nops_count, i->max_reg + 1, i->max_half_reg + 1, regs, v->branchstack,
++                    i->double_threadsize ? "128" : "64", i->max_waves, v->constlen, i->last_baryf);
++
++   if (n > 0)
++      (void)!write(console >= 0 ? console : 2, line, MIN2((size_t)n, sizeof(line) - 1));
++}
++
+ static uint16_t
+ const_imm_index_to_reg(const struct ir3_const_state *const_state, unsigned i)
+ {
+@@ -379,8 +420,10 @@
+       v->binning->disasm_info.write_disasm = write_disasm;
+    }
+ 
+-   if (ir3_disk_cache_retrieve(shader, v))
++   if (ir3_disk_cache_retrieve(shader, v)) {
++      hakios_stats_line(v, true);
+       return v;
++   }
+ 
+    if (!shader->nir_finalized) {
+       ir3_nir_post_finalize(shader);
+@@ -412,6 +455,7 @@
+       goto fail;
+ 
+    ir3_disk_cache_store(shader, v);
++   hakios_stats_line(v, false);
+ 
+    return v;
+ 

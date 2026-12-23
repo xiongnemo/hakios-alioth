@@ -3991,6 +3991,17 @@ mesa_available(void)
 				    n / 2);
 			}
 		}
+		/* (2026-12-23) boot-arg metal_ir3_stats=1 (off, a diagnostic): ir3 says every program it gives out -- compiled or
+		 * from its disk cache -- on the console as an `ir3[NAME PID]:` line: stage, name, instructions, register
+		 * footprint, branch stack and the thread size it runs at (tools/mesa/metal/ir3-stats-line.patch,
+		 * HAKIOS_IR3_STATS). Which programs run 128 wide was only to be read from an hkdrm_rd capture before. Nothing
+		 * compiled changes */
+		if ((at = strstr(args, "metal_ir3_stats=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    (at[strlen("metal_ir3_stats=1")] == '\0' || at[strlen("metal_ir3_stats=1")] == ' ') &&
+		    getenv("HAKIOS_IR3_STATS") == NULL) {
+			setenv("HAKIOS_IR3_STATS", "1", 0);
+			rw_print("metal_ir3_stats=1: a line for every program the shader compiler gives out (ir3[...] lines)\n");
+		}
 	}
 	mesa.handle = dlopen("/redwood/lib/libhakios.air.dylib", RTLD_NOW);
 	if (mesa.handle == NULL) {
