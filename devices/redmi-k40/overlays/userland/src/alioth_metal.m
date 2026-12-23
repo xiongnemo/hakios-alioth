@@ -3974,6 +3974,23 @@ mesa_available(void)
 				    flags);
 			}
 		}
+		/* (2026-12-23) boot-arg metal_fs_dbl_max=N (off): a fragment shader runs 128 threads wide only when twice its
+		 * register footprint fits in N vec4 (Mesa: the whole file, 64 on the A650), else 64 wide -- ir3's
+		 * HAKIOS_IR3_FS_DBL_MAX (tools/mesa/metal/ir3-fs-dbl-max.patch, keyed in its disk cache). Yamanote Rush's scene
+		 * shader has a 32-vec4 footprint: at 128 wide one wave needs the whole register file, and the game's GPU hang
+		 * is fragment waves that never start while the vertex side waits on them. 48: any shader over 24 vec4 single */
+		if ((at = strstr(args, "metal_fs_dbl_max=")) != NULL && (at == args || at[-1] == ' ')) {
+			unsigned long n = strtoul(at + strlen("metal_fs_dbl_max="), NULL, 10);
+
+			if (n >= 2 && n <= 1024 && getenv("HAKIOS_IR3_FS_DBL_MAX") == NULL) {
+				char v[16];
+
+				snprintf(v, sizeof(v), "%lu", n);
+				setenv("HAKIOS_IR3_FS_DBL_MAX", v, 0);
+				rw_print("metal_fs_dbl_max=%lu: a fragment shader over %lu vec4 runs 64 threads wide (a test road)\n", n,
+				    n / 2);
+			}
+		}
 	}
 	mesa.handle = dlopen("/redwood/lib/libhakios.air.dylib", RTLD_NOW);
 	if (mesa.handle == NULL) {
