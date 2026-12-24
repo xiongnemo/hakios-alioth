@@ -262,6 +262,8 @@ static struct {
 	uint64_t flushed;                       /* bytes sent out of the cache */
 	uint32_t submissions, commands, buffers, surfaces, waits, over;
 	uint32_t made, given_again;             /* buffers of their own made for programs, and of those kept ones given again */
+	uint32_t umem_made;                     /* (gpu_umem) of those made, the ones in the program's own memory */
+	uint64_t umem_bytes;                    /* ... and their bytes */
 	uint64_t making;                        /* ... and the time it took to make the others */
 	uint32_t invalidated;                   /* surfaces the GPU wrote, out of this processor's cache before they are shown */
 	uint64_t invalidating;                  /* ... and the time that took */
@@ -778,6 +780,7 @@ struct gpu_buffer {
 	bool                            seen;           /* by the program: mapped, and from then on written by it */
 	uint32_t                        fence;          /* the last submission that names it (0: none has) */
 	uint32_t                        flushed;        /* (gpu_fixes 0x01) the submission (fFlushes) that last pushed it out of the cache */
+	bool                            umem;           /* (gpu_umem) its memory is in the program's own address space: kernel NULL */
 };
 
 /*
@@ -812,6 +815,7 @@ struct gpu_kept {
 	uint8_t *                       kernel;
 	uint64_t                        address, size, since;
 	uint32_t                        flags;
+	bool                            umem;           /* (gpu_umem) the program's own memory, kernel NULL */
 };
 #define GPU_KEPT                48
 #define GPU_KEPT_BYTES          (160ull << 20)
@@ -821,6 +825,19 @@ static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (
 /* boot-arg gpu_test_nomem=S (a test): from second S of the run on, 20 s of buffers refused as if there were no room */
 static TUNABLE(uint32_t, gGPUTestNoMem, "gpu_test_nomem", 0);
 extern "C" void hakios_data_range(uint32_t *size_mb, uint32_t *used_mb, uint32_t *hole_mb);
+/*
+ * (2026-12-25) Boot-arg gpu_umem=1: a program's buffers of 1 MB and more (gpu_umem=K, K > 1: of K KB and more) are made in
+ * the program's own address space, not the kernel's: pageable memory of its task, wired for as long as the buffer is
+ * there, write-combined, out of this processor's cache once it is wired. Every buffer made here had its place in the
+ * kernel's range for big data buffers, 1.8-2.1 GB for everything the kernel keeps there (IOSurfaces, the kernel's own
+ * data): with System Check, Flutter Check and LocalSend open, Maps' 48 MB buffers and its 4x depth texture found no hole
+ * big enough (1,728 of 1,825 MB taken, the biggest hole 21 MB) and Maps drew no map (kit 1.13's test, 2026-12-25). A
+ * buffer of any size the kernel's range has no room for is also tried here before it is refused. The kernel never reads
+ * or writes such a buffer (gpu_cached=1, which pushes buffers out of the cache through their kernel address, turns this
+ * off). Off by default.
+ */
+static TUNABLE(uint32_t, gGPUUmem, "gpu_umem", 0);
+extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);       /* osfmk/arm/caches_internal.h */
 
 class HakiosGPUUserClient : public IOUserClient
 {
@@ -848,8 +865,9 @@ class HakiosGPUUserClient : public IOUserClient
 	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle);
 	void freeBuffer(struct gpu_buffer * b);
 	void giveBack(void);
-	bool keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags);
+	bool keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags, bool umem);
 	void dropKept(struct gpu_kept * k);
+	IOBufferMemoryDescriptor * umemNew(uint64_t size);
 	void reap(void);
 	IOReturn gemNew(struct msm_gem_new * request);
 	IOReturn surfaceBuffer(struct hakios_surface * request);
@@ -963,7 +981,7 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 			if (said++ < 8) {
 				IOLog("HakiosGPU: the GPU is not done with what it was given: a buffer of %llu bytes stays its own\n", b->size);
 			}
-		} else if (b->surface == NULL && hakios_gpu_ready() && keep(b->memory, b->kernel, b->address, b->size, b->flags)) {
+		} else if (b->surface == NULL && hakios_gpu_ready() && keep(b->memory, b->kernel, b->address, b->size, b->flags, b->umem)) {
 			b->memory = NULL;               /* (now the kept one's) */
 		} else if (hakios_gpu_ready()) {
 			if (hakios_gpu_unmap_in(fSpace, b->address, b->size)) {
@@ -1186,6 +1204,7 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 	b->fence = 0;
 	b->flushed = 0;
 	b->surface = NULL;
+	b->umem = false;
 	fBufferCount++;
 	fBufferBytes += size;
 	return b;
@@ -1212,7 +1231,8 @@ HakiosGPUUserClient::dropKept(struct gpu_kept * k)
 
 /* With the lock held, the GPU done with the buffer: kept if it is worth it (those kept longest make way). */
 bool
-HakiosGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags)
+HakiosGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags,
+    bool umem)
 {
 	struct gpu_kept * place = NULL;
 
@@ -1220,7 +1240,7 @@ HakiosGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_
 		return false;                   /* (gpu_fixes 0x08: the kept ones are given back as the client closes: none after) */
 	}
 	if (gGPUKeep == 0 || size < GPU_KEEP_FROM || size > GPU_KEPT_BYTES / 4 || memory == NULL ||
-	    (kernel == NULL && OSDynamicCast(IOBufferMemoryDescriptor, memory) == NULL)) {
+	    (kernel == NULL && !umem && OSDynamicCast(IOBufferMemoryDescriptor, memory) == NULL)) {
 		return false;
 	}
 	for (;;) {
@@ -1240,13 +1260,66 @@ HakiosGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_
 		dropKept(oldest);
 	}
 	place->memory = memory;
-	place->kernel = kernel != NULL ? kernel : (uint8_t *) OSDynamicCast(IOBufferMemoryDescriptor, memory)->getBytesNoCopy();
+	/* (gpu_umem: the memory's own address is the program's, not one for the kernel -- none) */
+	place->kernel = umem ? NULL : kernel != NULL ? kernel :
+	    (uint8_t *) OSDynamicCast(IOBufferMemoryDescriptor, memory)->getBytesNoCopy();
+	place->umem = umem;
 	place->address = address;
 	place->size = size;
 	place->flags = flags;
 	place->since = mach_absolute_time();
 	fKeptBytes += size;
 	return true;
+}
+
+/*
+ * (gpu_umem) A buffer's memory in the program's own address space: pageable memory of its task, write-combined
+ * (the mapping clientMemoryForType() gives is too, as the memory entry's), wired here for the buffer's life -- the
+ * descriptor's free() completes it -- and pushed out of this processor's cache once, by its physical pages: they were
+ * zeroed through the kernel's cached window onto memory as they were wired, and a line left there could be written over
+ * what the GPU or the program write later. Not called with gGPULock held (the task's memory is made and wired here).
+ * NULL: not made (the caller makes it in the kernel's memory, as without gpu_umem).
+ */
+IOBufferMemoryDescriptor *
+HakiosGPUUserClient::umemNew(uint64_t size)
+{
+	IOBufferMemoryDescriptor * memory;
+	static uint32_t said;
+
+	if (gGPUCached || fTask == NULL || fTask != current_task()) {
+		return NULL;                    /* (gpu_cached=1 pushes buffers through their kernel address; only the owner's call) */
+	}
+	memory = IOBufferMemoryDescriptor::inTaskWithOptions(fTask, kIODirectionInOut | kIOMemoryPageable |
+	    kIOMapWriteCombineCache, (vm_size_t) size, PAGE_SIZE);
+	if (memory == NULL) {
+		if (said++ < 8) {
+			hakios_tl("HakiosGPU: gpu_umem: a buffer of %llu bytes not made in the program's memory: in the kernel's\n", size);
+		}
+		return NULL;
+	}
+	if (memory->prepare() != kIOReturnSuccess) {
+		if (said++ < 8) {
+			hakios_tl("HakiosGPU: gpu_umem: a buffer of %llu bytes of the program's memory not wired: in the kernel's\n", size);
+		}
+		memory->release();
+		return NULL;
+	}
+	for (uint64_t offset = 0; offset < size;) {
+		IOByteCount length = 0;
+		addr64_t phys = memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
+
+		if (phys == 0 || length == 0) {
+			if (said++ < 8) {
+				hakios_tl("HakiosGPU: gpu_umem: a buffer of %llu bytes has no page at %llu: in the kernel's\n", size, offset);
+			}
+			memory->release();      /* (free() completes the prepare()) */
+			return NULL;
+		}
+		length = MIN((uint64_t) length, size - offset);
+		flush_dcache64(phys, (unsigned) length, TRUE);
+		offset += length;
+	}
+	return memory;
 }
 
 IOReturn
@@ -1291,6 +1364,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 			b->address = found->address;
 			b->size = found->size;
 			b->flags = found->flags;
+			b->umem = found->umem;
 			fNextBuffer = h + 1;
 			fBufferCount++;
 			fBufferBytes += size;
@@ -1299,8 +1373,8 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 			fKeptBytes -= size;
 			gGPUStat.given_again++;
 			IOLockUnlock(gGPULock);
-			if (gGPUKeep == 2) {
-				bzero(b->kernel, (size_t) b->size);
+			if (gGPUKeep == 2 && b->kernel != NULL) {
+				bzero(b->kernel, (size_t) b->size);     /* (gpu_umem: the kernel has no address for it, it stays as it was) */
 			}
 			return kIOReturnSuccess;
 		}
@@ -1315,9 +1389,32 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 			return kIOReturnNoMemory;
 		}
 	}
+	/* (gpu_umem: a big one in the program's own memory first; NULL: in the kernel's as before) */
+	bool umem = false;
+	uint64_t umemFrom = gGPUUmem > 1 ? (uint64_t) gGPUUmem << 10 : 1ull << 20;
+
+	memory = NULL;
+	if (gGPUUmem != 0 && size >= umemFrom) {
+		memory = umemNew(size);
+		umem = memory != NULL;
+	}
 	/* (the memory comes zeroed, and making it write-combined pushes the zeroes out of the cache) */
-	memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared |
-	    (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
+	if (memory == NULL) {
+		memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared |
+		    (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
+	}
+	if (memory == NULL && gGPUUmem != 0 && size < umemFrom) {
+		memory = umemNew(size);         /* (gpu_umem: no room in the kernel's range for a small one either: the program's) */
+		umem = memory != NULL;
+		if (umem) {
+			static uint32_t said;
+
+			if (said++ < 8) {
+				hakios_tl("HakiosGPU: no room in the kernel's range for a buffer of %llu bytes: made in the program's own "
+				    "memory (gpu_umem)\n", size);
+			}
+		}
+	}
 	if (memory == NULL) {
 		/*
 		 * No room in the kernel's range for big data buffers (not no memory: 2026-11-03 00:01 it was refused with 3 GB
@@ -1349,7 +1446,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 			return kIOReturnNoMemory;
 		}
 	}
-	if (gGPUCached) {
+	if (gGPUCached && !umem) {
 		hakios_gpu_to_memory(memory->getBytesNoCopy(), size);
 	}
 
@@ -1357,9 +1454,14 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 	b = newBuffer(memory, 0, size, request->flags, &request->handle);
 	if (b != NULL) {
 		b->memory = memory;
-		b->kernel = (uint8_t *) memory->getBytesNoCopy();
+		b->kernel = umem ? NULL : (uint8_t *) memory->getBytesNoCopy();
+		b->umem = umem;
 		gGPUStat.made++;
 		gGPUStat.making += mach_absolute_time() - began;
+		if (umem) {
+			gGPUStat.umem_made++;
+			gGPUStat.umem_bytes += size;
+		}
 	}
 	IOLockUnlock(gGPULock);
 	if (b == NULL) {
@@ -1697,6 +1799,9 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		if (pushOnce) {
 			b->flushed = fFlushes;
 		}
+		if (b->kernel == NULL) {
+			continue;                       /* (gpu_umem: never with gpu_cached=1, which alone gets here for own buffers) */
+		}
 		hakios_gpu_to_memory(b->kernel, b->size);
 		gGPUStat.flushed += b->size;
 	}
@@ -1806,6 +1911,10 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		    fKeptBytes >> 20, gGPUStat.invalidated,
 		    gGPUStat.invalidated ? invalidating / NSEC_PER_USEC / gGPUStat.invalidated : 0, gGPUStat.pushes,
 		    gGPUStat.biggest_push >> 10);
+		if (gGPUStat.umem_made != 0) {
+			IOLog("HakiosGPU: buffers: %u of those made in the programs' own memory (gpu_umem), %llu MB\n",
+			    gGPUStat.umem_made, gGPUStat.umem_bytes >> 20);
+		}
 		/* (11-19) which rule pushed them: the seed moved / mapped by the program / gpu_push_ms's interval / named for writing */
 		IOLog("HakiosGPU: surfaces pushed for: the seed moved %u (%llu MB), mapped by the program %u (%llu MB), the %u ms "
 		    "interval %u (%llu MB), named for writing %u (%llu MB); interval pushes left out, GPU-only: %u (%llu MB); "
