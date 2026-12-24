@@ -1,5 +1,11 @@
 /*
- * AliothMetal.bundle: the Metal plug-in that Apple's own Metal finds with the boot-arg metal_plugin=1 (2026-12-13).
+ * AliothMetal.bundle: the Metal plug-in that Apple's own Metal finds (2026-12-13; with the boot-arg metal_plugin=1 until
+ * 2026-12-24, by default since, for Apple Maps -- metal_plugin=0: not at all).
+ *
+ * (2026-12-24) By default only the programs of METAL_PROCS_DEFAULT (Apple Maps) and those named in metal_procs= or
+ * /redwood/etc/metal-procs are given the device here; the applications keep the one their own library registers
+ * (inject_ui.c), as before. With metal_plugin=1, as from 2026-12-13 to 12-24, the applications' rules below apply here
+ * as well.
  *
  * The kernel's accelerator service ("sgx", class IOAcceleratorES, iokit/Kernel/MiniIOMobileFramebuffer.cpp) then names
  * it: MetalPluginName "AliothMetal" -- /System/Library/Extensions/AliothMetal.bundle, a link in the system image to
@@ -16,10 +22,11 @@
  *
  * Who is given it: the applications the owner allows, by the rules inject_ui.c had (src/metal_allow.h: metal_apps=,
  * /redwood/etc/metal-apps, metal_flutter=1, MediaRemoteUI with mrui_metal=1), and the programs of the system named in
- * the boot-arg metal_procs=NAME,NAME or in /redwood/etc/metal-procs, one a line -- none by default: each one named would
- * load Mesa and the driver and move its Core Image, Vision and the like onto the GPU, which none of them has been tried
- * with. App extensions and widgets: only when named. SpringBoard: only when the boot-arg names it (the kernel reads the
- * boot-arg alone, and does not show SpringBoard the two names otherwise, so this is not even loaded there).
+ * the boot-arg metal_procs=NAME,NAME or in /redwood/etc/metal-procs, one a line -- Apple Maps alone by default (since
+ * 2026-12-24): each one named would load Mesa and the driver and move its Core Image, Vision and the like onto the GPU,
+ * which none of the others has been tried with. (The applications' rules: with metal_plugin=1 only, above.) App
+ * extensions and widgets: only when named. SpringBoard: only when the boot-arg names it (the kernel reads the boot-arg
+ * alone, and does not show SpringBoard the two names otherwise, so this is not even loaded there).
  * backboardd: never, whatever is named. The kernel does not show it the two names at all, and this declines there too:
  * its compositor stays on OpenGL ES, and ca_metal=1 has its own registration there (alioth_metal.m,
  * alioth_ca_metal_register: the strike counter and the hang watchdog), which a device found by Metal would leave
@@ -40,6 +47,12 @@
 
 #define METAL_COMPILER   "/redwood/lib/libhakios.air.dylib"
 #define METAL_PROCS_FILE "/redwood/etc/metal-procs"
+/*
+ * (2026-12-24) the programs of the system given the device without being named: Apple Maps (back in the system image
+ * that day; it draws with Metal only -- VectorKit -- and was blank without it). Phone 2026-12-24 with metal_plugin=1
+ * metal_procs=Maps: its map tiles over Wi-Fi, the standard map and the satellite view drawn right (issue #11's fix).
+ */
+#define METAL_PROCS_DEFAULT "Maps"
 
 /* Metal's private base class: only its name is used here (the subclass test Metal makes); the driver declares more */
 @interface _MTLDevice : NSObject
@@ -126,11 +139,21 @@ plugin_decide(void)
 		return;
 	}
 	(void)sysctlbyname("kern.bootargs", args, &args_size, NULL, 0);
-	if (!metal_allow_arg(args, "metal_plugin", value, sizeof(value)) || strcmp(value, "1") != 0) {
-		plugin_say("declined", "no metal_plugin=1 among the boot-args");
-		return;
+	/*
+	 * (2026-12-24) on by default -- the kernel names this plug-in unless metal_plugin=0 -- for the programs of
+	 * METAL_PROCS_DEFAULT and those named below only: the applications keep the device their own library registers
+	 * (inject_ui.c), as before. metal_plugin=1: the applications' rules here as well, as since 2026-12-13.
+	 */
+	bool full = false;
+
+	if (metal_allow_arg(args, "metal_plugin", value, sizeof(value))) {
+		if (strcmp(value, "1") != 0) {
+			plugin_say("declined", "metal_plugin is not 1 among the boot-args (metal_plugin=0: off)");
+			return;
+		}
+		full = true;
 	}
-	/* a program named by the owner: metal_procs=NAME,NAME or /redwood/etc/metal-procs (none by default) */
+	/* a program named by the owner: metal_procs=NAME,NAME or /redwood/etc/metal-procs; Apple Maps by default */
 	if (!metal_allow_arg(args, "metal_procs", value, sizeof(value))) {
 		value[0] = '\0';
 	}
@@ -140,8 +163,16 @@ plugin_decide(void)
 		file[got > 0 ? got : 0] = '\0';
 		close(fd);
 	}
-	if (metal_listed(name, value, ',') || metal_listed(name, file, '\n')) {
+	if (metal_listed(name, METAL_PROCS_DEFAULT, ',')) {
+		snprintf(why, sizeof(why), "%s is one of the programs given the device by default (%s; metal_plugin=0: none)",
+		    name, METAL_PROCS_DEFAULT);
+	} else if (metal_listed(name, value, ',') || metal_listed(name, file, '\n')) {
 		snprintf(why, sizeof(why), "%s is named in metal_procs= or %s", name, METAL_PROCS_FILE);
+	} else if (!full) {
+		plugin_say("declined", "neither a program given the device by default (" METAL_PROCS_DEFAULT ") nor one named "
+		    "in metal_procs= or " METAL_PROCS_FILE "; an application has the device its own library registers "
+		    "(metal_plugin=1: Metal's discovery hands it to the applications the rules allow as well)");
+		return;
 	} else {
 		/* the applications' rules, inject_ui.c's */
 		answer = metal_allow_application(args, bundle_id, sizeof(bundle_id), why, sizeof(why));

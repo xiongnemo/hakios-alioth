@@ -336,8 +336,10 @@ Not there yet:
 ## Not yet
 
 - The system's own programs (the home screen) draw with OpenGL ES. The compositor can run on Metal (`ca_metal=1`, off by
-  default): the screens tried so far draw right (2026-12-14), but it is not yet as smooth as with OpenGL ES. Apple's Maps
-  and Measure are left out of the system image.
+  default): the screens tried so far draw right (2026-12-14), but it is not yet as smooth as with OpenGL ES. Measure is
+  left out of the system image. Apple's Maps is in it again since 2026-12-24 and draws with the port's Metal driver
+  (given to it by default through Metal's own discovery, `metal_plugin`): on the phone its map tiles load over Wi-Fi
+  without a SIM and the standard map and the satellite view draw right; directions, search and transit were not tried.
 - **iOS's data on the storage by default**: the HFS+ data volume (What works, "Data on the phone") needs the DSU install and is still switched on by hand (`var_hfs=`); without it the data volume is a RAM disk, empty at every boot. Not yet in the kit.
 - **The untethered start in the kit**: the dual-boot image is built by hand on a PC (above); the kit does not build it
   yet. An untethered session keeps no log on the PC (there is none attached). Shutting down in iOS gives Android; to
