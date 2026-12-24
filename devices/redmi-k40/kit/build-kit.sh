@@ -54,6 +54,9 @@ D="$OUT/$NAME"
 rm -rf "$D" "$OUT/$NAME.zip"
 mkdir -p "$D/prebuilt/userland" "$D/source"
 cp "$K" "$D/prebuilt/kernel-k40.bin"
+# (2026-12-23) the dual boot's tail (dualboot/: our code alone, the same bytes for every phone), so that assemble needs
+# no llvm-objcopy for the untethered start; the package's dualboot.py builds the image with it
+bash devices/redmi-k40/dualboot/build-tail.sh "$D/prebuilt/dualboot-tail.bin" > /dev/null || die "the dual boot's tail did not build"
 find "$U" -maxdepth 1 -type f ! -name '*.o' ! -name '*.h' ! -name '*.new' -exec cp -p {} "$D/prebuilt/userland/" \;
 git archive HEAD | tar -x -C "$D/source"
 cp devices/redmi-k40/kit/assemble.sh devices/redmi-k40/kit/assemble.bat "$D/"
@@ -62,6 +65,7 @@ cat > "$D/prebuilt/BUILD" <<EOF
 alioth kit $VERSION
 built $(date -u '+%Y-%m-%d %H:%M UTC') from $(git rev-parse HEAD)
 kernel: xnu-8796.121.2 with HakiOS and devices/redmi-k40 (no firmware in it)
+dualboot-tail.bin: devices/redmi-k40/dualboot (the untethered start's tail)
 userland: devices/redmi-k40/overlays/userland, COMPILE_ONLY=1 (GL=1, Mesa $(cat out/redmi-k40/userland-build/xnu-deps/build/mesa/out/version 2>/dev/null || echo 25))
 EOF
 (cd "$D/prebuilt" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)

@@ -1,4 +1,4 @@
-Redmi K40 / POCO F3 / 小米 Mi 11X (alioth) 上的 iOS 16 —— 一键内存启动包
+Redmi K40 / POCO F3 / 小米 Mi 11X (alioth) 上的 iOS 16 —— 一键启动包（默认从内存启动）
 ==============================================================================
 
 怎么用
@@ -81,6 +81,25 @@ USB 传 2.3 GB），/private/var 放在数据区上，iOS 的设置、应用、�
 换了新版本的包之后：DSU 里还是旧的系统镜像，「启动-保留数据.bat」会发现（CRC-32 对不上）并改从内存启动。要用新的：
 运行「更新DSU.bat」：启动程序把新的系统镜像写进手机上已装好的 DSU（只写系统镜像自己的位置），读回核对，然后回到 Android；
 iOS 的数据保留。（先「删除DSU.bat」再「安装DSU.bat」也行，那样 iOS 的数据会清空。）
+
+不用电脑启动 iOS（可选）
+----------------------
+装好 DSU 以后，还可以只靠手机启动 iOS，用 iOS Boot 应用（https://github.com/xiongnemo/alioth-boot-switch/releases，
+0.4 或更新）。boot_a 里还是 Android 自己的启动镜像，只是多了一小段「尾巴」、带我们启动程序的 UEFI，以及放在分区空闲处的
+iOS 包（这个包的内核和根盘，带保留数据的参数和 boot\settings.txt）。每次开机照常是 Android；在应用里点「启动 iOS」才重启
+进 iOS 一次；在 iOS 里关机或重启都会回到 Android。细节：https://github.com/xiongnemo/hakios-alioth/blob/alioth/docs/alioth/dualboot.md
+- 「免电脑启动.bat」（dualboot.bat make）：检查 root、a 槽、DSU（以及 DSU 里是不是这个包的系统镜像）；第一次时把 boot_a
+  备份到 /sdcard/Documents/iOSBoot/boot_a-original.img（和应用的做法完全一样）；用这份备份做 boot\dualboot\boot_a-dualboot.img，
+  检查后放到备份旁边。可加 --keep-logs、--back macro|ultra、--args "k=v ..."（同「启动-保留数据.bat」）；--dry-run 不往手机写东西
+- dualboot.bat：只看手机和这个包的情况，不写
+然后在 iOS Boot 里点「装上双启动」（它会核对镜像是用它的备份做的、boot_a 还是那份备份，写入后读回核对），再点「启动 iOS」。
+撤销：应用里的「恢复 boot_a」，或者 fastboot flash boot_a boot\dualboot\boot_a-original.img。从头到尾只写 boot_a。
+- 它在 WSL 里运行（python3，和组装时一样），用这个包里的 adb.exe；macOS / Linux：python3 dualboot.py make。
+- 换了新的包：先「更新DSU.bat」，再运行一次「免电脑启动.bat」（iOS 包必须和 DSU 里的系统镜像配套），然后在应用里装上。
+  Magisk 更新时重新修补 boot_a 会丢掉 iOS 包（应用会提示）。
+- 免电脑启动时启动程序不留日志：iOS 起不来时，用电脑运行「启动-保留数据.bat」（有日志）看原因。
+在一台手机上试过（2026-12-23，镜像用同样的工具、开发者自己的版本做的）：应用的备份、装上、普通重启（Android）、启动 iOS、
+在 iOS 里关机（回到 Android）。dualboot.py 本身目前只做过试运行（看状态、拉回备份、做镜像并检查）。
 
 能用的（已在这台手机上逐项验证）
 ------------------------------

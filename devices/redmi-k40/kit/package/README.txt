@@ -1,5 +1,5 @@
-iOS 16.5 on the Redmi K40 / POCO F3 / Mi 11X (alioth) -- a RAM-only boot package
-================================================================================
+iOS 16.5 on the Redmi K40 / POCO F3 / Mi 11X (alioth) -- a boot package (a RAM boot unless you choose otherwise)
+================================================================================================================
 
 How to use
 ----------
@@ -97,6 +97,33 @@ After assembling a new package the DSU still holds the old system image: start-k
 boots from RAM. To use the new one: dsu.bat update -- the loader writes the new system image into the installed DSU
 (only over the image's own place), reads it back and checks it, then the phone goes back to Android; iOS's data
 stays. (dsu.bat remove + dsu.bat install also works, and starts iOS's data from nothing.)
+
+Starting without a computer (optional)
+--------------------------------------
+With the DSU installed, iOS can also start from the phone alone, with the iOS Boot app
+(https://github.com/xiongnemo/alioth-boot-switch/releases, 0.4 or newer). boot_a keeps Android's own boot image and
+gets a small tail, the UEFI with our loader, and an iOS bundle (this package's kernel and root disk, with the
+keep-data arguments and boot\settings.txt) in its free space. Every start is still Android; the app's "Start iOS"
+restarts into iOS once; shutting down or restarting iOS gives Android again. Details:
+https://github.com/xiongnemo/hakios-alioth/blob/alioth/docs/alioth/dualboot.md
+
+    dualboot.bat            what the phone and this package have; reads only
+    dualboot.bat make       (免电脑启动.bat) checks root, slot a, the DSU (and that it holds this package's system
+                            image); backs up boot_a to /sdcard/Documents/iOSBoot/boot_a-original.img once, exactly as
+                            the app does; builds boot\dualboot\boot_a-dualboot.img from that backup, checks it, and
+                            puts it beside the backup. -- --keep-logs, --back macro|ultra, --args "k=v ..." as for
+                            start-keep-data.bat; --dry-run writes nothing to the phone
+Then in iOS Boot: "Install the dual boot" (it checks that the image was built from its backup and that boot_a is
+still that backup, writes boot_a and reads it back), then "Start iOS". Undo: the app's "Restore boot_a", or
+"fastboot flash boot_a boot\dualboot\boot_a-original.img". Nothing but boot_a is ever written.
+- It runs in WSL (python3), as assemble did, with this package's adb.exe; macOS/Linux: python3 dualboot.py make.
+- After a new package, "dsu.bat update" and "dualboot.bat make" again (the bundle must match the DSU's system
+  image), then Install in the app. A Magisk update that patches boot_a again drops the bundle (the app says so).
+- The loader keeps no log of an untethered start: when iOS does not come up, start-keep-data.bat (from the PC, with
+  logs) shows why.
+Tried on one phone (2026-12-23), with an image built by the same tools from the developer's own build: the app's
+backup, install, a plain restart (Android), Start iOS, shutting down in iOS (Android again). dualboot.py itself: a
+dry run so far (status, the backup pulled, the image built and checked).
 
 By hand (what start.bat does), with the phone in its bootloader:
     fastboot boot boot\alioth-boot.img          the loader, in RAM; it answers "getvar product" with xnuloader
