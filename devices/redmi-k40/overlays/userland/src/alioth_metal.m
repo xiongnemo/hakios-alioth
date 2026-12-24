@@ -4066,6 +4066,7 @@ mesa_available(void)
 
 				snprintf(v, sizeof(v), "%lu", n);
 				setenv("HAKIOS_FD_FS_SWITCH_LABEL", v, 0);
+				setenv("MESA_LOG_FILE", "/dev/console", 0);   /* its confirmation is a mesa_logi: stderr goes nowhere */
 				rw_print("metal_fs_switch_label=%lu: two LABEL events before every program switch once a fragment "
 				    "shader of %lu or more instrlen units has been drawn with (a test road)\n", n, n);
 			}
@@ -4076,6 +4077,7 @@ mesa_available(void)
 		if ((at = strstr(args, "metal_fd_syncdraw=1")) != NULL && (at == args || at[-1] == ' ') &&
 		    getenv("HAKIOS_FD_SYNCDRAW") == NULL) {
 			setenv("HAKIOS_FD_SYNCDRAW", "1", 0);
+			setenv("MESA_LOG_FILE", "/dev/console", 0);
 			rw_print("metal_fd_syncdraw=1: a wait for idle after every draw (a diagnostic)\n");
 		}
 		/* (2026-12-24) boot-arg metal_vs_end_nops=N (off, 1-256): N nops before every vertex shader's end -- ir3's
@@ -4089,6 +4091,7 @@ mesa_available(void)
 
 				snprintf(v, sizeof(v), "%lu", n);
 				setenv("HAKIOS_IR3_VS_END_NOPS", v, 0);
+				setenv("MESA_LOG_FILE", "/dev/console", 0);
 				rw_print("metal_vs_end_nops=%lu: %lu nops before every vertex shader's end (a test road)\n", n, n);
 			}
 		}
@@ -4097,6 +4100,7 @@ mesa_available(void)
 		if ((at = strstr(args, "metal_ir3_no_ei=1")) != NULL && (at == args || at[-1] == ' ') &&
 		    getenv("HAKIOS_IR3_NO_EI") == NULL) {
 			setenv("HAKIOS_IR3_NO_EI", "1", 0);
+			setenv("MESA_LOG_FILE", "/dev/console", 0);
 			rw_print("metal_ir3_no_ei=1: no (ei) in fragment shaders (a test road)\n");
 		}
 		/* (2026-12-23) boot-arg metal_ir3_stats=1 (off, a diagnostic): ir3 says every program it gives out -- compiled or
