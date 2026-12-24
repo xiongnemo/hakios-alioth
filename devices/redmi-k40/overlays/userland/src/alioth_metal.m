@@ -4054,6 +4054,30 @@ mesa_available(void)
 			rw_print("metal_fd_nonpos_pad=1: NUMNONPOSVAR padded by a vec4 when a fragment shader's varyings take an "
 			    "odd number of vec4 slots (a test road)\n");
 		}
+		/* (2026-12-24) boot-arg metal_fs_switch_label=N (off, 1-1024; upstream's value 42): once a fragment shader of N
+		 * or more instrlen units has been drawn with, two LABEL events before every later program switch -- gallium's
+		 * HAKIOS_FD_FS_SWITCH_LABEL (tools/mesa/metal/fd6-switch-label.patch), upstream MR !47656's A650 workaround (a
+		 * shader processor can keep an earlier fragment shader's code and constants at a program switch); a test road */
+		if ((at = strstr(args, "metal_fs_switch_label=")) != NULL && (at == args || at[-1] == ' ')) {
+			unsigned long n = strtoul(at + strlen("metal_fs_switch_label="), NULL, 10);
+
+			if (n >= 1 && n <= 1024 && getenv("HAKIOS_FD_FS_SWITCH_LABEL") == NULL) {
+				char v[16];
+
+				snprintf(v, sizeof(v), "%lu", n);
+				setenv("HAKIOS_FD_FS_SWITCH_LABEL", v, 0);
+				rw_print("metal_fs_switch_label=%lu: two LABEL events before every program switch once a fragment "
+				    "shader of %lu or more instrlen units has been drawn with (a test road)\n", n, n);
+			}
+		}
+		/* (2026-12-24) boot-arg metal_fd_syncdraw=1 (off; a diagnostic, slow): a CP_WAIT_FOR_IDLE after every draw --
+		 * gallium's HAKIOS_FD_SYNCDRAW (the same patch), Turnip's TU_DEBUG=syncdraw: does the hang need two draws in
+		 * flight? */
+		if ((at = strstr(args, "metal_fd_syncdraw=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_FD_SYNCDRAW") == NULL) {
+			setenv("HAKIOS_FD_SYNCDRAW", "1", 0);
+			rw_print("metal_fd_syncdraw=1: a wait for idle after every draw (a diagnostic)\n");
+		}
 		/* (2026-12-23) boot-arg metal_ir3_stats=1 (off, a diagnostic): ir3 says every program it gives out -- compiled or
 		 * from its disk cache -- on the console as an `ir3[NAME PID]:` line: stage, name, instructions, register
 		 * footprint, branch stack and the thread size it runs at (tools/mesa/metal/ir3-stats-line.patch,

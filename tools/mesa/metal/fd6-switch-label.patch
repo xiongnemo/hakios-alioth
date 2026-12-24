@@ -1,0 +1,102 @@
+freedreno/a6xx (the Metal tree only): two test roads for Yamanote Rush's GPU hang on the K40 port (an A650), both off
+unless their variable is set (alioth_metal.m's boot-args metal_fs_switch_label=N and metal_fd_syncdraw=1 set them).
+
+HAKIOS_FD_FS_SWITCH_LABEL=N (1-1024): once a fragment shader of N or more instrlen units has been drawn with, two
+CP_EVENT_WRITE(LABEL) before every later draw whose program state changes. Upstream MR !47656 ("tu: emit events after
+long fragment shaders on A650", open since 2026-12-19): "Once a fragment shader of 42 or more instrlen units has been
+used, one of the A650's shader processors can keep an earlier fragment shader's instruction cache and constants at a
+later program switch"; the Android driver puts two LABEL events before the program on every later change, and the MR
+found the events alone enough. Rob Clark relates it to Qualcomm's erratum QCTDD06560792. Yamanote's YR/Toon fragment
+shader is ~530 units; gallium emits no such events (only the blitter and the compute instrlen workaround roll the
+register context with a LABEL).
+
+HAKIOS_FD_SYNCDRAW=1: a CP_WAIT_FOR_IDLE after every draw (gallium's TU_DEBUG=syncdraw; slow, a diagnostic): if the
+vertex <-> fragment deadlock needs two draws in flight, this stops it.
+
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
+@@ -25,6 +25,8 @@
+ #include "fd6_draw.h"
+ #include "fd6_emit.h"
+ #include "fd6_program.h"
++
++#include "util/log.h"
+ #include "fd6_vsc.h"
+ #include "fd6_zsa.h"
+ 
+@@ -86,6 +88,47 @@ hakios_draw_mark(void)
+    return on;
+ }
+ 
++/*
++ * (hakios, the K40's Metal, 2026-12-24 -- tools/mesa/metal/fd6-switch-label.patch) HAKIOS_FD_FS_SWITCH_LABEL=N: once
++ * a fragment shader of N or more instrlen units has been drawn with, two LABEL events before every later draw whose
++ * program state changes -- upstream MR !47656 (A650: a shader processor can keep an earlier fragment shader's
++ * instruction cache and constants at a later program switch; the Android driver's workaround, threshold 42).
++ * HAKIOS_FD_SYNCDRAW=1: a CP_WAIT_FOR_IDLE after every draw (TU_DEBUG=syncdraw's gallium twin; a diagnostic).
++ */
++static int
++hakios_fs_switch_label(void)
++{
++   static int n = -1;
++
++   if (n < 0) {
++      const char *e = getenv("HAKIOS_FD_FS_SWITCH_LABEL");
++      int v = e != NULL ? atoi(e) : 0;
++
++      n = v >= 1 && v <= 1024 ? v : 0;
++      if (n)
++         mesa_logi("HAKIOS_FD_FS_SWITCH_LABEL=%d: two LABEL events before every program switch once a fragment "
++                   "shader of %d or more instrlen units has been drawn with", n, n);
++   }
++   return n;
++}
++
++static bool hakios_long_fs_used;   /* (the device's, as upstream's long_fs_used: sticky) */
++
++static inline bool
++hakios_syncdraw(void)
++{
++   static int on = -1;
++
++   if (on < 0) {
++      const char *e = getenv("HAKIOS_FD_SYNCDRAW");
++
++      on = e != NULL && e[0] == '1';
++      if (on)
++         mesa_logi("HAKIOS_FD_SYNCDRAW=1: a CP_WAIT_FOR_IDLE after every draw");
++   }
++   return on;
++}
++
+ static void
+ draw_emit_xfb(struct fd_ringbuffer *ring, struct CP_DRAW_INDX_OFFSET_0 *draw0,
+               const struct pipe_draw_info *info,
+@@ -455,6 +498,16 @@ draw_vbos(struct fd_context *ctx, const struct pipe_draw_info *info,
+       ctx->last.restart_index = restart_index;
+    }
+ 
++   /* (hakios 12-24, fd6-switch-label.patch) HAKIOS_FD_FS_SWITCH_LABEL: two LABELs before the program state */
++   if (unlikely(hakios_fs_switch_label())) {
++      if (emit.fs->instrlen >= (unsigned)hakios_fs_switch_label())
++         hakios_long_fs_used = true;
++      if (hakios_long_fs_used && (emit.dirty_groups & BIT(FD6_GROUP_PROG))) {
++         fd6_event_write<CHIP>(ctx, ring, FD_LABEL);
++         fd6_event_write<CHIP>(ctx, ring, FD_LABEL);
++      }
++   }
++
+    if (emit.dirty_groups)
+       fd6_emit_3d_state<CHIP, PIPELINE>(ring, &emit);
+ 
+@@ -562,6 +615,10 @@ draw_vbos(struct fd_context *ctx, const struct pipe_draw_info *info,
+       }
+    }
+ 
++   /* (hakios 12-24, fd6-switch-label.patch) HAKIOS_FD_SYNCDRAW=1: the draw done before anything after it starts */
++   if (unlikely(hakios_syncdraw()))
++      OUT_WFI5(ring);
++
+    if (unlikely(hakios_draw_mark()) && CHIP == A6XX) {
+       /* (above: the batch's number and the draw's, as freedreno counts them; fd_draw_vbo has counted this one) */
+       uint32_t mark = (ctx->batch->seqno & 0xffff) << 16 | (ctx->batch->num_draws & 0xffff);
