@@ -4030,6 +4030,20 @@ mesa_available(void)
 				    n / 2);
 			}
 		}
+		/* (2026-12-24) boot-arg metal_fs_end_nops=N (off, 1-256): N nops before every fragment shader's end -- ir3's
+		 * HAKIOS_IR3_FS_END_NOPS (tools/mesa/metal/ir3-fs-end-nops.patch, keyed in its disk cache). Mesa issue 16389
+		 * ("[Turnip/A650] Hangs in several games") found ~30 there stopped its hangs; a test road for Yamanote Rush's */
+		if ((at = strstr(args, "metal_fs_end_nops=")) != NULL && (at == args || at[-1] == ' ')) {
+			unsigned long n = strtoul(at + strlen("metal_fs_end_nops="), NULL, 10);
+
+			if (n >= 1 && n <= 256 && getenv("HAKIOS_IR3_FS_END_NOPS") == NULL) {
+				char v[16];
+
+				snprintf(v, sizeof(v), "%lu", n);
+				setenv("HAKIOS_IR3_FS_END_NOPS", v, 0);
+				rw_print("metal_fs_end_nops=%lu: %lu nops before every fragment shader's end (a test road)\n", n, n);
+			}
+		}
 		/* (2026-12-23) boot-arg metal_ir3_stats=1 (off, a diagnostic): ir3 says every program it gives out -- compiled or
 		 * from its disk cache -- on the console as an `ir3[NAME PID]:` line: stage, name, instructions, register
 		 * footprint, branch stack and the thread size it runs at (tools/mesa/metal/ir3-stats-line.patch,
