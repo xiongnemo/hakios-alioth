@@ -1,0 +1,152 @@
+freedreno/a6xx (the Metal tree only): three more test roads for Yamanote Rush's GPU hang on the K40 port (an A650),
+each off unless its variable is set (alioth_metal.m's boot-args metal_fd_lrzfb=N, metal_fd_ccu_once=1 and
+metal_fd_mv_track=1 set them). Each is a place where gallium 25.0.7 and Turnip program the A650 differently, found by
+reading both against a hung capture (12-24):
+
+HAKIOS_FD_LRZFB=N (0-4): the LRZ feedback mask (lrz_feedback_zmode_mask) of the rendering pass's GRAS_BIN_CONTROL and
+RB_BIN_CONTROL. Gallium writes 2 (EARLY_LRZ_LATE_Z) there; Turnip writes 3 when it bins in hardware (and 2 in its
+binning pass, where gallium writes 0). Feedback sends the render backend's late-Z results back towards GRAS/LRZ, a loop
+between blocks; LRZ itself is off in the hung pass, and freedreno's nolrz debug flag does not touch this field.
+
+HAKIOS_FD_CCU_ONCE=1: RB_CCU_CNTL (and the CP_WAIT_FOR_IDLE before it) written once per pass, not again at every tile.
+Upstream gallium dropped the per-tile write in 4ca78a296f (2025-11-02, "We don't need to re-emit [ccu cache cntl] each
+tile"); Turnip writes it only when the CCU layout changes.
+
+HAKIOS_FD_MV_TRACK=1: PC_MULTIVIEW_CNTL written through CP_REG_WRITE's UNK_EVENT_WRITE tracker (0x4) instead of a plain
+register write, as Turnip ("copy what the blob does") and the Android driver do; adreno_pm4.xml: "Do a mysterious
+CP_EVENT_WRITE 0x3f when the low bit of the data to write is 0. Used by the Vulkan blob with PC_MULTIVIEW_CNTL". The
+register is in every program state object, so with this the firmware sends that event at every program change. Only on
+A6XX parts with has_cp_reg_write (the A650 has it; gallium already uses CP_REG_WRITE for RB_RENDER_CNTL there).
+
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
+@@ -38,6 +38,9 @@ static void hakios_trace_batch(struct fd_batch *batch);
+ #include "fd6_resource.h"
+ #include "fd6_zsa.h"
+ 
++#include <stdlib.h>
++#include "util/log.h"
++
+ /**
+  * Emits the flags registers, suitable for RB_MRT_FLAG_BUFFER,
+  * RB_DEPTH_FLAG_BUFFER, SP_PS_2D_SRC_FLAGS, and RB_BLIT_FLAG_DST.
+@@ -914,6 +917,42 @@ set_tessfactor_bo(struct fd_ringbuffer *ring, struct fd_batch *batch)
+    OUT_WFI5(ring);
+ }
+ 
++/*
++ * (hakios, the K40's Metal, 2026-12-24 -- tools/mesa/metal/fd6-tile-roads.patch) test roads for Yamanote Rush's GPU
++ * hang, off unless set: HAKIOS_FD_LRZFB=0..4 is the rendering pass's LRZ feedback mask in GRAS/RB_BIN_CONTROL
++ * (gallium 2, Turnip 3 with hardware binning); HAKIOS_FD_CCU_ONCE=1 writes RB_CCU_CNTL once per pass, not at every
++ * tile (upstream gallium 4ca78a296f, Turnip).
++ */
++static int
++hakios_lrzfb(void)
++{
++   static int v = -2;
++
++   if (v == -2) {
++      const char *e = getenv("HAKIOS_FD_LRZFB");
++
++      v = e != NULL && e[0] >= '0' && e[0] <= '4' && e[1] == '\0' ? e[0] - '0' : -1;
++      if (v >= 0)
++         mesa_logi("HAKIOS_FD_LRZFB=%d: the rendering pass's LRZ feedback mask (GRAS/RB_BIN_CONTROL) is %d", v, v);
++   }
++   return v;
++}
++
++static bool
++hakios_ccu_once(void)
++{
++   static int on = -1;
++
++   if (on < 0) {
++      const char *e = getenv("HAKIOS_FD_CCU_ONCE");
++
++      on = e != NULL && e[0] == '1';
++      if (on)
++         mesa_logi("HAKIOS_FD_CCU_ONCE=1: RB_CCU_CNTL once per pass, not at every tile");
++   }
++   return on;
++}
++
+ struct bin_size_params {
+    enum a6xx_render_mode render_mode;
+    bool force_lrz_write_dis;
+@@ -929,6 +968,10 @@ set_bin_size(struct fd_ringbuffer *ring, const struct fd_gmem_stateobj *gmem,
+    unsigned w = gmem ? gmem->bin_w : 0;
+    unsigned h = gmem ? gmem->bin_h : 0;
+ 
++   /* (hakios 12-24, fd6-tile-roads.patch) HAKIOS_FD_LRZFB: the GMEM rendering pass's feedback mask */
++   if (unlikely(hakios_lrzfb() >= 0) && gmem && p.render_mode == RENDERING_PASS)
++      p.lrz_feedback_zmode_mask = (enum a6xx_lrz_feedback_mask)hakios_lrzfb();
++
+    if (CHIP == A6XX) {
+       OUT_REG(ring, A6XX_GRAS_BIN_CONTROL(
+             .binw = w, .binh = h,
+@@ -1274,7 +1317,8 @@ fd6_emit_tile_prep(struct fd_batch *batch, const struct fd_tile *tile)
+    set_scissor(ring, x1, y1, x2, y2);
+    set_tessfactor_bo<CHIP>(ring, batch);
+ 
+-   fd6_emit_ccu_cntl<CHIP>(ring, screen, true);
++   if (!hakios_ccu_once())   /* (hakios 12-24, fd6-tile-roads.patch) HAKIOS_FD_CCU_ONCE */
++      fd6_emit_ccu_cntl<CHIP>(ring, screen, true);
+ 
+    emit_zs<CHIP>(batch->ctx, ring, pfb->zsbuf, batch->gmem_state);
+    emit_mrt<CHIP>(ring, pfb, batch->gmem_state);
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_program.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_program.cc
+@@ -19,6 +19,7 @@
+ #include "util/u_inlines.h"
+ #include "util/u_memory.h"
+ #include "util/u_string.h"
++#include "util/log.h"
+ 
+ #include "freedreno_program.h"
+ 
+@@ -1204,6 +1205,26 @@ emit_fs_outputs(struct fd_ringbuffer *ring, const struct program_builder *b)
+    }
+ }
+ 
++/*
++ * (hakios, the K40's Metal, 2026-12-24 -- tools/mesa/metal/fd6-tile-roads.patch) HAKIOS_FD_MV_TRACK=1: PC_MULTIVIEW_CNTL
++ * through CP_REG_WRITE's UNK_EVENT_WRITE tracker, as Turnip and the Android driver write it (the firmware then sends
++ * a CP_EVENT_WRITE 0x3f at every program change); a test road for Yamanote Rush's GPU hang.
++ */
++static bool
++hakios_mv_track(void)
++{
++   static int on = -1;
++
++   if (on < 0) {
++      const char *e = getenv("HAKIOS_FD_MV_TRACK");
++
++      on = e != NULL && e[0] == '1';
++      if (on)
++         mesa_logi("HAKIOS_FD_MV_TRACK=1: PC_MULTIVIEW_CNTL through CP_REG_WRITE's UNK_EVENT_WRITE tracker");
++   }
++   return on;
++}
++
+ template <chip CHIP>
+ static void
+ setup_stateobj(struct fd_ringbuffer *ring, const struct program_builder *b)
+@@ -1216,8 +1237,16 @@ setup_stateobj(struct fd_ringbuffer *ring, const struct program_builder *b)
+    if (!b->binning_pass)
+       fd6_emit_shader<CHIP>(b->ctx, ring, b->fs);
+ 
+-   OUT_PKT4(ring, REG_A6XX_PC_MULTIVIEW_CNTL, 1);
+-   OUT_RING(ring, 0);
++   if (CHIP == A6XX && b->ctx->screen->info->a6xx.has_cp_reg_write && hakios_mv_track()) {
++      OUT_PKT(ring, CP_REG_WRITE,
++              CP_REG_WRITE_0((decltype(TRACK_RENDER_CNTL))0x4),   /* UNK_EVENT_WRITE */
++              CP_REG_WRITE_1(REG_A6XX_PC_MULTIVIEW_CNTL),
++              CP_REG_WRITE_2(0),
++      );
++   } else {
++      OUT_PKT4(ring, REG_A6XX_PC_MULTIVIEW_CNTL, 1);
++      OUT_RING(ring, 0);
++   }
+ 
+    emit_vfd_dest(ring, b->vs);
+ 

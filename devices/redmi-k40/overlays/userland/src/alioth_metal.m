@@ -4103,6 +4103,33 @@ mesa_available(void)
 			setenv("MESA_LOG_FILE", "/dev/console", 0);
 			rw_print("metal_ir3_no_ei=1: no (ei) in fragment shaders (a test road)\n");
 		}
+		/* (2026-12-24) boot-args metal_fd_lrzfb=N (off, 0-4), metal_fd_ccu_once=1 and metal_fd_mv_track=1 (off): three
+		 * places where gallium and Turnip program the A650 differently -- the rendering pass's LRZ feedback mask in
+		 * GRAS/RB_BIN_CONTROL (gallium 2, Turnip 3), RB_CCU_CNTL once per pass instead of at every tile (upstream
+		 * gallium since 2025-11), PC_MULTIVIEW_CNTL through CP_REG_WRITE's UNK_EVENT_WRITE tracker (Turnip and the blob)
+		 * -- gallium's HAKIOS_FD_LRZFB / HAKIOS_FD_CCU_ONCE / HAKIOS_FD_MV_TRACK (tools/mesa/metal/fd6-tile-roads.patch);
+		 * test roads for Yamanote Rush's GPU hang, each confirmed by a mesa_logi line on the console */
+		if ((at = strstr(args, "metal_fd_lrzfb=")) != NULL && (at == args || at[-1] == ' ') &&
+		    at[strlen("metal_fd_lrzfb=")] >= '0' && at[strlen("metal_fd_lrzfb=")] <= '4' &&
+		    getenv("HAKIOS_FD_LRZFB") == NULL) {
+			char v[2] = { at[strlen("metal_fd_lrzfb=")], '\0' };
+
+			setenv("HAKIOS_FD_LRZFB", v, 0);
+			setenv("MESA_LOG_FILE", "/dev/console", 0);
+			rw_print("metal_fd_lrzfb=%s: the rendering pass's LRZ feedback mask is %s (a test road)\n", v, v);
+		}
+		if ((at = strstr(args, "metal_fd_ccu_once=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_FD_CCU_ONCE") == NULL) {
+			setenv("HAKIOS_FD_CCU_ONCE", "1", 0);
+			setenv("MESA_LOG_FILE", "/dev/console", 0);
+			rw_print("metal_fd_ccu_once=1: RB_CCU_CNTL once per pass, not at every tile (a test road)\n");
+		}
+		if ((at = strstr(args, "metal_fd_mv_track=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_FD_MV_TRACK") == NULL) {
+			setenv("HAKIOS_FD_MV_TRACK", "1", 0);
+			setenv("MESA_LOG_FILE", "/dev/console", 0);
+			rw_print("metal_fd_mv_track=1: PC_MULTIVIEW_CNTL through CP_REG_WRITE's event tracker (a test road)\n");
+		}
 		/* (2026-12-23) boot-arg metal_ir3_stats=1 (off, a diagnostic): ir3 says every program it gives out -- compiled or
 		 * from its disk cache -- on the console as an `ir3[NAME PID]:` line: stage, name, instructions, register
 		 * footprint, branch stack and the thread size it runs at (tools/mesa/metal/ir3-stats-line.patch,
