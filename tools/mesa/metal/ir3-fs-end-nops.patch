@@ -1,0 +1,73 @@
+ir3 (the Metal tree only): HAKIOS_IR3_FS_END_NOPS=N -- N nops just before every fragment shader's end (1-256; unset or 0:
+none). An experiment, off unless the variable is set (alioth_metal.m's boot-arg metal_fs_end_nops=N sets it); part of
+ir3's disk-cache key, so no program is served under another value.
+
+Why (12-24, Yamanote Rush's GPU hang on the K40 port, an A650): the hang is a vertex <-> fragment deadlock -- the VPC's
+memory full of varyings for fragment waves the HLSQ cannot start, vertex waves waiting for VPC space. No upstream Mesa
+commit fixes such a thing; the nearest is Mesa issue 16389, "[Turnip/A650] Hangs in several games", whose reporters
+found two workarounds that stopped those hangs: PC_MODE_CNTL 0x9f (tried through metal_fd_magic=) and about 30 nops
+before the fragment shader's end. Upstream's fix there (GRAS_MODE_CNTL = 2) is already in gallium's streams.
+
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -6,6 +6,9 @@
+  *    Rob Clark <robclark@freedesktop.org>
+  */
+ 
++#include <stdio.h>
++#include <stdlib.h>
++
+ #include "util/ralloc.h"
+ #include "util/u_math.h"
+ 
+@@ -1859,6 +1862,35 @@ ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary)
+        so->compiler->gen >= 6)
+       helper_sched(ctx, ir, so);
+ 
++   /* (hakios, the K40's Metal, 12-24 -- tools/mesa/metal/ir3-fs-end-nops.patch) HAKIOS_IR3_FS_END_NOPS=N: N nops
++    * before a fragment shader's end. Mesa issue 16389 ("[Turnip/A650] Hangs in several games") found ~30 there stopped
++    * the hangs; Yamanote Rush's on the A650 (a vertex <-> fragment deadlock) is tried with it.
++    */
++   if (so->type == MESA_SHADER_FRAGMENT) {
++      static int end_nops = -1;
++
++      if (end_nops < 0) {
++         const char *e = getenv("HAKIOS_IR3_FS_END_NOPS");
++         int n = e != NULL ? atoi(e) : 0;
++
++         if (n < 0 || n > 256)
++            n = 0;
++         if (n != 0)
++            fprintf(stderr, "ir3: HAKIOS_IR3_FS_END_NOPS=%d: %d nops before every fragment shader's end\n", n, n);
++         end_nops = n;
++      }
++      if (end_nops > 0) {
++         foreach_block (block, &ir->block_list) {
++            foreach_instr_safe (instr, &block->instr_list) {
++               if (instr->opc != OPC_END)
++                  continue;
++               for (int i = 0; i < end_nops; i++)
++                  ir3_instr_create_at(ir3_before_instr(instr), OPC_NOP, 0, 0);
++            }
++         }
++      }
++   }
++
+    foreach_block (block, &ir->block_list) {
+       progress |= expand_dummy_dests(block);
+    }
+--- a/src/freedreno/ir3/ir3_disk_cache.c
++++ b/src/freedreno/ir3/ir3_disk_cache.c
+@@ -21,8 +21,11 @@ hakios_fs_dbl_key(void)
+ {
+    const char *e = getenv("HAKIOS_IR3_FS_DBL_MAX");
+    int n = e != NULL ? atoi(e) : 0;
++   /* (12-24) HAKIOS_IR3_FS_END_NOPS too (tools/mesa/metal/ir3-fs-end-nops.patch) */
++   const char *f = getenv("HAKIOS_IR3_FS_END_NOPS");
++   int m = f != NULL ? atoi(f) : 0;
+ 
+-   return n > 0 && n <= 1024 ? (uint64_t)n << 48 : 0;
++   return (n > 0 && n <= 1024 ? (uint64_t)n << 48 : 0) ^ (m > 0 && m <= 256 ? (uint64_t)m << 36 : 0);
+ }
+ 
+ /*
