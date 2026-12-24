@@ -795,6 +795,7 @@ struct gpu_left {
 	MiniIOSurface *                 surface;
 	uint64_t                        address, size;
 	uint32_t                        fence, flags;
+	bool                            umem;           /* (gpu_umem) the program's own memory: kept with no kernel address */
 };
 #define GPU_LEFT                64
 
@@ -946,6 +947,7 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 		left->size = b->size;
 		left->fence = b->fence;
 		left->flags = b->flags;
+		left->umem = b->umem;
 	} else {
 		if (busy && gpuFix(GPU_FIX_BUSY_KEEP)) {
 			static uint32_t said;
@@ -1017,7 +1019,7 @@ HakiosGPUUserClient::reap(void)
 			continue;
 		}
 		if (left->surface == NULL && hakios_gpu_ready() &&
-		    keep(left->memory, NULL, left->address, left->size, left->flags)) {
+		    keep(left->memory, NULL, left->address, left->size, left->flags, left->umem)) {
 			left->memory = NULL;
 		} else if (hakios_gpu_ready()) {
 			if (hakios_gpu_unmap_in(fSpace, left->address, left->size)) {
