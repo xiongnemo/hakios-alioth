@@ -4080,6 +4080,16 @@ mesa_available(void)
 			setenv("MESA_LOG_FILE", "/dev/console", 0);
 			rw_print("metal_fd_syncdraw=1: a wait for idle after every draw (a diagnostic)\n");
 		}
+		/* (2026-12-24) boot-arg metal_fd_sync_prog=1 (off): a CP_WAIT_FOR_IDLE before every draw whose program changes --
+		 * gallium's HAKIOS_FD_SYNC_PROG (tools/mesa/metal/fd6-syncprog.patch). metal_fd_syncdraw=1 played Yamanote Rush
+		 * 30 minutes without its GPU hang; this narrower road keeps two draws of different programs from being in flight
+		 * together */
+		if ((at = strstr(args, "metal_fd_sync_prog=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_FD_SYNC_PROG") == NULL) {
+			setenv("HAKIOS_FD_SYNC_PROG", "1", 0);
+			setenv("MESA_LOG_FILE", "/dev/console", 0);
+			rw_print("metal_fd_sync_prog=1: a wait for idle before every draw whose program changes (a test road)\n");
+		}
 		/* (2026-12-24) boot-arg metal_vs_end_nops=N (off, 1-256): N nops before every vertex shader's end -- ir3's
 		 * HAKIOS_IR3_VS_END_NOPS (tools/mesa/metal/ir3-vs-nops-noei.patch, keyed in its disk cache); the Qualcomm
 		 * driver's "VS instruction count at least 64" (Mesa issue 16389); a test road */
