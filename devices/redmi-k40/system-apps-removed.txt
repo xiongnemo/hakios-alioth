@@ -1,7 +1,7 @@
 # Stock applications left out of the Redmi K40's system image (overlays/userland/build.sh, "the system image"):
 # one bundle of /Applications a line (staged_system_apps are moved there first), then why. A line taken out puts the
 # application back at the next build. Chosen with the phone's owner, 2026-11-01 (News stays: it works here).
-Maps.app            Apple Maps draws with Metal (VectorKit): blank here; the release carries Map (OpenStreetMap)
+# Maps.app kept since 2026-12-24 (the owner): it draws with Metal (VectorKit), given the device by the Metal plug-in by default; map tiles load over Wi-Fi
 Bridge.app          the Watch app: no Apple Watch
 FindMy.app          wants an Apple ID and an activated phone
 Weather.app         Apple's weather service wants an activated phone; the release carries OSS Weather

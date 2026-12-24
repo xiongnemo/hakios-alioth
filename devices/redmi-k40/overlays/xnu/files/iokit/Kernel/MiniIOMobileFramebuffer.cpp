@@ -3535,7 +3535,8 @@ publishDisplayNode(void)
  * accelerator without the properties that name its Metal and OpenGL ES drivers is passed
  * over by both, which leaves CoreAnimation with its software renderer, as before.
  *
- * (2026-12-13) Boot-arg metal_plugin=1 (off by default): the accelerator names the port's Metal plug-in, so that Apple's
+ * (2026-12-13) Boot-arg metal_plugin (on by default since 2026-12-24, when Apple Maps came back into the system image and
+ * needs it; metal_plugin=0: off, as before): the accelerator names the port's Metal plug-in, so that Apple's
  * own Metal finds the port's driver by itself (MTLCreateSystemDefaultDevice -> MTLRegisterDevices ->
  * getMetalPluginClassForService, 20F66): MetalPluginName "AliothMetal" is /System/Library/Extensions/AliothMetal.bundle
  * (a link to /redwood/lib/AliothMetal.bundle), MetalPluginClassName "AliothMetalPlugin" its class, which decides in each
@@ -3551,7 +3552,7 @@ publishDisplayNode(void)
  * Nor SpringBoard, unless the boot-arg metal_procs= names it: there the plug-in would only decline (SpringBoard is not
  * an application the rules allow), and a plug-in that is never loaded cannot take the springboard down with it.
  */
-static TUNABLE(uint32_t, gMetalPlugin, "metal_plugin", 0);
+static TUNABLE(uint32_t, gMetalPlugin, "metal_plugin", 1);
 static bool gMetalPluginSpringBoard;    /* metal_procs= names SpringBoard: its reads are answered (publishAccelerator) */
 
 #define kAliothMetalPluginName          "AliothMetal"
@@ -3650,7 +3651,7 @@ publishAccelerator(IOService * provider)
 			}
 			accelerator->setProperty("MetalPluginName", kAliothMetalPluginName);
 			accelerator->setProperty("MetalPluginClassName", kAliothMetalPluginClassName);
-			IOLog("MiniIOMobileFramebuffer: metal_plugin=1: the accelerator names the Metal plug-in %s (class %s), "
+			IOLog("MiniIOMobileFramebuffer: metal_plugin: the accelerator names the Metal plug-in %s (class %s), "
 			    "not to backboardd%s\n", kAliothMetalPluginName, kAliothMetalPluginClassName,
 			    gMetalPluginSpringBoard ? "" : " nor SpringBoard");
 		}
