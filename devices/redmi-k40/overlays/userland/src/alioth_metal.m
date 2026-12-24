@@ -4078,6 +4078,27 @@ mesa_available(void)
 			setenv("HAKIOS_FD_SYNCDRAW", "1", 0);
 			rw_print("metal_fd_syncdraw=1: a wait for idle after every draw (a diagnostic)\n");
 		}
+		/* (2026-12-24) boot-arg metal_vs_end_nops=N (off, 1-256): N nops before every vertex shader's end -- ir3's
+		 * HAKIOS_IR3_VS_END_NOPS (tools/mesa/metal/ir3-vs-nops-noei.patch, keyed in its disk cache); the Qualcomm
+		 * driver's "VS instruction count at least 64" (Mesa issue 16389); a test road */
+		if ((at = strstr(args, "metal_vs_end_nops=")) != NULL && (at == args || at[-1] == ' ')) {
+			unsigned long n = strtoul(at + strlen("metal_vs_end_nops="), NULL, 10);
+
+			if (n >= 1 && n <= 256 && getenv("HAKIOS_IR3_VS_END_NOPS") == NULL) {
+				char v[16];
+
+				snprintf(v, sizeof(v), "%lu", n);
+				setenv("HAKIOS_IR3_VS_END_NOPS", v, 0);
+				rw_print("metal_vs_end_nops=%lu: %lu nops before every vertex shader's end (a test road)\n", n, n);
+			}
+		}
+		/* (2026-12-24) boot-arg metal_ir3_no_ei=1 (off): no (ei) in fragment shaders, their varying storage released at
+		 * their end -- ir3's HAKIOS_IR3_NO_EI (same patch, keyed in its disk cache); a test road for the VPC deadlock */
+		if ((at = strstr(args, "metal_ir3_no_ei=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_IR3_NO_EI") == NULL) {
+			setenv("HAKIOS_IR3_NO_EI", "1", 0);
+			rw_print("metal_ir3_no_ei=1: no (ei) in fragment shaders (a test road)\n");
+		}
 		/* (2026-12-23) boot-arg metal_ir3_stats=1 (off, a diagnostic): ir3 says every program it gives out -- compiled or
 		 * from its disk cache -- on the console as an `ir3[NAME PID]:` line: stage, name, instructions, register
 		 * footprint, branch stack and the thread size it runs at (tools/mesa/metal/ir3-stats-line.patch,

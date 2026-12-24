@@ -1,0 +1,101 @@
+ir3 (the Metal tree only): two test roads for Yamanote Rush's GPU hang on the K40 port (an A650), off unless their
+variable is set (alioth_metal.m's boot-args metal_vs_end_nops=N and metal_ir3_no_ei=1 set them); both are part of ir3's
+disk-cache key.
+
+HAKIOS_IR3_VS_END_NOPS=N (1-256): N nops just before every vertex shader's end. Mesa issue 16389 ("[Turnip/A650] Hangs
+in several games") quotes the Qualcomm driver's rule "ensure that VS instruction count is at least 64 by inserting the
+appropriate # of nops"; in Yamanote's hung frame 13 draws have vertex shaders of 2 instrlen units (32 instructions or
+fewer). With N = 64 every vertex shader has at least 64.
+
+HAKIOS_IR3_NO_EI=1: no (ei) in fragment shaders -- ir3's own path when it cannot find the last input early
+(early_input_release false: "a5xx and a6xx do automatically release varying storage at the end"); upstream now calls
+(ei) only a performance hint on a6xx (!46598). The hang is a vertex <-> fragment deadlock over the VPC's varying
+storage; if releasing it at (ei) is part of the loop, the hang rate moves.
+
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -9,6 +9,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
++#include "util/log.h"
+ #include "util/ralloc.h"
+ #include "util/u_math.h"
+ 
+@@ -1739,6 +1740,23 @@ ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary)
+     */
+    ctx->early_input_release = true;
+ 
++   /* (hakios, the K40's Metal, 12-24 -- tools/mesa/metal/ir3-vs-nops-noei.patch) HAKIOS_IR3_NO_EI=1: no (ei) in a
++    * fragment shader -- its varying storage released at its end, as when the last input is not in the first block.
++    */
++   if (so->type == MESA_SHADER_FRAGMENT) {
++      static int no_ei = -1;
++
++      if (no_ei < 0) {
++         const char *e = getenv("HAKIOS_IR3_NO_EI");
++
++         no_ei = e != NULL && e[0] == '1';
++         if (no_ei)
++            mesa_logi("ir3: HAKIOS_IR3_NO_EI=1: no (ei) in fragment shaders (varying storage released at their end)");
++      }
++      if (no_ei)
++         ctx->early_input_release = false;
++   }
++
+    struct ir3_block *start_block = ir3_after_preamble(ir);
+ 
+    /* Gather information to determine whether we can enable early preamble.
+@@ -1891,6 +1909,34 @@ ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary)
+       }
+    }
+ 
++   /* (hakios, the K40's Metal, 12-24 -- tools/mesa/metal/ir3-vs-nops-noei.patch) HAKIOS_IR3_VS_END_NOPS=N: N nops
++    * before a vertex shader's end -- the Qualcomm driver's "VS instruction count at least 64" (Mesa issue 16389).
++    */
++   if (so->type == MESA_SHADER_VERTEX) {
++      static int vs_nops = -1;
++
++      if (vs_nops < 0) {
++         const char *e = getenv("HAKIOS_IR3_VS_END_NOPS");
++         int n = e != NULL ? atoi(e) : 0;
++
++         if (n < 0 || n > 256)
++            n = 0;
++         if (n != 0)
++            mesa_logi("ir3: HAKIOS_IR3_VS_END_NOPS=%d: %d nops before every vertex shader's end", n, n);
++         vs_nops = n;
++      }
++      if (vs_nops > 0) {
++         foreach_block (block, &ir->block_list) {
++            foreach_instr_safe (instr, &block->instr_list) {
++               if (instr->opc != OPC_END)
++                  continue;
++               for (int i = 0; i < vs_nops; i++)
++                  ir3_instr_create_at(ir3_before_instr(instr), OPC_NOP, 0, 0);
++            }
++         }
++      }
++   }
++
+    foreach_block (block, &ir->block_list) {
+       progress |= expand_dummy_dests(block);
+    }
+--- a/src/freedreno/ir3/ir3_disk_cache.c
++++ b/src/freedreno/ir3/ir3_disk_cache.c
+@@ -25,7 +25,14 @@ hakios_fs_dbl_key(void)
+    const char *f = getenv("HAKIOS_IR3_FS_END_NOPS");
+    int m = f != NULL ? atoi(f) : 0;
+ 
+-   return (n > 0 && n <= 1024 ? (uint64_t)n << 48 : 0) ^ (m > 0 && m <= 256 ? (uint64_t)m << 36 : 0);
++   /* (12-24) HAKIOS_IR3_VS_END_NOPS and HAKIOS_IR3_NO_EI too (tools/mesa/metal/ir3-vs-nops-noei.patch) */
++   const char *g = getenv("HAKIOS_IR3_VS_END_NOPS");
++   int v = g != NULL ? atoi(g) : 0;
++   const char *h = getenv("HAKIOS_IR3_NO_EI");
++   bool no_ei = h != NULL && h[0] == '1';
++
++   return (n > 0 && n <= 1024 ? (uint64_t)n << 48 : 0) ^ (m > 0 && m <= 256 ? (uint64_t)m << 36 : 0) ^
++          (v > 0 && v <= 256 ? (uint64_t)v << 24 : 0) ^ (no_ei ? (uint64_t)1 << 62 : 0);
+ }
+ 
+ /*
