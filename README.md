@@ -78,9 +78,9 @@ Yamanote Rush (App Store), a Metal game: the title screen, in the cab at Harajuk
 a run (over the blurred scene). It starts, drives and finishes a run, drawn
 right with the 2026-12-23 fixes (in alioth since 2026-12-23, on by default; runs in rain too, which needed
 `metal_tile_unresolve`), and its vibration
-works: the rails rumble under the train as they should. Not there yet: 17 to
-29 frames a second (the aim is 60), and after a few minutes the GPU still hangs and the game's picture goes black;
-once, a frame at a run's start showed bands of an older frame near the top.
+works: the rails rumble under the train as they should. The GPU hang that stopped it after a few minutes is fixed
+(2026-12-24, on by default). Not there yet: 17 to 29 frames a second (the aim is 60); once, a frame
+at a run's start showed bands of an older frame near the top.
 How Metal works on this port and what is missing: [Metal](#metal) below.
 
 ### Graphics
@@ -319,18 +319,23 @@ iOS's own Metal framework stays; what is under it is this port's:
   freedreno draws in tiles in the GPU's own memory (GMEM), as Adreno GPUs are made to.
 
 Tested: Map draws with Metal at about 60 fps; SceneKit, SpriteKit, Core Image and Flutter run on it; System Check's
-Metal tab passed 125 of its 130 tests on a 2026-12-23 test build (4 skipped; metal.services fails unless
-`metal_plugin=1`). Yamanote Rush plays (Games, above). The Metal boot arguments (`metal_*`) are listed in
+Metal tab passed 125 of its 130 tests on a 2026-12-23 test build (4 skipped); the one that failed, metal.services,
+passes on the default build since 2026-12-24 (the accelerator names the port's Metal plug-in). Yamanote Rush plays (Games, above). The Metal boot arguments (`metal_*`) are listed in
 [docs/alioth/boot-args.md](docs/alioth/boot-args.md).
+
+A GPU hang that stopped Yamanote Rush after 3 to 11 minutes is fixed (2026-12-24, on by default). The GPU's counters
+showed vertex and fragment work each waiting for the other while draws of two different programs were on the GPU at
+once; the driver now waits for the GPU to go idle before a draw whose program changes (`metal_fd_sync_prog`; `=0` turns
+it off). On the phone the game then played 60 minutes without a hang; with `metal_fd_sync_prog=0` it hung 5 times in
+30 minutes (2026-12-25). System Check 1.9's `metal.prog.overlap` checks for the overlap itself: it passes with the wait
+and fails without it. Should the GPU hang anyway, the kernel resets it after about 2 seconds and the app goes on
+drawing (`gpu_hang_forgive`, on by default).
 
 Not there yet:
 
 - **Speed in heavy 3D.** Yamanote Rush runs at 17 to 29 frames a second, held back by the GPU: its scene, drawn with
   4x multisampling, takes about 44 ms a frame because its 2.7 million triangles are processed again for every tile;
   sorting them into tiles (binning) and the shadow pass take about 7 ms each.
-- **A GPU hang in long play.** After 3 to 11 minutes of Yamanote Rush the GPU stops in the middle of the scene; its
-  counters show vertex and fragment work each waiting for the other. The kernel notices, the GPU recovers and the
-  system goes on; the game's picture stays black until the game is closed and opened again. Being worked on.
 - **The compositor on Metal** is off by default (below).
 
 ## Not yet
@@ -341,8 +346,9 @@ Not there yet:
   (given to it by default through Metal's own discovery, `metal_plugin`): on the phone its map tiles load over Wi-Fi
   without a SIM and the standard map and the satellite view draw right; directions, search and transit were not tried.
 - **iOS's data on the storage by default**: the HFS+ data volume (What works, "Data on the phone") needs the DSU install and is still switched on by hand (`var_hfs=`); without it the data volume is a RAM disk, empty at every boot. Not yet in the kit.
-- **The untethered start in the kit**: the dual-boot image is built by hand on a PC (above); the kit does not build it
-  yet. An untethered session keeps no log on the PC (there is none attached). Shutting down in iOS gives Android; to
+- **The untethered start from a kit package**: the kit builds the dual-boot image (`dualboot.bat` / `免电脑启动.bat`);
+  tried so far as a dry run on the phone (it reads the phone, builds and checks the image, writes nothing), not yet
+  installed with iOS Boot from a kit-made image. An untethered session keeps no log on the PC (there is none attached). Shutting down in iOS gives Android; to
   power the phone off, do it from Android. A Magisk update that patches `boot_a`
   again keeps the tail but drops the iOS bundle (then a restart into iOS gives Android, and the app says so).
 - USB disks in the Files app: a disk shows up under Locations as a drive of its own (2026-12-04, `usb_live=1`, started by hand) and "On My iPhone" lists its folders, but a disk's items are not listed: under the reads of Files' extension the drive drops off USB, the blocker now; mounting it by itself when it is plugged in is still to do. Filza browses the disks. Writing to them (`usbmsc_write=1`) not tried. A disk's Location left from an earlier boot is removed at the next start.
