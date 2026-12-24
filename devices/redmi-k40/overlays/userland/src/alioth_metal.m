@@ -4044,6 +4044,16 @@ mesa_available(void)
 				rw_print("metal_fs_end_nops=%lu: %lu nops before every fragment shader's end (a test road)\n", n, n);
 			}
 		}
+		/* (2026-12-24) boot-arg metal_fd_nonpos_pad=1 (off): VPC_CNTL_0's NUMNONPOSVAR one vec4 more when the fragment
+		 * shader's varyings take an odd number of vec4 slots -- gallium's HAKIOS_FD_NONPOS_PAD
+		 * (tools/mesa/metal/fd6-nonpos-pad.patch), upstream Turnip's a7xx gen1/gen2 quirk QCTDD08049535 (varying
+		 * storage alloc/dealloc goes wrong without it); a test road for Yamanote Rush's vertex <-> fragment deadlock */
+		if ((at = strstr(args, "metal_fd_nonpos_pad=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_FD_NONPOS_PAD") == NULL) {
+			setenv("HAKIOS_FD_NONPOS_PAD", "1", 0);
+			rw_print("metal_fd_nonpos_pad=1: NUMNONPOSVAR padded by a vec4 when a fragment shader's varyings take an "
+			    "odd number of vec4 slots (a test road)\n");
+		}
 		/* (2026-12-23) boot-arg metal_ir3_stats=1 (off, a diagnostic): ir3 says every program it gives out -- compiled or
 		 * from its disk cache -- on the console as an `ir3[NAME PID]:` line: stage, name, instructions, register
 		 * footprint, branch stack and the thread size it runs at (tools/mesa/metal/ir3-stats-line.patch,
