@@ -1,11 +1,12 @@
-freedreno/a6xx (the Metal tree only): a test road for Yamanote Rush's GPU hang on the K40 port (an A650), off unless
-HAKIOS_FD_SYNC_PROG=1 (alioth_metal.m's boot-arg metal_fd_sync_prog=1 sets it).
+freedreno/a6xx (the Metal tree only): the fix for Yamanote Rush's GPU hang on the K40 port (an A650), ON unless
+HAKIOS_FD_SYNC_PROG=0 (alioth_metal.m's boot-arg metal_fd_sync_prog=0 sets that).
 
 With HAKIOS_FD_SYNCDRAW=1 (a CP_WAIT_FOR_IDLE after every draw, fd6-switch-label.patch) the game played 30 minutes at
 670 MHz without a hang on 2026-12-24, where the runs before it hung 1-5 times in 30 minutes: the vertex <-> fragment
 deadlock seems to need two draws in flight. The hang maps show the HLSQ unable to start fragment waves (its VS/FS
 mode-switch sync) while the VPC is full. This narrower road waits for idle only before a draw whose program state
-changes (FD6_GROUP_PROG dirty), so two draws with different programs are never in flight together.
+changes (FD6_GROUP_PROG dirty), so two draws with different programs are never in flight together. With it the game
+played 30 minutes without a hang too (2026-12-24 19:2x), at the same frame rate and GPU time: on by default since.
 
 --- a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
 +++ b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
@@ -14,9 +15,9 @@ changes (FD6_GROUP_PROG dirty), so two draws with different programs are never i
  }
  
 +/*
-+ * (hakios, the K40's Metal, 2026-12-24 -- tools/mesa/metal/fd6-syncprog.patch) HAKIOS_FD_SYNC_PROG=1: a
-+ * CP_WAIT_FOR_IDLE before every draw whose program state changes -- HAKIOS_FD_SYNCDRAW's narrower twin, a test road
-+ * for Yamanote Rush's GPU hang (two draws with different programs never in flight together).
++ * (hakios, the K40's Metal, 2026-12-24 -- tools/mesa/metal/fd6-syncprog.patch) HAKIOS_FD_SYNC_PROG (on; =0 off): a
++ * CP_WAIT_FOR_IDLE before every draw whose program state changes -- HAKIOS_FD_SYNCDRAW's narrower twin, the fix for
++ * Yamanote Rush's GPU hang (two draws with different programs never in flight together).
 + */
 +static inline bool
 +hakios_sync_prog(void)
@@ -26,9 +27,9 @@ changes (FD6_GROUP_PROG dirty), so two draws with different programs are never i
 +   if (on < 0) {
 +      const char *e = getenv("HAKIOS_FD_SYNC_PROG");
 +
-+      on = e != NULL && e[0] == '1';
-+      if (on)
-+         mesa_logi("HAKIOS_FD_SYNC_PROG=1: a CP_WAIT_FOR_IDLE before every draw whose program changes");
++      on = e == NULL || e[0] != '0';
++      if (!on)
++         mesa_logi("HAKIOS_FD_SYNC_PROG=0: no wait for idle before a draw whose program changes (as before 12-24)");
 +   }
 +   return on;
 +}
@@ -40,7 +41,7 @@ changes (FD6_GROUP_PROG dirty), so two draws with different programs are never i
        }
     }
  
-+   /* (hakios 12-24, fd6-syncprog.patch) HAKIOS_FD_SYNC_PROG=1: the draws before a program switch done first */
++   /* (hakios 12-24, fd6-syncprog.patch) HAKIOS_FD_SYNC_PROG (on): the draws before a program switch done first */
 +   if (unlikely(hakios_sync_prog()) && (emit.dirty_groups & BIT(FD6_GROUP_PROG)))
 +      OUT_WFI5(ring);
 +
