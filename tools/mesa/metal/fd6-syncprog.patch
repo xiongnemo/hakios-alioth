@@ -1,0 +1,49 @@
+freedreno/a6xx (the Metal tree only): a test road for Yamanote Rush's GPU hang on the K40 port (an A650), off unless
+HAKIOS_FD_SYNC_PROG=1 (alioth_metal.m's boot-arg metal_fd_sync_prog=1 sets it).
+
+With HAKIOS_FD_SYNCDRAW=1 (a CP_WAIT_FOR_IDLE after every draw, fd6-switch-label.patch) the game played 30 minutes at
+670 MHz without a hang on 2026-12-24, where the runs before it hung 1-5 times in 30 minutes: the vertex <-> fragment
+deadlock seems to need two draws in flight. The hang maps show the HLSQ unable to start fragment waves (its VS/FS
+mode-switch sync) while the VPC is full. This narrower road waits for idle only before a draw whose program state
+changes (FD6_GROUP_PROG dirty), so two draws with different programs are never in flight together.
+
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
+@@ -129,6 +129,26 @@ hakios_syncdraw(void)
+    return on;
+ }
+ 
++/*
++ * (hakios, the K40's Metal, 2026-12-24 -- tools/mesa/metal/fd6-syncprog.patch) HAKIOS_FD_SYNC_PROG=1: a
++ * CP_WAIT_FOR_IDLE before every draw whose program state changes -- HAKIOS_FD_SYNCDRAW's narrower twin, a test road
++ * for Yamanote Rush's GPU hang (two draws with different programs never in flight together).
++ */
++static inline bool
++hakios_sync_prog(void)
++{
++   static int on = -1;
++
++   if (on < 0) {
++      const char *e = getenv("HAKIOS_FD_SYNC_PROG");
++
++      on = e != NULL && e[0] == '1';
++      if (on)
++         mesa_logi("HAKIOS_FD_SYNC_PROG=1: a CP_WAIT_FOR_IDLE before every draw whose program changes");
++   }
++   return on;
++}
++
+ static void
+ draw_emit_xfb(struct fd_ringbuffer *ring, struct CP_DRAW_INDX_OFFSET_0 *draw0,
+               const struct pipe_draw_info *info,
+@@ -508,6 +528,10 @@ draw_vbos(struct fd_context *ctx, const struct pipe_draw_info *info,
+       }
+    }
+ 
++   /* (hakios 12-24, fd6-syncprog.patch) HAKIOS_FD_SYNC_PROG=1: the draws before a program switch done first */
++   if (unlikely(hakios_sync_prog()) && (emit.dirty_groups & BIT(FD6_GROUP_PROG)))
++      OUT_WFI5(ring);
++
+    if (emit.dirty_groups)
+       fd6_emit_3d_state<CHIP, PIPELINE>(ring, &emit);
+ 
