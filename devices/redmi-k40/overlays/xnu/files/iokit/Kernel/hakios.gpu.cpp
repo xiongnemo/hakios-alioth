@@ -835,9 +835,10 @@ extern "C" void hakios_data_range(uint32_t *size_mb, uint32_t *used_mb, uint32_t
  * big enough (1,728 of 1,825 MB taken, the biggest hole 21 MB) and Maps drew no map (kit 1.13's test, 2026-12-25). A
  * buffer of any size the kernel's range has no room for is also tried here before it is refused. The kernel never reads
  * or writes such a buffer (gpu_cached=1, which pushes buffers out of the cache through their kernel address, turns this
- * off). Off by default.
+ * off). On by default since 2026-12-25 (the same test with it: Maps drawn, 599 MB taken, the biggest hole 1,302 MB);
+ * gpu_umem=0 puts every buffer in the kernel's range again.
  */
-static TUNABLE(uint32_t, gGPUUmem, "gpu_umem", 0);
+static TUNABLE(uint32_t, gGPUUmem, "gpu_umem", 1);
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);       /* osfmk/arm/caches_internal.h */
 
 class HakiosGPUUserClient : public IOUserClient
