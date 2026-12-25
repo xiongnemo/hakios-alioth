@@ -1674,8 +1674,11 @@ static uint32_t focaltech_max_x = TOUCH_MAX_X, focaltech_max_y = TOUCH_MAX_Y;
  * (inject.c: anything at 0, 0 dropped, a finger's first move made its down), by @songchiyu (issue #18); here in the
  * driver, where a report's slots are known: skipping them leaves no phantom finger to swallow a down, and a zero read
  * (a look with nothing to read) no longer lifts a finger that is held still.
+ * (2026-12-25) On by default (pexpert/arm/pe_bootargs.c k40_defaults[]) after @songchiyu's run on the replacement
+ * screen: there the reports of zeros were the whole of it (1641 left out, no slot at 0, 0 inside a counted report).
+ * touch_skip_zero=0 turns it off.
  */
-static uint32_t touch_skip_zero;                /* boot-arg touch_skip_zero (0: off, the default) */
+static uint32_t touch_skip_zero;                /* boot-arg touch_skip_zero (1 from k40_defaults[]; 0: off) */
 static uint32_t zero_reports, zero_slots;       /* what it left out so far */
 
 static void
