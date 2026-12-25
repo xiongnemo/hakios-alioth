@@ -1067,6 +1067,46 @@ seconds_since(uint64_t then)
 }
 
 /*
+ * (2026-12-23, the owner: "给 loader 加一个闲置十分钟自动重启的功能") IDLE TEN MINUTES, NO KERNEL RUNNING: A COLD RESET,
+ * so Android comes up. That night a `fastboot stage` of the system image stopped at its start after "oem usb-own" --
+ * the host's fastboot read 28 bytes in 11 minutes and the loader answered nothing more -- and the phone sat in the
+ * loader, its screen on, until the owner moved the cable. Idle is: no command, no transfer moving and no kernel run
+ * ended, for idle_reset_minutes. Asked in every wait for the host (usb_wait, usb_own_transfer), so a transfer that
+ * stopped half-way counts too; never while a kernel runs (the run has its own watchdog and budget), and the clock
+ * starts again when a run ends, so the logs of a run whose host went quiet can still be fetched for those minutes.
+ * "fastboot oem idle-reset N": N minutes from now on (1-240), 0: never.
+ */
+static uint32_t idle_reset_minutes = 10;
+static uint64_t idle_moved_at;          /* (counter) the last transfer that moved, or a run's end; 0: not yet */
+
+static void
+idle_moved(void)
+{
+	idle_moved_at = READ_SYSREG(CNTVCT_EL0);
+}
+
+static void
+idle_reset_check(void)
+{
+	uint64_t last;
+
+	if (idle_reset_minutes == 0 || running_live != NULL) {
+		return;
+	}
+	if (idle_moved_at == 0) {
+		idle_moved();   /* (the first wait: the loader's start, near enough) */
+		return;
+	}
+	last = usb_last_command_at > idle_moved_at ? usb_last_command_at : idle_moved_at;
+	if (seconds_since(last) < (uint64_t)idle_reset_minutes * 60) {
+		return;
+	}
+	SAY("idle: no command for %d minutes and no kernel running: cold reset (Android starts)\n",
+	    (uint64_t)idle_reset_minutes);
+	reboot();
+}
+
+/*
  * The screen of a loader nobody talks to, on an OLED (the owner, 2026-11-09: burn-in): its text stays where it is
  * for as long as the loader waits -- between test runs, ten minutes and more. From two minutes without a command, each
  * minute's idle line is drawn alone on a cleared screen, in dark grey, a few rows further down each time; what is said
@@ -2846,6 +2886,7 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 		}
 	}
 	running_live = NULL;
+	idle_moved();   /* (the idle reset's minutes start again: the run's logs can still be fetched) */
 
 	if (status != 0) {
 		gic_spis_take_back();   /* (before this core's interrupts are on again) */
@@ -4586,7 +4627,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 /*   fastboot getvar result        blocks until the kernel is back          */
 /*   fastboot get_staged log.txt   fetch loader + kernel log                */
 /*   fastboot oem hang             stop petting the watchdog (test)         */
-/*   fastboot oem verify           CRC-32 of the last download (INFO line)  */
+/*   fastboot oem idle-reset MIN   reset after MIN idle minutes (10; 0 off) */
+/*   fastboot oem verify          CRC-32 of the last download (INFO line)  */
 /*   fastboot reboot               cold reset                               */
 /*   fastboot oem help             every command, a line each (fb_help)     */
 /*   fastboot getvar all           every variable (fb_getvar_all)           */
@@ -5038,6 +5080,7 @@ usb_own_transfer(int in, uint8_t *buf, uint64_t len)
 			if (!in) {
 				flush_dcache((uint64_t)(uintptr_t)buf, (uint64_t)(uintptr_t)buf + moved);
 			}
+			idle_moved();
 			return moved;
 		}
 		if (r < 0) {
@@ -5053,6 +5096,7 @@ usb_own_transfer(int in, uint8_t *buf, uint64_t len)
 		if (READ_SYSREG(CNTVCT_EL0) - last_pet > freq) {
 			last_pet = READ_SYSREG(CNTVCT_EL0);
 			wdt_pet();
+			idle_reset_check();     /* (a transfer stopped half-way, no kernel running: 2026-12-23) */
 		}
 	}
 }
@@ -5208,6 +5252,7 @@ usb_wait(uint8_t endpoint)
 			if (READ_SYSREG(CNTVCT_EL0) - last_pet > freq) {
 				last_pet = READ_SYSREG(CNTVCT_EL0);
 				wdt_pet();
+				idle_reset_check();
 			}
 			if (running_live == NULL && READ_SYSREG(CNTVCT_EL0) - said >= 60 * freq) {
 				said = READ_SYSREG(CNTVCT_EL0);
@@ -5255,11 +5300,16 @@ usb_wait(uint8_t endpoint)
 			return -1;
 		}
 		if (msg == UsbDeviceEventTransferNotification && data.transfer.endpoint_index == endpoint) {
-			return data.transfer.status == UsbDeviceTransferStatusCompleteOK ? (int64_t)data.transfer.bytes_completed : -1;
+			if (data.transfer.status != UsbDeviceTransferStatusCompleteOK) {
+				return -1;
+			}
+			idle_moved();
+			return (int64_t)data.transfer.bytes_completed;
 		}
 		if (READ_SYSREG(CNTVCT_EL0) - last_pet > freq) {
 			last_pet = READ_SYSREG(CNTVCT_EL0);
 			wdt_pet();
+			idle_reset_check();
 		}
 	}
 }
@@ -5565,6 +5615,7 @@ fb_help(void)
 		"oem memmax MB       cap the kernel's memory (tests)",
 		"oem stage away|back where downloads go (tests)",
 		"oem hang            stop the watchdog: it resets (test)",
+		"oem idle-reset MIN  idle MIN minutes: reset (10; 0 never)",
 		"reboot              cold reset: Android starts",
 		"while a kernel runs: getvar, oem log/screenshot/stop",
 	};
@@ -5690,6 +5741,26 @@ fb_command(char *cmd)
 			}
 			mem_max = parse_number(a, 10) << 20;
 			SAY("memory: the kernel's window %d MB at most\n", mem_max >> 20);
+			fb_reply("OKAY", "");
+		} else if (starts_with(cmd, "oem idle-reset")) {
+			/* "oem idle-reset MIN": the cold reset after MIN idle minutes (default 10), 0: never (idle_reset_check) */
+			const char *a = cmd + 14;
+			uint64_t min;
+
+			while (*a == ' ') {
+				a++;
+			}
+			if (*a < '0' || *a > '9' || (min = parse_number(a, 10)) > 240) {
+				fb_reply("FAIL", "minutes: 0 (never) to 240");
+				return;
+			}
+			idle_reset_minutes = (uint32_t)min;
+			idle_moved();
+			if (min == 0) {
+				SAY("idle: no reset when idle, from now on\n");
+			} else {
+				SAY("idle: a cold reset (Android) after %d minutes with no command and no kernel running\n", min);
+			}
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "oem stage away")) {
 			/* downloads into 64 MB of the firmware's below 0xc0000000 (tests; before "oem ramdisk") */
@@ -6179,6 +6250,7 @@ usb_command_loop(void)
 		memcpy(cmd, usb_rx_buf, (size_t)n);
 		cmd[n] = 0;
 		fb_command(cmd);
+		idle_moved();   /* (a long command -- an install, a run -- is not idle time) */
 	}
 }
 
