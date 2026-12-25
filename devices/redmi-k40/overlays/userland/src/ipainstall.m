@@ -19,6 +19,8 @@
 //                              (src/installer) leaves in SPOOL/queue, forever
 //   ipainstall -s BUNDLE-ID STATE.zip   put an application's saved state back (below)
 //   ipainstall -S BUNDLE-ID OUT.zip     save it
+//   ipainstall -R              register the system image's own applications (/Applications) again, now (what boot-arg
+//                              sysapps_rescan= does at boot when /Applications has changed: sysapps_rescan() below)
 // /private/var is a RAM file system here: what is installed lasts until the phone restarts -- and what an application
 // keeps there too (a messenger's login, say). Its STATE -- its data container and its app group containers, as a zip
 // (data/..., group/<GROUP-ID>/...) -- can go to the computer (SAVE over the computer's connection, or -S) and come
@@ -1891,6 +1893,368 @@ listen_for_computer(__unused void *arg)
 	return NULL;
 }
 
+// ---------------------------------------------------------------- the image's own applications (2026-12-25)
+//
+// LaunchServices keeps its records of the system image's applications (/Applications) in its database on the data
+// volume and makes them again only when the build changes: DataMigration's LastSystemVersion against the build, then
+// installd's system app migrator. The image's var/mobile/Library/Preferences/com.apple.migration.plist says 20F66 so
+// that the migrators do not run at every boot -- so on the kept data volume (var_hfs=) a new system image of the same
+// build goes unseen. 12-25, the owner's phone: the new image had Apple Maps again and the zh-Hans .lproj directories
+// the 12-05 image had not, but the volume's records were the ones its first boot made under the 12-05 image: no Maps,
+// and the applications' names stayed English after the switch to 简体中文 -- until every /Applications/*.app was
+// registered again by hand (Procursus' `uicache -p`, from /var/jb, which a kit does not have). Forcing a migration
+// instead would run every migrator over the owner's data.
+//
+// Boot-arg sysapps_rescan=1 (off by default: not run on the phone yet): at boot, before the IPAs, a fingerprint of
+// /Applications -- the sorted names of its applications, each one's top-level entries (a new application, a new
+// .lproj) and its Info.plist's size -- is held against the one the last rescan kept in SYSAPPS_STAMP; when they differ,
+// every /Applications/*.app is registered again as a system application, its plug-ins with it, and the records of an
+// /Applications/NAME.app that is no longer there are dropped. sysapps_rescan=2: whatever the stamp says (a test).
+// `ipainstall -R` does it at once. mkapfs.py's volume UUIDs come from a fixed seed, the same in every build: they
+// cannot tell one image from another.
+//
+// The stamp is /private/var/db/hakios-sysapps.plist, beside KEPT_PUSHED: on the data volume, because it says what
+// THIS volume's records were made from (a new volume starts without one, a new image is held against it); root's, in
+// no container (containermanagerd leaves /private/var/db alone), and not in mobile's Library.
+//
+// No stamp yet: on a data volume in memory, new at every boot, LaunchServices has just registered all of
+// /Applications itself from this very image, so the stamp is written and nothing registered -- 150 registrations at
+// every RAM boot would be waste. On the kept volume (HFS Plus: the same test as kept_push(), logsave and init's
+// var_kept) the records may come from any earlier image -- the owner's first boot with this is the 12-25 case itself
+// -- so they are made again, once. Comparing LaunchServices' records with /Applications instead would find a new
+// application but not new .lproj directories (the English names), and at a RAM boot LaunchServices' own first scan
+// may still be going on when we ask. (A memory data volume that var_store filled from an earlier boot counts as new:
+// var_store is off by default since the kept volume.)
+//
+// The record: what Procursus' uicache registers (that is what put Maps and the Chinese names right on 12-25), except
+// for whom a data container is made. iOS gives one of ITS applications a data container only when it asks for one --
+// com.apple.private.security.container-required: YES, or the identifier of another application whose container it
+// shares (SafariViewService and AuthenticationServicesUI: MobileSafari's) -- and runs the others in /var/mobile.
+// uicache applies the rule for installed applications, a container unless com.apple.private.security.no-container:
+// 100 of the IPSW's 173 applications have neither entitlement, Settings, Setup (whose com.apple.purplebuddy.plist is in
+// /var/mobile/Library/Preferences on any iPhone), App Store and Files among them, and each got an empty home. Their
+// plug-ins as uicache has them (a container unless no-container: Data/PluginKitPlugin holds Apple's own), all in the
+// application's _LSBundlePlugins, so that its widgets and extensions stay registered; the app groups and system
+// groups of the entitlements, with their containers (system groups as MCMSharedSystemDataContainer, Shared/SystemGroup:
+// uicache asks MCMSystemDataContainer); IsDeletable where /System/Library/AppSignatures names the application (none
+// in this image). Left out: IsAdHocSigned (Apple's signature is not ad hoc) and the App Store's fields.
+#define SYSAPPS_DIR "/Applications"
+#define SYSAPPS_STAMP "/private/var/db/hakios-sysapps.plist"
+
+// the entitlements in the code signature of BUNDLE's executable (src/adhoc_sign.c), or nil
+static NSDictionary *
+bundle_entitlements(NSString *bundle, NSDictionary *info)
+{
+	NSString *exe = info[@"CFBundleExecutable"];
+	size_t len = 0;
+	char *xml = [exe isKindOfClass:NSString.class] ?
+	    adhoc_entitlements([bundle stringByAppendingPathComponent:exe].fileSystemRepresentation, &len) : NULL;
+	id ents;
+
+	if (xml == NULL) {
+		return nil;
+	}
+	ents = [NSPropertyListSerialization propertyListWithData:[NSData dataWithBytesNoCopy:xml length:len freeWhenDone:YES]
+	    options:0 format:NULL error:NULL];
+	return [ents isKindOfClass:NSDictionary.class] ? ents : nil;
+}
+
+// containermanagerd's container of the class CLASS_NAME for IDENT, made if need be: its path, or nil
+static NSString *
+mcm_path(NSString *class_name, NSString *ident)
+{
+	Class mcm = NSClassFromString(class_name);
+	NSError *error = nil;
+	BOOL existed = NO;
+
+	if (mcm == nil || ![ident isKindOfClass:NSString.class] || ident.length == 0) {
+		return nil;
+	}
+	MCMContainer *c = [mcm containerWithIdentifier:ident createIfNecessary:YES existed:&existed error:&error];
+
+	return c.url.path;
+}
+
+// Whether a bundle with the entitlements ENTS gets a data container, and whose (*IDENT: its own identifier, or the
+// one com.apple.private.security.container-required names). AN_APP: iOS's rule for its own applications, only when
+// they ask; a plug-in's: unless it says it wants none.
+static BOOL
+gets_container(NSDictionary *ents, BOOL an_app, NSString **ident)
+{
+	id none = ents[@"com.apple.private.security.no-container"];
+	id wants = ents[@"com.apple.private.security.container-required"];
+
+	if ([none isKindOfClass:NSNumber.class] && [none boolValue]) {
+		return NO;
+	}
+	if ([wants isKindOfClass:NSString.class] && [wants length] > 0) {
+		*ident = wants;
+		return YES;
+	}
+	if ([wants isKindOfClass:NSNumber.class]) {
+		return [wants boolValue];
+	}
+	return !an_app;
+}
+
+// GroupContainers (and its two flags) into DICT: the app groups and system groups ENTS names, with their containers
+static void
+add_group_containers(NSMutableDictionary *dict, NSDictionary *ents)
+{
+	NSArray *kinds = @[ @[ @"com.apple.security.application-groups", @"MCMSharedDataContainer", @"HasAppGroupContainers" ],
+	    @[ @"com.apple.security.system-groups", @"MCMSharedSystemDataContainer", @"HasSystemGroupContainers" ] ];
+	NSMutableDictionary *groups = [NSMutableDictionary dictionary];
+
+	for (NSArray *kind in kinds) {
+		NSArray *ids = ents[kind[0]];
+
+		if (![ids isKindOfClass:NSArray.class]) {
+			continue;
+		}
+		for (NSString *gid in ids) {
+			NSString *path = mcm_path(kind[1], gid);
+
+			if (path != nil) {
+				groups[gid] = path;
+				dict[kind[2]] = @YES;
+			}
+		}
+	}
+	if (groups.count > 0) {
+		dict[@"GroupContainers"] = groups;
+	}
+}
+
+// LaunchServices' record of BUNDLE -- one of the image's applications, or (OWNER: its application's identifier) one of
+// its plug-ins -- as described above; nil when its Info.plist names no identifier
+static NSMutableDictionary *
+system_bundle_record(NSString *bundle, NSString *owner)
+{
+	NSFileManager *fm = NSFileManager.defaultManager;
+	NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[bundle stringByAppendingPathComponent:@"Info.plist"]];
+	NSString *bid = info[@"CFBundleIdentifier"];
+
+	if (![bid isKindOfClass:NSString.class] || bid.length == 0) {
+		return nil;
+	}
+	NSDictionary *ents = bundle_entitlements(bundle, info) ?: @{};
+	NSString *ident = bid, *home = nil;
+	BOOL boxed = gets_container(ents, owner == nil, &ident);
+	NSMutableDictionary *d = [NSMutableDictionary dictionary];
+	id team = ents[@"com.apple.developer.team-identifier"];
+
+	if (boxed) {
+		home = mcm_path(owner == nil ? @"MCMAppDataContainer" : @"MCMPluginKitPluginDataContainer", ident);
+		if (home == nil) {
+			say("ipainstall: %s: containermanagerd made no data container (%s): registered without one\n",
+			    bid.UTF8String, ident.UTF8String);
+		}
+	}
+	if (ents.count > 0) {
+		d[@"Entitlements"] = ents;
+	}
+	d[@"ApplicationType"] = owner == nil ? @"System" : @"PluginKitPlugin";
+	d[@"CFBundleIdentifier"] = bid;
+	d[@"CodeInfoIdentifier"] = bid;
+	d[@"CompatibilityState"] = @0;
+	d[@"IsContainerized"] = @(boxed);
+	if (home != nil) {
+		d[@"Container"] = home;
+	}
+	if (home != nil || !boxed) {
+		d[@"EnvironmentVariables"] = @{
+			@"CFFIXED_USER_HOME": home ?: @"/var/mobile",
+			@"HOME": home ?: @"/var/mobile",
+			@"TMPDIR": home != nil ? [home stringByAppendingPathComponent:@"tmp"] : @"/var/tmp",
+		};
+	}
+	d[@"Path"] = bundle;
+	d[@"SignerOrganization"] = @"Apple Inc.";
+	d[@"SignerIdentity"] = @"Apple iPhone OS Application Signing";
+	d[@"SignatureVersion"] = @132352;
+	if ([team isKindOfClass:NSString.class]) {
+		d[@"TeamIdentifier"] = team;
+	}
+	add_group_containers(d, ents);
+	if (owner != nil) {
+		d[@"PluginOwnerBundleID"] = owner;
+		return d;
+	}
+	d[@"IsDeletable"] = @([fm fileExistsAtPath:[@"/System/Library/AppSignatures" stringByAppendingPathComponent:bid]]);
+	d[@"LSInstallType"] = @1;
+
+	NSString *dir = [bundle stringByAppendingPathComponent:@"PlugIns"];
+	NSMutableDictionary *plugins = [NSMutableDictionary dictionary];
+
+	for (NSString *name in [fm contentsOfDirectoryAtPath:dir error:NULL]) {
+		NSMutableDictionary *p = [name.pathExtension isEqualToString:@"appex"] ?
+		    system_bundle_record([dir stringByAppendingPathComponent:name], bid) : nil;
+
+		if (p != nil) {
+			plugins[p[@"CFBundleIdentifier"]] = p;
+		}
+	}
+	d[@"_LSBundlePlugins"] = plugins;
+	return d;
+}
+
+// APP (/Applications/NAME.app) registered again as a system application: 1 done, 0 failed, -1 not an application
+static int
+register_system_app(NSString *app)
+{
+	NSMutableDictionary *d = system_bundle_record(app, nil);
+
+	if (d == nil) {
+		say("ipainstall: system app %s: no Info.plist naming a CFBundleIdentifier: left as it is\n",
+		    app.lastPathComponent.UTF8String);
+		return -1;
+	}
+	NSString *bid = d[@"CFBundleIdentifier"];
+	BOOL ok = [[LSApplicationWorkspace defaultWorkspace] registerApplicationDictionary:d];
+
+	if (ok && [LSApplicationProxy applicationProxyForIdentifier:bid].bundleURL != nil) {
+		return 1;
+	}
+	say("ipainstall: system app %s (%s): NOT REGISTERED (%s)\n", app.lastPathComponent.UTF8String, bid.UTF8String,
+	    ok ? "LaunchServices took it, but has no record of it after" : "LaunchServices refused it");
+	return 0;
+}
+
+// the records of applications in /Applications whose bundle is not there any more (an image without them), dropped
+static unsigned
+drop_gone_system_apps(void)
+{
+	unsigned dropped = 0;
+
+	for (LSApplicationProxy *p in [[LSApplicationWorkspace defaultWorkspace] allInstalledApplications]) {
+		NSString *path = p.bundleURL.path;
+
+		if (![path hasPrefix:@SYSAPPS_DIR "/"] || [NSFileManager.defaultManager fileExistsAtPath:path]) {
+			continue;
+		}
+		BOOL ok = [[LSApplicationWorkspace defaultWorkspace] unregisterApplication:p.bundleURL];
+
+		say("ipainstall: system app %s is not in this image (%s): its record %s\n",
+		    p.applicationIdentifier.UTF8String ?: "?", path.UTF8String, ok ? "dropped" : "NOT dropped");
+		dropped += ok;
+	}
+	return dropped;
+}
+
+// the fingerprint of /Applications (SHA-256, hex), and in *APPS its applications' paths, sorted
+static NSString *
+sysapps_fingerprint(NSArray<NSString *> **apps_out)
+{
+	NSFileManager *fm = NSFileManager.defaultManager;
+	NSMutableArray<NSString *> *apps = [NSMutableArray array];
+	unsigned char md[CC_SHA256_DIGEST_LENGTH];
+	NSMutableString *hex = [NSMutableString string];
+	CC_SHA256_CTX ctx;
+
+	CC_SHA256_Init(&ctx);
+	for (NSString *name in [[fm contentsOfDirectoryAtPath:@SYSAPPS_DIR error:NULL]
+	    sortedArrayUsingSelector:@selector(compare:)]) {
+		NSString *app = [@SYSAPPS_DIR stringByAppendingPathComponent:name];
+		BOOL is_dir = NO;
+		struct stat st;
+
+		if (![name.pathExtension isEqualToString:@"app"] || ![fm fileExistsAtPath:app isDirectory:&is_dir] || !is_dir) {
+			continue;
+		}
+		@autoreleasepool {
+			NSArray *top = [[fm contentsOfDirectoryAtPath:app error:NULL] sortedArrayUsingSelector:@selector(compare:)];
+			long long info_size = stat([app stringByAppendingPathComponent:@"Info.plist"].fileSystemRepresentation,
+			    &st) == 0 ? (long long)st.st_size : -1;
+			NSData *line = [[NSString stringWithFormat:@"%@\n%@\n%lld\n", name,
+			    [top ?: @[] componentsJoinedByString:@"/"], info_size] dataUsingEncoding:NSUTF8StringEncoding];
+
+			CC_SHA256_Update(&ctx, line.bytes, (CC_LONG)line.length);
+		}
+		[apps addObject:app];
+	}
+	CC_SHA256_Final(md, &ctx);
+	for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+		[hex appendFormat:@"%02x", md[i]];
+	}
+	*apps_out = apps;
+	return hex;
+}
+
+static void
+write_sysapps_stamp(NSString *fingerprint, NSUInteger apps, unsigned registered)
+{
+	[NSFileManager.defaultManager createDirectoryAtPath:[@SYSAPPS_STAMP stringByDeletingLastPathComponent]
+	    withIntermediateDirectories:YES attributes:nil error:NULL];
+	write_plist(@{ @"Fingerprint": fingerprint, @"Applications": @(apps), @"Registered": @(registered),
+	    @"Date": NSDate.date }, @SYSAPPS_STAMP);
+}
+
+// FORCE: whatever the stamp says (sysapps_rescan=2, ipainstall -R); else as described above. One line says what was
+// done, and one each application that could not be registered.
+static void
+sysapps_rescan(BOOL force)
+{
+	NSDate *start = NSDate.date;
+	NSArray<NSString *> *apps = nil;
+	NSString *fingerprint = sysapps_fingerprint(&apps);
+	NSDictionary *stamp = [NSDictionary dictionaryWithContentsOfFile:@SYSAPPS_STAMP];
+	NSString *was = [stamp[@"Fingerprint"] isKindOfClass:NSString.class] ? stamp[@"Fingerprint"] : nil;
+	struct statfs sf;
+	const char *fs = statfs("/private/var", &sf) == 0 ? sf.f_fstypename : "?";
+	BOOL kept = strcmp(fs, "hfs") == 0;
+	unsigned registered = 0, failed = 0, skipped = 0, dropped;
+	const char *why;
+
+	if (apps.count == 0) {
+		say("ipainstall: system apps: no application in %s: nothing done\n", SYSAPPS_DIR);
+		return;
+	}
+	if (force) {
+		why = "asked for (sysapps_rescan=2 or -R)";
+	} else if ([was isEqualToString:fingerprint]) {
+		say("ipainstall: system apps: %lu in %s, as at the last rescan: nothing to do\n", (unsigned long)apps.count,
+		    SYSAPPS_DIR);
+		return;
+	} else if (was != nil) {
+		why = SYSAPPS_DIR " changed since the last rescan";
+	} else if (!kept) {
+		write_sysapps_stamp(fingerprint, apps.count, 0);
+		say("ipainstall: system apps: %lu in %s, no stamp yet and /private/var in memory (%s): LaunchServices "
+		    "registered them itself at this boot -- nothing registered, the stamp written\n", (unsigned long)apps.count,
+		    SYSAPPS_DIR, fs);
+		return;
+	} else {
+		why = "no stamp yet on the kept data volume: its records may be an earlier image's";
+	}
+	dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_NOW);
+	for (NSString *app in apps) {
+		@autoreleasepool {
+			int r = register_system_app(app);
+
+			if (r > 0) {
+				registered++;
+			} else if (r == 0) {
+				failed++;
+			} else {
+				skipped++;
+			}
+		}
+	}
+	dropped = drop_gone_system_apps();
+	/*
+	 * The stamp, unless most registrations failed (LaunchServices not ready: again at the next boot); one application
+	 * LaunchServices keeps refusing must not mean all of them again at every boot.
+	 */
+	BOOL stamped = failed == 0 || registered > failed;
+
+	if (stamped) {
+		write_sysapps_stamp(fingerprint, apps.count, registered);
+	}
+	say("ipainstall: system apps (%s): %lu in %s, %u registered again, %u failed, %u not applications, %u records "
+	    "dropped, %.1f s%s\n", why, (unsigned long)apps.count, SYSAPPS_DIR, registered, failed, skipped, dropped,
+	    -start.timeIntervalSinceNow, stamped ? "" : " -- the stamp not written: again at the next boot");
+}
+
 // SPOOL/queue/ID.plist {Action: install|uninstall, Source: path or URL, BundleID} from the application, served
 // one at a time; the answer in SPOOL/results/ID.plist {Done, OK, Log} as it goes, and the list of what is
 // installed in SPOOL/installed.plist after each
@@ -2020,11 +2384,20 @@ main(int argc, char *argv[])
 			wait_for_launchservices();
 			return install_dir(@(argv[2])) ? 1 : 0;
 		}
+		if (argc == 2 && strcmp(argv[1], "-R") == 0) {
+			sysapps_rescan(YES);
+			return 0;
+		}
 		if (argc >= 4 && strcmp(argv[1], "-d") == 0) {
 			pthread_t listener;
+			NSString *rescan = boot_arg("sysapps_rescan");
 
 			signal(SIGPIPE, SIG_IGN);
 			wait_for_launchservices();
+			/* (2026-12-25) the image's own applications first, when /Applications has changed (off unless 1 or 2) */
+			if ([rescan isEqualToString:@"1"] || [rescan isEqualToString:@"2"]) {
+				sysapps_rescan([rescan isEqualToString:@"2"]);
+			}
 			install_dir(@(argv[2]));
 			apps_token = boot_arg("apps_token");
 			if (apps_token.length >= 16) {
@@ -2035,7 +2408,7 @@ main(int argc, char *argv[])
 		}
 		if (argc != 2 || argv[1][0] == '-') {
 			say("usage: ipainstall PATH.ipa | URL | -r PATH.app | -a DIR | -u BUNDLE-ID | -l | -d APPS SPOOL |\n"
-			    "       -s BUNDLE-ID STATE.zip | -S BUNDLE-ID OUT.zip [SKIP ...]\n");
+			    "       -s BUNDLE-ID STATE.zip | -S BUNDLE-ID OUT.zip [SKIP ...] | -R\n");
 			return 2;
 		}
 		return install_ipa(@(argv[1])) ? 0 : 1;
