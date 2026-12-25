@@ -367,6 +367,14 @@ BTLEServer；`BTLE=0` 不放进去，见 `devices/redmi-k40/overlays/userland/bu
 | `nfc_poll_v=1` | 0–1（0） | 诊断用：也轮询 NFC-V（ISO 15693），只为在内核日志里看到这种卡，不读它 | 12-05：芯片接受四种技术的轮询 |
 | `corenfc_ndef=1` | 1（关） | Core NFC 的 NDEF 读取会话（`NFCNDEFReaderSession`）：轮询 ISO-DEP A/B、FeliCa 和第 2 类标签（NTAG、MIFARE Ultralight），读出标签里的 NDEF 消息（第 2 类：CC 和 TLV；第 4 类：NDEF 应用；第 3 类：卡的第一个系统是 12FC 时）并像 nfcd 一样交给 App；回答 `readNDEF` / `queryNDEFStatus`（只读：状态为只读）；标签会话里第 2 类标签作为 `NFCMiFareTag`。不加时 NDEF 会话照旧被拒绝 | 2026-12-06 写好，还没在手机上跑过（标签格式在电脑上测过） |
 
+## 红外（遥控发射）
+
+手机顶部的红外灯，由串行引擎 QUP0 SE2 当作 SPI 发送端来驱动（`bsd/dev/hakios.ir.c`、`/dev/hakios-ir`、`bsd/sys/hakios.ir.h`；命令行工具：`irtool`）。
+
+| boot-arg | 取值（默认） | 作用 | 实测 |
+|---|---|---|---|
+| `ir=N` | 0–2（0） | 0：驱动什么都不做（没有设备节点）。1：`/dev/hakios-ir` 只做探测和状态：探测读时钟投票、四个引脚、引擎、它的时钟源和 SMMU；唯一写的是读引擎所需的时钟投票，引擎自己的那一位按原样放回；发送被拒绝（EPERM）。2：也能发送：每一帧变成位流，由引擎自己的 DMA 发出，之后引脚、引擎的时钟投票和 SMMU 槽位都按原样放回。程序没请求之前不碰任何寄存器。`ir=3`（FIFO 加中断）还没写：按 1 处理，并在日志里说明 | 还没在手机上试过（波形和驱动的各条路径在电脑上测过：`devices/redmi-k40/tools/test-ir.py`） |
+
 ## 系统
 
 | 参数 | 取值（默认关） | 作用 | 实测 |

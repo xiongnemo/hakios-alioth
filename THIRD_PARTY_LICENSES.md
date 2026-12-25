@@ -21,6 +21,7 @@ This supersedes the summary in `NOTICE`, which stays as the short, canonical lis
 | Qualcomm/Xiaomi UEFI driver binaries | `devices/poco-x5-pro/uefi/files/Binaries/` | Qualcomm / Xiaomi (from device `xbl.img`) | vendor's — **to verify** | needed only to rebuild UEFI; removable, re-extract with UEFIReader |
 | FocalTech touch firmware header | `xnu/files/bsd/dev/hakios.focaltech_fw.h` | FocalTech (device firmware blob) | vendor's — **to verify** | candidate to move to pull-from-device |
 | Apple host headers (build only) | `xnu-deps/hostinc/mach-o/`, `.../mach/` | Apple (open-source cctools/xnu headers) | APSL 2.0 | host-side Mach-O headers for the cross build |
+| Redmi K90 port's IR tool and code tables | `devices/redmi-k40/overlays/userland/src/irtool.c`, `ir_codes.h`, `ir_ac.h`, `ir_db.h` | OOSEX GANG (github.com/iola1999/hackios-xnu-userland, branch k90-port); `ir_db.h` carries codes from IRext and Flipper-IRDB | MIT (OOSEX GANG; IRext: MIT, Copyright (c) 2019 IRext); Flipper-IRDB codes: CC0-1.0 | ported to `/dev/hakios-ir`; each file keeps its copyright line, the K40 changes are ours (MIT) |
 | Pre-built kernel & user space | `prebuilt/` | built from this repo | APSL 2.0 / MIT (as source) | reproducible from source here |
 
 ## Fetched at build time, never committed

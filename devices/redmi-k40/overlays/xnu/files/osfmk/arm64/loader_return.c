@@ -73,6 +73,7 @@ extern void alioth_display_quiesce(void);      /* bsd/dev/alioth_dsi.c (Redmi K4
 extern void alioth_mdm_quiesce(void);          /* bsd/dev/alioth_mdm.c (Redmi K40 overlay) */
 extern void hakios_otg_quiesce(void);          /* bsd/dev/hakios.otg.c (Redmi K40 overlay) */
 extern void hakios_nfc_quiesce(void);          /* bsd/dev/hakios.nfc.c (Redmi K40 overlay) */
+extern void hakios_ir_quiesce(void);           /* bsd/dev/hakios.ir.c (Redmi K40 overlay) */
 extern void hakios_usb_quiesce(void);          /* bsd/dev/hakios.usb.c (Redmi K40 overlay) */
 extern void hakios_var_save_on_return(void);   /* bsd/dev/hakios.ufs.c: the data volume into the flash */
 extern volatile int hakios_lowbatt_off;        /* bsd/dev/hakios.lowbatt.c: 1 = a low-battery shutdown ends powered off */
@@ -483,6 +484,7 @@ loader_return(void)
 	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
 	hakios_haptic_quiesce();       /* the vibration motor's chip back into reset, if it was let out */
 	hakios_torch_quiesce();        /* the flashlight off, if it was lit */
+	hakios_ir_quiesce();           /* the IR LED's pins at rest, its engine stopped, its SMMU slot and clock vote as found (ir=N) */
 	hakios_camera_quiesce();       /* the camera powered down, if it was powered up */
 	hakios_mic_quiesce();          /* (what the microphones' path did, said again: it happens in the log's middle) */
 	hakios_otg_quiesce();          /* USB host mode (otg=N): what the port did, said again */

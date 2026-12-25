@@ -126,6 +126,24 @@ it is an OLED that a test run leaves showing the same screens; the way back to t
 loader clears its text to one dim line after two minutes without a command.
 Verified: Control Center's slider changes the panel's brightness. Automatic brightness: the ambient light sensor on the sensor DSP (`slpi=1`) feeds CoreBrightness.
 
+## Infrared (IR blaster; written, not tried on the phone yet)
+
+`ir=N` (default 0: nothing at all) gives `/dev/hakios-ir` (`overlays/xnu/files/bsd/dev/hakios.ir.c`,
+`bsd/sys/hakios.ir.h`): the IR LED hangs on GPIO116, the MOSI pin of QUP0 SE2, so the driver sends a
+frame (carrier 30-56 kHz, up to 512 on/off times) as a bit stream through that engine's own DMA, the
+way Xiaomi's Android driver does. `ir=1` only probes and reports: the clock votes, GPIO115-118, the
+engine's firmware and clock source, the SMMU slot for stream 0x5a3, each line in the kernel log starting
+with `ir:`; frames are refused. `ir=2` sends too. Pins, clock vote and SMMU slot are taken as found and
+put back after every frame and at the way back to the loader. `ir=3` (the FIFO with its interrupt) is not
+written yet and acts as 1.
+
+The shell tool `irtool` (ported from the Redmi K90 port's userland, MIT) is in the test root's `bin`:
+`irtool probe`, `irtool status`, `irtool nec 20 DF 10 EF`, `irtool raw 38000 9000 4500 ...`, the K90
+tool's built-in TVs, boxes and air conditioners, and `irtool send-ir FILE [KEY[#N]]` for a Flipper Zero
+`.ir` file (NEC, NECext, SIRC, RC5, Samsung32 and raw). The waveform and the driver's paths (done,
+timeout, bus error, stuck engine, no DMA, no SMMU slot, ...) are tested on the PC:
+`python tools/test-ir.py`. The step codes and the status fields: `bsd/sys/hakios.ir.h`.
+
 ## Default arguments (Redmi K40)
 
 `boot.args` is the set verified together on the phone (2026-10-30): the kernel on the prime core with

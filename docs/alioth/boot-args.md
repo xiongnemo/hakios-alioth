@@ -382,6 +382,15 @@ a card.
 | `nfc_poll_v=1` | 0–1 (0) | A diagnostic: NFC-V (ISO 15693) polled too, only to show such a card in the kernel log; it is not read | 12-05: the chip takes the four-technology poll |
 | `corenfc_ndef=1` | 1 (off) | Core NFC's NDEF reader sessions (`NFCNDEFReaderSession`): ISO-DEP A/B, FeliCa and Type 2 tags (NTAG, MIFARE Ultralight) polled, a tag's NDEF message read (Type 2: CC and TLVs; Type 4: the NDEF application; Type 3: system 12FC as the card's first system) and given to the app as nfcd does; `readNDEF` / `queryNDEFStatus` answered (read only: status read-only); tag sessions get Type 2 tags as `NFCMiFareTag`. Without it NDEF sessions are refused as before | written 2026-12-06, not yet run on the phone (tag formats tested on the PC) |
 
+## Infrared (IR blaster)
+
+The IR LED on top of the phone, driven by the serial engine QUP0 SE2 as an SPI transmitter
+(`bsd/dev/hakios.ir.c`, `/dev/hakios-ir`, `bsd/sys/hakios.ir.h`; the shell tool: `irtool`).
+
+| boot-arg | values (default) | what it does | measured |
+|---|---|---|---|
+| `ir=N` | 0–2 (0) | 0: the driver does nothing at all (no device node). 1: `/dev/hakios-ir` for a probe and the status only -- the probe reads the clock votes, the four pins, the engine, its clock source and the SMMU; the only thing it writes is the clock vote it needs to read the engine, and the engine's own vote goes back as found; sending is refused (EPERM). 2: frames too: each frame is turned into a bit stream and sent by the engine's own DMA, then the pins, the engine's clock vote and the SMMU slot go back as found. No register is touched before a program asks. `ir=3` (the FIFO and its interrupt) is not written yet: it acts as 1 and says so | not tried on the phone yet (the waveform and the driver's paths tested on the PC: `devices/redmi-k40/tools/test-ir.py`) |
+
 ## System
 
 | boot-arg | values (default: off) | what it does | measured |

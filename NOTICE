@@ -20,6 +20,10 @@ In the repository:
 - the Wi-Fi driver: Linux's ath11k (BSD-3-Clause-Clear) and FreeBSD's LinuxKPI headers (BSD-2-Clause) are
   fetched by tools/mk-ath11k.sh at pinned releases and built on our layer wifi/lx (MIT); only the layer is here.
 
+- the IR tool, devices/redmi-k40/overlays/userland/src/irtool.c with ir_codes.h, ir_ac.h and ir_db.h: ported
+  from the Redmi K90 port's userland (OOSEX GANG, github.com/iola1999/hackios-xnu-userland): MIT; ir_db.h's
+  codes come from IRext (MIT, Copyright (c) 2019 IRext) and Flipper-IRDB (CC0-1.0).
+
 Fetched at build time, never committed:
 
 - the iOS 16.5 IPSW (Apple): the user space of the system image; sysimage/fetch.sh downloads it from

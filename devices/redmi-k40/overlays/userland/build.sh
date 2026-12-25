@@ -319,6 +319,9 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 			-o obj/corenfc_probe src/corenfc_probe.m &&
 			{ ${LDID:-ldid} -Ssrc/corenfc_probe.entitlements obj/corenfc_probe 2>/dev/null ||
 			  echo "build.sh: no ldid: corenfc_probe is unsigned"; }
+		# (12-25) the IR blaster from the shell (boot-arg ir=1 / ir=2; the kernel's bsd/sys/hakios.ir.h): the REDMI K90
+		# port's irtool (MIT) with its key tables, and Flipper Zero .ir files (src/irtool.c, src/ir_*.h)
+		$DYN -I../devices/redmi-k40/overlays/xnu/files/bsd/sys -o obj/irtool src/irtool.c
 		# (with an entitlement for "battery_test open URL", if ldid is there: src/battery_test.c)
 		$DYN -framework CoreFoundation -framework IOKit -lsqlite3 -o obj/battery_test src/battery_test.c &&
 			{ ${LDID:-ldid} -Ssrc/battery_test.entitlements obj/battery_test 2>/dev/null ||
@@ -555,6 +558,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	[ -f obj/livefs_mounter ] && cp obj/livefs_mounter root/bin/
 	[ -f obj/corenfc_server ] && cp obj/corenfc_server root/bin/
 	[ -f obj/corenfc_probe ] && cp obj/corenfc_probe root/bin/
+	[ -f obj/irtool ] && cp obj/irtool root/bin/
 	[ -f obj/battery_test ] && cp obj/battery_test root/bin/
 	[ -f obj/keychain_test ] && cp obj/keychain_test root/bin/
 	[ -f obj/wifipw_test ] && cp obj/wifipw_test root/bin/

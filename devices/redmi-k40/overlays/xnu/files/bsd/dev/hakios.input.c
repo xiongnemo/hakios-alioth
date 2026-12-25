@@ -839,6 +839,10 @@ hakios_input_init(void)
 		extern void hakios_nfc_init(void);
 		hakios_nfc_init();     /* (nfc=N: the NFC chip, hakios.nfc.c) */
 	}
+	{
+		extern void hakios_ir_init(void);
+		hakios_ir_init();      /* (ir=N: the IR blaster, hakios.ir.c; ir=0, the default: nothing) */
+	}
 	hakios_prof_init();     /* boot-arg prof=1: osfmk/arm64/hakios_prof.c */
 	{
 		extern void hakios_sleep_census_init(void);

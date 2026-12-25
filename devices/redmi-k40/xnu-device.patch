@@ -1,6 +1,6 @@
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -112,6 +112,105 @@
+@@ -112,6 +112,106 @@
  bsd/dev/hakios.input.c		standard
  bsd/dev/hakios.virtio_input.c	standard
  bsd/dev/hakios.goodix.c	standard
@@ -20,6 +20,7 @@
 +bsd/dev/hakios.pd.c		standard
 +bsd/dev/hakios.pd_pe.c		standard
 +bsd/dev/hakios.nfc.c		standard
++bsd/dev/hakios.ir.c		standard
 +bsd/dev/hakios.lp.xhci.c		standard
 +bsd/dev/hakios.lp.xhci_commands.c		standard
 +bsd/dev/hakios.lp.xhci_devconf.c		standard
@@ -106,7 +107,7 @@
  bsd/dev/hakios.buttons.c	standard
  bsd/dev/hakios.battery.c	standard
  bsd/dev/hakios.ufs.c	standard
-@@ -639,3 +738,13 @@
+@@ -639,3 +739,13 @@
  bsd/skywalk/packet/pbufpool.c			optional skywalk
  bsd/skywalk/packet/pbufpool_kern.c		optional skywalk
  bsd/dev/cpu_copy_in_cksum_gen.c			optional skywalk
