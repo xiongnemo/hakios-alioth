@@ -130,12 +130,13 @@ Verified: Control Center's slider changes the panel's brightness. Automatic brig
 
 `ir=N` (default 0: nothing at all) gives `/dev/hakios-ir` (`overlays/xnu/files/bsd/dev/hakios.ir.c`,
 `bsd/sys/hakios.ir.h`): the IR LED hangs on GPIO116, the MOSI pin of QUP0 SE2, so the driver sends a
-frame (carrier 30-56 kHz, up to 512 on/off times) as a bit stream through that engine's own DMA, the
-way Xiaomi's Android driver does. `ir=1` only probes and reports: the clock votes, GPIO115-118, the
-engine's firmware and clock source, the SMMU slot for stream 0x5a3, each line in the kernel log starting
-with `ir:`; frames are refused. `ir=2` sends too. Pins, clock vote and SMMU slot are taken as found and
-put back after every frame and at the way back to the loader. `ir=3` (the FIFO with its interrupt) is not
-written yet and acts as 1.
+frame (carrier 30-56 kHz, up to 512 on/off times) as the same 1.92 MHz bit stream as Xiaomi's Android
+driver, but through the engine's own DMA (as the Redmi K90 port does), where Android uses the GPI DMA
+controller. `ir=1` only probes and reports: the clock votes, GPIO115-118, the engine's firmware and clock
+source, the SMMU slot for stream 0x5a3, each line in the kernel log starting with `ir:`; frames are
+refused. `ir=2` sends too. Pins, clock vote and SMMU slot are taken as found and put back after every
+frame and at the way back to the loader. `ir=3` (the FIFO with its interrupt) is not written yet and
+acts as 1.
 
 The shell tool `irtool` (ported from the Redmi K90 port's userland, MIT) is in the test root's `bin`:
 `irtool probe`, `irtool status`, `irtool nec 20 DF 10 EF`, `irtool raw 38000 9000 4500 ...`, the K90
