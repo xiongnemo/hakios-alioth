@@ -1347,7 +1347,14 @@ to_memory(vm_offset_t start, vm_size_t size)
 	settle();
 }
 
-#define SPACE_TABLES            1024            /* 2 GB of addresses, were they all in use */
+/*
+ * (2026-12-25, was 1024: 2 GB of addresses, were they all in use) All of GPU_ADDRESSES_SIZE (3.5 GB: 1792 tables of 2 MB),
+ * the root and the level-2 tables besides. A table, once made, stays with its space until the space is gone, so 1024
+ * was 2 GB of addresses ever used by one client: with gpu_umem (a program's big buffers in its own memory, not in the
+ * kernel's 2 GB range shared by all) that became the limit -- System Check build 67's metal.mem.room was refused its
+ * 23rd buffer of 48 MB with 1,683 MB in 242 buffers: "cannot be entered into the GPU's address space".
+ */
+#define SPACE_TABLES            1800
 
 struct gpu_space {
 	const char *name;
@@ -1365,8 +1372,9 @@ struct gpu_space {
 	uint32_t last_fence;                    /* its last submission (gpu_ring_switch=1: the core may be at it still) */
 };
 
-/* tables of spaces that are gone (hakios_gpu_space_free()), cleared, for the next ones made */
-static uint64_t *space_spare_tables[512];
+/* tables of spaces that are gone (hakios_gpu_space_free()), cleared, for the next ones made (2026-12-25: 2048, was 512 --
+ * a space of more tables than that lost the rest for good, 4 KB each, and spaces may have 1800 now) */
+static uint64_t *space_spare_tables[2048];
 static unsigned space_spare_count;
 
 static uint64_t *
