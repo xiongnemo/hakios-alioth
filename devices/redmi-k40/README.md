@@ -63,6 +63,12 @@ While a run lasts, the loader still answers on its own core: `fastboot getvar re
 then `fastboot get_staged FILE` (the kernel's log), `fastboot oem screenshot` then `get_staged` (the screen),
 `fastboot oem stop` (end it). `fastboot reboot` goes back to Android. Nothing is ever written to the phone's storage.
 
+A loader left alone resets the phone into Android by itself: 10 minutes with no command, no transfer moving and no
+kernel running give a cold reset (a transfer that stopped half-way counts as idle; a long command or a run does not, and
+the minutes start again at a run's end, so its logs can still be fetched). `fastboot oem idle-reset MIN` sets the
+minutes for this start (1 to 240; 0: never). On our phone (2026-12-25): `oem idle-reset 1` reset it 63 s after the
+command, and the default reset it 10 minutes after the last one (Android answering adb 616 s after it).
+
 ## Dual boot from boot_a (designed and host-tested, not tried on the phone)
 
 Android's own boot image in `boot_a` with a small selector at 0x40 of its kernel, the UEFI and the loader appended:
