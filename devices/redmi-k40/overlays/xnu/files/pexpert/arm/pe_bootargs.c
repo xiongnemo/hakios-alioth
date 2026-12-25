@@ -29,13 +29,15 @@ static int alioth_boot_line_looked;
  * (2026-12-21, the owner's word after the Yamanote Rush runs) exec_env adds CA_DISABLE_DETACHED=1: CoreAnimation never
  * gives an app's full-screen CAMetalLayer a display layer of its own, which this display composes by the processors
  * (the menu and the AssistiveTouch dot blinked over the game; run G: no flicker at all). An exec_env on the line
- * replaces this one whole. */
+ * replaces this one whole.
+ * (2026-12-25, the owner's word after the IR LED's first light) ir=2: /dev/hakios-ir sends frames (bsd/dev/hakios.ir.c);
+ * ir=0 turns it off. */
 static const char *const k40_defaults[] = {
 	"touchscreen=1", "umi_keys=1", "umi_haptic=5", "mic=4", "cpugov=1", "gpugov=1", "panel_sleep=1",
 	"exec_env=CA_FRAME_RATE_POLICY=2,CA_ACCEL_BACKING=0,CA_DISABLE_DETACHED=1", "slpi=1", "refresh_idle=1", "gpu_sleep=1",
 	"gpu_recover=1",
 	"bl_auto_pct=40", "gpu_irq=1", "umi_wifi_irq=2", "wifi_idle=50", "wifi_mon_ms=100", "mdm_irq=1", "glink_irq=1",
-	"bt_irq=1", "gpugov_idle=1", "gov_idle=100", "sound_pause=10", "wifi_rssi_event=1", "nfc=2",
+	"bt_irq=1", "gpugov_idle=1", "gov_idle=100", "sound_pause=10", "wifi_rssi_event=1", "nfc=2", "ir=2",
 };
 static char alioth_full_line[2048];
 static int alioth_full_made;

@@ -126,9 +126,9 @@ it is an OLED that a test run leaves showing the same screens; the way back to t
 loader clears its text to one dim line after two minutes without a command.
 Verified: Control Center's slider changes the panel's brightness. Automatic brightness: the ambient light sensor on the sensor DSP (`slpi=1`) feeds CoreBrightness.
 
-## Infrared (IR blaster; written, not tried on the phone yet)
+## Infrared (IR blaster)
 
-`ir=N` (default 0: nothing at all) gives `/dev/hakios-ir` (`overlays/xnu/files/bsd/dev/hakios.ir.c`,
+`ir=N` (default 2 since 2026-12-25; `ir=0`: nothing at all) gives `/dev/hakios-ir` (`overlays/xnu/files/bsd/dev/hakios.ir.c`,
 `bsd/sys/hakios.ir.h`): the IR LED hangs on GPIO116, the MOSI pin of QUP0 SE2, so the driver sends a
 frame (carrier 30-56 kHz, up to 512 on/off times) as the same 1.92 MHz bit stream as Xiaomi's Android
 driver, but through the engine's own DMA (as the Redmi K90 port does), where Android uses the GPI DMA
@@ -144,6 +144,14 @@ tool's built-in TVs, boxes and air conditioners, and `irtool send-ir FILE [KEY[#
 `.ir` file (NEC, NECext, SIRC, RC5, Samsung32 and raw). The waveform and the driver's paths (done,
 timeout, bus error, stuck engine, no DMA, no SMMU slot, ...) are tested on the PC:
 `python tools/test-ir.py`. The step codes and the status fields: `bsd/sys/hakios.ir.h`.
+
+On our phone (2026-12-25, RAM boots): `ir=1`'s probe ended at step 1 twice -- the engine's firmware SPI with its
+DMA interface on, 19.2 MHz / 10 from the clock's first preset, a free SMMU match register and context, the clock
+vote and the four pins back as found. With `ir=2`, frames of 15 ms took 15,038-15,045 µs, of 300 ms 300,042-300,045
+µs and of 540 ms 540,038 µs, all with step 1 and no error; the LED was seen through another phone's camera, also from
+[System Check](https://github.com/xiongnemo/ios-system-check)'s IR tab (Test flash). No panic or SError in either
+boot. Not tried yet: a television or set-top box answering a code. (Through the test shell, netsh, a command takes at
+most 64 words, so `irtool raw` there takes at most 60 times.)
 
 ## Default arguments (Redmi K40)
 
