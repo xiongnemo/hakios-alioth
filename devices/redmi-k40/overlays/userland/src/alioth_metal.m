@@ -649,6 +649,9 @@ static struct {
 	/* (the K40's: a pass that clears and draws nothing, -[AliothMetalRenderEncoder endEncoding]) */
 	int (*render_clear)(struct rwa_device *, struct rwa_texture *const *, unsigned, const float *,
 			    struct rwa_texture *, const float *, const unsigned *, char *, size_t);
+	struct rwa_texture *(*split_zs_begin)(struct rwa_texture *, struct rwa_texture *, unsigned, char *, size_t);
+	int (*split_zs_finish)(struct rwa_texture *, struct rwa_texture *, struct rwa_texture *, unsigned,
+	    struct rwa_texture *, struct rwa_texture *, char *, size_t);
 	struct rwa_depth_stencil *(*depth_stencil_create)(struct rwa_device *,
 							  const struct rwa_depth_stencil_state *,
 							  char *, size_t);
@@ -725,6 +728,8 @@ static struct {
 #define RWA_DRAW_DEPTH_CLAMP    4u      /* (11-16) rwa_draw.depth_clamp */
 #define RWA_DRAW_TILE_RESOLVE   8u      /* (11-16) rwa_draw.tile_resolve_mask / tile_samples */
 #define RWA_DRAW_RENDER_SIZE    16u     /* (12-12, S2.1) rwa_draw.render_width / render_height */
+#define RWA_SPLIT_ZS_DEPTH   1u
+#define RWA_SPLIT_ZS_STENCIL 2u
 
 /*
  * (the K40's) ONE LOCK FOR THE COMPILER LIBRARY. Its device is one Gallium pipe_context, which is not thread-safe,
@@ -3423,6 +3428,10 @@ GPU_LOCKED_VOID(render_destroy, (struct rwa_render *r), (r))
 GPU_LOCKED(int, render_draw, (struct rwa_render *r, const struct rwa_draw *dr, char *w, size_t ws), (r, dr, w, ws))
 GPU_LOCKED(int, render_clear, (struct rwa_device *d, struct rwa_texture *const *c, unsigned n, const float *cc,
     struct rwa_texture *z, const float *cz, const unsigned *cs, char *w, size_t ws), (d, c, n, cc, z, cz, cs, w, ws))
+GPU_LOCKED(struct rwa_texture *, split_zs_begin, (struct rwa_texture *z, struct rwa_texture *s, unsigned load,
+    char *w, size_t ws), (z, s, load, w, ws))
+GPU_LOCKED(int, split_zs_finish, (struct rwa_texture *t, struct rwa_texture *z, struct rwa_texture *s, unsigned store,
+    struct rwa_texture *rz, struct rwa_texture *rs, char *w, size_t ws), (t, z, s, store, rz, rs, w, ws))
 GPU_LOCKED(struct rwa_depth_stencil *, depth_stencil_create, (struct rwa_device *d,
     const struct rwa_depth_stencil_state *s, char *w, size_t ws), (d, s, w, ws))
 GPU_LOCKED_VOID(depth_stencil_destroy, (struct rwa_depth_stencil *s), (s))
@@ -4208,6 +4217,8 @@ mesa_available(void)
 	*(void **)&mesa.render_destroy = dlsym(mesa.handle, "rwa_render_destroy");
 	*(void **)&mesa.render_draw = dlsym(mesa.handle, "rwa_render_draw");
 	*(void **)&mesa.render_clear = dlsym(mesa.handle, "rwa_render_clear");
+	*(void **)&mesa.split_zs_begin = dlsym(mesa.handle, "rwa_split_zs_begin");
+	*(void **)&mesa.split_zs_finish = dlsym(mesa.handle, "rwa_split_zs_finish");
 	/* Depth likewise: a library that can draw and not test depth is a real state of
 	 * this work, and -newDepthStencilStateWithDescriptor: says so when it is asked
 	 * rather than the driver refusing to load. */
@@ -4298,6 +4309,8 @@ mesa_available(void)
 	GPU_LOCK_WRAP(render_destroy);
 	GPU_LOCK_WRAP(render_draw);
 	GPU_LOCK_WRAP(render_clear);
+	GPU_LOCK_WRAP(split_zs_begin);
+	GPU_LOCK_WRAP(split_zs_finish);
 	GPU_LOCK_WRAP(depth_stencil_create);
 	GPU_LOCK_WRAP(depth_stencil_destroy);
 	GPU_LOCK_WRAP(finish);
@@ -5334,10 +5347,27 @@ alioth_linked_functions(id device, SEL call, id descriptor)
 - (void)aliothGiveBack:(uint64_t)bytes;
 @end
 
+/* One shared attachment for every draw and load action of a render pass, including
+ * the sub-encoders of a parallel pass. It is prepared on replay, not at encoding. */
+@interface AliothMetalSplitZS : NSObject {
+@public
+	id depth, stencil, depthResolve, stencilResolve;
+	NSUInteger depthResolveFilter, stencilResolveFilter;
+	NSUInteger depthStore, stencilStore;
+	unsigned load;
+	struct rwa_texture *target;
+	const char *invalid;
+	BOOL prepareFailed;
+}
+- (struct rwa_texture *)prepare:(char *)why size:(size_t)size;
+- (BOOL)finish:(char *)why size:(size_t)size;
+@end
+
 /* (the K40's) MTLParallelRenderCommandEncoder (its comment is at its implementation) */
 @interface AliothMetalParallelRenderEncoder : NSObject {
 	AliothMetalCommandBuffer *_commandBuffer;   /* not retained: it owns the encoder */
 	MTLRenderPassDescriptor *_descriptor;
+	AliothMetalSplitZS *_splitZS;
 	NSMutableArray *_recorders;
 	NSString *_label;
 	BOOL _ended;
@@ -5348,7 +5378,7 @@ alioth_linked_functions(id device, SEL call, id descriptor)
 
 @interface AliothMetalRenderEncoder : _MTLCommandEncoder
 - (instancetype)initWithAliothCommandBuffer:(AliothMetalCommandBuffer *)commandBuffer
-				  descriptor:(id)descriptor;
+				  descriptor:(id)descriptor splitZS:(AliothMetalSplitZS *)splitZS;
 /* (the K40's) where this encoder's work goes: its command buffer, or a parallel encoder's recorder for one of its
  * sub-encoders (anything answering -recordWork: and -recordBlit:; not retained: it outlives the encoder) */
 - (void)aliothSetRecorder:(id)recorder;
@@ -5481,6 +5511,7 @@ alioth_keep_release(struct alioth_keep *k)
 	 * two attachment descriptors over one texture and a pass that clears the depth and
 	 * keeps the stencil is ordinary. */
 	id depth;
+	AliothMetalSplitZS *splitZS;
 	id depthStencilState;
 	float clearDepth;
 	unsigned clearStencil;
@@ -6386,14 +6417,17 @@ alioth_metal_plugin_strict_once(void)
 		rw_print("blend: ... and the first such pipeline's label is %s\n",
 		         label != nil ? [label UTF8String] : "(none)");
 	}
-	/* Both aspect formats, as Metal's descriptor has them, and the library requires
-	 * them to name one texture: an application with a combined format sets the same
-	 * MTLPixelFormat on both, because there is one attachment behind the two
-	 * properties. Passing them through separately rather than folding them here is
-	 * what lets the library refuse a descriptor that names two different formats by
-	 * name instead of this driver picking one of them. */
+	/* Keep both original formats: the library validates the pair, including whether
+	 * the pass must supply a combined attachment prepared for separate textures. */
 	shape.depth_format = (unsigned)[descriptor depthAttachmentPixelFormat];
 	shape.stencil_format = (unsigned)[descriptor stencilAttachmentPixelFormat];
+	if (shape.depth_format == MTLPixelFormatDepth32Float && shape.stencil_format == MTLPixelFormatStencil8 &&
+	    (mesa.split_zs_begin == NULL || mesa.split_zs_finish == NULL)) {
+		const char *why = "separate Depth32Float/Stencil8 requires a matching libhakios.air with split depth/stencil support";
+
+		RW_AGAIN("this render pipeline is refused: %s\n", why);
+		return [self fail:error with:[NSString stringWithUTF8String:why]];
+	}
 
 	/*
 	 * THE VERTEX DESCRIPTOR, which is what the window server asked this driver for and
@@ -11066,6 +11100,7 @@ alioth_work_check(Class cls, const unsigned char *bytes, size_t size)
 	[pipeline retain];
 	[render retain];
 	[depth retain];
+	[splitZS retain];
 	[depthStencilState retain];
 	[indexBuffer retain];
 	keptIndirect = [indirectBuffer retain];
@@ -11102,6 +11137,7 @@ alioth_work_check(Class cls, const unsigned char *bytes, size_t size)
 	alioth_keep(keep, pipeline);
 	alioth_keep(keep, render);
 	alioth_keep(keep, depth);
+	alioth_keep(keep, splitZS);
 	alioth_keep(keep, depthStencilState);
 	alioth_keep(keep, indexBuffer);
 	alioth_keep(keep, indirectBuffer);      /* (read at the run and cleared then: the buffer's keep outlives that) */
@@ -11134,6 +11170,7 @@ alioth_work_check(Class cls, const unsigned char *bytes, size_t size)
 		[pipeline release];
 		[render release];
 		[depth release];
+		[splitZS release];
 		[depthStencilState release];
 		[indexBuffer release];
 		[keptIndirect release];
@@ -12222,7 +12259,7 @@ static int alioth_ca_metal_drill_fired;
 		return nil;
 	}
 	return [[[AliothMetalRenderEncoder alloc] initWithAliothCommandBuffer:self
-								    descriptor:descriptor]
+								    descriptor:descriptor splitZS:nil]
 		   autorelease];
 }
 
@@ -13294,19 +13331,17 @@ alioth_strict(void)
  * Colour attachments are cleared in groups of the same colour -- rwa_render_clear takes one colour, and an attachment
  * left NULL in its list is kept -- the depth/stencil with the first group.
  */
-- (void)aliothClearPass:(AliothMetalWork *)work
+- (BOOL)aliothClearPass:(AliothMetalWork *)work why:(char *)why size:(size_t)size
 {
 	struct rwa_texture *color[8] = { NULL };
 	struct rwa_device *device = [[_queue device] mesaDevice];
-	char why[512] = { 0 };
 
 	for (unsigned i = 0; i < work->colorCount && i < 8; i++) {
 		color[i] = [work->color[i] mesaTexture];
 	}
 	if (device == NULL || mesa.render_clear == NULL) {
-		rw_print("a pass that only clears, and %s: nothing was cleared\n", device == NULL ?
-		         "no GPU to clear with" : "a compiler library without rwa_render_clear");
-		return;
+		snprintf(why, size, "clear-only pass has no GPU or compiler library clear entry point");
+		return NO;
 	}
 	unsigned left = work->clearMask;
 	BOOL first = YES;
@@ -13335,15 +13370,26 @@ alioth_strict(void)
 		BOOL zs = first && (work->clearsDepth || work->clearsStencil);
 
 		if (colour != NULL || zs) {
-			if (mesa.render_clear(device, group, work->colorCount, colour,
-			    zs && work->depth != nil ? [work->depth mesaTexture] : NULL,
+			struct rwa_texture *depth = NULL;
+
+			if (zs) {
+				depth = work->splitZS != nil ? [work->splitZS prepare:why size:size] : [work->depth mesaTexture];
+				if (work->splitZS != nil && depth == NULL) {
+					return NO;
+				}
+			}
+			if (mesa.render_clear(device, group, work->colorCount, colour, depth,
 			    zs && work->clearsDepth ? &work->clearDepth : NULL,
-			    zs && work->clearsStencil ? &work->clearStencil : NULL, why, sizeof(why)) != 0) {
+			    zs && work->clearsStencil ? &work->clearStencil : NULL, why, size) != 0) {
+				if (work->splitZS != nil) {
+					return NO;
+				}
 				rw_print("a pass that only clears: %s\n", why);
 			}
 		}
 		first = NO;
 	} while (left != 0);
+	return YES;
 }
 
 /*
@@ -13373,9 +13419,17 @@ alioth_strict(void)
 	if ([item isKindOfClass:[AliothMetalWork class]]) {
 		AliothMetalWork *work = item;
 
-		if (work->render != nil && (work->clears || work->clearMask != 0 || work->clearsDepth ||
-		    work->clearsStencil)) {
-			[self aliothClearPass:work];
+		if (work->render != nil && (work->clears || work->clearMask != 0 || work->clearsDepth || work->clearsStencil)) {
+			char clearWhy[512] = { 0 };
+
+			if (![self aliothClearPass:work why:clearWhy size:sizeof(clearWhy)]) {
+				if (work->splitZS != nil) {
+					RW_AGAIN("a refused draw's split depth/stencil clear: %s\n", clearWhy);
+					[self failWith:clearWhy];
+					return NO;
+				}
+				rw_print("a refused draw's clear: %s\n", clearWhy);
+			}
 		}
 	}
 	return YES;
@@ -13405,6 +13459,7 @@ alioth_strict(void)
 	 * -isKindOfClass: and three +class sends each item took on its way to the draw.
 	 */
 	Class work_class = [AliothMetalWork class];
+	Class split_class = [AliothMetalSplitZS class];
 
 	for (id item in _work) {
 		AliothMetalWork *work = item;
@@ -13413,8 +13468,17 @@ alioth_strict(void)
 		if (_mirrorSync) {
 			[self aliothMirrorStep:item];
 		}
-		if (object_getClass(item) == work_class) {
+		Class cls = object_getClass(item);
+		if (cls == work_class) {
 			goto a_work;
+		}
+		if (cls == split_class) {
+			if (![(AliothMetalSplitZS *)item finish:why size:sizeof(why)]) {
+				RW_AGAIN("a pass's separate depth/stencil store: %s\n", why);
+				[self failWith:why];
+				goto done;
+			}
+			continue;
 		}
 		if ([item isKindOfClass:[AliothMetalQuery class]]) {
 			[self aliothQueryStep:item];
@@ -13479,7 +13543,14 @@ alioth_strict(void)
 			continue;
 		}
 		if (work->clearOnly) {
-			[self aliothClearPass:work];
+			if (![self aliothClearPass:work why:why size:sizeof(why)]) {
+				if (work->splitZS != nil) {
+					RW_AGAIN("a pass that only clears split depth/stencil: %s\n", why);
+					[self failWith:why];
+					goto done;
+				}
+				rw_print("a pass that only clears: %s\n", why);
+			}
 			continue;
 		}
 		/* (the K40's, 11-16) a pass's depth/stencil whose store actions let it go (-endEncoding) */
@@ -14075,6 +14146,17 @@ alioth_draw_skip_any(void)
 		         "compiler library, so there is nothing to read the indices out of");
 		[self failWith:why];
 		return NO;
+	}
+	if (work->splitZS != nil) {
+		BOOL previouslyFailed = work->splitZS->prepareFailed;
+		draw.depth = [work->splitZS prepare:why size:size];
+		if (draw.depth == NULL) {
+			if (!previouslyFailed) {
+				RW_AGAIN("a pass's separate depth/stencil prepare: %s\n", why);
+			}
+			[self failWith:why];
+			return NO;
+		}
 	}
 
 	/* (2026-12-10, W11 A1: the clock read only for metal_stats=1 -- it was one read a draw whatever the switch said) */
@@ -14801,6 +14883,78 @@ alioth_bind_slot(id *slot, id object)
 	}
 }
 
+@implementation AliothMetalSplitZS
+
+- (struct rwa_texture *)prepare:(char *)why size:(size_t)size
+{
+	if (invalid != NULL || mesa.split_zs_begin == NULL || mesa.split_zs_finish == NULL || prepareFailed) {
+		snprintf(why, size, "%s", invalid != NULL ? invalid : prepareFailed ?
+		    "separate depth/stencil preparation already failed" : "separate depth/stencil requires a matching libhakios.air");
+		prepareFailed = YES;
+		return NULL;
+	}
+	if (target == NULL) {
+		target = mesa.split_zs_begin([depth mesaTexture], [stencil mesaTexture], load, why, size);
+		prepareFailed = target == NULL;
+	}
+	return target;
+}
+
+- (BOOL)finish:(char *)why size:(size_t)size
+{
+	BOOL resolveZ = depthStore == MTLStoreActionMultisampleResolve || depthStore == MTLStoreActionStoreAndMultisampleResolve;
+	BOOL resolveS = stencilStore == MTLStoreActionMultisampleResolve || stencilStore == MTLStoreActionStoreAndMultisampleResolve;
+	unsigned store = ((depthStore == MTLStoreActionStore || depthStore == MTLStoreActionStoreAndMultisampleResolve)
+	    ? RWA_SPLIT_ZS_DEPTH : 0) | ((stencilStore == MTLStoreActionStore || stencilStore == MTLStoreActionStoreAndMultisampleResolve)
+	    ? RWA_SPLIT_ZS_STENCIL : 0);
+
+	if (prepareFailed) {
+		snprintf(why, size, "separate depth/stencil preparation failed before store");
+		return NO;
+	}
+	if (invalid != NULL || depthStore > MTLStoreActionStoreAndMultisampleResolve ||
+	    stencilStore > MTLStoreActionStoreAndMultisampleResolve ||
+	    (resolveZ && (depthResolve == nil || depthResolveFilter != MTLMultisampleDepthResolveFilterSample0)) ||
+	    (resolveS && (stencilResolve == nil || stencilResolveFilter != MTLMultisampleStencilResolveFilterSample0))) {
+		snprintf(why, size, "%s", invalid != NULL ? invalid :
+		    "separate depth/stencil store requires a known action and a destination using sample-zero resolve");
+		return NO;
+	}
+	if (target == NULL && !resolveZ && !resolveS) {
+		return YES;
+	}
+	if (mesa.split_zs_finish == NULL) {
+		snprintf(why, size, "separate depth/stencil requires a matching libhakios.air");
+		return NO;
+	}
+	struct rwa_texture *rz = resolveZ ? [depthResolve mesaTexture] : NULL;
+	struct rwa_texture *rs = resolveS ? [stencilResolve mesaTexture] : NULL;
+	if ((resolveZ && rz == NULL) || (resolveS && rs == NULL)) {
+		snprintf(why, size, "the compiler library could not provide a separate depth/stencil resolve destination");
+		return NO;
+	}
+	int rc = mesa.split_zs_finish(target, [depth mesaTexture], [stencil mesaTexture], store, rz, rs, why, size);
+	if (target != NULL) {
+		mesa.texture_destroy(target);
+		target = NULL;
+	}
+	return rc == 0;
+}
+
+- (void)dealloc
+{
+	if (target != NULL) {
+		mesa.texture_destroy(target);
+	}
+	[depth release];
+	[stencil release];
+	[depthResolve release];
+	[stencilResolve release];
+	[super dealloc];
+}
+
+@end
+
 @implementation AliothMetalRenderEncoder {
 	AliothMetalCommandBuffer *_commandBuffer;   /* not retained: it owns the encoder */
 	id _recorder;                               /* (the K40's) -aliothSetRecorder:; _commandBuffer by default */
@@ -14831,6 +14985,7 @@ alioth_bind_slot(id *slot, id object)
 	NSUInteger _depthStore, _stencilStore;
 	BOOL _depthNamed, _stencilNamed;
 	id _depth;
+	AliothMetalSplitZS *_splitZS;
 	id _depthResolve;
 	id _depthStencilState;
 	float _clearDepth;
@@ -14881,6 +15036,56 @@ alioth_attachment_texture(id texture, NSUInteger level, NSUInteger slice, NSUInt
 	}
 	view = [(AliothMetalTexture *)texture aliothAttachmentLevel:level slice:slice];
 	return view != nil ? view : texture;
+}
+
+/* A separate attachment must never fall back to level/slice zero on an invalid view. */
+static id
+alioth_split_view(id texture, NSUInteger level, NSUInteger slice, NSUInteger plane)
+{
+	if (plane != 0 || level > UINT32_MAX || slice > UINT32_MAX || ![texture isKindOfClass:[AliothMetalTexture class]]) {
+		return nil;
+	}
+	return [texture aliothAttachmentLevel:level slice:slice];
+}
+
+static AliothMetalSplitZS *
+alioth_new_split_zs(MTLRenderPassDescriptor *descriptor)
+{
+	MTLRenderPassDepthAttachmentDescriptor *z = descriptor.depthAttachment;
+	MTLRenderPassStencilAttachmentDescriptor *s = descriptor.stencilAttachment;
+	if (z.texture == nil || s.texture == nil || (z.texture == s.texture && z.level == s.level &&
+	    z.slice == s.slice && z.depthPlane == s.depthPlane)) {
+		return nil;
+	}
+	AliothMetalSplitZS *pair = [[AliothMetalSplitZS alloc] init];
+	if (z.resolveTexture != nil && [z.texture isKindOfClass:[AliothMetalTexture class]]) {
+		[(AliothMetalTexture *)z.texture aliothNoTileOnly];
+	}
+	if (s.resolveTexture != nil && [s.texture isKindOfClass:[AliothMetalTexture class]]) {
+		[(AliothMetalTexture *)s.texture aliothNoTileOnly];
+	}
+	pair->depth = [alioth_split_view(z.texture, z.level, z.slice, z.depthPlane) retain];
+	pair->stencil = [alioth_split_view(s.texture, s.level, s.slice, s.depthPlane) retain];
+	pair->depthResolve = [alioth_split_view(z.resolveTexture, z.resolveLevel, z.resolveSlice, z.resolveDepthPlane) retain];
+	pair->stencilResolve = [alioth_split_view(s.resolveTexture, s.resolveLevel, s.resolveSlice, s.resolveDepthPlane) retain];
+	pair->depthResolveFilter = z.depthResolveFilter;
+	pair->stencilResolveFilter = s.stencilResolveFilter;
+	pair->load = (z.loadAction == MTLLoadActionLoad ? RWA_SPLIT_ZS_DEPTH : 0) |
+	    (s.loadAction == MTLLoadActionLoad ? RWA_SPLIT_ZS_STENCIL : 0);
+	if (pair->depth == nil || pair->stencil == nil) {
+		pair->invalid = "invalid level, slice or texture for a separate depth/stencil attachment";
+	} else if (z.loadAction > MTLLoadActionClear || s.loadAction > MTLLoadActionClear) {
+		pair->invalid = "invalid load action for a separate depth/stencil attachment";
+	}
+	return pair;
+}
+
+static void
+alioth_record_split_finish(AliothMetalCommandBuffer *buffer, AliothMetalSplitZS *pair, NSUInteger depth, NSUInteger stencil)
+{
+	pair->depthStore = depth;
+	pair->stencilStore = stencil;
+	[buffer recordBlit:pair];
 }
 
 /* (2026-12-12, S2.1) metal_mixed_sizes=1: a pass whose attachments differ in size, or whose renderTargetWidth / Height
@@ -15048,7 +15253,7 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 }
 
 - (instancetype)initWithAliothCommandBuffer:(AliothMetalCommandBuffer *)commandBuffer
-				  descriptor:(MTLRenderPassDescriptor *)descriptor
+				  descriptor:(MTLRenderPassDescriptor *)descriptor splitZS:(AliothMetalSplitZS *)splitZS
 {
 	self = [super initWithCommandBuffer:commandBuffer];
 	if (self == nil) {
@@ -15177,44 +15382,24 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 			_clears = YES;
 		}
 	}
-	/*
-	 * The depth/stencil attachment, which is two descriptors over one texture: for
-	 * MTLPixelFormatDepth32Float_Stencil8 an application sets the same texture on
-	 * both, and for a depth-only format it sets only the first. So whichever of the
-	 * two carries a texture is the attachment, and both carrying DIFFERENT textures is
-	 * refused out loud -- a Gallium framebuffer has one zsbuf, and quietly taking the
-	 * depth one would drop the stencil half of what was asked for.
-	 *
-	 * Each aspect keeps its own load action, because the one struct Metal has behind
-	 * both descriptors holds clearDepth and clearStencil separately
-	 * (MTLRenderPassAttachmentDescriptorPrivate) and a pass that clears the depth and
-	 * loads the stencil is an ordinary pass.
-	 */
 	MTLRenderPassDepthAttachmentDescriptor *za = [descriptor depthAttachment];
 	MTLRenderPassStencilAttachmentDescriptor *sa = [descriptor stencilAttachment];
 	id ztex = [za texture];
 	id stex = [sa texture];
 
-	if (ztex != nil && stex != nil && ztex != stex) {
-		rw_print("the depth attachment and the stencil attachment are two "
-		         "different textures; one texture carries both aspects here, so this "
-		         "pass is encoded with neither\n");
+	_splitZS = splitZS != nil ? [splitZS retain] : alioth_new_split_zs(descriptor);
+	if (_splitZS != nil) {
+		_depth = _splitZS->depth;
 	} else {
-		/* (the K40's) at its level and slice: a shadow cube's face is a slice */
 		MTLRenderPassAttachmentDescriptor *zd = ztex != nil ? (MTLRenderPassAttachmentDescriptor *)za : sa;
 
 		_depth = alioth_attachment_texture(ztex != nil ? ztex : stex, [zd level], [zd slice], [zd depthPlane]);
-		if (ztex != nil && [za loadAction] == MTLLoadActionClear) {
-			_clearDepth = (float)[za clearDepth];
-			_clearsDepth = YES;
-		}
-		/* a depth resolve takes sample 0 (Gallium's blit of depth); Min and Max are said */
+		/* A combined or depth-only resolve still uses the existing path. */
 		if (ztex != nil && [za resolveTexture] != nil &&
 		    ([za storeAction] == MTLStoreActionMultisampleResolve ||
 		     [za storeAction] == MTLStoreActionStoreAndMultisampleResolve)) {
 			_depthResolve = alioth_attachment_texture([za resolveTexture], [za resolveLevel],
 			    [za resolveSlice], [za resolveDepthPlane]);
-			/* (the K40's, 11-17) a memoryless one resolved: its samples in memory, not only in the tiles */
 			if ([ztex respondsToSelector:@selector(aliothNoTileOnly)]) {
 				[ztex aliothNoTileOnly];
 			}
@@ -15223,16 +15408,19 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 					"this driver resolves depth to sample 0\n");
 			}
 		}
-		if (stex != nil && [sa loadAction] == MTLLoadActionClear) {
-			_clearStencil = (unsigned)[sa clearStencil];
-			_clearsStencil = YES;
-		}
-		/* (the K40's, 11-16) the store actions, for -endEncoding's discard, and which aspects the pass named */
-		_depthStore = ztex != nil ? [za storeAction] : MTLStoreActionDontCare;
-		_stencilStore = stex != nil ? [sa storeAction] : MTLStoreActionDontCare;
-		_depthNamed = ztex != nil;
-		_stencilNamed = stex != nil;
 	}
+	if (ztex != nil && [za loadAction] == MTLLoadActionClear) {
+		_clearDepth = (float)[za clearDepth];
+		_clearsDepth = YES;
+	}
+	if (stex != nil && [sa loadAction] == MTLLoadActionClear) {
+		_clearStencil = (unsigned)[sa clearStencil];
+		_clearsStencil = YES;
+	}
+	_depthStore = ztex != nil ? [za storeAction] : MTLStoreActionDontCare;
+	_stencilStore = stex != nil ? [sa storeAction] : MTLStoreActionDontCare;
+	_depthNamed = ztex != nil;
+	_stencilNamed = stex != nil;
 	/* (2026-12-12, S2.1) the render target's size when the pass names one (0, Metal's default: the attachments'),
 	 * for the library's metal_mixed_sizes=1 (rwa_draw.render_width / render_height); that pass said when its
 	 * attachments differ in size */
@@ -15486,6 +15674,7 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 - (void)dealloc
 {
 	[_pipeline release];
+	[_splitZS release];
 	[_depthStencilState release];   /* (12-09: kept, alioth_bind_slot, as each binding below) */
 	for (unsigned i = 0; i < RW_MAX_BUFFERS; i++) {
 		[_vertexBuffers[i] release];
@@ -15686,7 +15875,7 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 {
 	AliothMetalWork *work = [[AliothMetalWork alloc] init];
 
-	if (_pipeline == nil || (_colorCount == 0 && _depth == nil)) {
+	if (_pipeline == nil || (_colorCount == 0 && _depth == nil && _splitZS == nil)) {
 		rw_print("this draw has %s and is dropped\n",
 		         _pipeline == nil ? "no pipeline state" : "nothing to draw into");
 		[work release];
@@ -15743,6 +15932,7 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 	memcpy(work->clearColors, _clearColors, sizeof(work->clearColors));
 	work->depthClamp = _depthClamp;
 	work->depth = _depth;
+	work->splitZS = _splitZS;
 	work->depthStencilState = _depthStencilState;
 	work->clearDepth = _clearDepth;
 	work->clearStencil = _clearStencil;
@@ -16921,7 +17111,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		[self setVisibilityResultMode:0 offset:0];
 	}
 	if (!_ended && !_drew && (_clears || _clearsDepth || _clearsStencil) &&
-	    (_colorCount != 0 || _depth != nil)) {
+	    (_colorCount != 0 || _depth != nil || _splitZS != nil)) {
 		AliothMetalWork *work = [[AliothMetalWork alloc] init];
 
 		work->clearOnly = YES;
@@ -16936,6 +17126,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		work->clearMask = _clearMask;
 		memcpy(work->clearColors, _clearColors, sizeof(work->clearColors));
 		work->depth = _depth;
+		work->splitZS = _splitZS;
 		work->clearDepth = _clearDepth;
 		work->clearStencil = _clearStencil;
 		work->clearsDepth = _clearsDepth;
@@ -16964,8 +17155,11 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 	 * wanted (the comment above -setColorStoreAction: says why and when not). Both aspects the texture has must be
 	 * DontCare: a pass naming only the depth of a depth+stencil texture leaves the stencil to be kept.
 	 */
-	if (!_ended && _drew && _depth != nil && _depthResolve == nil && _recorder == (id)_commandBuffer &&
-	    mesa.texture_discard != NULL) {
+	if (!_ended && _splitZS != nil && _recorder == (id)_commandBuffer) {
+		alioth_record_split_finish(_commandBuffer, _splitZS, _depthStore, _stencilStore);
+	}
+	if (!_ended && _splitZS == nil && _drew && _depth != nil && _depthResolve == nil &&
+	    _recorder == (id)_commandBuffer && mesa.texture_discard != NULL) {
 		NSUInteger zf = [_depth pixelFormat];
 		BOOL hasDepth = zf != MTLPixelFormatStencil8;
 		BOOL hasStencil = zf != MTLPixelFormatDepth32Float && zf != MTLPixelFormatDepth16Unorm;
@@ -17064,6 +17258,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 	}
 	_commandBuffer = commandBuffer;
 	_descriptor = [descriptor copy];
+	_splitZS = alioth_new_split_zs(_descriptor);
 	_recorders = [[NSMutableArray alloc] init];
 	return self;
 }
@@ -17071,6 +17266,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 - (void)dealloc
 {
 	[_descriptor release];
+	[_splitZS release];
 	[_recorders release];
 	[_label release];
 	[super dealloc];
@@ -17121,7 +17317,8 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		}
 		[_recorders addObject:recorder];
 	}
-	encoder = [[[AliothMetalRenderEncoder alloc] initWithAliothCommandBuffer:_commandBuffer descriptor:d] autorelease];
+	encoder = [[[AliothMetalRenderEncoder alloc] initWithAliothCommandBuffer:_commandBuffer descriptor:d
+	    splitZS:_splitZS] autorelease];
 	[encoder aliothSetRecorder:recorder];
 	return encoder;
 }
@@ -17132,6 +17329,10 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 
 	if (_ended) {
 		return;
+	}
+	/* A parallel pass still has load actions when no sub-encoder was requested. */
+	if (_splitZS != nil && _recorders.count == 0) {
+		[[self renderCommandEncoder] endEncoding];
 	}
 	_ended = YES;
 	n = _recorders.count;
@@ -17148,6 +17349,10 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 				[_commandBuffer recordBlit:item];
 			}
 		}
+	}
+	if (_splitZS != nil) {
+		alioth_record_split_finish(_commandBuffer, _splitZS, _descriptor.depthAttachment.storeAction,
+		    _descriptor.stencilAttachment.storeAction);
 	}
 }
 

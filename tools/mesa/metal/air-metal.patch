@@ -66,3 +66,24 @@ to provide shows up as a test that cannot be written.
  gmemtool = executable(
    'gmemtool',
    [
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -1653,6 +1653,18 @@
+    return NULL;
+ }
+ 
++/* FD6 can blit these physical S8 planes as R8_UINT, not as Z/S surfaces. */
++struct pipe_resource *fd_resource_stencil_blit_plane(struct pipe_resource *prsc);
++struct pipe_resource *
++fd_resource_stencil_blit_plane(struct pipe_resource *prsc)
++{
++   if (!is_a6xx(fd_screen(prsc->screen)))
++      return NULL;
++   if (prsc->format == PIPE_FORMAT_S8_UINT)
++      return prsc;
++   return prsc->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ? fd_resource_get_stencil(prsc) : NULL;
++}
++
+ static const struct u_transfer_vtbl transfer_vtbl = {
+    .resource_create = fd_resource_create,
+    .resource_destroy = fd_resource_destroy,

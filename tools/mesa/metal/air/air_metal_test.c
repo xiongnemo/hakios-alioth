@@ -48,6 +48,7 @@
  *                  [MTLPixelFormat[,...] [MTLPixelFormat[:MTLTextureType][,...]]]
  *   air_metal_test --draw-depth FILE.metallib FUNCTION
  *                  [MTLPixelFormat[,...]|none [DEPTHFORMAT]]
+ *   air_metal_test --split-depth-stencil FILE.metallib f_solid
  *   air_metal_test --draw-ms FILE.metallib FUNCTION [SAMPLES [FILLFUNCTION]]
  *   air_metal_test --draw-index FILE.metallib FUNCTION [VERTEXFUNCTION]
  *   air_metal_test --draw-vertex FILE.metallib VERTEXFUNCTION FUNCTION
@@ -1727,6 +1728,214 @@ run_depth(const char *path, const char *func, const char *colorspec, const char 
    rwa_texture_destroy(zt);
    rwa_device_close(device);
    return ok ? 0 : 1;
+}
+
+/* Independent attachment storage, not just pipeline acceptance: the depth plane
+ * and the stencil plane are in different views (including distinct slices), and
+ * both tests must affect the rendered pixels. Repeat with Stencil8 over an
+ * application-visible D32Float/S8 texture to catch borrowing its live depth. */
+static int
+run_split_depth_stencil(const char *path, const char *func)
+{
+   struct metallib lib = { 0 };
+   char name[256], why[WHY] = "";
+   const uint8_t *bitcode = NULL;
+   size_t bitcode_size = 0;
+   if (!load_metallib(path, &lib) || !find_function(&lib, func, name, sizeof(name), &bitcode, &bitcode_size)) {
+      free(lib.bytes);
+      return 1;
+   }
+
+   setenv("RWA_SOFTWARE", "1", 0);
+   struct rwa_device *device = rwa_device_open(why, sizeof(why));
+   if (!device) {
+      fprintf(stderr, "split depth/stencil: %s\n", why);
+      free(lib.bytes);
+      return 1;
+   }
+   struct rwa_render *split = NULL, *combined = NULL, *bad_pipeline = NULL;
+   struct rwa_depth_stencil *test = NULL;
+   struct rwa_buffer *frag = NULL;
+   struct rwa_texture *depth_array = NULL, *depth = NULL, *untouched = NULL, *larger = NULL, *color = NULL;
+   struct rwa_texture *stencil_array = NULL, *stencil = NULL, *target = NULL;
+   int rc = 1;
+
+#define CHECK(expr, what) do { \
+   if (!(expr)) { \
+      fprintf(stderr, "split depth/stencil: %s: %s\n", what, why); \
+      goto out; \
+   } \
+} while (0)
+   struct rwa_render_shape pipeline = { .color_count = 1, .color_format = { MTL_RGBA32_FLOAT },
+      .sample_count = 1, .depth_format = MTL_DEPTH32_FLOAT, .stencil_format = MTL_STENCIL8 };
+   split = rwa_render_create(device, NULL, 0, NULL, bitcode, bitcode_size, name, &pipeline, NULL, why, sizeof(why));
+   CHECK(split, "creating the separate pipeline");
+   pipeline.depth_format = pipeline.stencil_format = MTL_DEPTH32_FLOAT_STENCIL8;
+   combined = rwa_render_create(device, NULL, 0, NULL, bitcode, bitcode_size, name, &pipeline, NULL, why, sizeof(why));
+   CHECK(combined, "creating the combined pipeline");
+   pipeline.depth_format = MTL_DEPTH16_UNORM;
+   pipeline.stencil_format = MTL_STENCIL8;
+   bad_pipeline = rwa_render_create(device, NULL, 0, NULL, bitcode, bitcode_size, name, &pipeline, NULL, why, sizeof(why));
+   CHECK(!bad_pipeline, "incompatible depth representation accepted");
+   why[0] = '\0';
+
+   struct rwa_depth_stencil_state ds = {
+      .depth_compare_function = 1 /* Less */, .depth_write_enabled = 1,
+      .front = { .compare_function = 2 /* Equal */, .depth_stencil_pass_operation = 3 /* IncrementClamp */,
+                 .read_mask = 255, .write_mask = 255 },
+   };
+   ds.back = ds.front;
+   test = rwa_depth_stencil_create(device, &ds, why, sizeof(why));
+   CHECK(test, "creating the depth/stencil state");
+   const float paint[4] = { 0.25f, 0.5f, 0.75f, 1.0f }, clear[4] = { 0 };
+   frag = rwa_buffer_create(device, sizeof(paint), why, sizeof(why));
+   CHECK(frag, "creating f_solid's buffer");
+   void *paint_bytes = rwa_buffer_map(frag);
+   CHECK(paint_bytes, "mapping f_solid's buffer");
+   memcpy(paint_bytes, paint, sizeof(paint));
+
+   struct rwa_texture_shape ts = { .pixel_format = MTL_DEPTH32_FLOAT, .type = 3 /* 2DArray */,
+      .width = TEX * 2, .height = TEX * 2, .depth = 1, .mip_levels = 2, .array_length = 2,
+      .sample_count = 1, .usage = MTL_USAGE_RENDER_TARGET };
+   struct rwa_texture_shape view = ts;
+   view.type = MTL_TEXTURE_TYPE_2D;
+   depth_array = rwa_texture_create(device, &ts, why, sizeof(why));
+   depth = rwa_texture_subview(depth_array, &view, 1, 1, 0, 1, why, sizeof(why));
+   untouched = rwa_texture_subview(depth_array, &view, 1, 1, 1, 1, why, sizeof(why));
+   larger = rwa_texture_subview(depth_array, &view, 0, 1, 0, 1, why, sizeof(why));
+   CHECK(depth && untouched && larger, "making depth mip and slice views");
+   const struct rwa_texture_shape rgba = { .pixel_format = MTL_RGBA32_FLOAT, .type = MTL_TEXTURE_TYPE_2D,
+      .width = TEX, .height = TEX, .depth = 1, .mip_levels = 1, .array_length = 1,
+      .sample_count = 1, .usage = MTL_USAGE_RENDER_TARGET };
+   color = rwa_texture_create(device, &rgba, why, sizeof(why));
+   CHECK(color, "making the colour attachment");
+
+   const unsigned zero[3] = { 0 }, extent[3] = { TEX, TEX, 1 };
+   const float first = 0.75f, other = 0.625f, second = 0.5f;
+   uint8_t stencil_init[TEX * TEX];
+   memset(stencil_init, 7, sizeof(stencil_init));
+   CHECK(!rwa_render_clear(device, NULL, 0, NULL, untouched, &other, NULL, why, sizeof(why)), "initializing sibling slice");
+   for (unsigned i = 0; i < 3; i++) {
+      bool alias = i == 2;
+      ts.pixel_format = alias ? MTL_DEPTH32_FLOAT_STENCIL8 : MTL_STENCIL8;
+      ts.usage = view.usage = i == 1 ? MTL_USAGE_SHADER_READ : MTL_USAGE_RENDER_TARGET;
+      view.pixel_format = MTL_STENCIL8;
+      stencil_array = rwa_texture_create(device, &ts, why, sizeof(why));
+      stencil = rwa_texture_subview(stencil_array, &view, 1, 1, 1, 1, why, sizeof(why));
+      CHECK(stencil, "making the stencil mip and slice view");
+      CHECK(!rwa_render_clear(device, NULL, 0, NULL, depth, &first, NULL, why, sizeof(why)), "seeding external depth");
+      /* Upload actual stencil bytes without first using the texture as a render target. */
+      CHECK(!rwa_texture_aspect_write(stencil, 0, 0, zero, extent, RWA_ASPECT_STENCIL,
+                                      stencil_init, 0, 0, why, sizeof(why)), "uploading external stencil");
+      if (alias) {
+         struct rwa_texture_shape depth_view = view;
+         depth_view.pixel_format = MTL_DEPTH32_FLOAT_STENCIL8;
+         struct rwa_texture *visible = rwa_texture_subview(stencil_array, &depth_view, 1, 1, 1, 1, why, sizeof(why));
+         CHECK(visible, "making the application's combined view");
+         int clear_rc = rwa_render_clear(device, NULL, 0, NULL, visible, &other, NULL, why, sizeof(why));
+         rwa_texture_destroy(visible);
+         CHECK(!clear_rc, "seeding visible depth behind the stencil view");
+      }
+      const unsigned both = RWA_SPLIT_ZS_DEPTH | RWA_SPLIT_ZS_STENCIL;
+      if (i == 1) {
+         target = rwa_split_zs_begin(larger, stencil, both, why, sizeof(why));
+         CHECK(!target && strstr(why, "dimensions"), "mismatched effective attachment sizes were not diagnosed");
+         why[0] = '\0';
+      }
+      target = rwa_split_zs_begin(depth, stencil, both, why, sizeof(why));
+      CHECK(target, "preparing a render target from both stored aspects");
+      float range[2] = { 0.25f, 1.f };
+      struct rwa_draw draw = { .color = &color, .color_count = 1, .clear_color = clear, .depth = target,
+         .depth_stencil = test, .depth_range = range, .stencil_reference = { 7, 7 },
+         .fragment = { .buffers = &frag, .buffer_count = 1 }, .primitive = 4, .vertex_count = 4 };
+      CHECK(rwa_render_draw(combined, &draw, why, sizeof(why)) != 0, "combined pipeline accepted a separate target");
+      why[0] = '\0';
+      static const struct { float depth; unsigned ref; bool paints; } steps[] = {
+         { 0.875f, 7, false },   /* only depth fails */
+         { 0.25f, 6, false },    /* only stencil fails */
+         { 0.25f, 7, true },
+      };
+      for (unsigned i = 0; i < COUNT_OF(steps); i++) {
+         float pixels[TEX * TEX][4];
+         range[0] = steps[i].depth;
+         draw.stencil_reference[0] = draw.stencil_reference[1] = steps[i].ref;
+         CHECK(!rwa_render_draw(split, &draw, why, sizeof(why)), "drawing with both aspects");
+         CHECK(!rwa_texture_read(color, 0, 0, zero, extent, pixels, 0, why, sizeof(why)), "reading colour");
+         for (unsigned p = 0; p < TEX * TEX; p++)
+            CHECK(!memcmp(pixels[p], steps[i].paints ? paint : clear, sizeof(paint)), "depth/stencil test produced wrong pixels");
+      }
+      CHECK(!rwa_split_zs_finish(target, depth, stencil, both, NULL, NULL, why, sizeof(why)), "storing drawn depth and stencil");
+      rwa_texture_destroy(target);
+      target = NULL;
+
+      float depths[TEX * TEX];
+      uint8_t stencils[TEX * TEX];
+      CHECK(!rwa_depth_read(depth, 0, 0, zero, extent, depths, NULL, why, sizeof(why)), "reading stored depth");
+      CHECK(!rwa_texture_aspect_read(stencil, 0, 0, zero, extent, RWA_ASPECT_STENCIL,
+                                     stencils, 0, 0, why, sizeof(why)), "reading stored stencil bytes");
+      for (unsigned p = 0; p < TEX * TEX; p++)
+         CHECK(depths[p] == 0.25f && stencils[p] == 8, "draw did not store both aspects into the original textures");
+
+      target = rwa_split_zs_begin(depth, stencil, RWA_SPLIT_ZS_STENCIL, why, sizeof(why));
+      CHECK(target, "preparing a clear-only pass that loads stencil");
+      CHECK(!rwa_render_clear(device, NULL, 0, NULL, target, &second, NULL, why, sizeof(why)), "clearing depth only");
+      CHECK(!rwa_split_zs_finish(target, depth, stencil, both, NULL, NULL, why, sizeof(why)), "storing a clear-only pass");
+      rwa_texture_destroy(target);
+      target = NULL;
+      CHECK(!rwa_depth_read(depth, 0, 0, zero, extent, depths, NULL, why, sizeof(why)), "reading clear-only stored depth");
+      CHECK(!rwa_depth_read(stencil, 0, 0, zero, extent, NULL, stencils, why, sizeof(why)), "reading carried stencil");
+      for (unsigned p = 0; p < TEX * TEX; p++)
+         CHECK(depths[p] == second && stencils[p] == 8, "clearing depth disturbed the independently loaded stencil");
+
+      const unsigned stencil_replacement = 11;
+      target = rwa_split_zs_begin(depth, stencil, RWA_SPLIT_ZS_DEPTH, why, sizeof(why));
+      CHECK(target, "preparing a clear-only pass that loads depth");
+      CHECK(!rwa_render_clear(device, NULL, 0, NULL, target, NULL, &stencil_replacement, why, sizeof(why)), "clearing stencil only");
+      CHECK(!rwa_split_zs_finish(target, depth, stencil, both, NULL, NULL, why, sizeof(why)), "storing stencil and carried depth");
+      rwa_texture_destroy(target);
+      target = NULL;
+      CHECK(!rwa_depth_read(depth, 0, 0, zero, extent, depths, NULL, why, sizeof(why)), "reading carried depth");
+      CHECK(!rwa_depth_read(stencil, 0, 0, zero, extent, NULL, stencils, why, sizeof(why)), "reading clear-only stored stencil");
+      for (unsigned p = 0; p < TEX * TEX; p++)
+         CHECK(depths[p] == second && stencils[p] == stencil_replacement, "clearing stencil disturbed the independently loaded depth");
+
+      CHECK(!rwa_depth_read(untouched, 0, 0, zero, extent, depths, NULL, why, sizeof(why)), "reading untouched sibling slice");
+      for (unsigned p = 0; p < TEX * TEX; p++)
+         CHECK(depths[p] == other, "store landed in the wrong depth slice");
+      if (alias) {
+         CHECK(!rwa_depth_read(stencil_array, 1, 1, zero, extent, depths, NULL, why, sizeof(why)), "reading visible depth behind stencil");
+         for (unsigned p = 0; p < TEX * TEX; p++)
+            CHECK(depths[p] == other, "split pass overwrote the stencil view's visible depth plane");
+      }
+      target = rwa_split_zs_begin(depth, stencil_array, both, why, sizeof(why));
+      CHECK(!target, "accepted a whole array as a single stencil attachment");
+      why[0] = '\0';
+      rwa_texture_destroy(stencil);
+      rwa_texture_destroy(stencil_array);
+      stencil = stencil_array = NULL;
+   }
+   printf("split depth/stencil: draw, clear-only store, stencil upload/readback, dimensions and visible aliases passed on %s\n",
+          rwa_device_name(device));
+   rc = 0;
+
+out:
+   rwa_texture_destroy(target);
+   rwa_texture_destroy(stencil);
+   rwa_texture_destroy(stencil_array);
+   rwa_texture_destroy(color);
+   rwa_texture_destroy(depth);
+   rwa_texture_destroy(untouched);
+   rwa_texture_destroy(larger);
+   rwa_texture_destroy(depth_array);
+   rwa_buffer_destroy(frag);
+   rwa_depth_stencil_destroy(test);
+   rwa_render_destroy(bad_pipeline);
+   rwa_render_destroy(combined);
+   rwa_render_destroy(split);
+   rwa_device_close(device);
+   free(lib.bytes);
+#undef CHECK
+   return rc;
 }
 
 /*
@@ -6710,6 +6919,14 @@ main(int argc, char **argv)
       }
       return run_depth(argv[2], argv[3], argc > 4 ? argv[4] : NULL,
                        argc > 5 ? argv[5] : NULL);
+   }
+
+   if (argc >= 2 && !strcmp(argv[1], "--split-depth-stencil")) {
+      if (argc != 4) {
+         fprintf(stderr, "usage: air_metal_test --split-depth-stencil FILE.metallib f_solid\n");
+         return 2;
+      }
+      return run_split_depth_stencil(argv[2], argv[3]);
    }
 
    /* --draw-ms is the draw whose TEXTURE is multisample, which takes two passes and not

@@ -774,12 +774,12 @@ struct rwa_render;
 struct rwa_depth_stencil;
 
 /*
- * Depth and stencil, which are ONE attachment of two aspects and not two attachments,
- * and both sides of the translation force that:
+ * Gallium binds ONE depth/stencil surface. Metal can use one combined texture
+ * or distinct textures for the two aspects:
  *
  *   - Metal keeps two descriptors, MTLRenderPassDescriptor.depthAttachment and
- *     .stencilAttachment, and they are two views of one resource: for
- *     MTLPixelFormatDepth32Float_Stencil8 an application sets THE SAME texture on both,
+ *     .stencilAttachment. For a combined texture, for example
+ *     MTLPixelFormatDepth32Float_Stencil8, an application sets THE SAME texture on both,
  *     because there is one texture. The two pipeline properties are the same shape --
  *     depthAttachmentPixelFormat and stencilAttachmentPixelFormat, both set to the
  *     combined format. (Read off the cache: both attachment descriptors are backed by
@@ -791,12 +791,10 @@ struct rwa_depth_stencil;
  *     PIPE_FORMAT_Z24_UNORM_S8_UINT or PIPE_FORMAT_Z32_FLOAT_S8X24_UINT is one format
  *     with two aspects, cleared through two bits of one mask.
  *
- * So `depth_format` and `stencil_format` are both here, as the pipeline descriptor has
- * them, and this library requires them to name one texture: equal, or one of them zero.
- * A pipeline that gives two different formats is refused by name, because what it is
- * asking for -- a separate depth surface and stencil surface -- is a thing neither
- * Metal's own descriptor nor a Gallium framebuffer can hold, and guessing which of the
- * two to honour would silently drop the other.
+ * `depth_format` and `stencil_format` normally name one texture: equal, or one zero.
+ * The separate D32Float + Stencil8 pair keeps its original pipeline formats, but
+ * takes a combined render target from rwa_split_zs_begin. That pass boundary
+ * preserves the application's two independent resources and their load/store actions.
  */
 /*
  * THE VERTEX ATTRIBUTE LAYOUT: MTLVertexDescriptor, and the one thing this contract was
@@ -1660,6 +1658,20 @@ int rwa_compute_set_threadgroup_bytes_at(struct rwa_compute *compute, unsigned i
  * MultisampleResolve), by the GPU. 0, or -1 and why. */
 int rwa_texture_resolve(struct rwa_device *device, struct rwa_texture *src, struct rwa_texture *dst, char *why,
 			size_t why_size);
+
+/* Render D32Float + Stencil8 through one Gallium attachment. `load`/`store` are
+ * aspect masks, not clear masks; the normal draw/clear calls take the clear values.
+ * Finish copies the stored aspects and resolves sample zero into the optional
+ * destinations. With no draw or clear, `target` is NULL: only resolves need work.
+ * The caller owns the returned texture and keeps the input views alive through
+ * finish. New entry points; no existing draw or texture descriptor changes ABI. */
+#define RWA_SPLIT_ZS_DEPTH   1u
+#define RWA_SPLIT_ZS_STENCIL 2u
+struct rwa_texture *rwa_split_zs_begin(struct rwa_texture *depth, struct rwa_texture *stencil,
+                                       unsigned load, char *why, size_t why_size);
+int rwa_split_zs_finish(struct rwa_texture *target, struct rwa_texture *depth, struct rwa_texture *stencil,
+                        unsigned store, struct rwa_texture *depth_resolve,
+                        struct rwa_texture *stencil_resolve, char *why, size_t why_size);
 
 /*
  * (the K40's) Metal's pipeline reflection: one entry per argument a stage declares, as

@@ -45,6 +45,9 @@
 #include "null/null_sw_winsys.h"
 #ifdef GALLIUM_FREEDRENO
 #include "freedreno/drm/freedreno_drm_public.h"
+/* Private freedreno helpers for split Z/S; the resource owns the returned plane. */
+struct pipe_resource *fd_resource_stencil_blit_plane(struct pipe_resource *prsc);
+bool fd_blit(struct pipe_context *pipe, const struct pipe_blit_info *blit);
 #ifdef __APPLE__
 #include "freedreno/freedreno_fence.h"  /* (2026-12-22: rwa_fence_wait_times reads the kernel's fence number) */
 #endif
@@ -477,6 +480,8 @@ struct rwa_texture {
     * Metal's memoryless): its resource has ONE sample, and it is an attachment only through tile_surface at this
     * many; 0 for every other texture */
    unsigned tile_only_samples;
+   bool split_zs;                    /* transient combined attachment for a split pass */
+   bool private_depth_plane;         /* backing depth of a logically stencil-only allocation */
 
    /* what MTLTextureUsage allowed, which is checked at every dispatch: a kernel that
     * writes a texture the application declared read-only is an application's mistake,
@@ -2462,8 +2467,15 @@ format_has_depth(enum pipe_format f)
    return util_format_has_depth(util_format_description(f));
 }
 
-/* (the K40's) MTLPixelFormatStencil8, whose attachments are Depth32Float_Stencil8 underneath (rwa_texture_create) */
+#define METAL_DEPTH32_FLOAT 252
 #define METAL_STENCIL8 253
+#define METAL_DEPTH32_FLOAT_STENCIL8 260
+
+static bool
+split_zs_formats(unsigned depth, unsigned stencil)
+{
+   return depth == METAL_DEPTH32_FLOAT && stencil == METAL_STENCIL8;
+}
 
 static bool
 format_has_stencil(enum pipe_format f)
@@ -3232,6 +3244,8 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
       return NULL;
    }
    texture->view_format = texture->res->format;
+   texture->private_depth_plane = shape->pixel_format == METAL_STENCIL8 &&
+                                  texture->view_format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
    return texture;
 }
 
@@ -3793,7 +3807,7 @@ rwa_depth_read(struct rwa_texture *texture, unsigned level, unsigned layer,
     * asking for the stencil of a Depth32Float texture believes it allocated a different
     * texture, and a buffer of zeros would be evidence for that belief.
     */
-   if (depth && !format_has_depth(format)) {
+   if (depth && (!format_has_depth(format) || metal_stencil_only(texture->shape.pixel_format))) {
       say(why, why_size, "the depth of a %s texture, which has only a stencil aspect",
           texture->format_name);
       return -1;
@@ -9586,20 +9600,16 @@ render_create(struct rwa_device *device,
     * read.
     */
    unsigned samples = shape->sample_count ? shape->sample_count : 1;
-   /*
-    * The depth/stencil attachment's format. Metal's pipeline descriptor has two
-    * properties and one texture behind them (air_metal.h), so the two have to name the
-    * same format: equal, or one of them zero. Two different formats is a request for a
-    * separate depth surface and stencil surface, which neither Metal's own render pass
-    * descriptor nor a Gallium framebuffer can hold, and honouring one of the two would
-    * silently drop the other.
-    */
+   /* Gallium binds one Z/S surface. Keep the requested formats in the pipeline;
+    * check the combined physical format for D32Float + Stencil8. Other mixed
+    * formats cannot use this path without changing the depth representation. */
    unsigned zs_format = shape->depth_format ? shape->depth_format : shape->stencil_format;
-   if (shape->depth_format && shape->stencil_format &&
-       shape->depth_format != shape->stencil_format) {
+   if (split_zs_formats(shape->depth_format, shape->stencil_format)) {
+      zs_format = METAL_DEPTH32_FLOAT_STENCIL8;
+   } else if (shape->depth_format && shape->stencil_format &&
+              shape->depth_format != shape->stencil_format) {
       say(why, why_size, "a depth attachment of pixel format %u and a stencil attachment "
-                         "of %u: one texture carries both aspects, so this library renders "
-                         "into one attachment and cannot be given two",
+                         "of %u: the supported separate pair is Depth32Float and Stencil8",
           shape->depth_format, shape->stencil_format);
       return NULL;
    }
@@ -10448,12 +10458,17 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * and a pipeline made for depth drawn without one would quietly do no test -- which
     * is the failure that reads as "depth testing does not work here".
     */
-   unsigned zs_format = render->shape.depth_format ? render->shape.depth_format
-                                                   : render->shape.stencil_format;
+   bool split = split_zs_formats(render->shape.depth_format, render->shape.stencil_format);
+   unsigned zs_format = split ? METAL_DEPTH32_FLOAT_STENCIL8 : render->shape.depth_format
+                         ? render->shape.depth_format : render->shape.stencil_format;
    if (!!draw->depth != !!zs_format) {
       say(why, why_size, "%s and %s", draw->depth ? "the pass has a depth attachment"
                                                   : "the pass has no depth attachment",
           zs_format ? "the pipeline was made with one" : "the pipeline was made without one");
+      return -1;
+   }
+   if (draw->depth && draw->depth->split_zs != split) {
+      say(why, why_size, "the pass and pipeline disagree on separate depth and stencil attachments");
       return -1;
    }
 
@@ -10949,7 +10964,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    void *dsa = render->dsa;
    if (draw->depth_stencil) {
       bool has_stencil = draw->depth && format_has_stencil(draw->depth->res->format);
-      bool has_depth = draw->depth && draw->depth->shape.pixel_format != METAL_STENCIL8 &&
+      bool has_depth = draw->depth && !metal_stencil_only(draw->depth->shape.pixel_format) &&
                        format_has_depth(draw->depth->res->format);
       if (!(dsa = depth_stencil_for(draw->depth_stencil, has_depth, has_stencil))) {
          say(why, why_size, "%s would not make the depth/stencil state without the aspects "
@@ -11424,6 +11439,20 @@ rwa_render_clear(struct rwa_device *device, struct rwa_texture *const *color,
           (unsigned)PIPE_MAX_COLOR_BUFS);
       return -1;
    }
+   if (depth && depth->split_zs) {
+      unsigned samples = MAX2(depth->res->nr_samples, 1u);
+      for (unsigned i = 0; i < color_count; i++) {
+         if (!color[i])
+            continue;
+         if (!attachment_shape_fits(color[i], samples, "a clear's colour attachment", why, why_size))
+            return -1;
+         if (!device->mixed_sizes && (texture_width(color[i]) != texture_width(depth) ||
+                                      texture_height(color[i]) != texture_height(depth))) {
+            say(why, why_size, "clear-only separate depth/stencil and colour attachments differ in size");
+            return -1;
+         }
+      }
+   }
    /* (the K40's, 11-17) a tile-only depth/stencil texture (Metal's memoryless) cleared in a pass with no draws: what
     * it holds is gone at the pass's end and nothing can read it, so there is nothing to do for it */
    bool tile_only_depth = depth && depth->tile_only_samples;
@@ -11646,7 +11675,7 @@ aspect_bytes(const struct rwa_texture *texture, unsigned aspect, char *why, size
           RWA_ASPECT_STENCIL);
       return 0;
    }
-   if (!format_has_depth(format) || texture->shape.pixel_format == METAL_STENCIL8) {
+   if (!format_has_depth(format) || metal_stencil_only(texture->shape.pixel_format)) {
       say(why, why_size, "the depth of a %s texture, which has only a stencil aspect", texture->format_name);
       return 0;
    }
@@ -12029,6 +12058,219 @@ rwa_texture_resolve(struct rwa_device *device, struct rwa_texture *src, struct r
    return 0;
 }
 
+/* FD650 can sample a native S8 resource but cannot bind it as a Z/S surface.
+ * Keep that allocation for sampling and uploads, and stage just the attached
+ * slice through the combined target. The same byte view the FD6 blitter uses
+ * for S8 copies works in both directions, including to an unbound S8 resource. */
+static struct pipe_resource *
+split_zs_stencil_plane(const struct rwa_texture *t)
+{
+#ifdef GALLIUM_FREEDRENO
+   if (!t->device->software && !t->imported)
+      return fd_resource_stencil_blit_plane(t->res);
+#endif
+   return NULL;
+}
+
+static bool
+split_zs_stencil_can_stage(const struct rwa_texture *t)
+{
+   struct pipe_resource *res = t->res;
+   return res->format == PIPE_FORMAT_S8_UINT && split_zs_stencil_plane(t) &&
+          t->device->screen->is_format_supported(t->device->screen, PIPE_FORMAT_R8_UINT, res->target,
+                                                  res->nr_samples, res->nr_storage_samples,
+                                                  PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET);
+}
+
+/* The textures are already views of exactly the render pass's mip level and slice. */
+static bool
+split_zs_views(struct rwa_texture *depth, struct rwa_texture *stencil, char *why, size_t why_size)
+{
+   if (!depth || !stencil || depth->device != stencil->device || depth->res == stencil->res ||
+       !split_zs_formats(depth->shape.pixel_format, stencil->shape.pixel_format)) {
+      say(why, why_size, "separate depth/stencil requires distinct Depth32Float and Stencil8 textures of one device");
+      return false;
+   }
+   unsigned samples = MAX2(depth->shape.sample_count, 1u);
+   if (!attachment_shape_fits(depth, samples, "the separate depth attachment", why, why_size) ||
+       !attachment_shape_fits(stencil, samples, "the separate stencil attachment", why, why_size))
+      return false;
+   bool z_bind = depth->res->bind & PIPE_BIND_DEPTH_STENCIL;
+   bool s_bind = (stencil->res->bind & PIPE_BIND_DEPTH_STENCIL) || split_zs_stencil_can_stage(stencil);
+   bool slices = depth->layers == 1 && stencil->layers == 1;
+   unsigned zw = texture_width(depth), zh = texture_height(depth);
+   unsigned sw = texture_width(stencil), sh = texture_height(stencil);
+   bool dimensions = zw == sw && zh == sh;
+   if (!z_bind || !s_bind || !slices || !dimensions) {
+      say(why, why_size, "split depth/stencil:%s%s%s%s; "
+                         "Z %ux%u level/slice %u/%u layers %u usage %#x bind %#x %s; "
+                         "S %ux%u level/slice %u/%u layers %u usage %#x bind %#x %s",
+          z_bind ? "" : " depth bind", s_bind ? "" : " stencil bind",
+          slices ? "" : " layers", dimensions ? "" : " dimensions",
+          zw, zh, depth->base_level, depth->base_layer, depth->layers, depth->shape.usage,
+          depth->res->bind, util_format_short_name(depth->res->format),
+          sw, sh, stencil->base_level, stencil->base_layer, stencil->layers, stencil->shape.usage,
+          stencil->res->bind, util_format_short_name(stencil->res->format));
+      return false;
+   }
+   return true;
+}
+
+static bool
+split_zs_blit(struct pipe_blit_info *blit, struct rwa_texture *dst, struct rwa_texture *src,
+              unsigned aspect, bool resolve, char *why, size_t why_size)
+{
+   bool depth = aspect == RWA_SPLIT_ZS_DEPTH;
+   unsigned src_samples = MAX2(src->res->nr_samples, 1u);
+   unsigned dst_samples = MAX2(dst->res->nr_samples, 1u);
+   if (src->device != dst->device || src->tile_only_samples || dst->tile_only_samples ||
+       src->layers != 1 || dst->layers != 1 ||
+       texture_width(src) != texture_width(dst) || texture_height(src) != texture_height(dst) ||
+       (resolve ? src_samples <= 1 || dst_samples != 1 : src_samples != dst_samples) ||
+       (depth ? !format_has_depth(src->view_format) || !format_has_depth(dst->view_format) :
+                !format_has_stencil(src->view_format) || !format_has_stencil(dst->view_format))) {
+      say(why, why_size, "cannot %s the separate %s attachment: incompatible dimensions, samples or backing storage",
+          resolve ? "resolve" : "copy", depth ? "depth" : "stencil");
+      return false;
+   }
+   struct pipe_resource *src_plane = depth ? NULL : split_zs_stencil_plane(src);
+   struct pipe_resource *dst_plane = depth ? NULL : split_zs_stencil_plane(dst);
+   bool bytes = src_plane && dst_plane;
+   struct pipe_resource *src_res = bytes ? src_plane : src->res;
+   struct pipe_resource *dst_res = bytes ? dst_plane : dst->res;
+   enum pipe_format src_format = bytes ? PIPE_FORMAT_R8_UINT : src->view_format;
+   enum pipe_format dst_format = bytes ? PIPE_FORMAT_R8_UINT : dst->view_format;
+   unsigned dst_bind = bytes ? PIPE_BIND_RENDER_TARGET : PIPE_BIND_DEPTH_STENCIL;
+   struct pipe_screen *screen = src->device->screen;
+   if ((!bytes && !(dst_res->bind & dst_bind)) ||
+       !screen->is_format_supported(screen, src_format, src_res->target,
+                                    src_res->nr_samples, src_res->nr_storage_samples, PIPE_BIND_SAMPLER_VIEW) ||
+       !screen->is_format_supported(screen, dst_format, dst_res->target,
+                                    dst_res->nr_samples, dst_res->nr_storage_samples, dst_bind)) {
+      say(why, why_size, "%s cannot blit the separate %s aspect", rwa_device_name(src->device),
+          depth ? "depth" : "stencil");
+      return false;
+   }
+   *blit = (struct pipe_blit_info){
+      .src = { .resource = src_res, .format = src_format, .level = src->base_level,
+               .box = { .z = src->base_layer, .width = texture_width(src),
+                        .height = texture_height(src), .depth = 1 } },
+      .dst = { .resource = dst_res, .format = dst_format, .level = dst->base_level,
+               .box = { .z = dst->base_layer, .width = texture_width(dst),
+                        .height = texture_height(dst), .depth = 1 } },
+      .mask = bytes ? PIPE_MASK_R : depth ? PIPE_MASK_Z : PIPE_MASK_S,
+      .filter = PIPE_TEX_FILTER_NEAREST,
+      .sample0_only = resolve,
+   };
+   return true;
+}
+
+static bool
+split_zs_submit_blit(struct rwa_device *device, const struct pipe_blit_info *blit,
+                     char *why, size_t why_size)
+{
+#ifdef GALLIUM_FREEDRENO
+   if (blit->mask == PIPE_MASK_R) {
+      /* AIR opens an unthreaded fd context. The pipe wrapper would discard the result. */
+      if (fd_blit(device->pipe, blit))
+         return true;
+      say(why, why_size, "%s refused a split stencil byte-plane %s",
+          rwa_device_name(device), blit->sample0_only ? "resolve" : "copy");
+      return false;
+   }
+#endif
+   device->pipe->blit(device->pipe, blit);
+   return true;
+}
+
+struct rwa_texture *
+rwa_split_zs_begin(struct rwa_texture *depth, struct rwa_texture *stencil,
+                   unsigned load, char *why, size_t why_size)
+{
+   if (!split_zs_views(depth, stencil, why, why_size))
+      return NULL;
+   struct rwa_device *device = depth->device;
+   struct rwa_texture *target;
+   bool borrow = stencil->private_depth_plane && !stencil->tile_only_samples;
+
+   if (borrow) {
+      /* FD650 already backs Stencil8 render targets with Z32F/S8. Borrow its
+       * unused depth plane, retaining the real stencil in place. No extra GPU
+       * allocation or stencil copies. Neither original Metal view is mutated. */
+      target = calloc(1, sizeof(*target));
+      if (!target) {
+         say(why, why_size, "out of memory preparing separate depth/stencil");
+         return NULL;
+      }
+      target->device = device;
+      pipe_resource_reference(&target->res, stencil->res);
+      target->shape = stencil->shape;
+      target->shape.pixel_format = METAL_DEPTH32_FLOAT_STENCIL8;
+      target->format_name = "Depth32Float_Stencil8";
+      target->view_format = stencil->view_format;
+      target->view_target = stencil->view_target;
+      target->base_level = stencil->base_level;
+      target->base_layer = stencil->base_layer;
+      target->levels = target->layers = 1;
+      pipe_surface_reference(&target->surface, texture_surface(device, stencil));
+   } else {
+      /* Native S8, a view of visible depth, or tile-only stencil cannot lend depth. */
+      const struct rwa_texture_shape shape = {
+         .pixel_format = METAL_DEPTH32_FLOAT_STENCIL8, .type = depth->shape.type,
+         .width = texture_width(depth), .height = texture_height(depth), .depth = 1,
+         .mip_levels = 1, .array_length = 1, .sample_count = depth->shape.sample_count,
+         .usage = RWA_USAGE_RENDER_TARGET,
+      };
+      target = rwa_texture_create(device, &shape, why, why_size);
+      if (!target)
+         return NULL;
+   }
+   target->split_zs = true;
+   struct pipe_blit_info z, s;
+   bool copy_z = load & RWA_SPLIT_ZS_DEPTH;
+   bool copy_s = !borrow && (load & RWA_SPLIT_ZS_STENCIL);
+   if ((copy_z && !split_zs_blit(&z, target, depth, RWA_SPLIT_ZS_DEPTH, false, why, why_size)) ||
+       (copy_s && !split_zs_blit(&s, target, stencil, RWA_SPLIT_ZS_STENCIL, false, why, why_size)) ||
+       (copy_z && !split_zs_submit_blit(device, &z, why, why_size)) ||
+       (copy_s && !split_zs_submit_blit(device, &s, why, why_size))) {
+      rwa_texture_destroy(target);
+      return NULL;
+   }
+   return target;
+}
+
+int
+rwa_split_zs_finish(struct rwa_texture *target, struct rwa_texture *depth, struct rwa_texture *stencil,
+                    unsigned store, struct rwa_texture *depth_resolve, struct rwa_texture *stencil_resolve,
+                    char *why, size_t why_size)
+{
+   if (!target && !depth_resolve && !stencil_resolve)
+      return 0;
+   if (!split_zs_views(depth, stencil, why, why_size))
+      return -1;
+   if ((depth_resolve && depth_resolve->shape.pixel_format != METAL_DEPTH32_FLOAT) ||
+       (stencil_resolve && stencil_resolve->shape.pixel_format != METAL_STENCIL8)) {
+      say(why, why_size, "separate depth/stencil resolve must preserve each aspect's pixel format");
+      return -1;
+   }
+   struct pipe_blit_info blits[4];
+   unsigned n = 0;
+   if ((target && (store & RWA_SPLIT_ZS_DEPTH) &&
+        !split_zs_blit(&blits[n++], depth, target, RWA_SPLIT_ZS_DEPTH, false, why, why_size)) ||
+       (target && target->res != stencil->res && (store & RWA_SPLIT_ZS_STENCIL) &&
+        !split_zs_blit(&blits[n++], stencil, target, RWA_SPLIT_ZS_STENCIL, false, why, why_size)) ||
+       (depth_resolve && !split_zs_blit(&blits[n++], depth_resolve, target ? target : depth,
+                                       RWA_SPLIT_ZS_DEPTH, true, why, why_size)) ||
+       (stencil_resolve && !split_zs_blit(&blits[n++], stencil_resolve, target ? target : stencil,
+                                         RWA_SPLIT_ZS_STENCIL, true, why, why_size)))
+      return -1;
+   for (unsigned i = 0; i < n; i++) {
+      if (!split_zs_submit_blit(depth->device, &blits[i], why, why_size))
+         return -1;
+   }
+   return 0;
+}
+
 /*
  * (the K40's) Metal's pipeline reflection (air_metal.h, struct rwa_argument), off the
  * arguments the frontend read -- names, indices, Apple's air.arg_unused, sizes and the
@@ -12230,6 +12472,10 @@ rwa_texture_subview(struct rwa_texture *texture, const struct rwa_texture_shape 
    enum pipe_format from = texture->res->format;
    enum pipe_format view_format;
    const char *view_name;
+   if (texture->private_depth_plane && !metal_stencil_only(shape->pixel_format)) {
+      say(why, why_size, "a Stencil8 allocation has no visible depth plane to view");
+      return NULL;
+   }
    /* (the K40's, 12-18) a stencil-only format views the stencil aspect of whatever the texture is underneath --
     * Depth32Float_Stencil8, a Stencil8 made as one, or a Stencil8 of its own -- in the resource's own format, sampled
     * as that aspect (metal_stencil_only, sample_format) */
