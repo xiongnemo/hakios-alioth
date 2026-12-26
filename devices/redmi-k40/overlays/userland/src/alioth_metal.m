@@ -1007,28 +1007,27 @@ alioth_ubwc_clear_on(void)
 }
 
 /*
- * (2026-12-26, issue #19) metal_split_zs=1: a pass whose depth and stencil attachments are two textures (Depth32Float
+ * (2026-12-26, issue #19) metal_split_zs: a pass whose depth and stencil attachments are two textures (Depth32Float
  * + Stencil8, as Subway Surfers, Temple Run and Hungry Shark make them) is drawn through one combined target
- * (AliothMetalSplitZS, the library's rwa_split_zs_begin / rwa_split_zs_finish -- @ShouChenICU's patch). Off, the
- * default until our phone run says otherwise: such a pass is encoded with neither attachment and a Depth32Float +
- * Stencil8 pipeline is refused, as before -- the black screens of the issue.
+ * (AliothMetalSplitZS, the library's rwa_split_zs_begin / rwa_split_zs_finish -- @ShouChenICU's patch). On by default
+ * since 2026-12-26 (System Check's metal.depth.split on our phone; the reporter's games): metal_split_zs=0 gives the old
+ * refusal back -- such a pass encoded with neither attachment and a Depth32Float + Stencil8 pipeline refused, the black
+ * screens of the issue.
  */
 static BOOL
 alioth_split_zs_on(void)
 {
 	static dispatch_once_t once;
-	static BOOL on;
+	static BOOL on = YES;
 
 	dispatch_once(&once, ^{
 		char args[1024] = "";
 		size_t len = sizeof(args) - 1;
-		const char *at;
 
-		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 &&
-		    (at = strstr(args, "metal_split_zs=1")) != NULL && (at == args || at[-1] == ' ')) {
-			on = YES;
-			rw_print("metal_split_zs=1: separate depth and stencil attachments are drawn through one "
-			    "combined target\n");
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 && bootarg_off(args, "metal_split_zs")) {
+			on = NO;
+			rw_print("metal_split_zs=0: a pass with separate depth and stencil attachments is refused, as before "
+			    "2026-12-26\n");
 		}
 	});
 	return on;
@@ -6451,10 +6450,10 @@ alioth_metal_plugin_strict_once(void)
 	shape.stencil_format = (unsigned)[descriptor stencilAttachmentPixelFormat];
 	if (shape.depth_format == MTLPixelFormatDepth32Float && shape.stencil_format == MTLPixelFormatStencil8 &&
 	    (!alioth_split_zs_on() || mesa.split_zs_begin == NULL || mesa.split_zs_finish == NULL)) {
-		/* (issue #19) metal_split_zs=0, the default: refused as the library refused it before */
+		/* (issue #19) metal_split_zs=0: refused as the library refused it before 2026-12-26 */
 		const char *why = !alioth_split_zs_on() ?
 		    "a depth attachment of Depth32Float and a stencil attachment of Stencil8: one texture carries both "
-		    "aspects here (metal_split_zs=1 draws the two through one combined target)" :
+		    "aspects here (metal_split_zs=0; without it the two are drawn through one combined target)" :
 		    "separate Depth32Float/Stencil8 requires a matching libhakios.air with split depth/stencil support";
 
 		RW_AGAIN("this render pipeline is refused: %s\n", why);
@@ -15424,11 +15423,11 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 
 	_splitZS = splitZS != nil ? [splitZS retain] : alioth_new_split_zs(descriptor);
 	if (_splitZS == nil && ztex != nil && stex != nil && ztex != stex) {
-		/* (issue #19) metal_split_zs=0, the default: two textures, refused out loud as before -- a Gallium
+		/* (issue #19) metal_split_zs=0: two textures, refused out loud as before 2026-12-26 -- a Gallium
 		 * framebuffer has one zsbuf, and quietly taking the depth one would drop the stencil half */
 		rw_print("the depth attachment and the stencil attachment are two "
 		         "different textures; one texture carries both aspects here, so this "
-		         "pass is encoded with neither (metal_split_zs=1 draws them through one combined target)\n");
+		         "pass is encoded with neither (metal_split_zs=0; without it they are drawn through one combined target)\n");
 	} else {
 		if (_splitZS != nil) {
 			_depth = _splitZS->depth;
