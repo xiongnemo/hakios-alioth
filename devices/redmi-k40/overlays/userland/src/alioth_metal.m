@@ -1006,6 +1006,34 @@ alioth_ubwc_clear_on(void)
 	return on;
 }
 
+/*
+ * (2026-12-26, issue #19) metal_split_zs=1: a pass whose depth and stencil attachments are two textures (Depth32Float
+ * + Stencil8, as Subway Surfers, Temple Run and Hungry Shark make them) is drawn through one combined target
+ * (AliothMetalSplitZS, the library's rwa_split_zs_begin / rwa_split_zs_finish -- @ShouChenICU's patch). Off, the
+ * default until our phone run says otherwise: such a pass is encoded with neither attachment and a Depth32Float +
+ * Stencil8 pipeline is refused, as before -- the black screens of the issue.
+ */
+static BOOL
+alioth_split_zs_on(void)
+{
+	static dispatch_once_t once;
+	static BOOL on;
+
+	dispatch_once(&once, ^{
+		char args[1024] = "";
+		size_t len = sizeof(args) - 1;
+		const char *at;
+
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 &&
+		    (at = strstr(args, "metal_split_zs=1")) != NULL && (at == args || at[-1] == ' ')) {
+			on = YES;
+			rw_print("metal_split_zs=1: separate depth and stencil attachments are drawn through one "
+			    "combined target\n");
+		}
+	});
+	return on;
+}
+
 static BOOL
 alioth_swizzle_is_identity(MTLTextureSwizzleChannels s)
 {
@@ -6422,8 +6450,12 @@ alioth_metal_plugin_strict_once(void)
 	shape.depth_format = (unsigned)[descriptor depthAttachmentPixelFormat];
 	shape.stencil_format = (unsigned)[descriptor stencilAttachmentPixelFormat];
 	if (shape.depth_format == MTLPixelFormatDepth32Float && shape.stencil_format == MTLPixelFormatStencil8 &&
-	    (mesa.split_zs_begin == NULL || mesa.split_zs_finish == NULL)) {
-		const char *why = "separate Depth32Float/Stencil8 requires a matching libhakios.air with split depth/stencil support";
+	    (!alioth_split_zs_on() || mesa.split_zs_begin == NULL || mesa.split_zs_finish == NULL)) {
+		/* (issue #19) metal_split_zs=0, the default: refused as the library refused it before */
+		const char *why = !alioth_split_zs_on() ?
+		    "a depth attachment of Depth32Float and a stencil attachment of Stencil8: one texture carries both "
+		    "aspects here (metal_split_zs=1 draws the two through one combined target)" :
+		    "separate Depth32Float/Stencil8 requires a matching libhakios.air with split depth/stencil support";
 
 		RW_AGAIN("this render pipeline is refused: %s\n", why);
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
@@ -15053,6 +15085,9 @@ alioth_new_split_zs(MTLRenderPassDescriptor *descriptor)
 {
 	MTLRenderPassDepthAttachmentDescriptor *z = descriptor.depthAttachment;
 	MTLRenderPassStencilAttachmentDescriptor *s = descriptor.stencilAttachment;
+	if (!alioth_split_zs_on()) {
+		return nil;     /* (issue #19) metal_split_zs=0: the encoder's old refusal */
+	}
 	if (z.texture == nil || s.texture == nil || (z.texture == s.texture && z.level == s.level &&
 	    z.slice == s.slice && z.depthPlane == s.depthPlane)) {
 		return nil;
@@ -15388,39 +15423,47 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 	id stex = [sa texture];
 
 	_splitZS = splitZS != nil ? [splitZS retain] : alioth_new_split_zs(descriptor);
-	if (_splitZS != nil) {
-		_depth = _splitZS->depth;
+	if (_splitZS == nil && ztex != nil && stex != nil && ztex != stex) {
+		/* (issue #19) metal_split_zs=0, the default: two textures, refused out loud as before -- a Gallium
+		 * framebuffer has one zsbuf, and quietly taking the depth one would drop the stencil half */
+		rw_print("the depth attachment and the stencil attachment are two "
+		         "different textures; one texture carries both aspects here, so this "
+		         "pass is encoded with neither (metal_split_zs=1 draws them through one combined target)\n");
 	} else {
-		MTLRenderPassAttachmentDescriptor *zd = ztex != nil ? (MTLRenderPassAttachmentDescriptor *)za : sa;
+		if (_splitZS != nil) {
+			_depth = _splitZS->depth;
+		} else {
+			MTLRenderPassAttachmentDescriptor *zd = ztex != nil ? (MTLRenderPassAttachmentDescriptor *)za : sa;
 
-		_depth = alioth_attachment_texture(ztex != nil ? ztex : stex, [zd level], [zd slice], [zd depthPlane]);
-		/* A combined or depth-only resolve still uses the existing path. */
-		if (ztex != nil && [za resolveTexture] != nil &&
-		    ([za storeAction] == MTLStoreActionMultisampleResolve ||
-		     [za storeAction] == MTLStoreActionStoreAndMultisampleResolve)) {
-			_depthResolve = alioth_attachment_texture([za resolveTexture], [za resolveLevel],
-			    [za resolveSlice], [za resolveDepthPlane]);
-			if ([ztex respondsToSelector:@selector(aliothNoTileOnly)]) {
-				[ztex aliothNoTileOnly];
-			}
-			if ([za depthResolveFilter] != MTLMultisampleDepthResolveFilterSample0) {
-				RW_ONCE("a depth resolve asks for the minimum or maximum of the samples; "
-					"this driver resolves depth to sample 0\n");
+			_depth = alioth_attachment_texture(ztex != nil ? ztex : stex, [zd level], [zd slice], [zd depthPlane]);
+			/* A combined or depth-only resolve still uses the existing path. */
+			if (ztex != nil && [za resolveTexture] != nil &&
+			    ([za storeAction] == MTLStoreActionMultisampleResolve ||
+			     [za storeAction] == MTLStoreActionStoreAndMultisampleResolve)) {
+				_depthResolve = alioth_attachment_texture([za resolveTexture], [za resolveLevel],
+				    [za resolveSlice], [za resolveDepthPlane]);
+				if ([ztex respondsToSelector:@selector(aliothNoTileOnly)]) {
+					[ztex aliothNoTileOnly];
+				}
+				if ([za depthResolveFilter] != MTLMultisampleDepthResolveFilterSample0) {
+					RW_ONCE("a depth resolve asks for the minimum or maximum of the samples; "
+						"this driver resolves depth to sample 0\n");
+				}
 			}
 		}
+		if (ztex != nil && [za loadAction] == MTLLoadActionClear) {
+			_clearDepth = (float)[za clearDepth];
+			_clearsDepth = YES;
+		}
+		if (stex != nil && [sa loadAction] == MTLLoadActionClear) {
+			_clearStencil = (unsigned)[sa clearStencil];
+			_clearsStencil = YES;
+		}
+		_depthStore = ztex != nil ? [za storeAction] : MTLStoreActionDontCare;
+		_stencilStore = stex != nil ? [sa storeAction] : MTLStoreActionDontCare;
+		_depthNamed = ztex != nil;
+		_stencilNamed = stex != nil;
 	}
-	if (ztex != nil && [za loadAction] == MTLLoadActionClear) {
-		_clearDepth = (float)[za clearDepth];
-		_clearsDepth = YES;
-	}
-	if (stex != nil && [sa loadAction] == MTLLoadActionClear) {
-		_clearStencil = (unsigned)[sa clearStencil];
-		_clearsStencil = YES;
-	}
-	_depthStore = ztex != nil ? [za storeAction] : MTLStoreActionDontCare;
-	_stencilStore = stex != nil ? [sa storeAction] : MTLStoreActionDontCare;
-	_depthNamed = ztex != nil;
-	_stencilNamed = stex != nil;
 	/* (2026-12-12, S2.1) the render target's size when the pass names one (0, Metal's default: the attachments'),
 	 * for the library's metal_mixed_sizes=1 (rwa_draw.render_width / render_height); that pass said when its
 	 * attachments differ in size */
