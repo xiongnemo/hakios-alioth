@@ -1905,7 +1905,8 @@ listen_for_computer(__unused void *arg)
 // registered again by hand (Procursus' `uicache -p`, from /var/jb, which a kit does not have). Forcing a migration
 // instead would run every migrator over the owner's data.
 //
-// Boot-arg sysapps_rescan=1 (off by default: not run on the phone yet): at boot, before the IPAs, a fingerprint of
+// Boot-arg sysapps_rescan=1 (on by default since 2026-12-26, after a run on a kept volume; sysapps_rescan=0 turns it
+// off; the key is read here from kern.bootargs, so the kernel's k40_defaults[] cannot hold it): at boot, before the IPAs, a fingerprint of
 // /Applications -- the sorted names of its applications, each one's top-level entries (a new application, a new
 // .lproj) and its Info.plist's size -- is held against the one the last rescan kept in SYSAPPS_STAMP; when they differ,
 // every /Applications/*.app is registered again as a system application, its plug-ins with it, and the records of an
@@ -2394,8 +2395,10 @@ main(int argc, char *argv[])
 
 			signal(SIGPIPE, SIG_IGN);
 			wait_for_launchservices();
-			/* (2026-12-25) the image's own applications first, when /Applications has changed (off unless 1 or 2) */
-			if ([rescan isEqualToString:@"1"] || [rescan isEqualToString:@"2"]) {
+			/* (2026-12-25) the image's own applications first, when /Applications has changed.
+			 * (2026-12-26) on by default after the kept-volume run (SYSKEPT: 152 registered, home screen whole, names in
+			 * Chinese); without the key = 1; sysapps_rescan=0 turns it off, =2 forces it */
+			if (rescan == nil || [rescan isEqualToString:@"1"] || [rescan isEqualToString:@"2"]) {
 				sysapps_rescan([rescan isEqualToString:@"2"]);
 			}
 			install_dir(@(argv[2]));
