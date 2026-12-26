@@ -1614,18 +1614,102 @@ focaltech_probe(bool verbose)
 
 static struct {
 	bool down, seen;
-	uint32_t x, y;
+	bool contact;                   /* (2026-12-26) an event 2 (contact) read for it since its down */
+	bool slopped;                   /* (touch_slop) it has gone farther than touch_slop from its down once */
+	uint32_t x, y;                  /* where it was last passed on, 0..65535 */
+	uint32_t raw_x, raw_y;          /* (2026-12-26) where the last report read had it, in the chip's units */
+	uint32_t down_raw_x, down_raw_y, area_sent;
+	uint64_t down_at;               /* (micros_now()) */
 } focaltech_contact[FOCALTECH_MAX_TOUCHES];
 
+/*
+ * (2026-12-26, the owner on the stock screen: typing on iOS's keyboard "is not very sensitive, feels like a resistive
+ * screen, it drifts", "when I type fast it gets less responsive"; in Notes "What" came out "Wjat" and "analog" three
+ * times in nine "amalog": half a key to the right, the right thumb's keys) What the fingers did that the driver does not
+ * pass on, said with the status line (touch_stat=N) whenever a finger was down since the last time:
+ *   taps       fingers lifted within 300 ms of their down: how far from the down the lift was, on average and at the
+ *              most, in panel pixels (+ = right, down). iOS's keyboard types the key under the finger as it LIFTS, so a
+ *              contact whose centre wanders while a thumb presses and rolls off moves the tap to the next key
+ *   rollover   downs while another finger was down
+ *   anew       a finger number that was down given a down event again after it had been in contact (event 0 after 2),
+ *              or moved more than touch_jump_px (100) panel pixels from one report read to the next. The chip gives
+ *              a new finger the lowest free number (as far as seen), the line is looked at every 8 ms or more
+ *              (touch_poll_us; 9 ms in fact on 12-26), and a report not read before the next one is gone (the line is
+ *              not held low until it is read: 1430 of 8329 reads on 12-26 were for an edge alone). When one thumb
+ *              lifts and the other lands between two looks, no report read shows the number free, and the new finger
+ *              is taken for the old one moving: iOS sees one touch slide to the second key and lift there, the first
+ *              key lost. (The rate the chip reports at is not measured: "240 a second" in the status line is a label)
+ *   events     the slots read, by their event: down, up, contact, none
+ *   extent     the smallest and largest raw x and y read (the device tree's 8640 x 19200 is what the scaling assumes)
+ *   area       the AREA byte (report[2 + 6*i + 5]) of the fingers' slots: smallest, mean, largest
+ * Boot-args for it, all off by default (written 2026-12-26, not run on the phone yet):
+ *   touch_redown=N   bit 1: a down event for a finger number that is down and has been in contact is a new finger --
+ *                    the one that was down lifted where it was, the new one put down; bit 2: the same for a move of
+ *                    more than touch_jump_px=N panel pixels (default 100, 20..1080) from one report read to the next
+ *                    (a fast swipe can do that too: bit 2 may cut one into two)
+ *   touch_slop=N     a finger stays where it came down until it has gone more than N panel pixels (up to 200) from
+ *                    there once; from then on every move goes on. The chip passes on every wander of the contact's
+ *                    centre; this keeps a tap on the key where it came down
+ *   touch_area=1     each finger's AREA byte goes on before its down and its moves (when it changes) as a
+ *                    HAKIOS_TOUCH_SIZE record: inject.c makes it the digitizer event's major and minor radius
+ *   touch_xoff=N, touch_yoff=N   panel pixels added to every position read (may be negative): a measuring tool only
+ */
+#define FOCALTECH_RAW_PER_PIXEL     8               /* 8640 / 1080 = 19200 / 2400: three bits below the pixel */
+#define FOCALTECH_TAP_US            300000
+static uint32_t touch_redown, touch_jump_px = 100, touch_slop, touch_area;
+static int32_t touch_xoff, touch_yoff;
+static struct {
+	uint32_t taps, tap_far, rollover, anew_event, anew_jump, events[4];
+	int64_t tap_dx, tap_dy;                 /* raw units, summed over the taps */
+	uint32_t min_x, max_x, min_y, max_y;    /* raw, as read */
+	uint32_t area_min, area_max, area_n;
+	uint64_t area_sum;
+} typing = { .min_x = 0xffffffffu, .min_y = 0xffffffffu, .area_min = 0xffffffffu };
+
+static uint32_t
+distance(uint32_t a, uint32_t b)
+{
+	return a > b ? a - b : b - a;
+}
+
+/* (2026-12-26) a finger that was down is up: its tap counted, if it was one */
 static void
-focaltech_contact_update(uint32_t id, uint32_t event, uint32_t x, uint32_t y,
+focaltech_lifted(uint32_t id)
+{
+	int32_t dx, dy;
+
+	if (micros_now() - focaltech_contact[id].down_at > FOCALTECH_TAP_US) {
+		return;
+	}
+	dx = (int32_t)focaltech_contact[id].raw_x - (int32_t)focaltech_contact[id].down_raw_x;
+	dy = (int32_t)focaltech_contact[id].raw_y - (int32_t)focaltech_contact[id].down_raw_y;
+	typing.taps++;
+	typing.tap_dx += dx;
+	typing.tap_dy += dy;
+	typing.tap_far = MAX(typing.tap_far, (uint32_t)MAX(dx < 0 ? -dx : dx, dy < 0 ? -dy : dy));
+}
+
+/* (2026-12-26, touch_area=1) the finger's AREA byte, before its down or a move, when it is not what iOS has */
+static void
+focaltech_post_area(uint32_t id, uint32_t area, bool fresh)
+{
+	if (touch_area != 0 && (fresh || focaltech_contact[id].area_sent != area)) {
+		focaltech_contact[id].area_sent = area;
+		hakios_touch_post(HAKIOS_TOUCH_SIZE, HAKIOS_TOUCH_SIZE_TAG | id, area, 0);
+	}
+}
+
+static void
+focaltech_contact_update(uint32_t id, uint32_t event, uint32_t x, uint32_t y, uint32_t area,
     uint32_t max_report_x, uint32_t max_report_y)
 {
-	static unsigned shown;
+	static unsigned shown, renewed;
+	uint32_t raw_x = x, raw_y = y;
 
 	if (id >= FOCALTECH_MAX_TOUCHES || max_report_x == 0 || max_report_y == 0) {
 		return;
 	}
+	typing.events[event & 3]++;
 	/* (touch_lift=1: only down and contact are a finger on the glass, as the vendor's EVENT_DOWN(); 3 is "none") */
 	if (event == FOCALTECH_EVENT_UP ||
 	    (touch_lift_us != 0 && event != FOCALTECH_EVENT_DOWN && event != FOCALTECH_EVENT_CONTACT)) {
@@ -1633,11 +1717,51 @@ focaltech_contact_update(uint32_t id, uint32_t event, uint32_t x, uint32_t y,
 		if (focaltech_contact[id].down) {
 			focaltech_contact[id].down = false;
 			count_up();
+			focaltech_lifted(id);
 			hakios_touch_post(HAKIOS_TOUCH_UP, id, focaltech_contact[id].x, focaltech_contact[id].y);
 		}
 		return;
 	}
 	seen.touches++;
+	typing.min_x = MIN(typing.min_x, raw_x);
+	typing.max_x = MAX(typing.max_x, raw_x);
+	typing.min_y = MIN(typing.min_y, raw_y);
+	typing.max_y = MAX(typing.max_y, raw_y);
+	typing.area_min = MIN(typing.area_min, area);
+	typing.area_max = MAX(typing.area_max, area);
+	typing.area_sum += area;
+	typing.area_n++;
+	/* (2026-12-26) the same number given to a new finger, the lift between them in a report not read? */
+	if (focaltech_contact[id].down) {
+		bool by_event = event == FOCALTECH_EVENT_DOWN && focaltech_contact[id].contact;
+		bool by_jump = MAX(distance(raw_x, focaltech_contact[id].raw_x), distance(raw_y, focaltech_contact[id].raw_y)) >
+		    touch_jump_px * FOCALTECH_RAW_PER_PIXEL;
+
+		typing.anew_event += by_event;
+		typing.anew_jump += by_jump;
+		if (((touch_redown & 1) && by_event) || ((touch_redown & 2) && by_jump)) {
+			if (renewed++ < 8) {
+				printf("focaltech: finger %u %s at raw %u, %u: a new finger, the one before lifted at raw %u, %u "
+				    "(touch_redown=%u)\n", id, by_event ? "down again after contact" : "jumped", raw_x, raw_y,
+				    focaltech_contact[id].raw_x, focaltech_contact[id].raw_y, touch_redown);
+			}
+			focaltech_contact[id].down = false;
+			count_up();
+			focaltech_lifted(id);
+			hakios_touch_post(HAKIOS_TOUCH_UP, id, focaltech_contact[id].x, focaltech_contact[id].y);
+		}
+	}
+	focaltech_contact[id].raw_x = raw_x;
+	focaltech_contact[id].raw_y = raw_y;
+	focaltech_contact[id].contact |= event == FOCALTECH_EVENT_CONTACT;
+	/* (touch_xoff / touch_yoff, measuring only) */
+	if (touch_xoff != 0 || touch_yoff != 0) {
+		int64_t ox = (int64_t)x + (int64_t)touch_xoff * FOCALTECH_RAW_PER_PIXEL;
+		int64_t oy = (int64_t)y + (int64_t)touch_yoff * FOCALTECH_RAW_PER_PIXEL;
+
+		x = ox < 0 ? 0 : ox > (int64_t)max_report_x - 1 ? max_report_x - 1 : (uint32_t)ox;
+		y = oy < 0 ? 0 : oy > (int64_t)max_report_y - 1 ? max_report_y - 1 : (uint32_t)oy;
+	}
 	switch (flip) {
 	case 1: x = max_report_x - 1 - x; break;
 	case 2: y = max_report_y - 1 - y; break;
@@ -1649,9 +1773,33 @@ focaltech_contact_update(uint32_t id, uint32_t event, uint32_t x, uint32_t y,
 	seen.last_y = y;
 	focaltech_contact[id].seen = true;
 	if (!focaltech_contact[id].down) {
+		for (uint32_t i = 0; i < FOCALTECH_MAX_TOUCHES; i++) {
+			if (i != id && focaltech_contact[i].down) {
+				typing.rollover++;
+				break;
+			}
+		}
 		focaltech_contact[id].down = true;
+		focaltech_contact[id].contact = event == FOCALTECH_EVENT_CONTACT;
+		focaltech_contact[id].slopped = false;
+		focaltech_contact[id].down_raw_x = raw_x;
+		focaltech_contact[id].down_raw_y = raw_y;
+		focaltech_contact[id].down_at = micros_now();
+		focaltech_post_area(id, area, true);
 		hakios_touch_post(HAKIOS_TOUCH_DOWN, id, x, y);
-	} else if (focaltech_contact[id].x != x || focaltech_contact[id].y != y) {
+	} else {
+		/* (touch_slop) held where it came down until it has gone farther once */
+		if (touch_slop != 0 && !focaltech_contact[id].slopped) {
+			if (MAX(distance(raw_x, focaltech_contact[id].down_raw_x), distance(raw_y, focaltech_contact[id].down_raw_y)) <=
+			    touch_slop * FOCALTECH_RAW_PER_PIXEL) {
+				return;
+			}
+			focaltech_contact[id].slopped = true;
+		}
+		if (focaltech_contact[id].x == x && focaltech_contact[id].y == y) {
+			return;
+		}
+		focaltech_post_area(id, area, false);
 		hakios_touch_post(HAKIOS_TOUCH_MOVE, id, x, y);
 	}
 	focaltech_contact[id].x = x;
@@ -1660,6 +1808,33 @@ focaltech_contact_update(uint32_t id, uint32_t event, uint32_t x, uint32_t y,
 		printf("focaltech: finger %u %s at %u, %u\n", id,
 		    event == FOCALTECH_EVENT_DOWN ? "down" : "move", x, y);
 	}
+}
+
+/* (2026-12-26) the lines about typing above, with the status line; LOOK_US: how often the line was looked at in fact */
+static void
+focaltech_typing_say(uint32_t look_us)
+{
+	static uint32_t said_touches;
+	int32_t dx = 0, dy = 0;
+
+	if (seen.touches == said_touches) {
+		return;
+	}
+	said_touches = seen.touches;
+	if (typing.taps != 0) {
+		dx = (int32_t)(typing.tap_dx / (int64_t)typing.taps / FOCALTECH_RAW_PER_PIXEL);
+		dy = (int32_t)(typing.tap_dy / (int64_t)typing.taps / FOCALTECH_RAW_PER_PIXEL);
+	}
+	printf("focaltech: typing so far: %u taps (lifted within %u ms), the lift from the down %d, %d panel pixels on average, "
+	    "%u at the most; %u downs with another finger down; a finger number down given a new finger: %u by a down event "
+	    "after contact, %u by a move over %u pixels in one read (touch_redown=%u, touch_slop=%u)\n", typing.taps,
+	    (unsigned)(FOCALTECH_TAP_US / 1000), dx, dy, typing.tap_far / FOCALTECH_RAW_PER_PIXEL, typing.rollover,
+	    typing.anew_event, typing.anew_jump, touch_jump_px, touch_redown, touch_slop);
+	printf("focaltech: slots read: %u down, %u up, %u contact, %u none; raw x %u..%u, y %u..%u (scaled as 0..%u, 0..%u); "
+	    "AREA %u..%u, mean %u; the line looked at every %u us in fact\n", typing.events[0], typing.events[1],
+	    typing.events[2], typing.events[3], typing.min_x, typing.max_x, typing.min_y, typing.max_y,
+	    (unsigned)TOUCH_MAX_X - 1, (unsigned)TOUCH_MAX_Y - 1, typing.area_n ? typing.area_min : 0, typing.area_max,
+	    typing.area_n ? (uint32_t)(typing.area_sum / typing.area_n) : 0, look_us);
 }
 
 /* Panel size in the FT3680 super-high-resolution reports (device tree x_max/y_max on redwood). */
@@ -1752,7 +1927,7 @@ focaltech_report(const uint8_t *report)
 			}
 			continue;
 		}
-		focaltech_contact_update(id, event, x, y, focaltech_max_x, focaltech_max_y);
+		focaltech_contact_update(id, event, x, y, touch[5], focaltech_max_x, focaltech_max_y);
 	}
 	(void)count;
 	/* Fingers not in this report are up (vendor driver uses a bitmap; we remember explicitly). */
@@ -1760,6 +1935,7 @@ focaltech_report(const uint8_t *report)
 		if (!focaltech_contact[i].seen && focaltech_contact[i].down) {
 			focaltech_contact[i].down = false;
 			count_up();
+			focaltech_lifted(i);
 			hakios_touch_post(HAKIOS_TOUCH_UP, i, focaltech_contact[i].x, focaltech_contact[i].y);
 		}
 	}
@@ -1861,6 +2037,28 @@ focaltech_poll(void)
 			touch_skip_zero = 1;
 			printf("focaltech: touch_skip_zero=1: slots at 0, 0 (not lifts) and reports of zeros left out\n");
 		}
+		/* (2026-12-26, typing) see the comment above FOCALTECH_RAW_PER_PIXEL */
+		PE_parse_boot_argn("touch_redown", &touch_redown, sizeof(touch_redown));
+		touch_redown &= 3;
+		if (PE_parse_boot_argn("touch_jump_px", &value, sizeof(value)) && value >= 20 && value <= 1080) {
+			touch_jump_px = value;
+		}
+		if (PE_parse_boot_argn("touch_slop", &value, sizeof(value)) && value <= 200) {
+			touch_slop = value;
+		}
+		if (PE_parse_boot_argn("touch_area", &value, sizeof(value)) && value == 1) {
+			touch_area = 1;
+		}
+		PE_parse_boot_argn("touch_xoff", &touch_xoff, sizeof(touch_xoff));
+		PE_parse_boot_argn("touch_yoff", &touch_yoff, sizeof(touch_yoff));
+		if (touch_xoff < -540 || touch_xoff > 540 || touch_yoff < -1200 || touch_yoff > 1200) {
+			touch_xoff = touch_yoff = 0;
+		}
+		if (touch_redown != 0 || touch_slop != 0 || touch_area != 0 || touch_xoff != 0 || touch_yoff != 0) {
+			printf("focaltech: touch_redown=%u (a new finger under a number still down: 1 by its down event, 2 by a jump "
+			    "over %u pixels), touch_slop=%u pixels, touch_area=%u, touch_xoff=%d touch_yoff=%d pixels\n", touch_redown,
+			    touch_jump_px, touch_slop, touch_area, touch_xoff, touch_yoff);
+		}
 	}
 	seen.polls++;
 	if (!focaltech_read(FOCALTECH_TOUCH_DATA, report, focaltech_report_len)) {
@@ -1937,6 +2135,7 @@ touch_lift_check(void)
 		if (focaltech_contact[id].down) {
 			focaltech_contact[id].down = false;
 			count_up();
+			focaltech_lifted(id);
 			hakios_touch_post(HAKIOS_TOUCH_UP, id, focaltech_contact[id].x, focaltech_contact[id].y);
 			lifted++;
 		}
@@ -2081,7 +2280,8 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	unsigned idle = 0, idle_looks;
 	uint32_t poll_us = 8000, latency = 0, reads = 0, stat_seconds = 60;
-	uint64_t before = 0, reading = 0;
+	uint64_t before = 0, reading = 0, stat_at = 0;  /* (stat_at, stat_tick: the last status line's time and look) */
+	unsigned stat_tick = 0;
 
 	uint32_t touch_dark_stop = 0;           /* (12-06, below the loop's end) */
 
@@ -2208,6 +2408,18 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 				printf("focaltech: touch_skip_zero=1 so far: %u reports of zeros and %u slots at 0, 0 left out\n",
 				    zero_reports, zero_slots);
 			}
+			/*
+			 * (2026-12-26) the typing lines, with how often the line was looked at in fact: touch_poll_us is the sleep
+			 * between two looks, a read (510 us at 1 MHz) and the timer's lateness come on top (12-26, touch_stat=1:
+			 * the "every second" lines came every 1.12 s, a look every 9 ms)
+			 */
+			uint64_t now = micros_now();
+
+			if (touch_chip == TOUCH_FOCALTECH && stat_at != 0) {
+				focaltech_typing_say((uint32_t)((now - stat_at) / (tick - stat_tick)));
+			}
+			stat_at = now;
+			stat_tick = tick;
 		}
 		/*
 		 * With the display off (hakios_screen_off) a look every TOUCH_DARK_US: a finger then is not drawn after, the

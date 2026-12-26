@@ -28,6 +28,14 @@
  */
 #define HAKIOS_OUTPUT          6
 #define HAKIOS_OUTPUT_USB_LEDS 0x15000000u
+/*
+ * (2026-12-26, boot-arg touch_area=1 only: bsd/dev/hakios.goodix.c) queued, from the touch driver: how big a finger's
+ * contact is, before its down and before a move when that changed. finger = HAKIOS_TOUCH_SIZE_TAG | the finger's number
+ * (the tag: a reader that does not know the record finds no button of that number in it), x = the FocalTech part's
+ * AREA byte as read (0..255), y = 0. inject.c makes it the digitizer event's major and minor radius.
+ */
+#define HAKIOS_TOUCH_SIZE      7
+#define HAKIOS_TOUCH_SIZE_TAG  0x00700000u
 
 #define HAKIOS_BUTTON_LOCK     1       /* the side button */
 #define HAKIOS_BUTTON_VOLUME_UP 2

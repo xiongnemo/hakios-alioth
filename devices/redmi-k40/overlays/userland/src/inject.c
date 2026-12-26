@@ -1401,6 +1401,20 @@ extern void IOHIDEventSetIntegerValue(IOHIDEventRef event, uint32_t field, CFInd
 #define DIGITIZER_FROM_EDGE_TIP         0x800   /* not a change: this finger came in over an edge of the screen */
 #define FIELD_IS_BUILT_IN               0x4
 #define FIELD_DIGITIZER_DISPLAY_INTEGRATED 0xb0019
+/*
+ * (2026-12-26) The contact's size: kIOHIDEventFieldDigitizerBase | 20 and | 21 (IOHIDFamily's IOHIDEventFieldDefs, the
+ * same numbering as IsDisplayIntegrated's 25 above). Apple's controller fills them for every finger; IOHIDFamily's own
+ * IOHIDEvent::digitizerEvent() gives a finger 5 and 5, WebKit's test event generator sets 5 as well. Until now nothing
+ * here set them. Millimetres is a guess (5 mm: a finger's radius), not checked against an iPhone.
+ */
+#define FIELD_DIGITIZER_MAJOR_RADIUS    0xb0014
+#define FIELD_DIGITIZER_MINOR_RADIUS    0xb0015
+/*
+ * (2026-12-26, sys/hakios.input.h) the touch driver's record of a finger's contact size, with touch_area=1 on the
+ * kernel's line: finger = TAG | the finger's number, x = the FocalTech part's AREA byte
+ */
+#define HAKIOS_TOUCH_SIZE               7
+#define HAKIOS_TOUCH_SIZE_TAG           0x00700000u
 
 #define MAX_FINGERS     10
 
@@ -1418,7 +1432,27 @@ extern void IOHIDEventSetIntegerValue(IOHIDEventRef event, uint32_t field, CFInd
 static struct {
 	bool touching, edge;
 	double x, y;
+	uint32_t area;                  /* (touch_area=1) the driver's last HAKIOS_TOUCH_SIZE for it; 0: none yet */
 } fingers[MAX_FINGERS];
+
+/*
+ * (2026-12-26) Boot-arg touch_area=N (default 0: no radius set, as before; written 2026-12-26, not run on the phone yet):
+ *   1  each finger's major and minor radius from the touch driver's AREA byte (the kernel posts it with touch_area=1):
+ *      AREA x touch_area_um=N micrometres (default 100: AREA 50 is 5 mm), 5 mm until the first record
+ *   2  5 mm for every finger, whatever its size (IOHIDFamily's own default for a finger): does a radius at all change
+ *      anything?
+ */
+static int touch_area;
+static unsigned touch_area_um = 100;
+
+static double
+finger_radius(unsigned i)
+{
+	if (touch_area == 1 && fingers[i].area != 0) {
+		return fingers[i].area * touch_area_um / 1000.0;
+	}
+	return 5.0;
+}
 
 static CFNumberRef
 number(int value)
@@ -2018,6 +2052,11 @@ send_touch(IOHIDServiceClientRef screen, const struct hakios_touch *t)
 		    (i == f ? change : 0) | (fingers[i].edge ? DIGITIZER_FROM_EDGE_TIP : 0), fingers[i].x, fingers[i].y, 0,
 		    fingers[i].touching ? 1.0 : 0.0, 0, fingers[i].touching, fingers[i].touching, 0);
 		IOHIDEventSetIntegerValue(finger, FIELD_DIGITIZER_DISPLAY_INTEGRATED, 1);
+		if (touch_area != 0 && fingers[i].touching) {
+			/* (2026-12-26, touch_area=N) the contact's size; a round contact, the chip saying no shape */
+			IOHIDEventSetFloatValue(finger, FIELD_DIGITIZER_MAJOR_RADIUS, finger_radius(i));
+			IOHIDEventSetFloatValue(finger, FIELD_DIGITIZER_MINOR_RADIUS, finger_radius(i));
+		}
 		IOHIDEventAppendEvent(hand, finger, 0);
 		CFRelease(finger);
 	}
@@ -2565,6 +2604,24 @@ input_thread(__unused void *arg)
 			pointer_ctx = !boot_word(arguments, "pointer_ctx=0");
 			/* (2026-12-06) the proximity: off unless prox=1 */
 			prox_wanted = boot_word(arguments, "prox=1");
+			/* (2026-12-26) touch_area=1|2 [touch_area_um=N]: the fingers' radius (see finger_radius()) */
+			touch_area = boot_word(arguments, "touch_area=1") ? 1 : boot_word(arguments, "touch_area=2") ? 2 : 0;
+			for (const char *at = strstr(arguments, "touch_area_um="); at != NULL; at = strstr(at + 1, "touch_area_um=")) {
+				if (at == arguments || at[-1] == ' ') {
+					unsigned long um = strtoul(at + strlen("touch_area_um="), NULL, 10);
+
+					touch_area_um = um >= 10 && um <= 1000 ? (unsigned)um : touch_area_um;
+					break;
+				}
+			}
+			if (touch_area != 0) {
+				say("hakios: input: touch_area=%d: the fingers' major and minor radius %s\n", touch_area,
+				    touch_area == 1 ? "from the driver's AREA byte" : "5 mm each");
+				if (touch_area == 1) {
+					say("hakios: input: touch_area=1: AREA x %u um (touch_area_um), 5 mm until the driver says\n",
+					    touch_area_um);
+				}
+			}
 		}
 		if (prox_wanted) {
 			struct hakios_prox p;
@@ -2630,6 +2687,19 @@ input_thread(__unused void *arg)
 
 		if (bt_hid && t.type >= HAKIOS_BUTTON_DOWN && (t.finger & BTHID_KIND) != 0) {
 			send_bthid(client, &bt_keyboard, &bt_mouse, &t);        /* (not in the lines below: a key is never said) */
+			continue;
+		}
+		if (t.type == HAKIOS_TOUCH_SIZE) {
+			/* (2026-12-26, the kernel's touch_area=1) a finger's contact size, for its next events */
+			static unsigned sizes;
+
+			if ((t.finger & ~0xffu) == HAKIOS_TOUCH_SIZE_TAG && (t.finger & 0xffu) < MAX_FINGERS) {
+				fingers[t.finger & 0xffu].area = t.x;
+				if (sizes++ < 4) {
+					say("hakios: input: finger %u: AREA %u -> radius %.2f mm (touch_area=%d)\n", t.finger & 0xffu, t.x,
+					    touch_area == 1 ? t.x * touch_area_um / 1000.0 : 5.0, touch_area);
+				}
+			}
 			continue;
 		}
 		if (count++ < 4) {
