@@ -2,11 +2,10 @@
 
 [English](boot-args-dev.md) · 中文
 
-平时用手机要设的参数在 [boot-args.zh.md](boot-args.zh.md)。这里的参数是给做移植的人用的：跟踪、测量、分步启动、模拟故障，
-或者试过但没有设成默认的东西。**正常使用手机一个都不需要**，不写就是关的；有些会让手机变慢、故意停住，或者直接回到引导程序。
-哪些生效了，日志开头会写。
+日常设置见 [K40 日常启动参数](boot-args.zh.md)。本页列出 124 个开发和测试参数，供日志跟踪、计时、分步启动和故障模拟使用。
+日常启动无需添加这些参数。部分测试会让手机变慢、停住或返回引导程序。
 
-用法和其他参数一样：生成 payload 之前加到 `devices/redmi-k40/boot.args` 末尾。同一行里有几个参数，或者写着「配合」的，要一起用。
+生成 payload 前，把所需参数追加到 `devices/redmi-k40/boot.args`。如有前置条件，请按表中说明搭配使用。
 
 ## 空闲时少醒
 
@@ -64,7 +63,7 @@
 |---|---|---|---|
 | `cdsp_cached=1` | 1（默认关） | 把新进程的内存和 DSP 为堆申请的页面（apps_mem，ADD_PAGES）映射成可缓存、inner shareable 的内存，和 Android 设备树对计算上下文的标记（`dma-coherent`）一样。默认不可缓存；调用缓冲区、DSP 日志的环形缓冲区和检查 6 的缓冲区保持不变 | 还没在手机上运行过 |
 | `cdsp_msgd=1` | 1，或一个级别过滤值 `0x...`（默认关） | 把 DSP 自己的日志（手机的 shell 及其运行的代码通过 FARF / HAP_debug 输出的消息）以 `cdsp: dsp says: ...` 写进 loader 日志，让 DSP 一侧的失败自己说明原因。进程建立后，请 shell 内置的 adspmsgd 把消息写进我们内存里一个 64 KB 的环形缓冲区（和 Android 的 FastRPC 库的请求方式一样），并打开 RUNTIME 级别；一个线程每 20 ms 读一次。每秒最多打印 25 条、每次运行最多 600 条（其余只计数），每条截到 240 个字符。`1` = 过滤值 0x1f001f（LOW 到 FATAL 各级，含 FastRPC 框架自己的，和 Android 用的一样）；过滤值第 N 位对应 HAP 级别 N | 还没在手机上运行过 |
-| `cdsp_pause=MS` `cdsp_quiet=1` `cdsp_delay=S` | （500）（关）（0） | 每宣布一步后停一下，让日志传到电脑；loader 日志里只写汇总行；根文件系统挂上后再等 S 秒开始 | 还没在手机上运行过 |
+| `cdsp_quiet=1` | 默认关闭 | 启用时，引导程序的日志只收 cDSP 的摘要。每一步的详情仍写入内核日志。 | |
 
 ## 蓝牙键盘和鼠标
 
@@ -77,7 +76,7 @@
 
 | 参数 | 取值 | 作用 | 实测 |
 |---|---|---|---|
-| `otg_debug=1`、`otg_poll_us=N` | 配 `otg=3` | libpayload 说出它在做什么；轮询间隔（500–20000 µs，默认 2000） | |
+| `otg_debug=1` | 配 `otg=3` | 打印 libpayload 的 USB 主机操作。 | |
 | `usbmsc_quiet=1` | 1（关） | 测 USB 硬盘掉线：盘枚举后 2 秒内不发命令，不发 START STOP UNIT，已挂上的盘每 10 秒（而不是每秒）检查一次，GPT 的分区项一次读完（挂载时约 7 次读而不是 134 次）；还没变成盘就掉了的设备会打出来 | 2026-12-06 写好，还没在手机上跑过 |
 
 ## 数据保存（iOS 的数据放在 Android 的 DSU 里）
@@ -107,7 +106,7 @@
 |---|---|---|---|
 | `metal_draw_phases=1` | 1（关） | Metal，诊断用：看一次绘制的处理器时间花在哪里。命令缓冲运行期间每 2 秒（开不开 metal_stats=1 都一样）打一行 `stats: draw phases:`，给出绘制次数和平均每次绘制的微秒数：驱动调用编译库之前自己做的部分（收集这次绘制的参数）、这次调用，以及库里面的各个阶段——管线第一次绘制等着色器编译完、绘制的检查、绑定检查、帧缓冲、固定状态（视口、混合、深度/模板、光栅化、裁剪框、着色器）、顶点缓冲区、各阶段的资源和常量缓冲区、着色器缓冲区/图像/采样视图/采样器、freedreno 的 `draw_vbo`、清除和其余部分——还有锁和调用本身另外花的时间。为了 Yamanote Rush 的帧率：metal_stats=1 显示库里每次绘制要 55–85 微秒，而每秒 60 帧只留出大约 20 微秒。它给编译库设置 HAKIOS_METAL_DRAW_PHASES=1；开着时每次绘制多读大约 20 次时钟 | 2026-12-23 写好；还没在手机上跑过 |
 | `metal_memoryless_pool=1` | 1（关） | Metal：一个 memoryless 纹理释放时，它的内存留下来，给下一个同样形状（格式、尺寸、采样数、用途）的 memoryless 纹理用，而不是再向库（Mesa）要一个新纹理——最多留 4 个、256 MB，2 秒没人用就放掉，内存紧张时立刻全部放掉。Apple 地图一遍又一遍地新建 memoryless 的 4 倍多重采样 1125x2436 颜色目标和深度/模板目标，在苹果的 GPU 上不花什么，在这里每次都是一个新纹理（光颜色那个就约 42 MB 内存）：`stats: ca:` 行里的 "memoryless textures given memory so far"——这是累计交出去的内存，不是当前占用的，也不是内核新分配的（大部分由 Mesa 的 buffer 缓存再交出去；内核新分配多少看它的 `HakiosGPU: buffers` 行）——几分钟里从 2,927 MB 涨到 141,472 MB（[issue #11](https://github.com/xiongnemo/hakios-alioth/issues/11)）。开了以后，最早的几个释放之后这个累计数就不再涨；`metal_stats=1` 时多一行 `stats: memoryless pool:`（多少个用了留下的内存、少分配了多少 MB、池里现在留着什么） | 2026-12-22 写好；2026-12-24 手机上（Apple 地图，9 分钟，标准地图和卫星图都看了，`metal_stats=1`）：按设计工作——累计数从 132 MB 涨到 2,724 MB（没有这个池时、在早一点的版本上，同样 9 分钟从 2,013 MB 涨到 86,985 MB，而且画得更少），2,952 个纹理用了留下的内存，两种地图都画得对。但内核的 `HakiosGPU: buffers` 行显示，开不开它内核新分配的 buffer 一样多（9 分钟里 711 个对 675 个，所有程序合计），地图每个 buffer 的耗时也没有变好（encode 7.0 对 6.7 毫秒，GPU 4.6 对 4.9 毫秒）：Mesa 的 buffer 缓存本来就在重复使用这些内存。保持关闭：量得到的东西没有一项变好。在这块 GPU 上 memoryless 纹理本来就需要真内存（见 `metal_ds_real`） |
-| `metal_fd_magic=名字=值[:名字=值...]`、`metal_fd_regs=0x寄存器=值[:0x寄存器=值...]` | （关） | Metal，查 GPU 卡死用的测试开关：`metal_fd_magic` 按名字替换 freedreno 里 GPU 的一些"magic"寄存器值（`PC_POWER_CNTL`、`PC_MODE_CNTL`、`VPC_DBG_ECO_CNTL`、`SP_DBG_ECO_CNTL`、`HLSQ_DBG_ECO_CNTL`、`SP_CHICKEN_BITS` 等，这些值抄自高通的驱动，大多不知道含义）；`metal_fd_regs` 在每个命令流的固定状态最后写最多 16 个 GPU 寄存器（偏移按 Mesa 的 a6xx.xml）。每个被替换的值都会写到控制台。写错的值可能让 GPU 卡死（内核会把它复位）。为 Yamanote Rush 的卡死而写（A650 图元流里顶点和片段互相等待），不用重新编译就能试寄存器的值 | 2026-12-24 在手机上跑过（Yamanote Rush，每次 30-50 分钟）：替换的值会显示在控制台；`PC_MODE_CNTL=0xf`（50 分钟 0 次卡死，之后设成默认 17 分钟卡 2 次）和 `PC_MODE_CNTL=0x9f`（30 分钟卡 1 次）都没止住卡死 |
+| `metal_fd_regs=0x寄存器=值[:0x寄存器=值...]` | 默认关闭 | 每条命令流设置完固定状态后，按 Mesa 的 `a6xx.xml` 偏移写入最多 16 个寄存器。错误的值可能导致 GPU 挂起。 | |
 | `metal_loop_cap=N` | N 圈，1 = 1024（关） | Metal，诊断用：着色器的每个循环一共转满 N 圈就退出（每次调用一个计数器，所以嵌套的循环也会一起退出；`HAKIOS_AIR_LOOP_CAP`，air_finalize.c）。被截断的像素画面是错的，但这一帧能画完，不会把 GPU 卡死。为 Yamanote Rush 的卡死而写：它的卡死报告（RBBM_STATUS 0xe59485 / 0xe594a5）里着色器处理器忙，纹理单元、UCHE 和内存都闲着——是一个不碰内存的着色器在空转——而 URP 的 Forward+ 光源循环（两个 YR/Toon 变体里都有）只有读到正常的 zbin 头才会结束。编译器能证明圈数小于 N 的循环不加检查 | 2026-12-23 写好（电脑上的 ir3_compiler：YR/Toon 8487 -> 8517 条指令，2 处检查）；2026-12-23 手机上（lcap2 轮，Yamanote Rush 停在车站）：照样卡死，卡在命令流里和不开时一样的位置——卡死不是一个转不完的着色器循环 |
 | `metal_draw_mark=1` | 1（关） | Metal，诊断用：每个绘制离开渲染后端时，GPU 把它的标记（freedreno 的批次号和绘制号）写进上下文控制缓冲区的一个字（RB_DONE_TS；`HAKIOS_FD_DRAW_MARK`，tools/mesa/metal/fd6-draw-mark.patch），所以这个字停在最后一个画完的绘制上。配合 `hkdrm_rd=NAME`，这个字会存进捕获文件，并在 GPU 卡住时的 late 副本里重新读一次：它后面的那个绘制就是 GPU 卡住的那个。每个绘制一个事件，每个 bin 都重放 | 2026-12-23 写好（补丁和整套补丁一起打到 Mesa 25.0.7 上，电脑上编译过 fd6_draw.cc）；还没在手机上跑过 |
 | `metal_ubwc_clear=1` | 1（关） | Metal：用 UBWC 压缩的新纹理在建好时就清掉压缩标志，而不是等到 GPU 第一次写它。freedreno（25.0.7）本来就会在第一个写这个新压缩纹理的 batch 之前清掉标志——在那个 batch 的 tile 加载之前，所以加载新纹理的 pass 没问题。没写过就先读（采样、`-getBytes:`、从它复制）就不行了：读到的是内存上一个使用者留下的标志。开了以后，驱动在纹理建好时写它一次——GPU 的 2D 引擎把第一个 texel 写成零，一次提交——freedreno 为这次写清掉标志。只对 GPU 报告为压缩的纹理；从不碰 IOSurface 导入的纹理。`metal_zero_new`（默认开）会把每张新纹理整个清零，标志也在内，所以这个参数在 `metal_zero_new=0` 时才有用 | 2026-12-23 写好；还没在手机上跑过 |
