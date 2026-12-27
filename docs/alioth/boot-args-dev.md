@@ -7,6 +7,11 @@ for tracing, timing, staged startup and fault simulation. Some tests slow the ph
 
 Append the arguments you need to `devices/redmi-k40/boot.args` before building the payload. Check the tables for prerequisites.
 
+Two retained checks are outside the 124 entries. Both default to off. `speaker_probe=1` reads speaker
+registers and `2` also queries the amplifier IDs over I²C. `test_hang` tests loader recovery.
+At a matching boot checkpoint numbered 17 or higher the kernel disables interrupts and waits
+indefinitely. Leave it unset for normal boots.
+
 ## Fewer wakeups at rest
 
 | boot-arg | values (default: off) | what it does | measured |
