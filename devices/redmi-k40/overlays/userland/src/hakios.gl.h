@@ -32,8 +32,7 @@ int hakios_gl_copy(struct hakios_gl *gl, unsigned renderbuffer, unsigned texture
 
 /*
  * (the K40's, W11 A3) A frame of the window server's has ended (its glFlush done): for the library's own counts per
- * frame -- freedreno's flush diagnostic, boot-arg gl_flush_why -- and the frame the library's gl_reopen_sysmem looks
- * at. Nothing when both are off.
+ * frame -- freedreno's flush diagnostic, boot-arg gl_flush_why -- and the split batches resumed in system memory.
  */
 void hakios_gl_frame_done(void);
 

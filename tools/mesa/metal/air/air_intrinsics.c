@@ -122,12 +122,12 @@ simd_reduction(const char *op, bool is_float, bool is_signed, nir_op *rop, unsig
 }
 
 /*
- * -- (W10 P3.5) metal_simd32=1: METAL'S 32-LANE SIMD-GROUP, EXACTLY ---------------------------------------------
+ * -- (W10 P3.5) SIMD32 grouping: METAL'S 32-LANE SIMD-GROUP, EXACTLY ---------------------------------------------
  *
  * Apple's GPUs all have 32-lane SIMD-groups, and Apple's own code has the 32 written in (tools/air/ci/simd-audit.py
  * lists 58 kernels of the corpus: Core Image's _ci_writeSIMD_420, ACT's icp_pass_* -- an xor tree from 16, then
  * simd_is_first, which on a 64-lane wave sums each half and keeps the first). The Adreno 650 has no 32-lane mode: ir3
- * runs a kernel's waves at 64 or 128 lanes (a6xx THREAD64 / THREAD128). With boot-arg metal_simd32=1
+ * runs a kernel's waves at 64 or 128 lanes (a6xx THREAD64 / THREAD128). With SIMD32 grouping
  * (air_simd32_width) a kernel's SIMD-group is a 32-ALIGNED CLUSTER OF THE WAVE instead -- consecutive threads, as ir3
  * dispatches a kernel's threads linearly and llvmpipe does too -- K = air_ctx.simd_lanes lanes (32; a narrower K
  * only in the software screen's tests), and every SIMD-group function is taken over the lane's own cluster:
@@ -160,7 +160,7 @@ void
 air_simd32_stage_note(struct air_ctx *c)
 {
    if (air_simd32_width() && !c->simd_clustered && c->nir->info.stage != MESA_SHADER_COMPUTE)
-      air_note(c, "metal_simd32=1 applies to kernels only: this %s shader's SIMD-group functions and values are "
+      air_note(c, "SIMD32 grouping applies to kernels only: this %s shader's SIMD-group functions and values are "
                   "taken over the implementation's SIMD-group, as with the switch off (an Adreno 650 vertex or fragment "
                   "shader has no lane number: no getfiberid on an a6xx gen3, and ir3 makes its group one lane)",
                gl_shader_stage_name(c->nir->info.stage));
@@ -901,7 +901,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
               !strcmp(op, "get_simdgroup_size")) {
       /* (W10 P3.2) and get_simdgroup_size -- what the plain simd_shuffle_and_fill_down / _up pass as their modulo
        * (metal_simdgroup: `__metal_get_simdgroup_size(ushort())`), an i16: the width at the call's own */
-      /* (W10 P3.3) a simd32 module's group is 32 lanes (air_ctx.simd32); (W10 P3.5) a kernel's with metal_simd32=1
+      /* (W10 P3.3) a simd32 module's group is 32 lanes (air_ctx.simd32); (W10 P3.5) a kernel's with SIMD32 grouping
        * the cluster's K (air_ctx.simd_lanes) */
       r = c->simd_lanes ? nir_imm_int(&c->b, c->simd_lanes) : nir_load_subgroup_size(&c->b);
       if (air_nir_bit_size(c, in->base.type) != r->bit_size)
@@ -923,7 +923,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
        * defined order in Metal or in NIR, so nothing here could be checked
        * bit-exactly even on the phone.
        */
-      /* (W10 P3.5) with metal_simd32=1 over the lane's cluster of K (air_ctx.simd_clustered): one a cluster */
+      /* (W10 P3.5) with SIMD32 grouping over the lane's cluster of K (air_ctx.simd_clustered): one a cluster */
       if (c->simd_clustered)
          r = s32_scan(c, a[0], is_float ? nir_op_fadd : nir_op_iadd, 0);
       else
@@ -934,7 +934,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
        * reduce_op_to_ir3 serves add, mul, min, max -- signed, unsigned, float -- and, or, xor; clustered reduces and
        * the scans are lowered by ir3 itself): simd_product/min/max/and/or/xor over the group, quad_* over the four
        * lanes of a quad (cluster 4, exact on any width), simd_prefix_{inclusive,exclusive}_{sum,product}. The group
-       * is this implementation's (64 or 128 lanes), as for simd_sum. (W10 P3.5) With metal_simd32=1 the lane's
+       * is this implementation's (64 or 128 lanes), as for simd_sum. (W10 P3.5) With SIMD32 grouping the lane's
        * cluster: the reductions and the scans one a cluster (s32_scan). */
       if (!cluster && c->simd_clustered)
          r = s32_scan(c, a[0], rop, scan);
@@ -946,7 +946,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
          r = nir_reduce(&c->b, a[0], .reduction_op = rop, .cluster_size = cluster);
    } else if (!strcmp(op, "simd_broadcast") && argc >= 2) {
       /* (the K40's, 11-16) one lane's value, the lane named by the (uniform) second argument; (W10 P3.5) with
-       * metal_simd32=1 that lane of the lane's own cluster (s32_read) */
+       * SIMD32 grouping that lane of the lane's own cluster (s32_read) */
       if (c->simd_clustered) {
          nir_def *l = nir_iand_imm(&c->b, nir_u2u32(&c->b, a[1]), c->simd_lanes - 1);
          nir_def *const idx[S32_CLUSTERS] = { l, l, l, l };
@@ -955,7 +955,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
          r = nir_read_invocation(&c->b, a[0], nir_u2u32(&c->b, a[1]));
       }
    } else if (!strcmp(op, "simd_shuffle_xor") && argc >= 2) {
-      /* (W10 P3.5) with metal_simd32=1 the mask's low bits: lane ^ mask stays in the cluster (below K, the same) */
+      /* (W10 P3.5) with SIMD32 grouping the mask's low bits: lane ^ mask stays in the cluster (below K, the same) */
       r = nir_shuffle_xor(&c->b, a[0], c->simd_clustered ? nir_iand_imm(&c->b, nir_u2u32(&c->b, a[1]),
                                                                         c->simd_lanes - 1)
                                                          : nir_u2u32(&c->b, a[1]));
@@ -966,12 +966,12 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       nir_def *base = nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), ~3u);
       r = nir_shuffle(&c->b, a[0], nir_ior(&c->b, base, nir_iand_imm(&c->b, nir_u2u32(&c->b, a[1]), 3)));
    } else if (!strcmp(op, "simd_is_first")) {
-      /* (W10 P3.5) with metal_simd32=1 the first active lane of the cluster: its bit the lowest of the cluster's */
+      /* (W10 P3.5) with SIMD32 grouping the first active lane of the cluster: its bit the lowest of the cluster's */
       r = c->simd_clustered ? nir_ieq(&c->b, s32_pos(c), nir_find_lsb(&c->b, s32_vote(c, nir_imm_true(&c->b))))
                             : nir_elect(&c->b, 1);
    } else if ((!strcmp(op, "simd_shuffle_down") || !strcmp(op, "simd_shuffle_up")) && argc >= 2 &&
               c->simd_clustered) {
-      /* (W10 P3.5) with metal_simd32=1 inside the cluster */
+      /* (W10 P3.5) with SIMD32 grouping inside the cluster */
       r = s32_shift(c, a[0], nir_u2u32(&c->b, a[1]), !strcmp(op, "simd_shuffle_down"));
    } else if ((!strcmp(op, "simd_shuffle_down") || !strcmp(op, "simd_shuffle_up")) && argc >= 2) {
       /* (the K40's) Metal's simd_shuffle_down / _up: the value of the lane delta above / below,
@@ -1581,7 +1581,7 @@ simd_more_op(struct air_ctx *c, const struct air_inst *in, const struct air_name
    bool is_float = in->base.type && air_type_is_float(air_type_scalar(in->base.type));
    nir_def *r = NULL;
 
-   /* (W10 P3.5) with metal_simd32=1 over the lane's cluster of K ("metal_simd32" above): the fill and rotate shuffles
+   /* (W10 P3.5) with SIMD32 grouping over the lane's cluster of K ("SIMD32 grouping" above): the fill and rotate shuffles
     * inside it (the plain fill's modulo the cluster's K), the votes the cluster's K bits in the low bits -- no kernel
     * held to one 64-lane wave for them -- and all() / any() of a vote over those bits */
    if (c->simd_clustered && !strncmp(op, "simd_", 5)) {
@@ -1746,11 +1746,11 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
    /* (W10 P3.3) in a simd32 module (air_ctx.simd32: it uses simdgroup_matrix / simdgroup_async_copy) the SIMD-group
     * is a 32-lane cluster of ir3's wave; the simd_* functions here are taken over the whole wave and are not
     * clustered to 32 lanes yet -- refused by name rather than answered over the wrong lanes (the quad ones are
-    * four lanes either way). None of the corpus's matrix kernels calls one. (W10 P3.5) With metal_simd32=1 they are
+    * four lanes either way). None of the corpus's matrix kernels calls one. (W10 P3.5) With SIMD32 grouping they are
     * clustered (air_ctx.simd_clustered), there as in every kernel. */
    if (c->simd32 && !c->simd_clustered && !strncmp(op, "simd_", 5) && strcmp(op, "simd_is_helper_thread"))
       return air_error(c, "intrinsic: air.%s in a module on Metal's 32-lane SIMD-group (it uses simdgroup_matrix "
-                          "or simdgroup_async_copy), which only boot-arg metal_simd32=1 clusters to 32 lanes", op);
+                          "or simdgroup_async_copy), which only SIMD32 grouping clusters to 32 lanes", op);
    if (!strncmp(op, "simd_", 5) && strcmp(op, "simd_is_helper_thread"))
       air_simd32_stage_note(c);
 
@@ -1772,7 +1772,7 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
    if (in->num_operands > 1 && !a0)
       return false;
 
-   /* (W10 P3.5) with metal_simd32=1 over the lane's cluster ("metal_simd32" above): every active lane of it votes
+   /* (W10 P3.5) with SIMD32 grouping over the lane's cluster ("SIMD32 grouping" above): every active lane of it votes
     * true (none votes false), some lane does; its first active lane's value; a lane of it by number */
    if (c->simd_clustered && a0 && (!strcmp(op, "simd_all") || !strcmp(op, "simd_any") ||
                                    !strcmp(op, "simd_broadcast_first") ||

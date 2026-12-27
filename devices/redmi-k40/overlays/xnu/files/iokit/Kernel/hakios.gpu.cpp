@@ -58,7 +58,7 @@ void hakios_gpu_unmap(uint64_t address, uint64_t size);
 void hakios_gpu_to_memory(void * start, uint64_t size);
 void hakios_gpu_from_memory(void * start, uint64_t size);
 uint32_t hakios_gpu_submit(const uint64_t * addresses, const uint32_t * words, uint32_t count);
-/* a client's own address space (boot-arg gpu_spaces=1; NULL: the shared one) */
+/* a client's own address space (NULL for the shared one) */
 void * hakios_gpu_space_new(void);
 void hakios_gpu_space_free(void * space);
 bool hakios_gpu_map_in(void * space, uint64_t address, uint64_t phys, bool read_only);
@@ -278,33 +278,22 @@ static struct {
 	uint64_t irq_missed_late;               /* ... how late the looks came after their deadlines, together */
 	uint32_t push_n[4];                     /* (11-19) surfaces pushed for: the seed moved, mapped here, written, interval */
 	uint64_t push_bytes[4];                 /* ... and their bytes */
-	uint32_t gpuonly_skips;                 /* (11-19) interval pushes left out for surfaces said GPU-only (gpu_push_gpuonly) */
+	uint32_t gpuonly_skips;                 /* (11-19) interval pushes left out for surfaces said GPU-only */
 	uint64_t gpuonly_bytes;
-	uint32_t wrapped;                       /* (11-19) surfaces around a program's memory made GPU buffers (gpu_wrap=1) */
+	uint32_t wrapped;                       /* (11-19) surfaces around a program's memory made GPU buffers */
 	uint32_t freed;                         /* (11-19) buffers given back (freeBuffer), and the time in it, the lock held */
 	uint64_t freeing;
 	uint32_t scan_held, scan_gave_up;       /* (11-19, fb_swap_async) submissions held for the surface on the panel */
 	uint64_t scan_holding;                  /* ... and for how long together (processor's clock) */
 } gGPUStat;
 static uint64_t gIrqSeen, gIrqEmptySeen;        /* (11-19) the interrupt's counts at the last 5-s line */
-static TUNABLE(uint32_t, gInvalScan, "gpu_inval_scan", 0);
 /*
- * (the K40's, 11-17) Test roads for the cache pass of a submission (submit()). It pushes a surface's every line out of
- * this processor's cache when its seed moved, when this program has the buffer mapped, when it was last pushed
- * gpu_push_ms ago or more -- and whenever the submission names it for WRITING. freedreno names every buffer for
- * reading and writing alike, so that last reason is every submission: 3-3.5 MB pushed a submission while Flutter
- * animates, 94-162 us each, 215-370 ms of the submitting threads' time every 5 s (rounds b12/b13), for surfaces only
- * the GPU writes -- a drawable, CoreAnimation's frames -- whose lines this processor never dirtied.
- * gpu_push_write=0: naming a surface for writing is no reason by itself. gpu_push_ms=N: the again-interval.
+ * Push a mapped buffer again, or one whose seed moved or interval expired.
+ * Freedreno naming it for writing alone does not dirty a CPU cache line.
  */
-static TUNABLE(uint32_t, gPushWrite, "gpu_push_write", 0);         /* (12-02: the daily line's value, now the default) */
 static TUNABLE(uint32_t, gPushAgainMs, "gpu_push_ms", GPU_PUSH_AGAIN_MS);
-/* (11-19) the interval rule left out for surfaces said GPU-only (MiniIOSurface.h gpu_only; submit() says why) */
-static TUNABLE(uint32_t, gPushGPUOnly, "gpu_push_gpuonly", 1);     /* (12-02: the daily line's value, now the default) */
-/* (11-19) a surface around a program's memory made a GPU buffer when its rows and start allow (surfaceBuffer()) */
-static TUNABLE(uint32_t, gWrapImport, "gpu_wrap", 1);              /* (12-02: the daily line's value, now the default) */
 /*
- * (11-19) ... and its own interval: census c6 (gpu_wrap=1) moved the compositor's cost from copying and hashing those
+ * (11-19) ... and its own interval: census c6 moved the compositor's cost from copying and hashing those
  * surfaces to pushing them -- 3-5 GB in 5 s in home flicks, Control Center and the app switcher on the 4 ms rule. They
  * are pictures (decoded images, the apps' snapshots) seldom drawn again; one drawn again without a seed shows that
  * much later at most. 0: gpu_push_ms's.
@@ -522,9 +511,8 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 			 * Not for a surface in a scan-out slot: that memory is write-combined wherever it is mapped (here and
 			 * in every program, MiniIOSurface.cpp), so no processor's cache holds a line of it, and the 170,000
 			 * lines of a display-sized one were gone through on the way of every frame to the panel.
-			 * Boot-arg gpu_inval_scan=1: as before.
 			 */
-			invalidate = surface->scanPhys == 0 || gInvalScan;
+			invalidate = surface->scanPhys == 0;
 			surface->gpu_written = false;
 		}
 		IOLockUnlock(gGPULock);
@@ -857,7 +845,7 @@ class HakiosGPUUserClient : public IOUserClient
 	uint32_t                fLeftCount;
 	struct gpu_kept         fKept[GPU_KEPT];
 	uint64_t                fKeptBytes;
-	void *                  fSpace;                 /* its own GPU address space; NULL (gpu_spaces=0): the shared one */
+	void *                  fSpace;                 /* its own GPU address space; NULL: the shared one */
 	uint32_t                fFlushes;               /* (gpu_fixes 0x01) submissions that pushed buffers out of the cache (never 0) */
 	uint32_t                fLastFence;             /* (gpu_fixes 0x02) this client's last submission (0: none yet) */
 	bool                    fClosed;                /* (gpu_fixes 0x08) clientClose() gives everything back: nothing more is made
@@ -975,7 +963,7 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 			if (b->surface == NULL) {
 				b->memory->retain();
 			} else if (b->surface->client != NULL && b->surface->scanPhys == 0) {
-				/* (11-19, gpu_wrap=1: the GPU reads a program's memory, held in place by the surface: the surface is kept
+				/* (11-19: the GPU reads a program's memory, held in place by the surface: the surface is kept
 				 * for good, so that the memory under it stays held while the GPU may still read it) */
 				b->surface = NULL;
 			} else {
@@ -1071,7 +1059,7 @@ HakiosGPUUserClient::clientClose(void)
 		/*
 		 * (gpu_fixes 0x08) Closed before anything is given back, not after: the waits here and in freeBuffer() let go of the
 		 * lock, and a call on its way that took it then would put its buffer into a place already passed, which nobody gave
-		 * back -- wired pages, GPU addresses and a surface held for good (and with gpu_spaces=1 into the shared space, this
+		 * back -- wired pages, GPU addresses and a surface held for good (and into the shared space, this
 		 * client's being freed below). Nothing is put into the table once this is set (newBuffer, gemNew), nothing more
 		 * is kept (keep), and its calls are refused (externalMethod, clientMemoryForType).
 		 * from oosexgang/hakios-xnu-kernel common 51fc677c: gpu: a client closed makes nothing more; and b12ed454
@@ -1493,14 +1481,14 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 		return kIOReturnNotFound;
 	}
 	/*
-	 * (11-19, boot-arg gpu_wrap=1) ... unless it begins on a 4 KB boundary (the GPU's pages: this kernel's are 16 KB,
+	 * (11-19) ... unless it begins on a 4 KB boundary (the GPU's pages: this kernel's are 16 KB,
 	 * so a 16 KB page's 4, 8 and 12 KB marks are boundaries too) and its rows are a multiple of 64 bytes (what freedreno
 	 * takes): census c4 found 13 of the 22 refused so -- the home screen's 87x87 icons, and the 1326 x 1160 / 1326 x 1326
 	 * pictures of the app switcher, which the compositor copied and hashed every frame. The GPU then reads the program's
 	 * memory in place (held by the surface for its life, prepare()d where it was made, MiniIOSurface.cpp), read-only
 	 * if that is how it was held; submit()'s cache pass pushes it like any other surface (the seed, the interval).
 	 */
-	if (s->client != NULL && s->scanPhys == 0 && gWrapImport && (s->clientAddress & 4095) == 0 &&
+	if (s->client != NULL && s->scanPhys == 0 && (s->clientAddress & 4095) == 0 &&
 	    s->info.bytesPerRow % 64 == 0 && s->info.planeCount == 0) {
 		uint64_t wsize = ((uint64_t) s->info.allocSize + 4095) & ~4095ULL;
 		uint32_t wflags = s->client->getDirection() == kIODirectionOut ? MSM_BO_GPU_READONLY : 0;
@@ -1735,8 +1723,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	/*
 	 * (gpu_fixes 0x01) A buffer named again in the same submission is not pushed out again: one buffer the program has
 	 * mapped (pushed every time) named 8192 times would be 8192 pushes of up to 256 MB, with the lock every program's GPU
-	 * work waits for held all along. Marked when it is pushed, so a later naming of it that would push it on its own
-	 * (gpu_push_write=1 and named for writing) still finds it pushed.
+	 * work waits for held all along. Mark it when pushed.
 	 * from oosexgang/hakios-xnu-kernel common d502c6c7: gpu: a buffer named more than once in a submission is pushed out
 	 * of the cache once (one named 8192 times held every program's GPU work for terabytes of cache pushes)
 	 */
@@ -1762,24 +1749,22 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			continue;
 		}
 		if (b->surface != NULL) {
-			/* (11-19) less the moves that said a GPU drew the pixels (MiniIOSurface.h drawn_moves, eagl.c gl_drawn_seed):
+			/* (11-19) less the moves that said a GPU drew the pixels (MiniIOSurface.h drawn_moves, eagl.c):
 			 * no processor wrote those, nothing of them is in a cache. (Read apart, a move between the two reads only
 			 * pushes once too often.) */
 			uint32_t seed = b->surface->shared()->seed - b->surface->drawn_moves;
-			/* (11-19) a surface around a program's memory, a GPU buffer since gpu_wrap=1: gpu_wrap_ms's interval */
+			/* (11-19) a surface around a program's memory, a GPU buffer using gpu_wrap_ms's interval */
 			uint64_t again_here = b->surface->client != NULL && wrapAgain != 0 ? wrapAgain : again;
 
-			if (seed == b->seed && !b->seen && began - b->pushed < again_here &&
-			    (!gPushWrite || !(bos[i].flags & MSM_SUBMIT_BO_WRITE))) {
+			if (seed == b->seed && !b->seen && began - b->pushed < again_here) {
 				continue;
 			}
 			/*
-			 * (11-19, boot-arg gpu_push_gpuonly=1) A surface said to be touched by GPUs alone (MiniIOSurface.h gpu_only: a
+			 * (11-19) A surface said to be touched by GPUs alone (MiniIOSurface.h gpu_only: a
 			 * CAMetalLayer drawable, said by libhakios.metal) has no writer that keeps quiet: the interval is for those,
 			 * and is not its reason. Its seed moving and this program mapping it still are.
 			 */
-			if (gPushGPUOnly && b->surface->gpu_only && seed == b->seed && !b->seen &&
-			    (!gPushWrite || !(bos[i].flags & MSM_SUBMIT_BO_WRITE))) {
+			if (b->surface->gpu_only && seed == b->seed && !b->seen) {
 				gGPUStat.gpuonly_skips++;
 				gGPUStat.gpuonly_bytes += b->size;
 				continue;

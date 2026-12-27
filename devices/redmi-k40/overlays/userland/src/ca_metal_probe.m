@@ -1671,7 +1671,7 @@ surface_copy(IOSurfaceRef surface)
 /*
  * freedreno's and ir3's switches in the environment before the Metal arm (env_before), so that the OpenGL ES arm's Mesa
  * reads what backboardd's would -- the gl_* boot-args as libhakios.gl sets them -- and not what the Metal driver set
- * for its own Mesa (metal_ir3_threads' HAKIOS_IR3_THREADS, metal_nodefer's HAKIOS_FD_NODEFER, FD_MESA_DEBUG ...)
+ * for its own Mesa (metal_ir3_threads' HAKIOS_IR3_THREADS, FD_MESA_DEBUG ...)
  */
 extern char **environ;
 static char **env_before;

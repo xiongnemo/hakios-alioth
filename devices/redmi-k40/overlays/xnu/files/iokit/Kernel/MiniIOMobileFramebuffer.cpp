@@ -79,7 +79,6 @@ extern "C" uint64_t alioth_panel_frame_ns(void);
 extern "C" void alioth_scan_source(uint64_t phys, uint32_t w, uint32_t h, uint32_t stride);
 extern "C" uint32_t alioth_panel_line(void);
 extern "C" void alioth_pcc_set(const int32_t m[3][3], const int32_t c[3], int on);
-extern "C" void alioth_pcc_test(unsigned mode);
 extern "C" void hakios_gpu_to_memory(void * start, uint64_t size);
 extern "C" void hakios_gpu_scan_guard(uint32_t sid);    /* iokit/Kernel/hakios.gpu.cpp: fb_swap_async's guard (0: none) */
 extern "C" uint64_t gPhysBase, gPhysSize;       /* (osfmk/arm: the physical memory XNU has) */
@@ -212,11 +211,10 @@ static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 2);
  */
 static TUNABLE(uint32_t, gThreads, "fb_threads", 3);
 /*
- * Boot-arg fb_bind=0: the helpers run wherever the scheduler puts them. By default the first three are
+ * The first three helpers are
  * bound to XNU's cpus 1-3 (the A77s; cpu 0 is the prime A77, cpus 4-6 the A55s): woken, a helper left
  * to the scheduler often started only once the presenter had scaled most of the frame alone (~9 ms).
  */
-static TUNABLE(uint32_t, gBind, "fb_bind", 1);
 extern "C" processor_t thread_bind(processor_t processor);
 extern "C" processor_t cpu_to_processor(int cpu);
 extern "C" unsigned int processor_count;
@@ -591,57 +589,6 @@ IOMobileFramebuffer::aliothFlipStart(void)
 	    a, b, a == b ? "same" : "DIFFERENT", c, c != a ? "different" : "SAME", d, t1 && t2 ? "taken" : "NOT TAKEN",
 	    pass ? "the display engine reads our buffers: frames are flipped" : "no flips");
 	alioth_flip_misr_off();
-	if (pass) {
-		uint32_t pcc_test = 0;
-
-		/* (boot-arg pcc_test=1/2: is DSPP_0's colour correction in this path, and in which numbers -- alioth_dsi.c) */
-		if (PE_parse_boot_argn("pcc_test", &pcc_test, sizeof(pcc_test)) && pcc_test != 0 && pcc_test != 3) {
-			alioth_pcc_test(pcc_test);
-		}
-		/*
-		 * pcc_test=3: what the PCC's constant term counts in. The coefficients' 1.0 is 0x8000 (pcc_test=1), but an
-		 * invert made with constant 0x8000 showed a black screen (2026-10-31 19:53). So: the signature of a white
-		 * frame, then a black frame with all coefficients 0 and only a constant, for constants doubling from 0x40:
-		 * the smallest that gives white's signature is the constant's full scale (or more, clamped). Under 1 s.
-		 */
-		if (pcc_test == 3) {
-			static const int32_t zero[3][3] = { { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } };
-			uint32_t * p = (uint32_t *) fFlipBase[1], white, black, seen;
-			size_t n = bytes / 4;
-
-			for (size_t i = 0; i < n; i++) {
-				p[i] = 0xffffffffu;
-			}
-			__asm__ volatile ("dsb sy" ::: "memory");
-			(void) alioth_flip_to(phys1, 100000);
-			white = alioth_flip_misr(2);
-			for (size_t i = 0; i < n; i++) {
-				p[i] = 0xff000000u;
-			}
-			__asm__ volatile ("dsb sy" ::: "memory");
-			black = alioth_flip_misr(2);
-			hakios_tl("alioth pcc: constant probe: white %#x, black %#x\n", white, black);
-			for (int32_t c = 0x40; c <= 0x20000; c <<= 1) {
-				int32_t k = c > 0x1ffff ? 0x1ffff : c, cs[3] = { k, k, k };
-
-				alioth_pcc_set(zero, cs, 1);
-				seen = alioth_flip_misr(2);
-				hakios_tl("alioth pcc: constant %#x alone: %#x (%s)\n", k, seen, seen == white ? "WHITE" : seen == black ?
-				    "black" : "between, or something else");
-				k = k - 1;      /* (and one under: full scale may be 2^n - 1) */
-				cs[0] = cs[1] = cs[2] = k;
-				alioth_pcc_set(zero, cs, 1);
-				seen = alioth_flip_misr(2);
-				hakios_tl("alioth pcc: constant %#x alone: %#x (%s)\n", k, seen, seen == white ? "WHITE" : seen == black ?
-				    "black" : "between, or something else");
-			}
-			alioth_pcc_set(zero, zero[0], 0);
-			alioth_flip_misr_off();
-			memcpy(fFlipBase[1], fFlipBase[0], bytes);
-			__asm__ volatile ("dsb sy" ::: "memory");
-			(void) alioth_flip_to(phys0, 100000);
-		}
-	}
 	if (!pass) {
 		alioth_flip_to(phys0, 100000);
 		fFlipMap->release();
@@ -1299,14 +1246,12 @@ IOMobileFramebuffer::start(IOService * provider)
 	}
 	publishModes();
 	{
-		/* CoreAnimation's heartbeat: one refresh, in mach time (boot-arg fb_carefresh=0: none, 1/60 s as before) */
-		uint32_t on = 1;
+		/* Give CoreAnimation the display refresh interval in mach time. */
 		uint64_t step = 0;
 		OSDictionary * refresh = OSDictionary::withCapacity(2);
 
-		PE_parse_boot_argn("fb_carefresh", &on, sizeof(on));
 		nanoseconds_to_absolutetime(refreshNs(), &step);
-		if (on && refresh != NULL) {
+		if (refresh != NULL) {
 			OSNumber * n = OSNumber::withNumber(step, 64);
 			OSNumber * m = OSNumber::withNumber((refreshNs() << 32) / NSEC_PER_SEC, 32);  /* seconds in 2^-32: the field CA uses (fpsq, 2026-10-29) */
 			if (n != NULL && m != NULL) {
@@ -1575,7 +1520,7 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 	IOLockLock(fb->fHelperLock);
 	index = fb->fHelpersStarted++;
 	IOLockUnlock(fb->fHelperLock);
-	if (gBind && index < 3 && index + 1 < processor_count) {
+	if (index < 3 && index + 1 < processor_count) {
 		thread_bind(cpu_to_processor((int) index + 1));
 		thread_block(THREAD_CONTINUE_NULL);
 	}
@@ -2705,25 +2650,11 @@ static IOLock * gFrameInfoLock;
 static IOMobileFramebufferUserClient * gFrameInfoClient;        /* (retained) the client that asked last */
 static uint64_t gFrameInfoLast;                                 /* (presenter thread) when the last frame was put up */
 
-/*
- * Boot-arg fb_present_lead=US (default 0): frames are said to have gone up that much before they did. With frame
- * info CoreAnimation starts its frames 1-3 ms after one went up (its timer keeps to Presentation_time); told
- * earlier, it starts sooner, with that much more of the TE period left for drawing (an experiment).
- */
-static TUNABLE(uint32_t, gPresentLead, "fb_present_lead", 0);
-
 static void
 frameInfoPresented(uint32_t swapID, uint64_t when)
 {
 	IOMobileFramebufferUserClient * client;
 	uint64_t delta = gFrameInfoLast != 0 && when > gFrameInfoLast ? when - gFrameInfoLast : 0;
-
-	if (gPresentLead != 0) {
-		uint64_t lead;
-
-		nanoseconds_to_absolutetime((uint64_t) gPresentLead * NSEC_PER_USEC, &lead);
-		when = when > lead ? when - lead : when;
-	}
 
 	gFrameInfoLast = when;
 	if (gFrameInfoLock == NULL) {
@@ -2917,12 +2848,11 @@ IOMobileFramebufferUserClient::armVSync(void)
 }
 
 /*
- * With the display off its refreshes stop (boot-arg fb_vsync_dark=0: they go on, as before): told 120 times a second,
+ * With the display off its refreshes stop: told 120 times a second,
  * the window server woke as often for nothing on a dark screen. A client whose refresh comes due then is parked here
  * (retained) and started again the moment the display is back (backlightDisplayPower(): resumeVSync()), on the
  * panel's TE as armVSync() always places it.
  */
-static TUNABLE(uint32_t, gVSyncDark, "fb_vsync_dark", 1);
 #define VSYNC_PARKED    8
 static IOMobileFramebufferUserClient * gVSyncParked[VSYNC_PARKED];
 static uint32_t gVSyncParks, gVSyncResumes;
@@ -3011,7 +2941,7 @@ IOMobileFramebufferUserClient::vsync(void)
 	now = fVSyncTime;
 	if (fClosed || fCallbacks[kFBNotifyVSync] == 0 || fPorts[kFBNotifyVSync] == NULL) {
 		fVSyncRunning = false;
-	} else if (gVSyncDark && gDisplayDark && vsyncPark(this)) {
+	} else if (gDisplayDark && vsyncPark(this)) {
 		/* (the display off: no refresh, none armed; resumeVSync() when it is back) */
 		fVSyncRunning = false;
 	} else {
@@ -3834,12 +3764,8 @@ AppleARMBacklight::startBacklight(uint32_t initial)
 	/*
 	 * The legacy path: CoreBrightness sends the slider's level ("brightness"). Its auto-brightness ramps, in nits,
 	 * end in its own model there (every step "brightness 0.5", 2026-10-30): backboardd hands them to us itself, as
-	 * "brightness-nits" (src/inject.c, ramp_to()). Boot-arg panel_bl_nits=1 publishes "new-backlight-architecture"
-	 * instead, on which CoreBrightness would send nits for everything -- but then it waits for display hardware this
-	 * phone has not ("Modules not ready") and the screen stopped drawing at the home screen (2026-10-30).
+	 * "brightness-nits" (src/inject.c, ramp_to()).
 	 */
-	uint32_t nits_path = 0;
-	PE_parse_boot_argn("panel_bl_nits", &nits_path, sizeof(nits_path));
 	/* (11-18) the auto-brightness in dim light, % of Apple's target (bsd/dev/alioth_dsi.c, kern.hakios.bl_auto_pct) */
 	uint32_t auto_pct = 0;
 	if (PE_parse_boot_argn("bl_auto_pct", &auto_pct, sizeof(auto_pct)) && auto_pct >= 10 && auto_pct <= 100) {
@@ -3855,9 +3781,6 @@ AppleARMBacklight::startBacklight(uint32_t initial)
 	uint32_t panel_dim = 0;
 	if (PE_parse_boot_argn("bl_panel_dim", &panel_dim, sizeof(panel_dim))) {
 		hakios_bl_panel_dim = panel_dim != 0;
-	}
-	if (nits_path) {
-		setProperty("new-backlight-architecture", true);
 	}
 	publish(initial);
 	/*

@@ -37,24 +37,21 @@
  * strings and limits it reads, texture formats and sizes, calls and triangles per frame. More
  * with the kernel's boot-args: gltrace=FIRST-LAST writes down every call of those frames (lines
  * "gl:"; with each draw what it is made of -- the texture, the first corners -- and after it a
- * pixel or two of the framebuffer; gltrace_lit=1: and how much of the framebuffer is not black);
+ * pixel or two of the framebuffer);
  * gltrace_at=SECONDS does so for the first frame that long after the window server started,
  * gltrace_draws=N for the first frame after one of N draws, gltrace_function=N[,K] for the frame
  * after the Kth draw CoreAnimation makes of its function N with no program, gltrace_frames=N for
  * N frames from any of them on; gltrace_place=X0,Y0,X1,Y1 writes down, of those frames, only the draws whose corners
  * reach into that rectangle, a line each (lines "gl-at:"; writing everything down is slow, and a
  * window server that is slow draws other frames), gltrace_look=1 adds the pixel each of them
- * left in the middle of itself; gltrace_shaders=1 writes down the text of the shaders of every
- * program a traced draw uses, the first time it draws, gltrace_uniforms=1 what every traced draw
- * gave its program, by the names the shaders use, gltrace_corners=N how many of a draw's corners
- * to write down (twelve by default); glcensus=1 keeps count of the draws CoreAnimation makes with no
- * program and of the functions it asks for in vain (see census_draw()); glshaders=1 writes down
- * the text of every shader, glshow=TEXTURE (or WxH, with glshow_part=W,H and glshow_zoom=N) puts that texture over the corner of the picture, glplain=0 leaves the
- * draws without a program alone, glskip=N[,N...] leaves out the draws of those programs (see skip_draw()), glcopy=1 copies every IOSurface as if the library could not
- * share one, glwait=1 waits for the GPU at the end of every frame and glwait=0 never (see
+ * left in the middle of itself.
+ * gltrace_corners=N sets how many of a draw's corners to write down (twelve by default).
+ * glcensus=1 counts draws CoreAnimation makes with no program and functions it asks for in vain
+ * (see census_draw()). glplain=0 leaves the draws without a program alone, glskip=N[,N...] leaves
+ * out the draws of those programs (see skip_draw()). glcopy=1 copies every IOSurface as if the
+ * library could not share one. glwait=1 waits for the GPU at the end of every frame and glwait=0 never (see
  * wait_for_frames), gltargetcopy=1 reads render targets back with the CPU but leaves source surfaces shared,
- * glfetch=0 keeps EXT_shader_framebuffer_fetch from CoreAnimation (see
- * fetch_offered), glgroup=0 leaves vibrant layers inside groups as they were (see group_draw_begin()), glprecision=0 leaves the shaders' "lowp" and "mediump" as they are (see all_highp), glenv=NAME=VALUE puts that into the environment for the library to find
+ * glenv=NAME=VALUE puts that into the environment for the library to find
  * (its own switches: FD_MESA_DEBUG=sysmem, say), vblur=0 blurs nothing whose radius varies and
  * vblur=2 paints such blurs by their masks instead (see vblur_on), glframes=1 writes a line for
  * every frame (see frame_end()).
@@ -238,7 +235,6 @@ struct group_texture {
 	uint8_t state;                  /* GROUP_FRESH: cleared, nothing drawn in it since; GROUP_VIBRANT: a vibrant layer's coverage */
 	GLfloat colours[20];            /* ... and that layer's colour matrix */
 };
-static int group_vibrant_on = 1;        /* boot-arg glgroup=0 */
 static unsigned group_covered, group_laid, group_flattened;    /* (glframes=1) this frame's */
 
 /* A texture that stands for an IOSurface. */
@@ -250,7 +246,7 @@ struct image {
 	bool shared;                    /* the texture is the surface's memory: nothing to copy */
 	GLuint mirror;                  /* a texture that is the surface's memory, which the GPU copies the frame into (blit_targets) */
 	bool wrapped;                   /* the surface is memory of somebody's with a surface made around it */
-	bool still;                     /* a CGImage's (the kernel's "HakiosWrapped"): copied once, never added up (gl_wrap_once) */
+	bool still;                     /* a client's immutable CGImage (HakiosWrapped) is checked once */
 	bool alpha_first;               /* its pixels are opacity, blue, green, red in memory: see my_attachImage() */
 	bool painted;                   /* something has been drawn into it (it is a target in fact, not only in name) */
 	unsigned looked;                /* ... the frame in which that memory was last looked at, */
@@ -390,18 +386,14 @@ static unsigned trace_first, trace_last;        /* the frames whose calls are wr
 static uint64_t trace_at;                       /* ... or the first frame from this time on (now_us()) */
 static unsigned trace_draws;                    /* ... or the first frame after one of so many draws */
 static unsigned trace_frames = 1, trace_left;   /* ... and how many frames from there on */
-static int trace_lit;                           /* boot-arg gltrace_lit=1: count the lit pixels after every traced draw (slow) */
 static int trace_function = -1, trace_function_after = 1;       /* boot-arg gltrace_function=N[,K]: the frames after the Kth draw ... */
 static int trace_function_met;                                  /* ... CoreAnimation makes of its function N with no program */
 static float trace_place[4];                    /* boot-arg gltrace_place=X0,Y0,X1,Y1: of those frames, only the draws that touch this */
 static int trace_placed, trace_placing;         /* ... is set; ... and this frame is one of them */
 static int trace_look;                          /* boot-arg gltrace_look=1: ... and what each of them left in the middle of itself */
-static int trace_shaders;                       /* boot-arg gltrace_shaders=1: the text of the shaders of every program that draws */
-static int trace_uniforms_on;                   /* boot-arg gltrace_uniforms=1: and what every traced draw gave its program */
 static GLsizei trace_corners = 12;              /* boot-arg gltrace_corners=N: how many corners of a traced draw to write down */
 static float trace_middle[2];                   /* ... which is here, as CoreAnimation counts */
 static int trace_listed;                        /* the draw at hand is one of them */
-static int all_shaders;                         /* boot-arg glshaders=1: the text of every shader, not of the first two */
 /*
  * (11-20) boot-arg glprobe=1: a look at a frame when asked, not at a time fixed at boot (Apple News's text, blank but
  * for one band: work/TODO.md "APPLE NEWS TEXT MISSING"). The program glprobe (work/ios-tools/glprobe) writes
@@ -440,38 +432,31 @@ static struct eagl *contexts[64];
  * declared at the top.)
  */
 static int app_finish;                  /* boot-arg appgl_finish=1: a present waits for the GPU (glFinish), not a flush */
-static int app_seed = 1;                /* boot-arg appgl_seed=0: a present leaves the surface's seed as it is */
 static int app_sum;                     /* boot-arg appgl_sum=1: a line about what a frame holds, once a second */
-static int app_mark;                    /* boot-arg appgl_mark=1: a square of ours that moves, put into every frame copied */
-static int app_discard;                 /* boot-arg appgl_discard=1: an application's discards of a layer's colour passed on */
 static id app_last;                     /* the context +setCurrentContext: was given last (hakios_gl_app_context()) */
 static pthread_key_t app_held;          /* a thread's current context, retained (app_setCurrentContext()) */
 
 /*
- * (11-19) boot-arg gl_drawn_seed=1: a surface the GPU has drawn into is said so to the kernel ("HakiosGPUDrawn", a new
+ * Tell the kernel when the GPU draws into a surface ("HakiosGPUDrawn", a new
  * number every time: the value itself is not kept), which moves its seed as a lock would -- whoever reads it sees that
  * the pixels changed -- and tells HakiosGPU that no processor wrote them, so nothing of it is pushed out of the cache
  * for that (MiniIOSurface.cpp methodSetValue, hakios.gpu.cpp submit()). Census c25, Map starting: 4.3 GB in 5 s pushed
  * for seeds moved by a lock and unlock after the GPU's frames, with HakiosGPU's lock held -- and the GPU's waits took it
- * again up to 3 ms late. Default 0: a lock and unlock, as before. (Not where the processor does write: a read-back.)
+ * again up to 3 ms late. CPU read-backs still lock the surface.
  */
-static int drawn_seed;
-
 static void
 seed_drawn(IOSurfaceRef surface)
 {
 	static int32_t said;
+	int32_t n = __atomic_add_fetch(&said, 1, __ATOMIC_RELAXED);
+	CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt32Type, &n);
 
-	if (drawn_seed) {
-		int32_t n = __atomic_add_fetch(&said, 1, __ATOMIC_RELAXED);
-		CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt32Type, &n);
-
-		if (number != NULL) {
-			IOSurfaceSetValue(surface, CFSTR("HakiosGPUDrawn"), number);
-			CFRelease(number);
-			return;
-		}
+	if (number != NULL) {
+		IOSurfaceSetValue(surface, CFSTR("HakiosGPUDrawn"), number);
+		CFRelease(number);
+		return;
 	}
+	/* Fall back to advancing the seed with a lock if the number allocation failed. */
 	if (IOSurfaceLock(surface, 0, NULL) == 0) {
 		IOSurfaceUnlock(surface, 0, NULL);
 	}
@@ -559,7 +544,6 @@ app_wait_surface(struct app_drawable *d, IOSurfaceRef surface)
 	d->window_waited_us += now_us() - began;
 }
 static unsigned app_way;                /* boot-arg appgl_way=N: how a frame is copied into its surface (app_present()) */
-static int app_ways;                    /* boot-arg appgl_ways=1: each way in turn, 600 frames each */
 static const char *const app_way_names[] = {
 	"one blit, turned over", "glFlush, then the blit", "glFinish, then the blit", "one blit, not turned over",
 	"a blit into a texture of the library's, then one from there, turned over", "read back by the processor",
@@ -568,13 +552,6 @@ static const char *const app_way_names[] = {
 static uint32_t slot_calls[SLOTS];
 static int check_errors = 1;            /* ask the library for an error after every call (the first frames) */
 static int share_surfaces = 1;          /* boot-arg glcopy=1: 0 */
-/*
- * Boot-arg gl_wrap_once=1 (11-22, WEEK-1121 E6): a copied surface the kernel marks as a client's picture
- * (MiniIOSurface methodWrapClientImage: "HakiosWrapped" -- a CGImage's pixels, which do not change once made) is
- * added up once when its texture is made and then never again (surface_changed): only its seed can bring a new copy.
- * The adding-up was ~7 % of CoreAnimation's display thread in home flicks after gpu_wrap (census c6). 0: the old way.
- */
-static bool wrap_once;
 /*
  * A frame is not drawn into its surface's memory but into a texture of the library's own, and the
  * GPU copies it into the surface at the frame's end (one blit; the display's driver waits for that
@@ -597,22 +574,6 @@ static int copy_targets;
  */
 static int wait_for_frames = 1;
 static int sync_frames = 1;             /* boot-arg glsync=0 (a test): a frame's end does not push what Mesa holds back (frame_end()) */
-static int early_flush;                 /* boot-arg glearly=1: CoreAnimation's glFlush submits the draws before the copies (frame_end()) */
-/*
- * EXT_shader_framebuffer_fetch -- a fragment shader reads the pixel it is about to write -- is
- * what CoreAnimation draws a number of things with where the library offers it: the shadows
- * under the home screen's labels, when they are of the kind that darkens only what is light,
- * are quads that read the picture and write it back, and a colour matrix over what is there
- * (the Search field's text) is one draw instead of a copy and a draw. Without the extension
- * CoreAnimation does the same with what OpenGL ES always has, at four times the submissions
- * for a home screen. (Mesa's driver for this GPU drew the first triangle of each such quad
- * with pixels of another tile, fragments of other icons under the labels, until it was given a
- * flush before the first draw that reads the picture after one that does not:
- * tools/mesa/freedreno-darwin.patch, fd6_draw.cc.) Boot-arg glfetch=0 keeps the extension from
- * CoreAnimation, to see the difference.
- */
-static int fetch_offered = 1;
-
 #define GL_SCISSOR_TEST                 0x0c11
 #define GL_SCISSOR_BOX                  0x0c10
 #define GL_COLOR_CLEAR_VALUE            0x0c22
@@ -1041,7 +1002,7 @@ surface_changed(struct eagl *e, struct image *image)
 		return false;
 	}
 	if (image->still && image->looked != 0) {
-		return false;                   /* (gl_wrap_once: a client's picture, added up once already) */
+		return false;                   /* (a client's picture, added up once already) */
 	}
 	if (e->frames - image->changed > STILL_AFTER && (e->frames + (uintptr_t)image / 64) % STILL_EVERY != 0) {
 		return false;
@@ -1196,11 +1157,11 @@ target_to_surface(struct eagl *e, struct image *image)
 		    image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
-		seed_drawn(surface);            /* (by the GPU: gl_drawn_seed) */
+		seed_drawn(surface);            /* (drawn by the GPU) */
 		return;
 	}
 	if (image->shared) {
-		/* whoever looks at the surface's seed is to see that it has changed (the GPU drew it: gl_drawn_seed) */
+		/* whoever looks at the surface's seed is to see that it has changed (the GPU drew it) */
 		seed_drawn(surface);
 		return;
 	}
@@ -1226,17 +1187,9 @@ target_to_surface(struct eagl *e, struct image *image)
 	glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
 }
 
-/*
- * For looking at what is drawn on the way to the picture (boot-arg glshow=TEXTURE): that texture's
- * pixels are put over the top left corner of the picture as it goes out. glshow=WxH takes, instead
- * of a name that is a new one every run, whichever texture is of that size; glshow_part=W,H only
- * that much of its corner and glshow_zoom=N every pixel of it as a square of N, for a texture
- * whose few pixels in a corner are what matters (a material's backdrop, say).
- */
 #define GL_TEXTURE_WIDTH        0x1000
 #define GL_TEXTURE_HEIGHT       0x1001
 
-static GLuint shown_texture;
 /*
  * Boot-arg glskip=N[,N...]: the draws of those programs are left out of the picture, which says
  * what in it is their work. A program's number is the same from run to run, because CoreAnimation
@@ -1266,117 +1219,6 @@ skip_draw(struct eagl *e)
 		}
 	}
 	return false;
-}
-
-static GLint shown_wanted[2];                   /* boot-arg glshow=WxH: the size to look for instead */
-static GLint shown_part[2];                     /* boot-arg glshow_part=W,H: that much of its corner */
-static GLint shown_zoom = 1;                    /* boot-arg glshow_zoom=N */
-
-static GLuint shown_told;                       /* (the one written down as being shown) */
-
-/* What sizes the textures are, when the one asked for is not among them. */
-static void
-say_sizes(void)
-{
-	GLint bound = 0;
-	char line[600] = "";
-	size_t used = 0;
-
-	glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
-	for (GLuint name = 1; name < 512 && used < sizeof(line) - 24; name++) {
-		GLint width = 0, height = 0;
-
-		if (!glIsTexture(name)) {
-			continue;
-		}
-		glBindTexture(GL_TEXTURE_2D, name);
-		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
-		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
-		used += (size_t)snprintf(line + used, sizeof(line) - used, " %u:%dx%d", name, width, height);
-	}
-	glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
-	say("hakios-gl: glshow: the textures there are:%s\n", line);
-}
-
-/* glshow=WxH: the first texture of that size there is (names are handed out afresh every run). */
-static GLuint
-texture_of_size(GLint want_width, GLint want_height)
-{
-	GLint bound = 0;
-	GLuint found = 0;
-
-	glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
-	for (GLuint name = 1; name < 512 && found == 0; name++) {
-		GLint width = 0, height = 0;
-
-		if (!glIsTexture(name)) {
-			continue;
-		}
-		glBindTexture(GL_TEXTURE_2D, name);
-		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
-		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
-		/* within a few pixels: the size of a backdrop's texture is a pixel or two different every run */
-		if (width - want_width <= 8 && want_width - width <= 8 && height - want_height <= 8 && want_height - height <= 8) {
-			found = name;
-		}
-	}
-	glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
-	return found;
-}
-
-static void
-show_texture(struct eagl *e, struct image *image)
-{
-	GLint width = 0, height = 0, bound = 0;
-	size_t row = IOSurfaceGetBytesPerRow(image->surface);
-	uint8_t *pixels, *base;
-	GLuint texture = shown_texture;
-
-	if (shown_wanted[0] > 0 && (texture = texture_of_size(shown_wanted[0], shown_wanted[1])) == 0) {
-		static unsigned said;
-
-		if (said++ == 0) {
-			say("hakios-gl: glshow: there is no texture of %d x %d\n", shown_wanted[0], shown_wanted[1]);
-			say_sizes();
-		}
-		return;
-	}
-	if (shown_told != texture) {
-		shown_told = texture;
-		say("hakios-gl: glshow: the texture %u, %d of it by %d, every pixel a square of %d\n", texture,
-		    shown_part[0] > 0 ? shown_part[0] : -1, shown_part[1] > 0 ? shown_part[1] : -1, shown_zoom);
-	}
-	glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
-	glBindTexture(GL_TEXTURE_2D, texture);
-	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
-	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
-	glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
-	if (shown_part[0] > 0) {
-		width = shown_part[0] < width ? shown_part[0] : width;
-		height = shown_part[1] < height ? shown_part[1] : height;
-	}
-	if (width <= 0 || height <= 0 || (pixels = malloc((size_t)width * (size_t)height * 4)) == NULL) {
-		return;
-	}
-	glBindFramebuffer(GL_FRAMEBUFFER, e->reader);
-	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
-	glPixelStorei(GL_PACK_ALIGNMENT, 1);
-	glReadPixels(0, 0, width, height, GL_BGRA, GL_UNSIGNED_BYTE, pixels);
-	glPixelStorei(GL_PACK_ALIGNMENT, 4);
-	glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
-	if (glGetError() == 0 && IOSurfaceLock(image->surface, 0, NULL) == 0) {
-		base = IOSurfaceGetBaseAddress(image->surface);
-		for (GLint y = 0; y < height * shown_zoom && y < image->height; y++) {
-			const uint8_t *from = pixels + (size_t)(y / shown_zoom) * (size_t)width * 4;
-			uint8_t *to = base + row * (size_t)y;
-
-			for (GLint x = 0; x < width * shown_zoom && x < image->width; x++) {
-				memcpy(to + 4 * (size_t)x, from + 4 * (size_t)(x / shown_zoom), 4);
-			}
-		}
-		IOSurfaceUnlock(image->surface, 0, NULL);
-	}
-	free(pixels);
 }
 
 /* Before the first drawing of a frame: the textures whose IOSurfaces somebody has written to since. */
@@ -1500,9 +1342,6 @@ frame_end(struct eagl *e, bool finished)
 		if (e->images[i].target && e->images[i].drawn) {
 			copied += !e->images[i].shared;
 			target_to_surface(e, &e->images[i]);
-			if (shown_texture != 0) {
-				show_texture(e, &e->images[i]);
-			}
 		}
 	}
 	if (!e->in_frame) {
@@ -1511,7 +1350,7 @@ frame_end(struct eagl *e, bool finished)
 	after = now_us();
 	e->in_frame = false;
 	e->frames++;
-	hakios_gl_frame_done();         /* (W11: the library's frame ends -- gl_flush_why, gl_reopen_sysmem; else nothing) */
+	hakios_gl_frame_done();         /* (flush tracing and split batches) */
 	if (latency_lines) {
 		/* "tl: g FRAME began US ended US DRAWS": microseconds of mach_absolute_time (tools/latency.py) */
 		say("tl: g %u began %llu ended %llu %u\n", e->frames, e->began, after, e->draws);
@@ -1693,35 +1532,14 @@ static void
 trace_pixels(struct eagl *e)
 {
 	GLint view[4] = { 0, 0, 0, 0 };
-	uint8_t middle[4] = { 0, 0, 0, 0 }, low[4] = { 0, 0, 0, 0 }, *all;
-	unsigned lit = 0, left = ~0u, bottom = ~0u, right = 0, top = 0;
+	uint8_t middle[4] = { 0, 0, 0, 0 }, low[4] = { 0, 0, 0, 0 };
 
 	glGetIntegerv(GL_VIEWPORT, view);
 	glReadPixels(view[0] + view[2] / 2, view[1] + view[3] / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, middle);
 	glReadPixels(view[0] + view[2] / 2, view[1] + view[3] / 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, low);
-	/* ... and how much of the picture is anything but black, and where */
-	if (trace_lit && view[2] > 0 && view[3] > 0 && (all = malloc((size_t)view[2] * (size_t)view[3] * 4)) != NULL) {
-		glPixelStorei(GL_PACK_ALIGNMENT, 1);
-		glReadPixels(view[0], view[1], view[2], view[3], GL_RGBA, GL_UNSIGNED_BYTE, all);
-		glPixelStorei(GL_PACK_ALIGNMENT, 4);
-		for (unsigned y = 0; y < (unsigned)view[3]; y++) {
-			const uint8_t *row = all + (size_t)y * (size_t)view[2] * 4;
-
-			for (unsigned x = 0; x < (unsigned)view[2]; x++) {
-				if (row[4 * x] | row[4 * x + 1] | row[4 * x + 2]) {
-					lit++;
-					left = x < left ? x : left;
-					right = x > right ? x : right;
-					bottom = y < bottom ? y : bottom;
-					top = y > top ? y : top;
-				}
-			}
-		}
-		free(all);
-	}
-	eagl_trace("    framebuffer %u (%d x %d): middle %u %u %u %u, an eighth up %u %u %u %u (red green blue alpha); %u pixels "
-	    "not black, within %d,%d to %d,%d%s\n", e->framebuffer, view[2], view[3], middle[0], middle[1], middle[2], middle[3],
-	    low[0], low[1], low[2], low[3], lit, lit ? (int)left : 0, lit ? (int)bottom : 0, (int)right, (int)top,
+	eagl_trace("    framebuffer %u (%d x %d): middle %u %u %u %u, an eighth up %u %u %u %u (red green blue alpha)%s\n",
+	    e->framebuffer, view[2], view[3], middle[0], middle[1], middle[2], middle[3],
+	    low[0], low[1], low[2], low[3],
 	    glGetError() ? " (not readable)" : "");
 }
 
@@ -1736,116 +1554,6 @@ trace_pixels(struct eagl *e)
 
 static float half_float(uint16_t half);
 
-#define GL_ACTIVE_UNIFORMS              0x8b86
-#define GL_ACTIVE_UNIFORM_MAX_LENGTH    0x8b87
-#define GL_FLOAT_VEC2                   0x8b50
-#define GL_FLOAT_VEC3                   0x8b51
-#define GL_FLOAT_VEC4                   0x8b52
-#define GL_FLOAT_MAT2                   0x8b5a
-#define GL_FLOAT_MAT3                   0x8b5b
-#define GL_FLOAT_MAT4                   0x8b5c
-
-/* How many numbers a uniform of this type is made of (0: not one of floats). */
-static unsigned
-uniform_floats(GLenum type)
-{
-	switch (type) {
-	case GL_FLOAT:          return 1;
-	case GL_FLOAT_VEC2:     return 2;
-	case GL_FLOAT_VEC3:     return 3;
-	case GL_FLOAT_VEC4:     return 4;
-	case GL_FLOAT_MAT2:     return 4;
-	case GL_FLOAT_MAT3:     return 9;
-	case GL_FLOAT_MAT4:     return 16;
-	default:                return 0;
-	}
-}
-
-/*
- * gltrace_uniforms=1: what the program of a traced draw was given, by the names its shaders use
- * (coord_arg, texmat0, ...). CoreAnimation sets them by number, and a number says nothing; this
- * asks the program itself what it has and what is in it.
- */
-static void
-trace_uniforms(struct eagl *e)
-{
-	GLint count = 0, longest = 0;
-
-	glGetProgramiv(e->program, GL_ACTIVE_UNIFORMS, &count);
-	glGetProgramiv(e->program, GL_ACTIVE_UNIFORM_MAX_LENGTH, &longest);
-	for (GLint i = 0; i < count; i++) {
-		char name[128] = "", line[400] = "";
-		GLint size = 0, place;
-		GLenum type = 0;
-		unsigned floats;
-		size_t used = 0;
-
-		if (longest >= (GLint)sizeof(name)) {
-			break;
-		}
-		glGetActiveUniform(e->program, (GLuint)i, (GLsizei)sizeof(name), NULL, &size, &type, name);
-		place = glGetUniformLocation(e->program, name);
-		if (place < 0) {
-			continue;
-		}
-		if ((floats = uniform_floats(type)) == 0) {
-			GLint whole[4] = { 0 };
-
-			glGetUniformiv(e->program, place, whole);
-			eagl_trace("      %s (%d) = %d\n", name, place, whole[0]);
-			continue;
-		}
-		for (GLint k = 0; k < size && k < 8 && used < sizeof(line) - 80; k++) {
-			GLfloat values[16] = { 0 };
-
-			glGetUniformfv(e->program, place + k, values);
-			if (size > 1) {
-				used += (size_t)snprintf(line + used, sizeof(line) - used, " [%d]", k);
-			}
-			for (unsigned c = 0; c < floats; c++) {
-				used += (size_t)snprintf(line + used, sizeof(line) - used, " %.6g", (double)values[c]);
-			}
-		}
-		eagl_trace("      %s (%d) =%s\n", name, place, line);
-	}
-}
-
-/*
- * gltrace_shaders=1: the text of the shaders the program of a traced draw is made of, the first
- * time that program draws. A program's number says nothing by itself, and CoreAnimation's own
- * shaders are what tells what a draw means; the text is the one my_glShaderSource() kept.
- */
-static void
-trace_program(struct eagl *e)
-{
-	static GLuint told[64];
-	static unsigned telling;
-	GLuint shaders[8] = { 0 };
-	GLsizei count = 0;
-
-	for (unsigned i = 0; i < telling; i++) {
-		if (told[i] == e->program) {
-			return;
-		}
-	}
-	if (telling < sizeof(told) / sizeof(told[0])) {
-		told[telling++] = e->program;
-	}
-	glGetAttachedShaders(e->program, (GLsizei)(sizeof(shaders) / sizeof(shaders[0])), &count, shaders);
-	for (GLsizei i = 0; i < count; i++) {
-		const char *text = e->sources[shaders[i] % 256];
-		size_t length = text != NULL ? strlen(text) : 0;
-
-		eagl_trace("    program %u, shader %u, %zu characters:\n", e->program, shaders[i], length);
-		for (size_t at = 0; at < length; at += 900) {
-			write(2, text + at, length - at < 900 ? length - at : 900);
-		}
-		if (length > 0 && text[length - 1] != '\n') {
-			write(2, "\n", 1);
-		}
-	}
-}
-
 /*
  * What a draw that is being written down is made of: the texture on the first unit, and the
  * first corners as CoreAnimation has them in its arrays (place, colour, place in the texture).
@@ -1855,13 +1563,6 @@ trace_draw(struct eagl *e, GLenum type, const void *indices, GLint first, GLsize
 {
 	char textures[160] = "";
 	size_t used = 0;
-
-	if (trace_shaders) {
-		trace_program(e);
-	}
-	if (trace_uniforms_on) {
-		trace_uniforms(e);
-	}
 
 	for (unsigned unit = 0; unit < 4; unit++) {
 		GLint width = 0, height = 0, format = 0, wrap_s = 0, wrap_t = 0, filter = 0;
@@ -1944,13 +1645,6 @@ trace_placed_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices,
 	GLint blend[2] = { 0, 0 }, scissor[4] = { 0, 0, 0, 0 };
 	char textures[160] = "";
 	size_t used = 0;
-
-	if (trace_shaders) {
-		trace_program(e);               /* (gltrace_shaders=1: the text of each program as it first draws here) */
-	}
-	if (trace_uniforms_on) {
-		trace_uniforms(e);              /* (gltrace_uniforms=1: and what it was given) */
-	}
 
 	if (e->arrays[0].pointer == NULL || e->arrays[0].type != GL_FLOAT) {
 		return;
@@ -2205,9 +1899,7 @@ static const char masking_fragment[] =
  *   over what is behind it (the cards of the switcher of running applications) and in the home
  *   screen's edit mode. CoreAnimation's OpenGL ES renderer has no shader for it and, unlike the
  *   ones it never asks about, it asks and is told no -- and then what needs it is not drawn at
- *   all, so the shadow is missing. This waits for a way to hand CoreAnimation a program where it
- *   looks for one: answering that the renderer has the function (src/inject.c, glyes=40) only
- *   kills the window server, and no draw with no program ever arrives here (see there).
+ *   all, so the shadow is missing. Advertising a function with no program crashes the window server.
  */
 static const char blur4_fragment[] =
     "#version 300 es\n"
@@ -2239,9 +1931,7 @@ static const char box_fragment[] =
     "  result = sum * .0625;\n"
     "}\n";
 
-static int function_numbers;            /* boot-arg glnumbers=1 */
-
-/* Four of a function's numbers at a time, for the line above (one of a few buffers in turn). */
+/* Four of a function's numbers at a time, for the log (one of a few buffers in turn). */
 static const char *
 number_text(const float *values, size_t from, size_t count)
 {
@@ -2272,11 +1962,8 @@ hakios_gl_function_values(void *context, unsigned function, unsigned index, size
 	if (function >= 90 || index != 0 || components * count > 20) {
 		return;
 	}
-	/* (boot-arg glnumbers=1: every set of numbers a function is given that is not the one before,
-	   up to a dozen of them -- the same function serves many a layer, with a matrix of its own) */
-	if (!said[function] || (function_numbers && said[function] < 12 &&
-	    memcmp(function_values[function], values, components * count * sizeof(values[0])) != 0)) {
-		said[function]++;
+	if (!said[function]) {
+		said[function] = 1;
 		say("hakios-gl: CoreAnimation gives its function %u numbers: %zu of %zu:%s%s%s%s%s%s%s%s%s%s\n", function, count,
 		    components, number_text(values, 0, components * count), number_text(values, 4, components * count),
 		    number_text(values, 8, components * count), number_text(values, 12, components * count),
@@ -2947,7 +2634,7 @@ vblur_draw_begin(struct eagl *e, struct vblur_chain *chain, GLint enabled[4])
  * been started from what is behind it, and what the draw at full opacity gives. A group that
  * holds a vibrant layer's coverage and is then drawn into, or read any other way, is first made
  * what it would have been (the colour matrix of nothing, by the coverage). A group laid into
- * another group that holds nothing yet passes its coverage on. Boot-arg glgroup=0: as before.
+ * another group that holds nothing yet passes its coverage on.
  */
 
 static const char group_cover_fragment[] =
@@ -3004,7 +2691,7 @@ clamp01(GLfloat value)
 static struct group_texture *
 group_of(struct eagl *e, GLuint texture)
 {
-	if (!group_vibrant_on || texture == 0 || texture >= GROUP_TEXTURES || image_of(e, texture) != NULL) {
+	if (texture == 0 || texture >= GROUP_TEXTURES || image_of(e, texture) != NULL) {
 		return NULL;
 	}
 	if (e->groups == NULL && (e->groups = calloc(GROUP_TEXTURES, sizeof(*e->groups))) == NULL) {
@@ -3160,10 +2847,10 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 	GLfloat matrix[16], texmat[4] = { 1, 1, 0, 0 };
 	bool cover;
 
-	if (!group_vibrant_on || e->colour == 0 || e->framebuffer == 0) {
+	if (e->colour == 0 || e->framebuffer == 0) {
 		return 0;
 	}
-	if (e->program == 0 && function == FUNCTION_VIBRANT_MATRIX && fetch_offered && function_given[function] == 20 &&
+	if (e->program == 0 && function == FUNCTION_VIBRANT_MATRIX && function_given[function] == 20 &&
 	    e->bound[0] != 0 && e->bound[0] != e->colour && into != NULL && (into->state == GROUP_FRESH ||
 	    (into->state == GROUP_VIBRANT && memcmp(into->colours, function_values[function], sizeof(into->colours)) == 0))) {
 		/* a vibrant layer drawn into a group with nothing in it: its coverage */
@@ -3327,7 +3014,7 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 		trace_function_met = 1;
 	}
 	e->blended = 0;
-	if (e->bound[0] != 0 && plain_draws != 3 && function < 90 && ((function == FUNCTION_VIBRANT_MATRIX && fetch_offered) ||
+	if (e->bound[0] != 0 && plain_draws != 3 && function < 90 && (function == FUNCTION_VIBRANT_MATRIX ||
 	    function == FUNCTION_MATRIX_PREMULTIPLIED) && function_given[function] == 20) {
 		bool vibrant = function == FUNCTION_VIBRANT_MATRIX;
 
@@ -3654,9 +3341,6 @@ my_glFlush(void *context)
 	}
 	clear_now(e);
 	began = now_us();
-	if (early_flush) {
-		glFlush();      /* boot-arg glearly=1: the frame's draws to the GPU now, the copies in a second submission */
-	}
 	frame_end(e, false);    /* (its one glFlush is this one too: see frame_end()) */
 	e->flushing += now_us() - began;
 	EAGL_LEAVE(e, 0x2d8);
@@ -3705,23 +3389,6 @@ my_glGetString(void *context, GLenum name)
 	EAGL_ENTER(e, 0x3b0);
 	/* 0x8a1e is no name of OpenGL ES's; iOS's library answers it (the constructor of CA::OGL::GLESContext asks) */
 	string = name == 0x8a1e ? (const GLubyte *)"" : glGetString(name);
-	if (name == GL_EXTENSIONS && string != NULL && !fetch_offered) {
-		static char without[8192];      /* (the list less that extension: see fetch_offered) */
-		size_t used = 0;
-
-		for (const char *word = (const char *)string; *word != 0;) {
-			size_t length = strcspn(word, " ");
-
-			if (strncmp(word, "GL_EXT_shader_framebuffer_fetch", 31) != 0 && used + length + 2 < sizeof(without)) {
-				memcpy(without + used, word, length);
-				used += length;
-				without[used++] = ' ';
-			}
-			word += length + (word[length] == ' ');
-		}
-		without[used] = 0;
-		string = (const GLubyte *)without;
-	}
 	/* The list of extensions is longer than a line of the log, and it was being cut at 900
 	   characters -- which is where one looks to see whether the driver takes a compressed
 	   texture of iOS's kind (ASTC). In pieces, then, so that none of it is lost. */
@@ -4081,9 +3748,7 @@ my_glPopGroupMarkerEXT(void *context)
  * with "c_st") then gives sixty-odd shades where it has thousands. The Weather widget's sky was
  * drawn in horizontal bands by that. Everything is computed in full precision instead (the two
  * words are defined away, in vertex shaders as well: a uniform must be the same in both).
- * Boot-arg glprecision=0: as the shaders say.
  */
-static int full_precision = 1;
 static const char all_highp[] =
     "#define lowp highp\n"
     "#define mediump highp\n";
@@ -4151,9 +3816,8 @@ my_glShaderSource(void *context, GLuint shader, GLsizei count, const GLchar *con
 {
 	struct eagl *e = context;
 	bool fragment = e->fragment[shader % 256], fetch;
-	const GLchar *parts[6] = { "#version 300 es\n", fragment ? fragment_start : vertex_start, "", NULL, "",
-		                   full_precision ? all_highp : "" };
-	size_t size = 1, extensions = 0;
+	const GLchar *parts[6] = { "#version 300 es\n", fragment ? fragment_start : vertex_start, "", NULL, "", all_highp };
+	size_t size = 1;
 	char *text, *line, *head;
 
 	EAGL_ENTER(e, 0x12a0);
@@ -4176,7 +3840,6 @@ my_glShaderSource(void *context, GLuint shader, GLsizei count, const GLchar *con
 		strncat(head, line, length);
 		strcat(head, "\n");
 		line[0] = line[1] = '/';
-		extensions++;
 	}
 	parts[0] = head;
 	parts[3] = text;
@@ -4218,9 +3881,9 @@ my_glCompileShader(void *context, GLuint shader)
 		if (e->sources[shader % 256] != NULL) {
 			say_long("its text", e->sources[shader % 256]);
 		}
-	} else if ((e->shaders <= 2 || all_shaders) && e->sources[shader % 256] != NULL) {
+	} else if (e->shaders <= 2 && e->sources[shader % 256] != NULL) {
 		say("hakios-gl: shader %u:\n", shader);
-		say_long(all_shaders ? "a shader" : "the first shaders, for the record", e->sources[shader % 256]);
+		say_long("the first shaders, for the record", e->sources[shader % 256]);
 	}
 	EAGL_LEAVE(e, 0x12a8);
 }
@@ -4288,7 +3951,6 @@ my_glDeleteProgram(void *context, GLuint name)
  * layer's renderbuffer is not let go of: Mesa's freedreno, told so while the frame's drawing is still to be sent to the
  * GPU, leaves the frame out of the renderbuffer's memory (emit_resolve_blit() on an invalid resource), and the layer
  * showed one early frame for good (Minecraft, 2026-11-01). Its depth and the rest are let go of as asked.
- * Boot-arg appgl_discard=1: all of it passed on.
  */
 static void
 app_glInvalidateFramebuffer(void *context, GLenum target, GLsizei count, const GLenum *attachments)
@@ -4309,7 +3971,7 @@ app_glInvalidateFramebuffer(void *context, GLenum target, GLsizei count, const G
 		}
 	}
 	for (GLsizei i = 0; i < count && left < (GLsizei)(sizeof(kept) / sizeof(kept[0])); i++) {
-		if (!layer || app_discard || (attachments[i] != GL_COLOR_ATTACHMENT0 && attachments[i] != 0x1800 /* GL_COLOR_EXT */)) {
+		if (!layer || (attachments[i] != GL_COLOR_ATTACHMENT0 && attachments[i] != 0x1800 /* GL_COLOR_EXT */)) {
 			kept[left++] = attachments[i];
 		}
 	}
@@ -5103,14 +4765,12 @@ tex_image_now(id self, SEL selector, IOSurfaceRef surface, unsigned long target,
 	image->wrapped = IOSurfaceGetPixelFormat(surface) == 0;
 	began = now_us();
 	if (!surface_shared(e, image)) {
-		image->still = false;
-		if (wrap_once) {
-			CFTypeRef mark = IOSurfaceCopyValue(surface, CFSTR("HakiosWrapped"));
+		/* A wrapped client picture is immutable. Check it on import and rely on its seed afterwards. */
+		CFTypeRef mark = IOSurfaceCopyValue(surface, CFSTR("HakiosWrapped"));
 
-			image->still = mark == kCFBooleanTrue;
-			if (mark != NULL) {
-				CFRelease(mark);
-			}
+		image->still = mark == kCFBooleanTrue;
+		if (mark != NULL) {
+			CFRelease(mark);
 		}
 		surface_changed(e, image);              /* (what it adds up to now) */
 		surface_to_texture(e, image);
@@ -6264,10 +5924,10 @@ storage_now(id self, SEL selector, unsigned long target, id drawable)
 		glGenTextures(1, &d->texture[i]);
 		glBindTexture(GL_TEXTURE_2D, d->texture[i]);
 		d->shared[i] = d->surface[i] != NULL && hakios_gl_surface_texture(e->gl, IOSurfaceGetID(d->surface[i]));
-		if (d->shared[i] && drawn_seed) {
+		if (d->shared[i]) {
 			/*
-			 * (11-19, gl_drawn_seed=1) drawn into by the GPU alone, as a CAMetalLayer drawable is: no push out of the
-			 * cache on gpu_push_ms's interval for it (gpu_push_gpuonly=1). Census c26: Map's GL frames' surfaces,
+			 * Drawn into by the GPU alone, as a CAMetalLayer drawable is: no push out of the
+			 * cache on gpu_push_ms's interval for it. Census c26: Map's GL frames' surfaces,
 			 * ~10.5 MB, pushed on the interval 530-612 times in 5 s (5.6-6.4 GB). A read-back into one (not shared)
 			 * still moves its seed by a lock.
 			 */
@@ -6682,9 +6342,7 @@ present_now(id self, SEL selector, unsigned long target)
 		}
 		began = now_us();
 		glFlush();
-		if (app_seed) {
-			seed_drawn(d->surface[i]);      /* (the GPU's copy: gl_drawn_seed) */
-		}
+		seed_drawn(d->surface[i]);
 		waited = now_us();
 		goto handed;
 	}
@@ -6710,8 +6368,8 @@ present_now(id self, SEL selector, unsigned long target)
 	if (scissor) {
 		glDisable(GL_SCISSOR_TEST);
 	}
-	way = app_ways ? (d->presents / 600) % APP_WAYS : app_way;
-	if (d->presents == 0 || (app_ways && d->presents % 600 == 0)) {
+	way = app_way;
+	if (d->presents == 0) {
 		say("hakios-gl: %s: from frame %u: %s\n", getprogname(), d->presents, app_way_names[way]);
 	}
 	if (way == 1) {
@@ -6767,35 +6425,6 @@ present_now(id self, SEL selector, unsigned long target)
 	} else {
 		glBlitFramebuffer(0, 0, d->width, d->height, 0, d->height, d->width, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 	}
-	/*
-	 * appgl_mark=1: a square 8 pixels further on in every frame, cleared into the copy -- a picture that stands still
-	 * on the screen while the square moves is the application's; one where the square stands still too is ours
-	 */
-	if (app_mark) {
-		GLfloat colour[4];
-		GLint box[4];
-		GLboolean mask[4], discard = glIsEnabled(GL_RASTERIZER_DISCARD);
-		GLint x = d->width > 96 ? (GLint)((d->presents * 8u) % (unsigned)(d->width - 96)) : 0;
-
-		glGetFloatv(GL_COLOR_CLEAR_VALUE, colour);
-		glGetIntegerv(GL_SCISSOR_BOX, box);
-		glGetBooleanv(GL_COLOR_WRITEMASK, mask);
-		if (discard) {
-			glDisable(GL_RASTERIZER_DISCARD);
-		}
-		glEnable(GL_SCISSOR_TEST);
-		glScissor(x, 32, 96, 96);
-		glColorMask(1, 1, 1, 1);
-		glClearColor(1, (d->presents / 30) % 2 ? 1 : 0, 0, 1);
-		glClear(GL_COLOR_BUFFER_BIT);
-		glColorMask(mask[0], mask[1], mask[2], mask[3]);
-		glClearColor(colour[0], colour[1], colour[2], colour[3]);
-		glScissor(box[0], box[1], box[2], box[3]);
-		glDisable(GL_SCISSOR_TEST);             /* (as the blit had it: put back below) */
-		if (discard) {
-			glEnable(GL_RASTERIZER_DISCARD);
-		}
-	}
 	began = now_us();
 	if (!d->shared[i] && d->surface[i] != NULL) {
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, e->app_draw);
@@ -6807,21 +6436,19 @@ present_now(id self, SEL selector, unsigned long target)
 	} else {
 		/*
 		 * The render server draws with the surface after us through the same ring of the GPU's: a flush is enough.
-		 * appgl_finish=1: the frame waited for here as well; appgl_seed=0: the surface's seed left as it is.
+		 * appgl_finish=1: the frame waited for here as well.
 		 */
 		if (app_finish) {
 			glFinish();
 		} else {
 			glFlush();
 		}
-		if (app_seed) {
-			uint32_t seed = IOSurfaceGetSeed(d->surface[i]);
+		uint32_t seed = IOSurfaceGetSeed(d->surface[i]);
 
-			seed_drawn(d->surface[i]);      /* (the GPU's blit: gl_drawn_seed) */
-			if (d->presents == 1) {
-				say("hakios-gl: %s: a surface's seed %u -> %u over %s\n", getprogname(), seed,
-				    IOSurfaceGetSeed(d->surface[i]), drawn_seed ? "HakiosGPUDrawn" : "a lock and unlock");
-			}
+		seed_drawn(d->surface[i]);
+		if (d->presents == 1) {
+			say("hakios-gl: %s: a surface's seed %u -> %u after the GPU blit\n", getprogname(), seed,
+			    IOSurfaceGetSeed(d->surface[i]));
 		}
 	}
 	waited = now_us();
@@ -7185,11 +6812,7 @@ install(void)
 		app_main_port = app_main != NULL ? pthread_mach_thread_np(app_main) : MACH_PORT_NULL;
 		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
 			app_finish = strstr(arguments, "appgl_finish=1") != NULL;
-			app_seed = strstr(arguments, "appgl_seed=0") == NULL;
 			app_sum = strstr(arguments, "appgl_sum=1") != NULL;
-			app_mark = strstr(arguments, "appgl_mark=1") != NULL;
-			app_ways = strstr(arguments, "appgl_ways=1") != NULL;
-			app_discard = strstr(arguments, "appgl_discard=1") != NULL;
 			app_watch = strstr(arguments, "appgl_watch=0") == NULL;
 			if ((argument = strstr(arguments, "appgl_fps=")) != NULL) {
 				unsigned long fps = strtoul(argument + 10, NULL, 10);
@@ -7214,8 +6837,6 @@ install(void)
 	}
 	/* the kernel's boot-args are where a run is told things */
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
-		/* (11-19: seed_drawn(); 12-02: on unless =0, the daily line's) */
-		drawn_seed = strstr(arguments, "gl_drawn_seed=0") == NULL;
 		probe_on = !app_role && strstr(arguments, "glprobe=1") != NULL; /* (11-20: probe_poll()) */
 		if (probe_on) {
 			say("hakios-gl: glprobe=1: %s/go is looked for every 30 frames\n", PROBE_DIR);
@@ -7242,16 +6863,10 @@ install(void)
 		if ((argument = strstr(arguments, "gltrace_frames=")) != NULL) {
 			trace_frames = (unsigned)strtoul(argument + 15, NULL, 10);
 		}
-		trace_lit = strstr(arguments, "gltrace_lit=1") != NULL;
 		trace_look = strstr(arguments, "gltrace_look=1") != NULL;
-		trace_shaders = strstr(arguments, "gltrace_shaders=1") != NULL;
-		function_numbers = strstr(arguments, "glnumbers=1") != NULL;
-		trace_uniforms_on = strstr(arguments, "gltrace_uniforms=1") != NULL;
 		if ((argument = strstr(arguments, "gltrace_corners=")) != NULL) {
 			trace_corners = (GLsizei)strtol(argument + 16, NULL, 10);
 		}
-		fetch_offered = strstr(arguments, "glfetch=0") == NULL;
-		group_vibrant_on = strstr(arguments, "glgroup=0") == NULL;
 		if ((argument = strstr(arguments, "gltrace_place=")) != NULL) {
 			char *end = (char *)argument + 14;
 
@@ -7261,7 +6876,6 @@ install(void)
 			}
 			trace_placed = 1;
 		}
-		all_shaders = strstr(arguments, "glshaders=1") != NULL;
 		census_on = strstr(arguments, "glcensus=1") != NULL;
 		frame_lines = strstr(arguments, "glframes=1") != NULL;
 		if (!app_role && strstr(arguments, "glprof=1") != NULL) {
@@ -7278,7 +6892,6 @@ install(void)
 		if ((argument = strstr(arguments, "glslow=")) != NULL) {
 			slow_calls_us = strtoull(argument + 7, NULL, 10);
 		}
-		full_precision = strstr(arguments, "glprecision=0") == NULL;
 		vblur_on = strstr(arguments, "vblur=0") != NULL ? 0 : strstr(arguments, "vblur=2") != NULL ? 2 : 1;
 		if ((argument = strstr(arguments, "glplain=")) != NULL) {
 			plain_draws = (int)strtoul(argument + 8, NULL, 10);
@@ -7294,28 +6907,8 @@ install(void)
 				at++;
 			}
 		}
-		if ((argument = strstr(arguments, "glshow=")) != NULL) {
-			if (strchr(argument + 7, 'x') != NULL && strchr(argument + 7, 'x') < argument + 7 + strcspn(argument + 7, " ")) {
-				shown_wanted[0] = (GLint)strtol(argument + 7, NULL, 10);
-				shown_wanted[1] = (GLint)strtol(strchr(argument + 7, 'x') + 1, NULL, 10);
-				shown_texture = 1;              /* (that there is one to show at all) */
-			} else {
-				shown_texture = (GLuint)strtoul(argument + 7, NULL, 10);
-			}
-			if ((argument = strstr(arguments, "glshow_part=")) != NULL) {
-				shown_part[0] = (GLint)strtol(argument + 12, NULL, 10);
-				shown_part[1] = strchr(argument + 12, ',') != NULL ?
-				    (GLint)strtol(strchr(argument + 12, ',') + 1, NULL, 10) : shown_part[0];
-			}
-			if ((argument = strstr(arguments, "glshow_zoom=")) != NULL) {
-				shown_zoom = (GLint)strtol(argument + 12, NULL, 10);
-				shown_zoom = shown_zoom < 1 ? 1 : shown_zoom;
-			}
-		}
 		share_surfaces = strstr(arguments, "glcopy=1") == NULL;
-		wrap_once = strstr(arguments, "gl_wrap_once=0") == NULL;      /* (2026-11-26, 精简) on unless =0 */
 		blit_targets = strstr(arguments, "glblit=0") == NULL;
-		early_flush = strstr(arguments, "glearly=1") != NULL;
 		copy_targets = strstr(arguments, "gltargetcopy=1") != NULL;
 		sync_frames = strstr(arguments, "glsync=0") == NULL;
 		if (copy_targets) {
@@ -7326,7 +6919,7 @@ install(void)
 		}
 		say("hakios-gl: a frame is waited for %s\n", wait_for_frames ? "here, before it is handed to the display" :
 		    "by the display's driver, not here");
-		/* ca_probe=N, ca_poke=...: what CoreAnimation's render server makes of the refresh (src/ca_probe.c) */
+		/* ca_probe=N: what CoreAnimation's render server makes of the refresh (src/ca_probe.c) */
 		ca_probe_start(arguments, say);
 		for (argument = arguments; (argument = strstr(argument, "glenv=")) != NULL; argument += 6) {
 			char setting[128];

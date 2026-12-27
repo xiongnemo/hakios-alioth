@@ -10,7 +10,7 @@
 + * 2D engine cannot do multisampled). Only when the batch is certain to be rendered in tiles: a colour buffer
 + * multisampled in the tiles over a one-sample texture (MSRTT, Metal's memoryless MSAA attachment resolved at the
 + * tile store), whose batch fd_autotune_use_bypass sends to fallback_use_bypass, which says GMEM for samples > 1;
-+ * nothing layered (bypass), FD_MESA_DEBUG=sysmem not set. HAKIOS_FD_MSAA_CLEAR=0 (boot-arg metal_msaa_clear=0) goes
++ * nothing layered (bypass), FD_MESA_DEBUG=sysmem not set. HAKIOS_FD_MSAA_CLEAR=0 goes
 + * back to u_blitter. The draw cost the committing thread ~2.4% of a pass (b33/b34 profiles) and the GPU a shaded
 + * full-screen quad at 4 samples a pixel in every bin.
 + */

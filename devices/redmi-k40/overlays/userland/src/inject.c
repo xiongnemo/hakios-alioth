@@ -454,24 +454,6 @@ static void (*gl_function_refused)(unsigned function);  /* our OpenGL ES library
 static int (*orig_function_supported)(void *context);
 
 /*
- * Boot-arg glyes=N[,N...]: the renderer is made to answer that it has those functions after all.
- * It has no shader for them, so CoreAnimation draws them with no program -- which is the way the
- * functions it never asks about are drawn, and which our OpenGL ES library stands in for
- * (eagl.c, plain_draw_begin()); without this, what needs such a function is not drawn at all.
- * For finding out what a missing function is for: with it the draw is made, its numbers arrive
- * (function_uniform below), and the picture says whether the thing was that function's.
- */
-/*
- * Saying yes to a function the renderer has no shader for is not enough and not safe. Told yes for
- * "sb3" (40) -- the four samples of a shadow's blur, which our OpenGL ES library has a stand-in for
- * (eagl.c, blur4_fragment) -- CoreAnimation takes the way of one it has a shader for, finds none,
- * and the window server dies; it came back every half a minute, with SpringBoard after it, and the
- * stand-in was never reached: a function it asks about and is told yes to is not one it draws with
- * no program. What is needed is to hand it a program where it looks for one, which is another
- * entry of the same table. Until then it is told the truth, and what needs that function is not
- * drawn -- the shadow under a card of the switcher of running applications.
- */
-/*
  * Where the window server died. Its crash reports never arrive here -- the kernel says "Failed to
  * send exception EXC_CORPSE_NOTIFY" and that is the end of it -- so a SIGSEGV in CoreAnimation has
  * been a silent restart every half a minute with nothing to go on. This turns one into a line: the
@@ -530,140 +512,6 @@ watch_for_faults(void)
 	sigaction(SIGTRAP, &action, NULL);
 }
 
-/*
- * CoreAnimation's OpenGL ES renderer keeps the source of one fragment shader per function in a
- * table of its own -- unslid 0x1d5b54790, indexed by the function's number -- and the functions it
- * has no shader for are null entries there. That is the whole of "the renderer has no function
- * 40": GLContext::create_shader takes the source from that table, and function_supported answers
- * from the same place. Made to answer yes without the entry, create_shader hands the null to
- * strdup and the window server dies in strlen, which is what glyes=40 did for a whole afternoon.
- *
- * So the way to give the renderer a function is to give it a source. "sb3" (40) is the single
- * pass of a blur -- GaussianBlurFilter::render -> Context::blur_surface ->
- * BlurState::single_pass_blur -- the one that lays the shadow under a card of the switcher of
- * running applications. It is given the same four places as "ds4" (26) and has no weights of its
- * own, so this is ds4's own shader with the weights taken out, in the dialect the others are
- * written in (sampler2DRect, varying, gl_FragData -- the preamble is added by the renderer).
- *
- * Where this stands. With the entry filled the window server no longer dies: thirty-odd crashes a
- * run become none, with glyes=40 as well, and the function really is drawn -- the renderer rewrites
- * our source into its own dialect (sampler2DRect becomes sampler2D) and compiles it, and the
- * picture changes by a level or two across the whole screen where before it did not change at all.
- *
- * What it does not do is bring back a shadow, and the reason is that none was missing. This
- * function was taken up because a note here said the shadow under a card of the switcher was not
- * drawn; that note was reasoning from "the function is refused", not an observation. Against the
- * same frame drawn by CoreAnimation's software renderer -- which draws everything correctly, only
- * slowly -- the edge of a card is the same to the level: 18, 17, 17, then the card. There is no
- * soft falloff there in either, so there is nothing of that kind to restore.
- *
- * Its effect is nil for a second reason worth writing down: the four places reach the shader as
- * varyings that a vertex shader computes from "uniform highp vec2 offset[4]", and the two groups
- * of four numbers function_uniform delivers for it are of the order of 5e-19 -- zero, for a
- * blur. CoreAnimation asks for the single-pass blur exactly when the radius is too small to need
- * the multi-pass one, so the four samples coincide and the pass copies what it was given.
- */
-#define CA_SHADER_TABLE         0x1d5b54790UL
-
-static const char shadow_blur_source[] =
-    "uniform lowp sampler2DRect texture0;\n"
-    "varying highp vec2 texcoord0, texcoord1, texcoord2, texcoord3;\n"
-    "void main () {\n"
-    "  lowp vec4 q0, q1, q2, q3;\n"
-    "  q0 = texture2DRect(texture0, texcoord0);\n"
-    "  q1 = texture2DRect(texture0, texcoord1);\n"
-    "  q2 = texture2DRect(texture0, texcoord2);\n"
-    "  q3 = texture2DRect(texture0, texcoord3);\n"
-    "  gl_FragData[0] = (q0 + q1 + q2 + q3) * 0.25;\n"
-    "}\n";
-
-static void
-give_the_renderer_a_shader(unsigned function, const char *source)
-{
-	uintptr_t *entry = (uintptr_t *)(CA_SHADER_TABLE + slide + 8 * (uintptr_t)function);
-	vm_address_t page = (vm_address_t)entry & ~(vm_address_t)(vm_page_size - 1);
-
-	if (*entry != 0) {
-		say("hakios: CoreAnimation's function %u has a shader of its own; left alone\n", function);
-		return;
-	}
-	/* the table is read-only memory shared by every process: a private writable copy of the page */
-	if (vm_protect(mach_task_self(), page, vm_page_size, FALSE,
-	    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
-		say("hakios: CoreAnimation's function %u: cannot make the table of shaders writable\n", function);
-		return;
-	}
-	*entry = (uintptr_t)source;
-	vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ);
-	say("hakios: CoreAnimation's function %u (\"sb3\") is given a shader of ours\n", function);
-}
-
-static uint8_t say_yes[90];
-static int compile_shaders_said;                /* boot-arg glcompile=1: write down every shader source */
-
-static void
-functions_said_yes(const char *arguments)
-{
-	static const char names[] = HAKIOS_CA_FUNCTIONS;
-	const char *argument = strstr(arguments, "glno=");
-
-	/* glno=N[,N...]: and the other way about, for seeing what a function of ours stands in for */
-	for (argument = argument != NULL ? argument + 5 : NULL; argument != NULL && *argument >= '0' && *argument <= '9';) {
-		unsigned function = (unsigned)strtoul(argument, (char **)&argument, 10);
-
-		if (function < 90) {
-			say_yes[function] = 0;
-			say("hakios: the renderer will not answer that it has CoreAnimation's function %u (\"%.3s\")\n",
-			    function, names + 4 * function);
-		}
-		argument = *argument == ',' ? argument + 1 : NULL;
-	}
-	argument = strstr(arguments, "glyes=");
-	for (argument = argument != NULL ? argument + 6 : NULL; argument != NULL && *argument >= '0' && *argument <= '9';) {
-		unsigned function = (unsigned)strtoul(argument, (char **)&argument, 10);
-
-		if (function < 90) {
-			say_yes[function] = 1;
-			say("hakios: the renderer will answer that it has CoreAnimation's function %u (\"%.3s\")\n",
-			    function, names + 4 * function);
-		}
-		argument = *argument == ',' ? argument + 1 : NULL;
-	}
-}
-
-/*
- * CA::OGL::Context::compile_shader(const char *) -- slot 0x060 of the same table. The OpenGL ES
- * renderer does not carry its shaders ready-made: it assembles the text of each from a preamble
- * (GLESContext::shader_preamble, slot 0x400) and pieces chosen by what the draw needs, and
- * compiles it here. That makes this the place where it looks for a program, and therefore the
- * place where one can be handed to it for a function it has no pieces for ("sb3", 40: the four
- * samples of a shadow's blur, missing under the cards of the switcher). This writes down what it
- * is asked to compile, so that a run with glyes=40 says whether a source is assembled at all
- * before the window server dies, and what it looks like if so.
- */
-static uintptr_t (*orig_compile_shader)(void *context, const char *source);
-
-static uintptr_t
-my_compile_shader(void *context, const char *source)
-{
-	static unsigned told, seen;
-
-	/* that it is called at all is worth one line, because a renderer that compiles nothing here
-	   would mean the text is assembled and compiled somewhere this table does not reach */
-	if (seen++ == 0) {
-		say("hakios: CoreAnimation compiles its shaders through the table (the first of them, %zu characters)\n",
-		    source != NULL ? strlen(source) : 0);
-	}
-	if (compile_shaders_said && told < 24) {
-		told++;
-		say("hakios: CoreAnimation compiles a shader, %zu characters:\n", source != NULL ? strlen(source) : 0);
-		for (size_t at = 0, length = source != NULL ? strlen(source) : 0; at < length; at += 700) {
-			say("hakios:  %.700s\n", source + at);
-		}
-	}
-	return orig_compile_shader(context, source);
-}
-
 static int
 my_function_supported(void *context)
 {
@@ -672,14 +520,6 @@ my_function_supported(void *context)
 	int supported = orig_function_supported(context);
 	uint8_t function = *(*(uint8_t **)((char *)context + 0x10) + 0x10);
 
-	if (!supported && function < 90 && say_yes[function] && gl_loaded) {
-		if (!said[function]) {
-			said[function] = 1;
-			say("hakios: CoreAnimation's function %u (\"%.3s\"): the renderer is made to say it has it\n",
-			    function, names + 4 * function);
-		}
-		return 1;
-	}
 	if (!supported && gl_function_refused != NULL) {
 		gl_function_refused(function);
 	}
@@ -708,25 +548,6 @@ my_function_uniform(void *context, unsigned index, size_t components, size_t cou
 {
 	uint8_t function = *(*(uint8_t **)((char *)context + 0x10) + 0x10);
 
-	/*
-	 * Who is calling. Told yes for a function it has no shader for (glyes=40), CoreAnimation gets
-	 * this far -- it hands the function its numbers -- and then dies in whatever comes next, which
-	 * is where it takes the program for the function out of a table of its own. These addresses,
-	 * unslid, name that caller for "ipsw dyld a2s", and it is the only thread to pull: nothing is
-	 * ever compiled for the function (no shader arrives at our library), and the compiler is not
-	 * reached through the renderer's table either.
-	 */
-	if (say_yes[function < 90 ? function : 0]) {
-		static uint8_t told[90];
-
-		if (function < 90 && !told[function]) {
-			told[function] = 1;
-			say("hakios: function %u takes its numbers from %#lx %#lx %#lx\n", function,
-			    (uintptr_t)__builtin_return_address(0) - slide,
-			    (uintptr_t)__builtin_return_address(1) - slide,
-			    (uintptr_t)__builtin_return_address(2) - slide);
-		}
-	}
 	if (gl_function_values != NULL) {
 		gl_function_values(context, function, index, components, count, values);
 	}
@@ -753,21 +574,7 @@ window_server_fixes(void)
 			orig_function_uniform = replace_virtual("function_uniform", VSLOT(VT_GLES_CONTEXT, 0x388), 0x1884a9350UL,
 			    my_function_uniform);
 		}
-		/* always, because the boot-args are read in another place than this and the order of the
-		   two is not ours to rely on; the hook writes nothing unless glcompile=1 */
-		orig_compile_shader = (uintptr_t (*)(void *, const char *))replace_virtual("compile_shader",
-		    VSLOT(VT_GLES_CONTEXT, 0x060), 0x1883fc808UL, my_compile_shader);
-		say("hakios: the shader compiler of CoreAnimation is %s\n", orig_compile_shader ? "watched" : "NOT watched");
 		watch_for_faults();
-		{
-			char arguments[1024] = "";
-			size_t size = sizeof(arguments) - 1;
-
-			if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 &&
-			    strstr(arguments, "glsb3=1") != NULL) {
-				give_the_renderer_a_shader(40, shadow_blur_source);
-			}
-		}
 	}
 	say("hakios: window server hooks %s\n", orig_is_ready && orig_ignore_update_p && orig_begin_update &&
 	    orig_finish_update && orig_renderer && orig_render_update ? "installed" : "INCOMPLETE");
@@ -2760,8 +2567,6 @@ opengl_es(void)
 		return;                                 /* (an image built without it) */
 	}
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
-		functions_said_yes(arguments);
-		compile_shaders_said = strstr(arguments, "glcompile=1") != NULL;
 		for (argument = arguments; (argument = strstr(argument, "gl=")) != NULL; argument += 3) {
 			if (argument == arguments || argument[-1] == ' ') {
 				wanted = argument[3] != '0';

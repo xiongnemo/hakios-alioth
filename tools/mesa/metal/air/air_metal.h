@@ -746,8 +746,8 @@ enum {
                                * without the ordering (no blend_coherent: the device answers NO for the feature) */
    RWA_RC_ROG_REFUSED,        /* ... refused instead, under metal_strict=1 */
    RWA_RC_SATALPHA_REFUSED,   /* render pipelines refused for an alpha factor of MTLBlendFactorSourceAlphaSaturated */
-   RWA_RC_SATALPHA_PROBE,     /* ... built with SRC_ALPHA_SATURATE as it is (metal_blend_probe=1) */
-   RWA_RC_SATALPHA_ONE,       /* ... built with One, Metal's F(a) = 1 (metal_blend_satalpha=1) */
+   RWA_RC_SATALPHA_PROBE,     /* ... built with SRC_ALPHA_SATURATE as it is (HAKIOS_METAL_BLEND_PROBE=1) */
+   RWA_RC_SATALPHA_ONE,       /* ... built with One, Metal's F(a) = 1 (HAKIOS_METAL_BLEND_SATALPHA=1) */
    RWA_RC_N
 };
 unsigned rwa_refusal_counts(uint64_t *out, unsigned n);
@@ -1733,11 +1733,6 @@ void rwa_device_set_deferred(struct rwa_device *device, unsigned deferred);
  * back. NULL (the default): none. */
 void rwa_set_trace(void (*fn)(const char *line));
 
-/* (the K40's, 2026-11-13) 1: every indexed draw's indices are walked on the processor for their
- * bounds, as all were before (boot-arg metal_index_walk=1, for comparisons). 0, the default: only
- * the generated quad's are; other indexed draws reach Gallium with unknown bounds and the
- * hardware's fetch size keeps their vertex reads inside the buffers. */
-void rwa_device_set_index_walk(struct rwa_device *device, unsigned walk);
 int rwa_fence_wait(struct rwa_device *device, void *fence, char *why, size_t why_size);
 /* (2026-12-22, the K40's) rwa_fence_wait, and when the GPU began and ended the kernel submission the fence stands for,
  * in ticks of the GPU's 19.2 MHz always-on counter; both 0 when they are not to be had (software rasterizer, off the

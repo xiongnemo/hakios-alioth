@@ -12,8 +12,8 @@
 +    * 96x224 where 6x16 = 96 of 192x160 fit in the same GMEM. Every bin is one more pass of the CP over the batch's
 +    * draws (skipped or not, each draw's state is read again), its clears and its resolve. So every column count is
 +    * tried with the fewest rows that fit (more rows for the same columns only add bins), and the fewest bins win; a
-+    * tie keeps the walk's answer. Once per framebuffer shape (the gmem cache). HAKIOS_FD_GMEM_SEARCH=0 (boot-arg
-+    * metal_gmem_search=0): the walk's answer, as upstream.
++    * tie keeps the walk's answer. Once per framebuffer shape (the gmem cache). HAKIOS_FD_GMEM_SEARCH=0
++    * keeps the upstream walk's answer for comparison.
 +    */
 +   static int search = -1;
 +   if (search < 0) {

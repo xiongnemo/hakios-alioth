@@ -228,7 +228,7 @@ touch_hold(uint32_t finger, uint32_t x, uint32_t y)
 volatile uint64_t hakios_input_at;
 /* (hakios.cpufreq.c, boot-arg gov_idle: set while the governor naps until &hakios_input_at is woken) */
 volatile bool hakios_gov_napping;
-/* (hakios.adreno.c, boot-arg gpugov_idle: set while the GPU's governor waits on &hakios_gpu_gov_napping) */
+/* (hakios.adreno.c: set while the GPU's governor waits on &hakios_gpu_gov_napping) */
 volatile bool hakios_gpu_gov_napping;
 extern void alioth_refresh_activity(void);     /* (alioth_dsi.c: a frame every TE again, if a still screen had fewer) */
 

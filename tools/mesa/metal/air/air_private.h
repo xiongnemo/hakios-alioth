@@ -288,9 +288,9 @@ struct air_ctx {
    bool simd32;
 
    /* (W10 P3.5) the SIMD-group width the shader sees ([[threads_per_simdgroup]], [[thread_index_in_simdgroup]] ...):
-    * 32 in a simd32 module, the cluster's width (air_simd32_width) in a kernel with metal_simd32=1, 0 = the
-    * implementation's. simd_clustered: metal_simd32=1 in a kernel -- every SIMD-group function is taken over that
-    * cluster of the wave (air_intrinsics.c "metal_simd32"); without it a simd32 module refuses them. */
+    * 32 in a simd32 module, the cluster's width (air_simd32_width) in a kernel with SIMD32 grouping, 0 = the
+    * implementation's. simd_clustered: SIMD32 grouping in a kernel -- every SIMD-group function is taken over that
+    * cluster of the wave (air_intrinsics.c "SIMD32 grouping"); without it a simd32 module refuses them. */
    unsigned simd_lanes;
    bool simd_clustered;
 
@@ -305,7 +305,7 @@ air_simd32_lanes(const struct air_ctx *c, const struct air_type *t)
    return c->simd32 && t->kind == AIR_TYPE_VECTOR && t->count == 64 ? 2 : t->count;
 }
 
-/* (W10 P3.5) the note a vertex or fragment shader's SIMD-group function or value leaves when metal_simd32=1, which
+/* (W10 P3.5) the note a vertex or fragment shader's SIMD-group function or value leaves when SIMD32 grouping, which
  * reaches kernels only (air_intrinsics.c) */
 void air_simd32_stage_note(struct air_ctx *c);
 

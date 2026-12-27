@@ -5,11 +5,11 @@
  *
  * The panel is a DSI video panel, sent the framebuffer over and over by the display controller's timing engine
  * at the rate of its timing registers, which nobody touches after the firmware: 2432 lines a frame of which
- * 2400 are shown, 119.93 frames a second (seen: hakios.adreno.c, display_probe). The interface the panel hangs
+ * 2400 are shown, 119.93 frames a second. The interface the panel hangs
  * on (INTF 1, dt: mdss_dsi0's mdp_intf_base) counts the frames and, within a frame, the line being sent; this
  * reads those two counters. To read them at all two bus clocks have to run, which the firmware leaves off: the
  * one of the display's clock controller (in GCC) and, in that controller, the one of the display block's
- * registers. They are turned on here, as Linux keeps them on and as display_probe did on this phone; that is all
+ * registers. They are turned on here, as Linux keeps them on; that is all
  * that is ever written. The timing itself is only read.
  *
  * Boot-arg fb_scan=1 (on the phone; QEMU has no such block): on. Then the framebuffer driver

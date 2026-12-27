@@ -21,7 +21,7 @@
  *     found by Metal. No device class of its own here.
  *
  * Who is given it: the applications the owner allows, by the rules inject_ui.c had (src/metal_allow.h: metal_apps=,
- * /redwood/etc/metal-apps, metal_flutter=1, MediaRemoteUI with mrui_metal=1), and the programs of the system named in
+ * /redwood/etc/metal-apps, metal_flutter=1), and the programs of the system named in
  * the boot-arg metal_procs=NAME,NAME or in /redwood/etc/metal-procs, one a line -- Apple Maps alone by default (since
  * 2026-12-24): each one named would load Mesa and the driver and move its Core Image, Vision and the like onto the GPU,
  * which none of the others has been tried with. (The applications' rules: with metal_plugin=1 only, above.) App
@@ -177,8 +177,8 @@ plugin_decide(void)
 		/* the applications' rules, inject_ui.c's */
 		answer = metal_allow_application(args, bundle_id, sizeof(bundle_id), why, sizeof(why));
 		if (answer == METAL_ALLOW_QUIET_NO) {
-			snprintf(why, sizeof(why), "neither an application allowed Metal (metal_apps=, metal_flutter=1, "
-			    "mrui_metal=1) nor a program named in metal_procs= or %s", METAL_PROCS_FILE);
+			snprintf(why, sizeof(why), "neither an application allowed Metal (metal_apps=, metal_flutter=1) "
+			    "nor a program named in metal_procs= or %s", METAL_PROCS_FILE);
 		}
 		if (answer != METAL_ALLOW_YES) {
 			plugin_say("declined", why);

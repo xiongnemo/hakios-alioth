@@ -3389,13 +3389,13 @@ umi_bootargs_ok(const struct payload_info *pi)
 		"touch_lat=1", "cpuload=1000", "thermal=2",
 		"torch=1", "torch=2", "torch=3", "cam=1", "cam=2", "cam=3", "cam=4", "cam=5", "cam=6", "cam_fake=1",
 		"umi_haptic=", "haptic_effect=", "haptic_gain=", "adsp=", "sound=", "adsp_umi=", "adsp_step=", "adsp_return=", "umi_amp_probe=",
-		"gpu=", "metal=", "cpufreq=", "fb_scan=", "fb_filter=", "fb_threads=", "fbscale=", "adreno=", "adreno_pause=", "adreno_fine=", "adreno_return=",
+		"gpu=", "metal=", "cpufreq=", "fb_scan=", "fb_filter=", "fb_threads=", "fbscale=", "adreno=", "adreno_pause=", "adreno_return=",
 		"umi_wifi_step=", "umi_wifi_return=", "wifi_mac=", "wifi=1", "umi_bt_probe=", "umi_bt=",
 		"glcopy=1",
 		"gltargetcopy=1",
 	};
 	int adsp_umi = 0, adsp_step = 0, adsp_return = 0, umi_amp_probe = 0, adsp_on = 0, sound = 0;
-	int gpu = 0, metal = 0, cpufreq = 0, fb_filter = 0, fb_threads = 0, fbscale = 0, adreno = 0, adreno_fine = 0, adreno_return = 0;
+	int gpu = 0, metal = 0, cpufreq = 0, fb_filter = 0, fb_threads = 0, fbscale = 0, adreno = 0, adreno_return = 0;
 	int umi_wifi_step = 0, umi_wifi_return = 0, wifi_mac = 0, wifi_on = 0;
 	if (PLAT != &platform_umi) return 1;
 	if (pi->forced_base != 0) {
@@ -3519,9 +3519,6 @@ umi_bootargs_ok(const struct payload_info *pi)
 				n = n * 10 + (uint32_t)(*v - '0');
 			}
 			if (n > 5000) ok = 0;
-		} else if (starts_with(c, "adreno_fine=")) {
-			if (adreno_fine || end - c != 13 || c[12] != '1') ok = 0;
-			adreno_fine = 1;
 		} else if (starts_with(c, "adreno_return=")) {
 			if (adreno_return || end - c != 15 || c[14] != '1') ok = 0;
 			adreno_return = 1;

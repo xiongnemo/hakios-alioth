@@ -383,7 +383,7 @@ struct air_shader_info {
    bool reads_group_grid;
 
    /* (W10 P3.5) The SIMD-group width a kernel was translated for, when it is not the implementation's: 32 with
-    * boot-arg metal_simd32=1 (air_simd32_width), every SIMD-group function clustered to it -- what the pipeline's
+    * SIMD32 grouping (air_simd32_width), every SIMD-group function clustered to it -- what the pipeline's
     * threadExecutionWidth then reports. 0: the implementation's SIMD-group (the switch off, or not a kernel).
     */
    unsigned simd_width;
@@ -521,7 +521,7 @@ unsigned air_module_function_constants(void *mem_ctx, const void *bitcode, size_
 int air_module_stage(void *mem_ctx, const void *bitcode, size_t size, const char **calls,
                      const char **error);
 
-/* (the K40's, 11-27) HAKIOS_AIR_PTR_SLOTS=1 (boot-arg metal_ptr_slots=1): pointers kept in locals are
+/* (the K40's, 11-27) HAKIOS_AIR_PTR_SLOTS=1: pointers kept in locals are
  * translated (air_to_nir.c store_pointer_slot); read once a process */
 bool air_pointer_slots_enabled(void);
 
@@ -530,8 +530,8 @@ bool air_pointer_slots_enabled(void);
  * 80dfcc2e); off, such a resource is refused by name. Read once a process. */
 bool air_fc_locations_enabled(void);
 
-/* (W10 P3.5) boot-arg metal_simd32=1 (HAKIOS_AIR_SIMD32=1 in a host build): every kernel on Metal's exact 32-lane
- * SIMD-group, a 32-lane cluster of the hardware wave (air_intrinsics.c "metal_simd32"). The cluster's width, 0 when
+/* (W10 P3.5) SIMD32 grouping (HAKIOS_AIR_SIMD32=1 in a host build): every kernel on Metal's exact 32-lane
+ * SIMD-group, a 32-lane cluster of the hardware wave (air_intrinsics.c "SIMD32 grouping"). The cluster's width, 0 when
  * off; HAKIOS_AIR_SIMD32_LANES=4, 8 or 16 makes the cluster narrower (tests on a software screen, whose SIMD-group is
  * 4 to 16 lanes). Read once a process; part of the translation cache's key (air_metal.c translate_disk). */
 unsigned air_simd32_width(void);

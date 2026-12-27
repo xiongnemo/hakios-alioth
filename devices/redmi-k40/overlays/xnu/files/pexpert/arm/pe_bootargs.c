@@ -25,7 +25,7 @@ static char alioth_boot_line[1024];
 static int alioth_boot_line_looked;
 
 /* the daily boot.args of 2026-12-02 less what the loader reads; userland's own (inject*, eagl, alioth_metal) are in
- * their code, the TUNABLEs (fb_vsync, gpu_push_*, gpu_wrap, fb_swap_async) at their declarations.
+ * their code, the TUNABLEs (fb_vsync, gpu_push_*, fb_swap_async) at their declarations.
  * (2026-12-21, the owner's word after the Yamanote Rush runs) exec_env adds CA_DISABLE_DETACHED=1: CoreAnimation never
  * gives an app's full-screen CAMetalLayer a display layer of its own, which this display composes by the processors
  * (the menu and the AssistiveTouch dot blinked over the game; run G: no flicker at all). An exec_env on the line
@@ -40,7 +40,7 @@ static const char *const k40_defaults[] = {
 	"exec_env=CA_FRAME_RATE_POLICY=2,CA_ACCEL_BACKING=0,CA_DISABLE_DETACHED=1", "slpi=1", "refresh_idle=1", "gpu_sleep=1",
 	"gpu_recover=1",
 	"bl_auto_pct=40", "gpu_irq=1", "umi_wifi_irq=2", "wifi_idle=50", "wifi_mon_ms=100", "mdm_irq=1", "glink_irq=1",
-	"bt_irq=1", "gpugov_idle=1", "gov_idle=100", "sound_pause=10", "wifi_rssi_event=1", "nfc=2", "ir=2",
+	"bt_irq=1", "gov_idle=100", "sound_pause=10", "wifi_rssi_event=1", "nfc=2", "ir=2",
 	"touch_skip_zero=1",
 };
 static char alioth_full_line[2048];

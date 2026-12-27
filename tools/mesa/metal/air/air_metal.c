@@ -116,11 +116,6 @@ struct rwa_device {
     */
    bool deferred;
 
-   /* (the K40's) rwa_device_set_index_walk: an indexed draw's indices walked on the processor
-    * for their smallest and largest (index_range) -- off by default since 2026-11-13, see there
-    */
-   bool index_walk;
-
    /* (the K40's) the blend colour last given to the context: set again only when a draw's
     * differs, since freedreno builds a state object for every change (fd6 build_blend_color)
     */
@@ -5217,7 +5212,7 @@ compute_create(struct rwa_device *device, const void *bitcode, size_t size,
     * screen keeps its own: llvmpipe's vector width is the SIMD-group there.) */
    if (!device->software && compute->nir->info.subgroup_size == SUBGROUP_SIZE_REQUIRE_64)
       compute->caps.thread_execution_width = 64;
-   /* (W10 P3.5) a kernel translated on Metal's 32-lane SIMD-group (boot-arg metal_simd32=1: every SIMD-group function
+   /* (W10 P3.5) a kernel translated on Metal's 32-lane SIMD-group (SIMD32 grouping: every SIMD-group function
     * clustered to 32 lanes of the wave, air_intrinsics.c) reports that width, which is then the truth */
    if (compute->info.simd_width)
       compute->caps.thread_execution_width = compute->info.simd_width;
@@ -6210,7 +6205,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
 
             if (cb.buffer && h->res == cb.buffer && h->offset == cb.buffer_offset && h->size == cb.buffer_size) {
                device->bind_counts[RWA_BC_CB_SAME]++;
-               /* (2026-12-09, W10 P2c) metal_bind_filter=1: the slot holds exactly this -- the same resource at the
+               /* (2026-12-09, W10 P2c) HAKIOS_METAL_BIND_FILTER=1: the slot holds exactly this -- the same resource at the
                 * same offset and size; an offset-only change is not the same. Only a resource, never a copy (its
                 * bytes are taken now). The GPU reads the buffer when the batch runs either way, so nothing about
                 * what it reads changes; and a new batch tracks every binding again by itself. */
@@ -6402,7 +6397,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
          device->held[k].sb_writable = writable;
          device->held[k].sb_known = true;
       }
-      /* (2026-12-09, W10 P2c) metal_bind_filter=1: not bound again when the same. A write by an earlier draw of this
+      /* (2026-12-09, W10 P2c) HAKIOS_METAL_BIND_FILTER=1: not bound again when the same. A write by an earlier draw of this
        * batch is ordered by the GPU's own order in the batch; a write by another batch (a blit, a dispatch) flushes
        * the batch that reads it first (fd_batch_resource_write, fd_batch_flush), and the next draw starts a new batch,
        * which tracks every binding again (fd_context_batch: fd_context_all_dirty) */
@@ -6745,13 +6740,6 @@ rwa_device_set_deferred(struct rwa_device *device, unsigned deferred)
       device->deferred = deferred != 0;
 }
 
-void
-rwa_device_set_index_walk(struct rwa_device *device, unsigned walk)
-{
-   if (device)
-      device->index_walk = walk != 0;
-}
-
 int
 rwa_finish(struct rwa_device *device, char *why, size_t why_size)
 {
@@ -7011,7 +6999,7 @@ index_type_name(unsigned type)
  * 23.4 ms with its line indices walked three times a frame and 13.4 ms with them walked
  * once -- the time followed the indices read, not the draws. So the walk is made only
  * where its answer is needed (rwa_render_draw): the generated quad, whose four corners
- * an index must not pass, and rwa_device_set_index_walk(1) for a comparison. Every other
+ * an index must not pass. Every other
  * indexed draw goes to Gallium with index_bounds_valid false (util_draw_elements' own
  * form), and the hardware bounds the fetch: a6xx gives each vertex buffer a fetch size
  * from the resource (VFD_FETCH_SIZE), past which an attribute reads as zero.
@@ -8571,14 +8559,10 @@ blend_factor_refusal(unsigned f)
  * want 1 for the alpha factor -- while a2xx needed the fix-up (fd2_blend.c: "hardware doesn't support
  * SRC_ALPHA_SATURATE for alpha, but it is equivalent to ONE"). Nobody has read what the A650 itself gives.
  *
- *   0 (the default): refused by the field's name, as before;
- *   1 boot-arg metal_blend_probe=1 (HAKIOS_METAL_BLEND_PROBE=1 in a host build): a DIAGNOSTIC -- built with Gallium's
- *     PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE as it is, so the A650's blender decides, and each such pipeline says so on
- *     the console; System Check's pix.draw.blend.saturate_probe reads the alpha it gives (0.75 for Metal's reading,
- *     0.375 for min(As, 1 - Ad): work/out/w10/pix-blend-probe.md);
- *   2 boot-arg metal_blend_satalpha=1 (HAKIOS_METAL_BLEND_SATALPHA=1): PIPE_BLENDFACTOR_ONE, which IS Metal's
- *     definition of the alpha factor, whatever the blender does with FACTOR_SRC_ALPHA_SATURATE. Said once a process.
- * Both set: 2 (the probe has nothing to read then). Asked once.
+ * On the phone use ONE for the alpha channel. Host tests can select ONE
+ * with HAKIOS_METAL_BLEND_SATALPHA=1, pass the raw factor through with
+ * HAKIOS_METAL_BLEND_PROBE=1, or leave both unset to check rejection.
+ * When both are requested, ONE wins.
  */
 static unsigned
 blend_satalpha_mode(void)
@@ -8588,19 +8572,8 @@ blend_satalpha_mode(void)
       const char *p = getenv("HAKIOS_METAL_BLEND_PROBE"), *s = getenv("HAKIOS_METAL_BLEND_SATALPHA");
       bool probe = p != NULL && p[0] == '1', sat = s != NULL && s[0] == '1';
 #ifdef __APPLE__
-      char args[1100] = "";
-      size_t len = sizeof(args) - 1;
-      /* (12-10) satalpha is a DEFAULT on the phone now (pix.draw.blend.saturate exact; Pixels 444/0/0):
-       * metal_blend_satalpha=0 turns it off (the probe then shows the factor as-is) */
       if (s == NULL)
          sat = true;
-      if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
-         probe = probe || strstr(args, "metal_blend_probe=1") != NULL;
-         if (s == NULL)
-            for (const char *at = strstr(args, "metal_blend_satalpha=0"); at; at = strstr(at + 1, "metal_blend_satalpha=0"))
-               if ((at == args || at[-1] == ' ') && (at[22] == '\0' || at[22] == ' '))
-                  sat = false;
-      }
 #endif
       mode = sat ? 2 : probe ? 1 : 0;
    }
@@ -8653,9 +8626,7 @@ blend_factor_from_metal(unsigned f, bool alpha_channel, unsigned *out, const cha
     * W10 P4.7: this comment said Metal's equation gives min(As, 1 - Ad) for all four channels, and Apple's reference
     * says F(a) = 1) Metal, GL, Vulkan and D3D all define the factor as 1 -- softpipe implements that ("multiply alpha
     * by 1.0", sp_quad_blend.c), and a6xx is handed FACTOR_SRC_ALPHA_SATURATE with no fix-up (fd_blend_factor,
-    * fd6_blend.cc) where freedreno's a2xx needed one (fd2_blend.c: "equivalent to ONE"). What the A650's blender
-    * gives for it has not been read on the phone, so the default still refuses rather than hand a number the next
-    * composite reads to a blender nobody measured; blend_satalpha_mode above has the probe and the fix.
+    * fd6_blend.cc). Use ONE on the phone. The host probe can also measure the raw factor.
     */
    if (alpha_channel && f == 10 /* MTLBlendFactorSourceAlphaSaturated */) {
       unsigned mode = blend_satalpha_mode();
@@ -8663,10 +8634,9 @@ blend_factor_from_metal(unsigned f, bool alpha_channel, unsigned *out, const cha
       if (mode == 0) {
          say(why, why_size, "%s is MTLBlendFactorSourceAlphaSaturated: Metal (like GL and "
                             "Vulkan) defines its ALPHA factor as 1, and what the A650's "
-                            "blender gives for it has not been measured -- served for the "
-                            "RGB factors only. metal_blend_satalpha=1 serves it as One "
-                            "(Metal's definition); metal_blend_probe=1 builds it as it is, "
-                            "to read the hardware", what);
+                            "blender gives for it has not been measured. Use "
+                            "HAKIOS_METAL_BLEND_SATALPHA=1 for One or "
+                            "HAKIOS_METAL_BLEND_PROBE=1 for the raw factor", what);
          return false;
       }
       if (sat_alpha)
@@ -8841,7 +8811,7 @@ rt_blend_equal(const struct pipe_rt_blend_state *a, const struct pipe_rt_blend_s
  * case, so the proven path is not merely preserved, it is the same struct.
  */
 /* (W10 P4.7) `satalpha`: bit 2i set when attachment i's sourceAlphaBlendFactor, bit 2i + 1 when its
- * destinationAlphaBlendFactor, is SourceAlphaSaturated served under metal_blend_probe / metal_blend_satalpha */
+ * destinationAlphaBlendFactor, is SourceAlphaSaturated handled by blend_satalpha_mode */
 static bool
 blend_state_from_metal(const struct rwa_render_shape *shape, struct pipe_screen *screen,
                        struct pipe_blend_state *out, unsigned *enabled_mask,
@@ -9197,7 +9167,7 @@ translate_disk(struct rwa_device *device, void *mem_ctx, const void *bitcode, si
          _mesa_sha1_update(&sha, "split-locals", 12);
       if (air_fp_contract_enabled())     /* (2026-12-22, metal_fp_contract=1: the same) */
          _mesa_sha1_update(&sha, "fp-contract", 11);
-      if (air_simd32_width()) {          /* (W10 P3.5, metal_simd32=1: the same, with the cluster's width) */
+      if (air_simd32_width()) {          /* (W10 P3.5, SIMD32 grouping: the same, with the cluster's width) */
          char k[16];
          _mesa_sha1_update(&sha, k, (size_t)snprintf(k, sizeof(k), "simd32-%u", air_simd32_width()));
       }
@@ -9478,8 +9448,7 @@ raster_order_check(const struct air_shader_info *finfo, const char *entry, char 
    return false;
 }
 
-/* (2026-12-10, W10 P4.7) a pipeline served an alpha factor of SourceAlphaSaturated under metal_blend_probe=1 (said
- * for every such pipeline: the probe's point is to name them) or metal_blend_satalpha=1 (said once a process) */
+/* Log the native alpha-factor rule once, or every pipeline in host probe mode. */
 static void
 satalpha_log(const char *vertex_entry, const char *fragment_entry, unsigned satalpha)
 {
@@ -9498,25 +9467,25 @@ satalpha_log(const char *vertex_entry, const char *fragment_entry, unsigned sata
                                   (satalpha >> (2 * i) & 3) == 3 ? "source+destination"
                                   : (satalpha >> (2 * i) & 1) ? "source" : "destination");
    if (mode == 2)
-      console_line("metal_blend_satalpha=1: an alpha factor of MTLBlendFactorSourceAlphaSaturated is served as One, "
+      console_line("an alpha factor of MTLBlendFactorSourceAlphaSaturated is served as One, "
                    "Metal's F(a) = 1 (first: %s / %s, %s)\n", vertex_entry ? vertex_entry : "(generated)",
                    fragment_entry ? fragment_entry : "(none)", where);
    else
-      console_line("metal_blend_probe=1: pipeline %s / %s, %s alpha factor MTLBlendFactorSourceAlphaSaturated built "
+      console_line("blend probe: pipeline %s / %s, %s alpha factor MTLBlendFactorSourceAlphaSaturated built "
                    "as Gallium's SRC_ALPHA_SATURATE as it is (A6XX RB_MRT_BLEND_CONTROL ALPHA_*_FACTOR = "
                    "FACTOR_SRC_ALPHA_SATURATE, 16): Metal's reading is a factor of 1, so the alpha drawn says which "
                    "the A650 gives (work/out/w10/pix-blend-probe.md)\n",
                    vertex_entry ? vertex_entry : "(generated)", fragment_entry ? fragment_entry : "(none)", where);
 }
 
-/* (W10 P3.5) boot-arg metal_simd32=1 reaches kernels only: the first vertex or fragment shader of a process whose
+/* (W10 P3.5) SIMD32 grouping reaches kernels only: the first vertex or fragment shader of a process whose
  * SIMD-group functions keep the implementation's group (air_simd32_stage_note's note) says so on the console, once */
 static void
 simd32_stage_log(const struct air_shader_info *info)
 {
    static int said;
    for (unsigned i = 0; air_simd32_width() && i < info->num_notes; i++)
-      if (info->notes[i] && !strncmp(info->notes[i], "metal_simd32=1", 14) &&
+      if (info->notes[i] && !strncmp(info->notes[i], "SIMD32 grouping", sizeof("SIMD32 grouping") - 1) &&
           !__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
          fprintf(stderr, "hakiosmetal: %s: %s\n", info->entry_point ? info->entry_point : "a shader", info->notes[i]);
 }
@@ -10585,7 +10554,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       /* (the K40's) walked only where the answer is used (index_range says why): otherwise
        * the bounds are unknown, Gallium is told so, and the vertex streams' end checks below
        * are left to the hardware's fetch size */
-      if (render->generated_vertex || device->index_walk) {
+      if (render->generated_vertex) {
          index_range((const uint8_t *)rwa_buffer_map(draw->index_buffer) +
                      draw->index_buffer_offset, draw->vertex_count, index_size, &min_index,
                      &max_index);
@@ -11181,7 +11150,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    device->bind_counts[RWA_BC_VB]++;
    if (vb_same)
       device->bind_counts[RWA_BC_VB_SAME]++;
-   /* (2026-12-09, W10 P2c) metal_bind_filter=1: the same streams are not bound again -- the references taken for
+   /* (2026-12-09, W10 P2c) HAKIOS_METAL_BIND_FILTER=1: the same streams are not bound again -- the references taken for
     * them above, which set_vertex_buffers would have taken over, let go here instead. Never when the elements were
     * bound just now: p_context.h wants set_vertex_buffers after every bind_vertex_elements_state. */
    if (vb_same && device->bind_filter) {

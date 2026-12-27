@@ -443,7 +443,7 @@ interface_module(const struct module_ref *mod)
    }
 
    printf("entry=%s\tstage=%s\n", info.entry_point, gl_shader_stage_name(info.stage));
-   if (info.simd_width)   /* (W10 P3.5, metal_simd32=1 only: every other interface stays as it was) */
+   if (info.simd_width)   /* (W10 P3.5, SIMD32 grouping only: every other interface stays as it was) */
       printf("simd_width=%u\n", info.simd_width);
    printf("inputs_read=0x%" PRIx64 "\n", (uint64_t)nir->info.inputs_read);
    printf("vertex_attributes=%u\tvertex_attributes_read=0x%x\n",

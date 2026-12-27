@@ -858,7 +858,7 @@ air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned al
 }
 
 /*
- * (the K40's, 11-27; HAKIOS_AIR_PTR_SLOTS=1, boot-arg metal_ptr_slots=1, off by default) A POINTER KEPT IN A LOCAL.
+ * (the K40's, 11-27; HAKIOS_AIR_PTR_SLOTS=1) A POINTER KEPT IN A LOCAL.
  * Photos' grid renderer (PhotosUICore fragment_main) keeps its opcode stream's pointer in a private struct
  * (PXGShaderOpcodeContext), and VFX's particle / pbr shaders and QuartzCore's fixed_frag_lph_* do alike: a store of
  * a pointer into an alloca, at a place known while translating -- 21 of the corpus's modules were refused for it.
@@ -1390,7 +1390,7 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
    /* (W10 P3.3) in a simd32 module (air_ctx.simd32) the SIMD-group is Metal's 32 lanes: a 32-aligned cluster of
     * ir3's 64- or 128-lane wave (a wave is consecutive threads: ir3_nir_lower_subgroup_id_cs forces linear
     * dispatch), its lane the low 5 bits of the wave's, its index the clusters before it */
-   /* (W10 P3.5) and in a kernel with metal_simd32=1 (air_ctx.simd_lanes: the cluster's width K, 32 on the phone) the
+   /* (W10 P3.5) and in a kernel with SIMD32 grouping (air_ctx.simd_lanes: the cluster's width K, 32 on the phone) the
     * same at K: a vertex or fragment shader keeps the implementation's group then (air_simd32_stage_note) */
    case AIR_SV_SIMD_LANE:
       if (c->simd_lanes && c->nir->info.stage == MESA_SHADER_COMPUTE)   /* (= the wave's lane & 31 on ir3) */
@@ -2317,9 +2317,9 @@ air_fc_locations_enabled(void)
 }
 
 /*
- * (W10 P3.5) Boot-arg metal_simd32=1 (HAKIOS_AIR_SIMD32=1 in a host build), off by default: METAL'S 32-LANE
- * SIMD-GROUP IN EVERY KERNEL, exactly -- the group a 32-lane cluster of the Adreno's 64- or 128-lane wave, every
- * SIMD-group function taken over that cluster (air_intrinsics.c "metal_simd32"), so that a kernel with 32 written
+ * (W10 P3.5) METAL'S 32-LANE SIMD-GROUP on the phone (HAKIOS_AIR_SIMD32=1 on the host)
+ * Each group is a 32-lane cluster of the Adreno's 64- or 128-lane wave, with every
+ * SIMD-group function taken over that cluster (air_intrinsics.c "SIMD32 grouping"), so that a kernel with 32 written
  * into it (Core Image's _ci_writeSIMD_420, ACT's icp_pass_*: tools/air/ci/simd-audit.py) is right, and
  * threadExecutionWidth says 32 and is true. Off, a kernel's SIMD-group is the wave (air.get_simd_width reads 64 or
  * 128). HAKIOS_AIR_SIMD32_LANES=4, 8 or 16 (tests) makes the cluster that wide: llvmpipe's SIMD-group is 4 to 16
@@ -2334,17 +2334,8 @@ air_simd32_width(void)
       const char *e = getenv("HAKIOS_AIR_SIMD32");
       bool on = e != NULL && e[0] == '1';
 #ifdef __APPLE__
-      char args[1100] = "";
-      size_t len = sizeof(args) - 1;
-      /* (12-10) on the phone a DEFAULT now (metal.simd2 passes at width 32 everywhere): metal_simd32=0 turns it off;
-       * HAKIOS_AIR_SIMD32 set decides either way (the host builds CI runs keep their env-only behaviour) */
-      if (e == NULL) {
+      if (e == NULL)
          on = true;
-         if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0)
-            for (const char *at = strstr(args, "metal_simd32=0"); at; at = strstr(at + 1, "metal_simd32=0"))
-               if ((at == args || at[-1] == ' ') && (at[14] == '\0' || at[14] == ' '))
-                  on = false;
-      }
 #endif
       const char *l = getenv("HAKIOS_AIR_SIMD32_LANES");
       unsigned w = l && (!strcmp(l, "4") || !strcmp(l, "8") || !strcmp(l, "16")) ? (unsigned)atoi(l) : 32;
@@ -6924,8 +6915,8 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
           (!strncmp(nm, "air.simdgroup_matrix_8x8_", 25) || !strncmp(nm, "air.simdgroup_async_copy_", 25)))
          c.simd32 = true;
    }
-   /* (W10 P3.5) metal_simd32=1: a kernel on Metal's 32-lane SIMD-group, every SIMD-group function clustered to it
-    * (air_intrinsics.c "metal_simd32"); a simd32 module's group is 32 lanes either way. The width is the info's
+   /* (W10 P3.5) SIMD32 grouping: a kernel on Metal's 32-lane SIMD-group, every SIMD-group function clustered to it
+    * (air_intrinsics.c "SIMD32 grouping"); a simd32 module's group is 32 lanes either way. The width is the info's
     * (simd_width), which the pipeline's threadExecutionWidth reports. */
    if (air_simd32_width() && stage == MESA_SHADER_COMPUTE) {
       c.simd_lanes = c.simd32 ? 32 : air_simd32_width();

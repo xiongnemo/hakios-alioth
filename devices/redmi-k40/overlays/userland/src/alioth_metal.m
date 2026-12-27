@@ -137,15 +137,6 @@ struct rwa_texture;
 struct rwa_sampler;
 struct rwa_query;
 struct rwa_compute;
-/* (11-21) rwa_texture_write in three (air_metal.h): the map, the copy (no lock needed), the unmap */
-struct rwa_texture_upload {
-	void *transfer;
-	void *map;
-	size_t map_stride, map_layer_stride;
-	size_t row;
-	unsigned format;
-	unsigned width, height, depth;
-};
 struct rwa_compute_info {
 	unsigned max_threads_per_group, thread_execution_width, static_shared_bytes;
 	unsigned buffers, textures, samplers;
@@ -604,11 +595,6 @@ static struct {
 							size_t);
 	int (*texture_write)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
 			     const unsigned[3], const void *, size_t, char *, size_t);
-	/* (11-21) the same in three, for the copy outside the lock (boot-arg metal_upload=1); NULL in an older library */
-	int (*texture_write_begin)(struct rwa_texture *, unsigned, unsigned, const unsigned[3], const unsigned[3], size_t,
-				   struct rwa_texture_upload *, char *, size_t);
-	void (*texture_write_copy)(const struct rwa_texture_upload *, const void *);
-	void (*texture_write_end)(struct rwa_texture *, struct rwa_texture_upload *);
 	int (*texture_read)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
 			    const unsigned[3], void *, size_t, char *, size_t);
 	int (*depth_read)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
@@ -687,7 +673,7 @@ static struct {
 	void *(*flush)(struct rwa_device *, unsigned);
 	int (*fence_wait)(struct rwa_device *, void *, char *, size_t);
 	/* (2026-12-10, W11 A1) a fence asked about without a wait, freedreno's kept-back submits sent first (air_metal.h
-	 * rwa_fence_peek); looked up, not required: metal_submit_now=1 and metal_wait_batch=1 use it */
+	 * rwa_fence_peek). Optional for GPU timestamps. */
 	int (*fence_peek)(struct rwa_device *, void *);
 	/* (2026-12-22) rwa_fence_wait + the GPU's start and end of the submission, in its 19.2 MHz ticks; looked up,
 	 * not required: metal_gpu_times=1 uses it */
@@ -842,7 +828,7 @@ static uint64_t alioth_work_counts[2];
 /* (2026-12-09, W10 P0.3) bytes zeroed for works taken from the pool (+allocWithZone:'s memset, or metal_work_lazy's
  * clear at recycle) -- counted whatever metal_stats says, said in its window */
 static uint64_t alioth_work_zeroed;
-/* (2026-12-09, W10 P0.3) metal_nocopy=1's mirrors in the window: [0] buffers and [1] textures made mirrors, [2] fills of
+/* (2026-12-09, W10 P0.3) no-copy mirrors in the window: [0] buffers and [1] textures made mirrors, [2] fills of
  * a GPU copy from the caller's memory and [3] their bytes, [4] copies back and [5] their bytes */
 static uint64_t alioth_mirror_counts[6];
 /* (2026-12-09, W10 P0.3) what the library bound (rwa_device_bind_counts; looked up, not required), its RWA_BC_* as
@@ -897,23 +883,6 @@ alioth_mirror_count(unsigned which, uint64_t bytes)
 	__atomic_fetch_add(&alioth_mirror_counts[which + 1], bytes, __ATOMIC_RELAXED);
 }
 
-/* (the K40's, 11-16) boot-arg metal_lazy_memoryless=0: memoryless textures get their memory when made, as before */
-static BOOL
-alioth_lazy_memoryless(void)
-{
-	static dispatch_once_t once;
-	static BOOL lazy = YES;
-
-	dispatch_once(&once, ^{
-		char args[1024] = "";
-		size_t len = sizeof(args) - 1;
-
-		lazy = !(sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 &&
-		    strstr(args, "metal_lazy_memoryless=0") != NULL);
-	});
-	return lazy;
-}
-
 /*
  * (2026-12-22, issue #11) NEW TEXTURES AND BUFFERS READ AS ZEROS before their first write, as Apple's do (measured:
  * metal2vulkan fresh_contents.rs). Ours are given memory freedreno's BO cache or the kernel's kept buffers (gpu_keep)
@@ -921,7 +890,7 @@ alioth_lazy_memoryless(void)
  * -newTextureWithDescriptor: is cleared by the GPU when made (air_metal.c rwa_texture_zero, under the library's lock;
  * a compressed one through a map), a buffer of -newBufferWithLength: is zeroed by the processor. Not covered:
  * memoryless textures (nothing may read them), textures over IOSurfaces or buffers (their memory is the surface's or
- * the buffer's), and the no-copy buffers of metal_nocopy=1 (the caller's own pages).
+ * the buffer's), and the no-copy buffers (the caller's own pages).
  * (2026-12-23) THE DEFAULT: System Check 47's metal.fresh.contents passed with it on the phone (owner: a fix the phone
  * proved is the default). Boot-arg metal_zero_new=0: new memory handed out as it comes, as before.
  */
@@ -953,7 +922,7 @@ alioth_zero_new(void)
  * Off: the options are dropped and the copy goes through -getBytes: / -replaceRegion:, which the library refuses for a
  * depth or stencil texture, so nothing is written (the 0xEE of the cases' buffers stayed) -- as before. A copy between
  * two such textures is the GPU's already (rwa_texture_copy: freedreno's z/s blit moves both planes); with this switch
- * the processor's road for it (metal_gpu_t2t=0) copies each aspect too instead of refusing the format.
+ * the processor's road for it copies each aspect too instead of refusing the format.
  * (2026-12-23) THE DEFAULT: System Check 49 on the phone (night4, w23-gmemccu + metal_ds_blit=1) passed
  * metal.apple.ds.copy with it, where the build without it failed (32 of 32 texels wrong); the graphics gate with it
  * on had no failure the base did not have. Boot-arg metal_ds_blit=0: the options dropped, as before.
@@ -1101,22 +1070,7 @@ alioth_stat_avg(const uint64_t *t, const uint64_t *n, unsigned which)
 	return n[which] != 0 ? alioth_ms(t[which]) / (double)n[which] : 0.0;
 }
 
-/*
- * (2026-12-10, W11 A1) THE SUBMIT / WAIT PATH, its switches -- each off by default, read once when the device is made
- * (alioth_w11_setup; until then all off). Measured on Flutter Check's Runner (12-10): the path is ~25 % of the process,
- * ~7 submits and ~2 waits a frame, every command buffer one submit, one WAIT_FENCE and two queue hops of ours.
- *   metal_nodefer=1     the probe: HAKIOS_FD_NODEFER set in this process (tools/mesa/fd-nodefer.patch, as gl_nodefer=1
- *                       sets it for OpenGL ES) -- freedreno sends every submit to the kernel at once and keeps none back
- *                       to merge; one boot against one without says whether kept-back submits leave the GPU idle
- *   metal_submit_now=1  a command buffer's work sent to the kernel at its commit: rwa_fence_peek right after rwa_flush
- *                       (-aliothDeliverHandlers), so that no buffer's work waits for the wait queue to reach it
- *   metal_wait_batch=1  the wait queue waits once for the newest fence of the buffers flushed so far and completes those
- *                       before it in commit order (-[AliothMetalCommandQueue aliothAwait:device:cut:then:])
- *   metal_few_hops=1    fewer queue hops: a commit puts no block on the run queue while its drain is running anyway
- *                       (-aliothCommitInOrder:), and a buffer's handlers for a named completion queue go there as one
- *                       block, not one each (-aliothDeliverAll:)
- */
-static struct { BOOL nodefer, submit_now, wait_batch, few_hops, gpu_times; } alioth_w11;
+static BOOL alioth_gpu_times;
 
 /* (2026-12-10, W11 A2) metal_draw_lean=1 (mesa_available, with the library's HAKIOS_METAL_DRAW_LEAN): -runDraw: reads
  * the rwa_* pointers out of our own objects' ivars (alioth_rwa_*), a message only for any other class */
@@ -1128,7 +1082,7 @@ static BOOL alioth_draw_lean;
 static BOOL alioth_mixed_sizes;
 
 static void
-alioth_w11_setup(void)
+alioth_gpu_times_setup(void)
 {
 	static dispatch_once_t once;
 
@@ -1139,33 +1093,17 @@ alioth_w11_setup(void)
 		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
 			return;
 		}
-		alioth_w11.nodefer = strstr(args, "metal_nodefer=1") != NULL;
-		alioth_w11.submit_now = strstr(args, "metal_submit_now=1") != NULL;
-		alioth_w11.wait_batch = strstr(args, "metal_wait_batch=1") != NULL;
-		alioth_w11.few_hops = strstr(args, "metal_few_hops=1") != NULL;
 		/* (the default since 2026-12-23, owner: what is fixed is the default; graphics gate 1222-225802:
 		 * metal.gputime fixed. metal_gpu_times=0: the host's times, as before) */
-		alioth_w11.gpu_times = strstr(args, "metal_gpu_times=0") == NULL;
-		if (!alioth_w11.gpu_times) {
+		alioth_gpu_times = strstr(args, "metal_gpu_times=0") == NULL;
+		if (!alioth_gpu_times) {
 			rw_print("metal_gpu_times=0: GPUStartTime / GPUEndTime are the host's, as before 2026-12-23\n");
-		}
-		if (alioth_w11.nodefer) {
-			/* (read by freedreno at its first submit, after this: set before device_open) */
-			setenv("HAKIOS_FD_NODEFER", "1", 0);
-			rw_print("metal_nodefer=1: freedreno sends every submit of this process at once (HAKIOS_FD_NODEFER)\n");
-		}
-		if (alioth_w11.submit_now || alioth_w11.wait_batch || alioth_w11.few_hops) {
-			rw_print("W11 submit/wait switches:%s%s%s\n", alioth_w11.submit_now ? " metal_submit_now=1" : "",
-			    alioth_w11.wait_batch ? " metal_wait_batch=1" : "", alioth_w11.few_hops ? " metal_few_hops=1" : "");
 		}
 	});
 }
 
-/* (2026-12-10, W11 A1) metal_stats=1: the submit / wait path counted, said a second in the window's line -- flushes and
- * of them sent at commit (metal_submit_now), fence waits and of them those that slept (50 us or more) and how long,
- * blocks put on the wait queue and buffers completed in a batch without a sleep of their own (metal_wait_batch),
- * handlers delivered and blocks put on completion queues for them, blocks put on the run queue */
-enum { SW_FLUSH, SW_SENT, SW_WAIT, SW_SLEPT, SW_SLEPT_T, SW_HOP, SW_BATCHED, SW_HANDLER, SW_HANDLER_HOP, SW_RUN_HOP,
+/* Submit, fence and queue activity for metal_stats. */
+enum { SW_FLUSH, SW_SENT, SW_WAIT, SW_SLEPT, SW_SLEPT_T, SW_HOP, SW_HANDLER, SW_HANDLER_HOP, SW_RUN_HOP,
 	SW_N };
 static uint64_t alioth_sw_counts[SW_N];
 
@@ -1257,10 +1195,10 @@ alioth_sw_line(double seconds)
 		return;
 	}
 	rw_print("stats: submit/wait a second: %.1f flushes (%.1f sent at commit), %.1f fence waits (%.1f slept, %.2f ms "
-	    "each), %.1f blocks on the wait queue, %.1f buffers completed in a batch, %.1f handlers (%.1f blocks on "
+	    "each), %.1f blocks on the wait queue, %.1f handlers (%.1f blocks on "
 	    "completion queues), %.1f blocks on the run queue\n", c[SW_FLUSH] / seconds, c[SW_SENT] / seconds,
 	    c[SW_WAIT] / seconds, c[SW_SLEPT] / seconds, c[SW_SLEPT] ? alioth_ms(c[SW_SLEPT_T]) / (double)c[SW_SLEPT] : 0.0,
-	    c[SW_HOP] / seconds, c[SW_BATCHED] / seconds, c[SW_HANDLER] / seconds, c[SW_HANDLER_HOP] / seconds,
+	    c[SW_HOP] / seconds, c[SW_HANDLER] / seconds, c[SW_HANDLER_HOP] / seconds,
 	    c[SW_RUN_HOP] / seconds);
 }
 
@@ -3371,51 +3309,8 @@ GPU_LOCKED_VOID(buffer_destroy, (struct rwa_buffer *b), (b))
 GPU_LOCKED(struct rwa_compute *, compute_create, (struct rwa_device *d, const void *bc, size_t n, const char *e,
     struct rwa_compute_info *i, char *w, size_t ws), (d, bc, n, e, i, w, ws))
 GPU_LOCKED_VOID(compute_destroy, (struct rwa_compute *c), (c))
-/*
- * (11-21, WEEK-1121 E3) texture_write -- -replaceRegion: -- held the lock 6-17 ms at Flutter's launches (metal_stats
- * "held longest", rounds b108/b112): the bytes copied into the texture with every other thread's GPU work waiting.
- * Boot-arg metal_upload=1: the library's three steps instead (texture_write_begin maps, under the lock; the copy with
- * the lock let go; texture_write_end unmaps, under the lock -- Mesa's texture_subdata is these three with the same
- * flags). Only at the lock's outermost level (a nested call keeps the old way: the lock is recursive and would not be
- * let go anyway), and only with a library that has the three. Without the boot-arg: the old way, all under the lock.
- */
-static bool metal_upload_split;         /* boot-arg metal_upload=1, read where the library is loaded */
-static int (*unlocked_texture_write)(struct rwa_texture *t, unsigned l, unsigned s, const unsigned o[3],
-    const unsigned z[3], const void *b, size_t st, char *w, size_t ws);
-
-static int
-locked_texture_write(struct rwa_texture *t, unsigned l, unsigned s, const unsigned o[3], const unsigned z[3],
-    const void *b, size_t st, char *w, size_t ws)
-{
-	int result;
-
-	if (metal_upload_split && alioth_lock_depth == 0 && b != NULL && mesa.texture_write_begin != NULL &&
-	    mesa.texture_write_copy != NULL && mesa.texture_write_end != NULL) {
-		struct rwa_texture_upload upload;
-
-		alioth_gpu_lock();
-		alioth_lock_held("texture_write_begin");
-		result = mesa.texture_write_begin(t, l, s, o, z, st, &upload, w, ws);
-		alioth_lock_letting_go();
-		pthread_mutex_unlock(&alioth_gpu);
-		if (result != 0) {
-			return result;
-		}
-		mesa.texture_write_copy(&upload, b);
-		alioth_gpu_lock();
-		alioth_lock_held("texture_write_end");
-		mesa.texture_write_end(t, &upload);
-		alioth_lock_letting_go();
-		pthread_mutex_unlock(&alioth_gpu);
-		return 0;
-	}
-	alioth_gpu_lock();
-	alioth_lock_held("texture_write");
-	result = unlocked_texture_write(t, l, s, o, z, b, st, w, ws);
-	alioth_lock_letting_go();
-	pthread_mutex_unlock(&alioth_gpu);
-	return result;
-}
+GPU_LOCKED(int, texture_write, (struct rwa_texture *t, unsigned l, unsigned s, const unsigned o[3],
+    const unsigned z[3], const void *b, size_t st, char *w, size_t ws), (t, l, s, o, z, b, st, w, ws))
 GPU_LOCKED(int, texture_read, (struct rwa_texture *t, unsigned l, unsigned s, const unsigned o[3],
     const unsigned z[3], void *b, size_t st, char *w, size_t ws), (t, l, s, o, z, b, st, w, ws))
 GPU_LOCKED(int, depth_read, (struct rwa_texture *t, unsigned l, unsigned s, const unsigned o[3], const unsigned z[3],
@@ -3496,9 +3391,8 @@ GPU_LOCKED(struct rwa_query *, query_begin, (struct rwa_device *d, unsigned b, c
 GPU_LOCKED(int, query_end, (struct rwa_query *q, char *w, size_t ws), (q, w, ws))
 GPU_LOCKED(int, query_result, (struct rwa_query *q, unsigned wait, uint64_t *r, char *w, size_t ws), (q, wait, r, w, ws))
 GPU_LOCKED_VOID(query_destroy, (struct rwa_query *q), (q))
-/* (12-09, metal_nocopy=1) a pipeline's reflection too: it allocates on the pipeline's own context, and a command buffer's
+/* (12-09) a pipeline's reflection too: it allocates on the pipeline's own context, and a command buffer's
  * run asks it then (-aliothWrittenSlots:textures:) while an application may ask it on another thread */
-static BOOL alioth_nocopy_on(void);
 GPU_LOCKED(int, render_arguments, (struct rwa_render *r, unsigned s, struct rwa_argument *o, unsigned m, unsigned *c,
     char *w, size_t ws), (r, s, o, m, c, w, ws))
 GPU_LOCKED(int, compute_arguments, (struct rwa_compute *cp, struct rwa_argument *o, unsigned m, unsigned *c, char *w,
@@ -3558,8 +3452,8 @@ mesa_available(void)
 	/*
 	 * (the K40's, 11-16) boot-arg metal_fd_debug=FLAGS (a test road): freedreno's own FD_MESA_DEBUG for this
 	 * library, comma-separated as freedreno takes them (nobin, nogmem, ...), set before its screen reads it once.
-	 * Flutter's drawable came out all zero after the GPU when its 300-draw pass was resolved in the tiles (round b16,
-	 * metal_drawable_peek) while a one-draw pass of the same shape was right; nobin says whether hardware binning --
+	 * Flutter's drawable came out all zero after the GPU when its 300-draw pass was resolved in the tiles,
+	 * while a one-draw pass of the same shape was right; nobin says whether hardware binning --
 	 * tiles its pass found empty are skipped -- is what loses it.
 	 */
 	{
@@ -3569,12 +3463,6 @@ mesa_available(void)
 
 		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
 			fd_trace = strstr(args, "metal_fd_trace=1") != NULL;
-		}
-		/* (11-17) metal_msaa_clear=0: a multisample pass's clear by u_blitter's draw again, not as the tiles' own
-		 * clear (tools/mesa/metal/fd6-msrtt-clear.patch, HAKIOS_FD_MSAA_CLEAR) */
-		if (strstr(args, "metal_msaa_clear=0") != NULL && getenv("HAKIOS_FD_MSAA_CLEAR") == NULL) {
-			setenv("HAKIOS_FD_MSAA_CLEAR", "0", 0);
-			rw_print("metal_msaa_clear=0: a multisample pass is cleared by a draw (u_blitter), as before 11-17\n");
 		}
 		/* (11-17) metal_gpu_trace=1: freedreno's GPU timestamps around every render pass, its binning, and which road
 		 * (GMEM: its bins / system memory) -- Mesa's u_trace "print", only those few tracepoints (none per bin) -- into
@@ -3606,34 +3494,12 @@ mesa_available(void)
 			setenv("HAKIOS_AIR_DUMP", dir, 0);
 			rw_print("metal_dump_air=1: every pipeline's stage modules into %sair-*.bc\n", dir);
 		}
-		/* (11-27) metal_ptr_slots=1: a pointer kept in a local -- Photos' grid renderer, VFX, QuartzCore's
-		 * fixed_frag_lph_* -- translated instead of refused (air_to_nir.c store_pointer_slot, HAKIOS_AIR_PTR_SLOTS);
-		 * (12-02) on unless =0: the daily line's, now the default */
-		if (strstr(args, "metal_ptr_slots=0") == NULL && getenv("HAKIOS_AIR_PTR_SLOTS") == NULL) {
-			setenv("HAKIOS_AIR_PTR_SLOTS", "1", 0);
-			rw_print("metal_ptr_slots=1: pointers kept in locals translated\n");
-		}
-		/* (11-27) metal_out_once=1: a shader that stores an output on two paths (a return inside a branch) gets
-		 * its outputs as temporaries copied out once at the end (air_finalize.c outputs_stored_twice,
-		 * HAKIOS_AIR_OUT_ONCE) -- ir3 otherwise keeps the last store it compiles; (12-02) on unless =0, as above */
-		if (strstr(args, "metal_out_once=0") == NULL && getenv("HAKIOS_AIR_OUT_ONCE") == NULL) {
-			setenv("HAKIOS_AIR_OUT_ONCE", "1", 0);
-			rw_print("metal_out_once=1: outputs stored on two paths copied out once\n");
-		}
-		/* (2026-12-10, W11) metal_vs_out32=1: a vertex stage's 16-bit outputs stored as 32 bits -- the a6xx
-		 * links a vertex output from a full register only, and ir3 left Impeller's porter-duff v_color (every
-		 * ColorFilter.mode over a layer) in a half one (air_finalize.c widen_vs_outputs16, HAKIOS_AIR_VS_OUT32).
-		 * metal_quad_helpers=1: helper invocations for a fragment stage that samples with an implicit LOD or takes
-		 * dfdx/dfdy (PIXLODENABLE; air_finalize.c fs_takes_derivatives, HAKIOS_AIR_QUAD_HELPERS). DEFAULTS since
-		 * 2026-12-10 (the owner; the phone: LocalSend's logo right, G-PHONE unchanged): =0 turns each off */
-		if (!bootarg_off(args, "metal_vs_out32") && getenv("HAKIOS_AIR_VS_OUT32") == NULL) {
-			setenv("HAKIOS_AIR_VS_OUT32", "1", 0);
-			rw_print("metal_vs_out32=1: vertex stages' 16-bit outputs stored as 32 bits\n");
-		}
-		if (!bootarg_off(args, "metal_quad_helpers") && getenv("HAKIOS_AIR_QUAD_HELPERS") == NULL) {
-			setenv("HAKIOS_AIR_QUAD_HELPERS", "1", 0);
-			rw_print("metal_quad_helpers=1: helper invocations for fragment stages that take derivatives\n");
-		}
+		/* K40 AIR translation uses pointer slots and a single terminal output store.
+		 * A650 needs full-register vertex outputs and helpers for fragment derivatives. */
+		setenv("HAKIOS_AIR_PTR_SLOTS", "1", 0);
+		setenv("HAKIOS_AIR_OUT_ONCE", "1", 0);
+		setenv("HAKIOS_AIR_VS_OUT32", "1", 0);
+		setenv("HAKIOS_AIR_QUAD_HELPERS", "1", 0);
 		/* (2026-12-21) metal_split_locals=1: an alloca that is only loaded and stored as 32-bit words through its own
 		 * getelementptrs is a local array of its own and not bytes of the one scratch block (air_to_nir.c
 		 * split_locals, HAKIOS_AIR_SPLIT_LOCALS) -- ir3 then keeps it in registers (up to 256 bytes) or as constant
@@ -3697,12 +3563,6 @@ mesa_available(void)
 			setenv("HAKIOS_METAL_STENCIL_TWOFACE", "0", 0);
 			rw_print("metal_stencil_twoface=0: the back stencil face enabled only when the faces differ, "
 			    "back faces may test the front reference (as before 12-23)\n");
-		}
-		/* (11-17) metal_gmem_search=0: freedreno's own choice of bins, not the fewest that fit
-		 * (tools/mesa/metal/fd-gmem-bins.patch, HAKIOS_FD_GMEM_SEARCH) */
-		if (strstr(args, "metal_gmem_search=0") != NULL && getenv("HAKIOS_FD_GMEM_SEARCH") == NULL) {
-			setenv("HAKIOS_FD_GMEM_SEARCH", "0", 0);
-			rw_print("metal_gmem_search=0: freedreno's own choice of bins, as before 11-17\n");
 		}
 		/* (2026-12-23, the default) bins end where the CCU's colour cache begins in GMEM
 		 * (tools/mesa/metal/fd6-gmem-ccu.patch says why: Yamanote Rush's strips). metal_gmem_ccu=0
@@ -3814,12 +3674,7 @@ mesa_available(void)
 				    sizes);
 			}
 		}
-		/* (2026-12-09, W10 P2b) metal_ubo_align=16 (or 32): a constant buffer at an offset of that multiple is bound
-		 * where it is instead of copied (air_metal.c device_switches says why freedreno's 64 is not its own code's
-		 * need; a diagnostic until System Check's pix.draw.ubo_offsets passes with it); metal_ubo_range=1: a copy no
-		 * further than the shader reads -- HAKIOS_METAL_UBO_ALIGN, HAKIOS_METAL_UBO_RANGE */
-		/* (12-10) both are DEFAULTS now (pix.draw.ubo_offsets exact on the A650, Runner's constant copies 123687 -> 0):
-		 * metal_ubo_align=0 / metal_ubo_range=0 turn them off */
+		/* Directly bind aligned constant buffers. Copy others only as far as the shader reads. */
 		if (!bootarg_off(args, "metal_ubo_align") && getenv("HAKIOS_METAL_UBO_ALIGN") == NULL) {
 			int align = (at = strstr(args, "metal_ubo_align=")) != NULL && (at == args || at[-1] == ' ') ?
 			    atoi(at + strlen("metal_ubo_align=")) : 16;
@@ -3833,24 +3688,11 @@ mesa_available(void)
 				    "copied (the default; metal_ubo_align=0 turns it off)\n", align, align);
 			}
 		}
-		if (!bootarg_off(args, "metal_ubo_range") && getenv("HAKIOS_METAL_UBO_RANGE") == NULL) {
-			setenv("HAKIOS_METAL_UBO_RANGE", "1", 0);
-			rw_print("metal_ubo_range=1: a constant buffer's copy no further than its shader reads\n");
-		}
-		/* (2026-12-09, W10 P2c) metal_bind_filter=1: a draw's constant, shader and vertex buffers that the context
-		 * holds already, the same buffers at the same offsets, not bound again (air_metal.c rwa_device.bind_filter,
-		 * HAKIOS_METAL_BIND_FILTER) */
-		if ((at = strstr(args, "metal_bind_filter=1")) != NULL && (at == args || at[-1] == ' ') &&
-		    getenv("HAKIOS_METAL_BIND_FILTER") == NULL) {
-			setenv("HAKIOS_METAL_BIND_FILTER", "1", 0);
-			rw_print("metal_bind_filter=1: buffers a draw binds as the context holds them already are not bound "
-			    "again\n");
-		}
+		setenv("HAKIOS_METAL_UBO_RANGE", "1", 0);
 		/* (2026-12-10, W11 A2) THE PER-DRAW REPLAY, three switches, off by default:
 		 *   metal_state_stream=1  freedreno streams a draw's state groups out of the submit's own BOs -- no BO
 		 *                         reference and release per group, no table lookup for a BO it just appended, tables made
-		 *                         their size at once (tools/mesa/fd-state-stream.patch, HAKIOS_FD_STATE_STREAM; the GL
-		 *                         compositor's is gl_state_stream=1)
+		 *                         their size at once (tools/mesa/fd-state-stream.patch, HAKIOS_FD_STATE_STREAM)
 		 *   metal_keep_desc=1     a shader buffer or image slot bound again as it is keeps its descriptor, so its
 		 *                         descriptor set is not made again (tools/mesa/metal/fd6-keep-desc.patch,
 		 *                         HAKIOS_FD_KEEP_DESC)
@@ -3870,8 +3712,8 @@ mesa_available(void)
 		}
 		/* (2026-12-12, S2.0 e) metal_fbfetch_sysmem=N (1-4096): this library's freedreno renders in system memory a batch
 		 * that goes on drawing on a colour buffer split earlier (another batch read or wrote what it drew) instead of
-		 * restoring that buffer into GMEM -- the GL compositor's gl_reopen_sysmem -- and a batch that reads the
-		 * framebuffer (CoreAnimation's blend modes) too, as gl_fbfetch_sysmem, when it has N draws or fewer. Under the
+		 * restoring that buffer into GMEM, and a batch that reads the
+		 * framebuffer (CoreAnimation's blend modes) too, when it has N draws or fewer. Under the
 		 * Metal tree's own names (tools/mesa/metal/fd-sysmem-metal.patch: HAKIOS_FDM_REOPEN_SYSMEM,
 		 * HAKIOS_FDM_FBFETCH_SYSMEM), which OpenGL ES's switches do not reach. Read at freedreno's first batch, after
 		 * this. Off by default */
@@ -3971,11 +3813,6 @@ mesa_available(void)
 				setenv("HAKIOS_METAL_DRAW_PHASES", "1", 0);
 			}
 			rw_print("metal_draw_phases=1: one draw's processor time by phase, a line every 2 s\n");
-		}
-		/* (11-21) metal_upload=1: -replaceRegion:'s copy outside the library's lock (locked_texture_write) */
-		if ((at = strstr(args, "metal_upload=1")) != NULL && (at == args || at[-1] == ' ')) {
-			metal_upload_split = true;
-			rw_print("metal_upload=1: texture writes copy their bytes outside the library's lock\n");
 		}
 		/* (2026-12-23) metal_draw_trace=N / =file: one frame's draw list (alioth_trace_setup above says why) */
 		alioth_trace_setup(args);
@@ -4213,9 +4050,6 @@ mesa_available(void)
 	*(void **)&alioth_render_kinds = dlsym(mesa.handle, "rwa_device_render_kinds");    /* (2026-12-12, S2.0 d) */
 	*(void **)&alioth_draw_phase_counts = dlsym(mesa.handle, "rwa_device_draw_phases");     /* (2026-12-23) */
 	*(void **)&mesa.texture_write = dlsym(mesa.handle, "rwa_texture_write");
-	*(void **)&mesa.texture_write_begin = dlsym(mesa.handle, "rwa_texture_write_begin");
-	*(void **)&mesa.texture_write_copy = dlsym(mesa.handle, "rwa_texture_write_copy");
-	*(void **)&mesa.texture_write_end = dlsym(mesa.handle, "rwa_texture_write_end");
 	*(void **)&mesa.texture_read = dlsym(mesa.handle, "rwa_texture_read");
 	*(void **)&mesa.depth_read = dlsym(mesa.handle, "rwa_depth_read");
 	*(void **)&mesa.texture_destroy = dlsym(mesa.handle, "rwa_texture_destroy");
@@ -4362,10 +4196,8 @@ mesa_available(void)
 	GPU_LOCK_WRAP(query_end);
 	GPU_LOCK_WRAP(query_result);
 	GPU_LOCK_WRAP(query_destroy);
-	if (alioth_nocopy_on()) {       /* (12-09: only then does a command buffer's run ask a pipeline's reflection) */
-		GPU_LOCK_WRAP(render_arguments);
-		GPU_LOCK_WRAP(compute_arguments);
-	}
+	GPU_LOCK_WRAP(render_arguments);
+	GPU_LOCK_WRAP(compute_arguments);
 	return true;
 }
 
@@ -4487,8 +4319,8 @@ alioth_refused_line(void)
 		static const char *const library_name[RC_N] = {
 			"raster order groups (translated without the ordering)", "raster order groups (pipelines refused)",
 			"an alpha factor of SourceAlphaSaturated (pipelines refused)",
-			"an alpha factor of SourceAlphaSaturated (built as it is, metal_blend_probe=1)",
-			"an alpha factor of SourceAlphaSaturated (built as One, metal_blend_satalpha=1)",
+			"an alpha factor of SourceAlphaSaturated (built as it is)",
+			"an alpha factor of SourceAlphaSaturated (built as One)",
 		};
 		uint64_t now[RC_N] = { 0 };
 
@@ -4508,41 +4340,11 @@ alioth_refused_line(void)
 }
 
 /*
- * (2026-12-10, W10 P7.1) boot-arg metal_honest_caps=1, off by default: the device's answers say what this driver
- * does, not what a GPU family would promise or what a placeholder said. Each answer it changes is written where it is
- * given (AliothMetalDevice, "HONEST CAPS"); work/out/w10/metal-caps.md lists every query, its answer today and with
- * this, and System Check's metal.caps reads them on the phone. Off: every answer as before. Asked once.
- */
-static BOOL
-alioth_honest_caps(void)
-{
-	static dispatch_once_t once;
-	static BOOL honest;
-
-	dispatch_once(&once, ^{
-		char args[1024] = "";
-		size_t len = sizeof(args) - 1;
-
-		/* (12-10) a DEFAULT now: metal_honest_caps=0 turns it off */
-		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0)
-			args[0] = '\0';
-		honest = !bootarg_off(args, "metal_honest_caps");
-		if (honest) {
-			rw_print("metal_honest_caps=1: families and feature sets past Apple2 / iOS_GPUFamily2_v5, tessellation, "
-			         "imageblocks, raster order groups, function pointers, dynamic libraries, ray tracing, "
-			         "barycentrics, BC textures, counters, sparse tiles and extra viewports answer NO; memory answers "
-			         "are this process's own counts\n");
-		}
-	});
-	return honest;
-}
-
-/*
- * (2026-12-10, W10 P7.1) What this process's Metal resources hold, counted whatever any switch says: [0] buffers'
+ * (2026-12-10, W10 P7.1) What this process's Metal resources hold, counted by type: [0] buffers'
  * bytes (their length -- a no-copy mirror's GPU copy too), [1] textures' (an ESTIMATE from the shape, as
  * -heapTextureSizeAndAlignWithDescriptor: makes it: texel bytes over every level, face, slice and sample, 4 bytes a
  * texel for a compressed format; the Adreno's tile and UBWC padding is not in it). A texture over an IOSurface and a
- * view are not counted: that memory is the surface's or the parent's. metal_honest_caps=1's currentAllocatedSize.
+ * view are not counted: that memory is the surface's or the parent's. See currentAllocatedSize.
  */
 static uint64_t alioth_allocated[2];
 static NSUInteger alioth_texel_bytes(NSUInteger format);
@@ -4564,7 +4366,7 @@ alioth_shape_bytes(const struct rwa_texture_shape *s)
 
 /*
  * (2026-12-22, issue #11) boot-arg metal_memoryless_pool=1, off by default: A MEMORYLESS TEXTURE'S MEMORY KEPT FOR THE
- * NEXT ONE OF ITS SHAPE. A memoryless texture is given memory at its first real use (-mesaTexture, metal_lazy_memoryless)
+ * NEXT ONE OF ITS SHAPE. A memoryless texture is given memory at its first real use (-mesaTexture)
  * and gave it back at -dealloc. Apple Maps makes a 4x multisample 1125x2436 colour target and its depth/stencil
  * (MTLPixelFormatBGRA8Unorm_sRGB 81 and Depth32Float_Stencil8 260, memoryless) again and again -- what costs nothing on
  * Apple's GPU -- and here each was a new allocation of the GPU's memory from the kernel, ~42 MB for the colour one alone:
@@ -4932,9 +4734,7 @@ rw_blend_result(unsigned enabled_mask, unsigned write_masks)
 - (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes;
 - (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes;
 - (BOOL)supportsRasterOrderGroups;
-/* (2026-12-10, W10 P7.1) the getters metal_honest_caps=1 answers and otherwise sends to super: each one is in iOS 16.5's
- * _MTLDevice (Metal.framework's symbols, 0x181a1bda8 .. 0x181aacff0), most of them forwarding to its
- * _MTLDeviceFeatureQueries (+0x160) */
+/* The iOS 16.5 _MTLDevice getters implemented here. */
 - (BOOL)supportsFamily:(MTLGPUFamily)family;
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)set;
 - (BOOL)supportsTessellation;
@@ -5146,7 +4946,7 @@ struct gem_close { uint32_t handle, pad; };
 	AliothMetalDevice *_owner;
 	struct rwa_compute *_compute;
 	struct rwa_compute_info _info;
-	/* (12-09, W9 A3.2: metal_nocopy=1) the [[buffer(n)]] and [[texture(n)]] slots the kernel stores to, bit n, worked
+	/* (12-09, W9 A3.2) the [[buffer(n)]] and [[texture(n)]] slots the kernel stores to, bit n, worked
 	 * out from its reflection at the first ask (-aliothWrittenSlots:textures:) */
 	uint64_t _written[2];
 	int _writtenKnown;
@@ -5168,7 +4968,7 @@ struct gem_close { uint32_t handle, pad; };
 - (struct rwa_compute *)compute;
 /* (the K40's) Metal's pipeline reflection of it, autoreleased; nil when the library has none */
 - (id)aliothReflection;
-/* (12-09, metal_nocopy=1) the buffer (or texture) slots it may write, one bit each; every bit without reflection */
+/* (12-09) the buffer (or texture) slots it may write, one bit each; every bit without reflection */
 - (uint64_t)aliothWrittenSlots:(unsigned)stage textures:(BOOL)textures;
 @end
 
@@ -5182,9 +4982,6 @@ struct gem_close { uint32_t handle, pad; };
 /* (the K40's) its buffers run in enqueue order: a place taken at -enqueue, the run at -commit once it is first */
 - (void)aliothEnqueue:(AliothMetalCommandBuffer *)buffer;
 - (void)aliothCommitInOrder:(AliothMetalCommandBuffer *)buffer;
-/* (2026-12-10, W11 A1, metal_wait_batch=1) a flushed buffer's wait for the GPU, batched with the others' */
-- (void)aliothAwait:(void *)fence device:(struct rwa_device *)device cut:(BOOL)cut
-	       then:(void (^)(int waited, const char *why, uint64_t end))complete;
 @end
 
 @interface AliothMetalCommandBuffer : _MTLCommandBuffer
@@ -5199,7 +4996,7 @@ struct gem_close { uint32_t handle, pad; };
 - (id)aliothUpload:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
 /* (the K40's, 11-16) the number of the next render pass made on it, for its visibility results */
 - (unsigned)aliothNextPass;
-/* (12-10, W10 P4.3) metal_nocopy=1: a resource an encoder of it names with -useResource:usage: (AliothMirror) */
+/* (12-10, W10 P4.3) a resource an encoder of it names with -useResource:usage: (AliothMirror) */
 - (void)aliothMirrorUse:(id)resource usage:(NSUInteger)usage;
 @end
 
@@ -5361,16 +5158,16 @@ alioth_linked_functions(id device, SEL call, id descriptor)
  * (the K40's) MTLHeap. Metal's heap is one allocation its resources are cut out of; this one gives each resource an
  * allocation of its own through the device, which is the same thing to everything but the bookkeeping -- and an engine
  * that sizes its heaps (-heapBufferSizeAndAlignWithLength:options:) and allocates from them gets an object instead of
- * nil. The size is accounted, not enforced: a heap here never refuses for being full, and -usedSize only grows.
+ * nil. The heap accounts for the resources still alive and rejects allocations that do not fit.
  */
 @interface AliothMetalHeap : NSObject {
 @public
 	id device;                      /* not retained: the device outlives what it makes */
 	NSString *label;
-	NSUInteger size, used, storageMode, cpuCacheMode, hazardTrackingMode, type;
+	NSUInteger size, storageMode, cpuCacheMode, hazardTrackingMode, type;
 	uint64_t live;                  /* (2026-12-10, W10 P7.1) bytes of its resources still alive (atomic) */
 }
-/* (W10 P7.1, metal_honest_caps=1) a resource made from it went: its bytes are available again */
+/* (W10 P7.1) a resource made from it went: its bytes are available again */
 - (void)aliothGiveBack:(uint64_t)bytes;
 @end
 
@@ -5427,7 +5224,7 @@ alioth_linked_functions(id device, SEL call, id descriptor)
 	AliothMetalDevice *_owner;
 	struct rwa_render *_render;
 	struct rwa_render_info _info;
-	uint64_t _written[2][2];        /* (12-09, metal_nocopy=1) as the compute pipeline's, [stage][buffers, textures] */
+	uint64_t _written[2][2];        /* (12-09) as the compute pipeline's, [stage][buffers, textures] */
 	int _writtenKnown;
 	struct alioth_trace_pipe *_trace;       /* (2026-12-23, metal_draw_trace=N) its stages, blend; NULL: off */
 }
@@ -5437,7 +5234,7 @@ alioth_linked_functions(id device, SEL call, id descriptor)
 - (const struct alioth_trace_pipe *)aliothTrace;
 /* (the K40's) Metal's pipeline reflection of it, autoreleased; nil when the library has none */
 - (id)aliothReflection;
-/* (12-09, metal_nocopy=1) the buffer (or texture) slots of a stage (0 vertex, 1 fragment) it may write, one bit each */
+/* (12-09) the buffer (or texture) slots of a stage (0 vertex, 1 fragment) it may write, one bit each */
 - (uint64_t)aliothWrittenSlots:(unsigned)stage textures:(BOOL)textures;
 /* Not part of any Metal protocol: whether this pipeline's fragment shader stores to
  * [[depth]], which only whoever read the shader knows. A pass without a depth attachment
@@ -5618,7 +5415,6 @@ alioth_keep_release(struct alioth_keep *k)
 	MTLTextureSwizzleChannels _swizzle;
 	void *_shadowSurface;                    /* (the K40's) the IOSurface this texture stands in for, retained */
 	NSUInteger _shadowPlane;
-	void *_peekSurface;                      /* (the K40's, 11-16) metal_drawable_peek=1: the IOSurface, retained */
 	/* (2026-12-07, R-9 G3) an RGBA8 copy of a 4:2:0 two-plane IOSurface, asked for as MTLPixelFormatYCBCR8_420_2P:
 	 * the surface (retained), its seed at the last conversion, its matrix (1 BT.601, 2 BT.709, 3 BT.2020, 4 SMPTE 240M)
 	 * and range, and the format -pixelFormat answers (the one asked for) */
@@ -5627,7 +5423,7 @@ alioth_keep_release(struct alioth_keep *k)
 	int _ycbcrMatrix;
 	BOOL _ycbcrFull;
 	NSUInteger _askedFormat;
-	/* (12-09, W9 A3.2) metal_nocopy=1: a texture laid over a caller's memory (a no-copy buffer's at an offset, or the
+	/* (12-09, W9 A3.2) a texture laid over a caller's memory (a no-copy buffer's at an offset, or the
 	 * pages -newTextureWithBytesNoCopy: was given) -- its texel (0, 0) there, the rows' length and a texel's; the buffer,
 	 * retained (nil: pages of its own, with their deallocator); the serials of alioth_mirror_* */
 	char *_mirrorBytes;
@@ -5636,7 +5432,7 @@ alioth_keep_release(struct alioth_keep *k)
 	void (^_mirrorFree)(void *, NSUInteger);
 	uint64_t _mirrorSerial[2];
 	uint64_t _accounted;      /* (2026-12-10, W10 P7.1) its bytes (an estimate) in alioth_allocated, given back */
-	id _heap;                 /* (W10 P7.1, metal_honest_caps=1) the heap it was made from, retained; nil */
+	id _heap;                 /* (W10 P7.1) the heap it was made from, retained; nil */
 	uint64_t _heapBytes;      /* ... and what the heap counted for it (its own measure), given back */
 	/* (2026-12-22, metal_tile_unresolve=1) a multisample texture whose last pass was resolved in the tiles: its
 	 * samples were never written, and its newest picture is in this one-sample resolve texture (retained);
@@ -5648,7 +5444,7 @@ alioth_keep_release(struct alioth_keep *k)
 @property (retain, setter=aliothSetSamplesIn:) id aliothSamplesIn;
 /* (2026-12-10, W10 P7.1) its memory counted in the device's currentAllocatedSize (an estimate from its shape) */
 - (void)aliothAccount;
-/* (W10 P7.1, metal_honest_caps=1) made from this heap: -heap answers it, and its bytes go back to it at -dealloc */
+/* (W10 P7.1) made from this heap: -heap answers it, and its bytes go back to it at -dealloc */
 - (void)aliothSetHeap:(id)heap bytes:(uint64_t)bytes;
 /* (the K40's, 11-16) made with no compiler-library texture yet: memoryless, given memory at the first -mesaTexture */
 - (void)aliothSetLazy;
@@ -5657,9 +5453,6 @@ alioth_keep_release(struct alioth_keep *k)
 /* (the K40's, 11-16) over an IOSurface (a drawable's), or a view of one: never resolved into in the tiles */
 - (void)aliothSetImported;
 - (BOOL)aliothImported;
-/* (the K40's, 11-16) the same with the surface, kept for metal_drawable_peek=1 (-[AliothMetalCommandBuffer aliothPeekBack]) */
-- (void)aliothSetImportedSurface:(void *)surface;
-- (void *)aliothPeekSurface;
 /* (the K40's) what a pass draws into for this texture at an attachment's level and slice */
 - (id)aliothAttachmentLevel:(NSUInteger)level slice:(NSUInteger)slice;
 /* (the K40's) what sampling it reads, channel by channel: MTLTextureDescriptor.swizzle, a view's */
@@ -5676,7 +5469,7 @@ alioth_keep_release(struct alioth_keep *k)
 - (BOOL)aliothYCbCrSurface:(void *)surface matrix:(int)matrix full:(BOOL)full;
 - (BOOL)aliothYCbCrUpdate;      /* NO: the surface could not be read (the copy keeps what it had) */
 - (void)aliothSetAskedFormat:(NSUInteger)format;        /* what -pixelFormat answers from now on (500 over RGBA8) */
-/* (12-09, W9 A3.2) metal_nocopy=1: this texture is the GPU's copy of `bytes` (rows of `row` bytes, `texel` bytes a texel)
+/* (12-09, W9 A3.2) this texture is the GPU's copy of `bytes` (rows of `row` bytes, `texel` bytes a texel)
  * -- of `buffer`'s pages at `offset`, or, with no buffer, of pages of its own handed to `deallocator` when it goes */
 - (void)aliothMirrorBytes:(char *)bytes row:(NSUInteger)row texel:(NSUInteger)texel buffer:(id)buffer
 		   offset:(NSUInteger)offset length:(NSUInteger)length deallocator:(void (^)(void *, NSUInteger))deallocator;
@@ -5744,7 +5537,7 @@ alioth_keep_release(struct alioth_keep *k)
 	NSUInteger _length;
 	struct rwa_buffer *_mesa; /* set instead when the memory came from Mesa */
 	int _responsibleProcess;  /* what <MTLResourceSPI> calls the owner, for accounting */
-	/* (12-09, W9 A3.2) metal_nocopy=1: a -newBufferWithBytesNoCopy: MIRROR -- the caller's pages, which -contents
+	/* (12-09, W9 A3.2) a -newBufferWithBytesNoCopy: MIRROR -- the caller's pages, which -contents
 	 * answers, while _mesa / _contents are the GPU's copy of them; their deallocator; managed storage's range
 	 * -didModifyRange: named since the last upload; the serials of alioth_mirror_*; the textures laid over it (not
 	 * retained: each takes itself out as it goes) */
@@ -5755,21 +5548,21 @@ alioth_keep_release(struct alioth_keep *k)
 	uint64_t _mirrorSerial[2];
 	CFMutableSetRef _mirrorTextures;
 	uint64_t _accounted;      /* (2026-12-10, W10 P7.1) its bytes in alioth_allocated, given back at -dealloc */
-	id _heap;                 /* (W10 P7.1, metal_honest_caps=1) the heap it was made from, retained; nil */
+	id _heap;                 /* (W10 P7.1) the heap it was made from, retained; nil */
 	uint64_t _heapBytes;      /* ... and what the heap counted for it (its own measure), given back */
 }
 @property (readonly) struct rwa_buffer *mesaBuffer;
 - (instancetype)initWithDevice:(AliothMetalDevice *)device
 			   gpu:(io_connect_t)gpu
 			length:(NSUInteger)length;
-/* (12-09, metal_nocopy=1) this buffer made the GPU's copy of `bytes` (its length), which -contents answers from now on */
+/* (12-09) this buffer made the GPU's copy of `bytes` (its length), which -contents answers from now on */
 - (BOOL)aliothMirror:(void *)bytes managed:(BOOL)managed deallocator:(void (^)(void *, NSUInteger))deallocator;
 - (BOOL)aliothIsMirror;
 - (void *)aliothGPUContents;    /* the memory the GPU reads: _contents, a mirror's GPU copy too */
 - (void)aliothMirrorAdd:(id)texture;
 - (void)aliothMirrorRemove:(id)texture;
 - (void)aliothMirrorSettleTextures;     /* under alioth_mirror_lock: the textures over it copied back if they must be */
-/* (W10 P7.1, metal_honest_caps=1) made from this heap: -heap answers it, and its bytes go back to it at -dealloc */
+/* (W10 P7.1) made from this heap: -heap answers it, and its bytes go back to it at -dealloc */
 - (void)aliothSetHeap:(id)heap bytes:(uint64_t)bytes;
 @end
 
@@ -5780,7 +5573,7 @@ alioth_keep_release(struct alioth_keep *k)
 @end
 
 /*
- * (12-09, W9 A3.2) Boot-arg metal_nocopy=1: memory the CALLER allocated, served as Metal promises it -- a MIRROR.
+ * (12-09, W9 A3.2) Memory the CALLER allocated, served as Metal promises it -- a MIRROR.
  *
  * -newBufferWithBytesNoCopy:length:options:deallocator: answered nil (the kernel maps no caller's pages into the GPU),
  * and one caller does not look: CI::MetalContext::set_bitmap_destination (CoreImage 0x194b1dd2c) wraps a -render:toBitmap:
@@ -5923,39 +5716,14 @@ alioth_try_retain(id m)
 		has = [NSObject instancesRespondToSelector:@selector(_tryRetain)] ? 1 : 0;
 	}
 	if (!has) {
-		RW_ONCE("metal_nocopy: this runtime's NSObject has no -_tryRetain; mirrors reached only through an argument "
+		RW_ONCE("Metal mirror: this runtime's NSObject has no -_tryRetain; mirrors reached only through an argument "
 			"buffer are not filled (name them with -useResource:)\n");
 		return NO;
 	}
 	return [m _tryRetain];
 }
 
-static BOOL
-alioth_nocopy_on(void)
-{
-	static dispatch_once_t once;
-	static BOOL on;
-
-	dispatch_once(&once, ^{
-		char args[1024] = "";
-		size_t len = sizeof(args) - 1;
-		const char *at;
-
-		/* (12-10) a DEFAULT now (all six pix.nocopy cases pass on the phone): metal_nocopy=0 turns it off */
-		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0)
-			args[0] = '\0';
-		(void)at;
-		if (!bootarg_off(args, "metal_nocopy")) {
-			on = YES;
-			rw_print("metal_nocopy=1: -newBufferWithBytesNoCopy: and textures over its buffers or over "
-			         "-newTextureWithBytesNoCopy:'s pages are served as mirrors (the GPU's copy filled before each "
-			         "command buffer that uses them, written back after one that may write them)\n");
-		}
-	});
-	return on;
-}
-
-/* (12-09, metal_nocopy=1) the bytes of a buffer as the GPU has them, for the processor's reads and writes inside a command
+/* (12-09) the bytes of a buffer as the GPU has them, for the processor's reads and writes inside a command
  * buffer (a blit by the processor, an indirect draw's arguments): a mirror's GPU copy, else its contents */
 static char *
 alioth_gpu_bytes(id buffer)
@@ -5992,7 +5760,7 @@ alioth_mirror_settle(id m)
 	[buffer aliothMirrorSettleTextures];
 }
 
-/* (12-09, metal_nocopy=1) a texture over `base + offset` of caller memory (rows of `row` bytes) -- a no-copy buffer's, or
+/* (12-09) a texture over `base + offset` of caller memory (rows of `row` bytes) -- a no-copy buffer's, or
  * pages of its own with their deallocator: an ordinary texture of the device's, marked as that memory's GPU copy */
 static id
 alioth_mirror_texture(id device, MTLTextureDescriptor *d, char *base, NSUInteger length, NSUInteger offset,
@@ -6006,7 +5774,7 @@ alioth_mirror_texture(id device, MTLTextureDescriptor *d, char *base, NSUInteger
 	    [d sampleCount] > 1 || [d depth] > 1 || [d arrayLength] > 1 || w == 0 ||
 	    (type != MTLTextureType2D && type != MTLTextureType1D && type != MTLTextureTypeTextureBuffer) ||
 	    row < w * texel || offset > length || (h - 1) * row + w * texel > length - offset) {
-		RW_AGAIN("metal_nocopy: a texture over %s refused -- pixel format %lu (%lu bytes a texel), %lux%lu, type %lu, %lu "
+		RW_AGAIN("Metal mirror: a texture over %s refused -- pixel format %lu (%lu bytes a texel), %lux%lu, type %lu, %lu "
 			 "levels, %lu samples, rows of %lu bytes at offset %lu of %lu: one level of a 1D or 2D texture whose "
 			 "texels are whole bytes, colour, inside the memory\n", buffer != nil ? "a no-copy buffer" :
 			 "the caller's pages", (unsigned long)format, (unsigned long)texel, (unsigned long)w, (unsigned long)h,
@@ -6089,7 +5857,7 @@ alioth_metal_plugin_strict_once(void)
 		 * application's own Library/Caches, at most 64 MB -- the data volume is in memory. Boot-arg mesa_cache=0: none.
 		 * Read when the screen is made, so set before device_open. */
 		alioth_shader_cache_env();
-		alioth_w11_setup();     /* (2026-12-10, W11 A1: metal_nodefer's variable is read at freedreno's first submit) */
+		alioth_gpu_times_setup();
 		_mesa = mesa.device_open(why, sizeof(why));
 		alioth_stats_device = _mesa;   /* (11-17: its pipeline times in the metal_stats window) */
 		rw_print("the compiler library %s\n",
@@ -6111,23 +5879,6 @@ alioth_metal_plugin_strict_once(void)
 
 		if (_mesa != NULL && set_lock != NULL) {
 			set_lock(_mesa, alioth_gpu_take, alioth_gpu_give, NULL);
-		}
-		/* (the K40's, 11-13) indexed draws' indices no longer walked on the processor (the library's
-		 * index_range: a write-combined read of every index, the larger part of a draw's cost);
-		 * boot-arg metal_index_walk=1 walks them all again, for comparisons */
-		void (*index_walk)(struct rwa_device *, unsigned) =
-		    (void (*)(struct rwa_device *, unsigned))dlsym(mesa.handle, "rwa_device_set_index_walk");
-
-		if (_mesa != NULL && index_walk != NULL) {
-			char args[1024] = "";
-			size_t len = sizeof(args) - 1;
-			unsigned walk = sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 &&
-			                strstr(args, "metal_index_walk=1") != NULL;
-
-			index_walk(_mesa, walk);
-			if (walk) {
-				rw_print("indexed draws: every index walked on the processor (metal_index_walk=1)\n");
-			}
 		}
 	}
 	if (strict && _mesa == NULL) {
@@ -6233,33 +5984,30 @@ alioth_metal_plugin_strict_once(void)
 		return NO;
 	}
 	/*
-	 * (2026-12-10, W10 P7.1) metal_honest_caps=1: no family past what the default profile claims, whatever
+	 * (2026-12-10, W10 P7.1) no family past what the default profile claims, whatever
 	 * metal_profile= says -- Apple1, Apple2 and Common1 and nothing else. Every family above promises something this
 	 * driver refuses: Common2 and Apple3 tessellation, Apple4 tile shaders / imageblocks / raster order groups, Apple5
 	 * multiple viewports and layered rendering, Apple6 and up function pointers, ray tracing and sparse textures, Metal3
 	 * mesh shaders, Mac2 BC textures. Apple's feature queries are worked out from this answer (_MTLDeviceFeatureQueries
 	 * asks it), so this one line keeps all of them at profile 1's.
 	 */
-	if (alioth_honest_caps() && family != MTLGPUFamilyApple1 && family != MTLGPUFamilyApple2 &&
+	if (family != MTLGPUFamilyApple1 && family != MTLGPUFamilyApple2 &&
 	    family != MTLGPUFamilyCommon1) {
 		return NO;
 	}
 	return [super supportsFamily:family];
 }
 
-/* (2026-12-10, W10 P7.1) metal_honest_caps=1: the feature sets of iOS GPU families 1 and 2 only (A7 and A8, which
- * profile 1's Apple1 and Apple2 are), for the reason -supportsFamily: gives -- family 3 is tessellation. Off: Apple's
- * answer (the System Check log of 12-09 has iOS_GPUFamily1_v1 .. 2_v5 at profile 1). */
+/* (2026-12-10, W10 P7.1) the feature sets of iOS GPU families 1 and 2 only (A7 and A8, which
+ * profile 1's Apple1 and Apple2 are), because family 3 requires tessellation. */
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)set
 {
-	if (alioth_honest_caps()) {
-		switch ((NSUInteger)set) {
-		case 0: case 2: case 5: case 8: case 12:    /* iOS_GPUFamily1_v1 .. v5 */
-		case 1: case 3: case 6: case 9: case 13:    /* iOS_GPUFamily2_v1 .. v5 */
-			break;
-		default:
-			return NO;
-		}
+	switch ((NSUInteger)set) {
+	case 0: case 2: case 5: case 8: case 12:    /* iOS_GPUFamily1_v1 .. v5 */
+	case 1: case 3: case 6: case 9: case 13:    /* iOS_GPUFamily2_v1 .. v5 */
+		break;
+	default:
+		return NO;
 	}
 	return [super supportsFeatureSet:set];
 }
@@ -6842,26 +6590,15 @@ alioth_metal_plugin_strict_once(void)
 		    deallocator:(void (^)(void *, NSUInteger))deallocator
 {
 	/*
-	 * (12-09, W9 A3.2) metal_nocopy=1: a MIRROR (see AliothMirror) -- an ordinary texture filled from the caller's pages
+	 * (12-09, W9 A3.2) A mirror (see AliothMirror) -- an ordinary texture filled from the caller's pages
 	 * before every command buffer that uses it and written back into them after one that may write it, so the caller's
 	 * writes are followed after all. The call names no row length, so the rows are taken as packed (width times the
 	 * texel) -- an assumption, not checked against its one caller seen, CoreAnimation's update_texture (QuartzCore
 	 * 0x18847b1a0, the length rounded up to whole pages).
 	 */
-	if (alioth_nocopy_on()) {
-		RW_ONCE("metal_nocopy=1: -newTextureWithBytesNoCopy: takes the caller's rows as packed (no row length is named)\n");
-		return alioth_mirror_texture(self, descriptor, bytes, length, 0,
-		    [descriptor width] * alioth_texel_bytes([descriptor pixelFormat]), nil, deallocator);
-	}
-	(void)bytes;
-	(void)length;
-	(void)descriptor;
-	(void)deallocator;
-	RW_ONCE("aliothmetal: a texture over the caller's own memory was asked for, and the "
-		"contract has no import for a bare pointer -- only for an IOSurface. Copying "
-		"instead would be worse than nil: the caller writes to its pages and expects the "
-		"texture to follow (metal_nocopy=1 serves it as a mirror)\n");
-	return nil;
+	RW_ONCE("Metal mirror: -newTextureWithBytesNoCopy: takes the caller's rows as packed (no row length is named)\n");
+	return alioth_mirror_texture(self, descriptor, bytes, length, 0,
+	    [descriptor width] * alioth_texel_bytes([descriptor pixelFormat]), nil, deallocator);
 }
 
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
@@ -6899,9 +6636,9 @@ alioth_metal_plugin_strict_once(void)
 	 * pass (Metal allows it only as an attachment that is not loaded or stored). Its memory is made at its first real
 	 * use (-mesaTexture), not here: a multisample attachment resolved in the tiles (alioth_tile_resolve_fits) is never
 	 * used at all -- Flutter's Impeller makes its 4x targets memoryless on an Apple-family device, ~44 MB for a
-	 * full-screen BGRA8 one. One with a swizzle is made at once (rare). Boot-arg metal_lazy_memoryless=0: at once.
+	 * full-screen BGRA8 one. One with a swizzle is made at once (rare).
 	 */
-	BOOL lazy = [descriptor storageMode] == MTLStorageModeMemoryless && alioth_lazy_memoryless() &&
+	BOOL lazy = [descriptor storageMode] == MTLStorageModeMemoryless &&
 	    alioth_swizzle_is_identity([descriptor swizzle]);
 	uint64_t made_at = mach_absolute_time();
 	struct rwa_texture *texture = lazy ? NULL : mesa.texture_create(_mesa, &shape, why, sizeof(why));
@@ -7530,37 +7267,29 @@ alioth_metal_plugin_strict_once(void)
 
 - (BOOL)hasUnifiedMemory { return YES; }   /* one memory on this SoC, shared with the CPU */
 
-/* Nothing here tracks allocation yet, and two of these are read by applications deciding how
- * much to allocate, so they answer a figure that is plausible for this phone rather than 0,
- * which would read as "allocate nothing". That they are not measured is the point of this
- * comment. */
 /*
- * (2026-12-10, W10 P7.1) HONEST CAPS, memory. metal_honest_caps=1:
+ * Device memory accounting.
  *   - currentAllocatedSize: what this process's buffers and textures hold now (alioth_allocated: buffers' lengths,
  *     textures' estimates) -- where 0 said "nothing" whatever was allocated;
  *   - recommendedMaxWorkingSetSize: the GPU's address space, 0xe0000000 bytes (3.5 GiB: hakios.adreno.c's
  *     GPU_ADDRESSES_SIZE, from 0x20000000 to 4 GB, the one range every buffer of every process is given its GPU
  *     address from), or the phone's memory if that is less. It is the hard ceiling and it is shared: what the other
  *     processes hold (backboardd's surfaces) is not visible from here, so an application gets less than that.
- * Off: the placeholders above, as before.
  */
 - (uint64_t)recommendedMaxWorkingSetSize
 {
-	if (alioth_honest_caps()) {
-		uint64_t memory = 0;
-		size_t len = sizeof(memory);
+	uint64_t memory = 0;
+	size_t len = sizeof(memory);
 
-		if (sysctlbyname("hw.memsize", &memory, &len, NULL, 0) != 0 || memory == 0) {
-			memory = UINT64_MAX;
-		}
-		return MIN(0xe0000000ULL, memory);
+	if (sysctlbyname("hw.memsize", &memory, &len, NULL, 0) != 0 || memory == 0) {
+		memory = UINT64_MAX;
 	}
-	return 512ULL << 20;
+	return MIN(0xe0000000ULL, memory);
 }
 - (uint64_t)currentAllocatedSize
 {
-	return alioth_honest_caps() ? __atomic_load_n(&alioth_allocated[0], __ATOMIC_RELAXED) +
-	    __atomic_load_n(&alioth_allocated[1], __ATOMIC_RELAXED) : 0;
+	return __atomic_load_n(&alioth_allocated[0], __ATOMIC_RELAXED) +
+	    __atomic_load_n(&alioth_allocated[1], __ATOMIC_RELAXED);
 }
 - (uint64_t)sharedMemorySize             { return 512ULL << 20; }
 - (uint64_t)dedicatedMemorySize          { return 0; }   /* none: the memory is shared */
@@ -7591,7 +7320,7 @@ alioth_metal_plugin_strict_once(void)
  *   - extended XR10 formats NO (= Apple3, NO): alioth_drawable.m's IOSurface table refuses the XR family, whose
  *     IOSurfaces the kernel makes 'BGRA'; CA's offscreen surfaces stay BGRA8;
  *   - memoryless render targets YES (= Apple1, YES): a memoryless texture is made without memory and given it at a
- *     first real use (-newTextureWithDescriptor:, metal_lazy_memoryless). CA's add_memoryless_textures has not been
+ *     first real use (-newTextureWithDescriptor:). CA's add_memoryless_textures has not been
  *     tried on it, so boot-arg metal_memoryless=0 answers NO (a kill switch; CA_ENABLE_MEMORYLESS is CA's own).
  * The others it reads (FP16, raster order groups, SIMD-group, YCbCr 12-bit) are still Apple's: their values are to be
  * read on the phone first (R-9 S1), and answering one differently would change what applications see.
@@ -7648,15 +7377,11 @@ static BOOL alioth_ca_metal_armed;      /* (a tentative definition: the variable
 }
 - (BOOL)supportsRasterOrderGroups
 {
-	return alioth_ca_metal_armed || alioth_honest_caps() ? NO : [super supportsRasterOrderGroups];
+	return NO;
 }
 
 /*
- * (2026-12-10, W10 P7.1) HONEST CAPS, features. With metal_honest_caps=1 each of these answers NO (or nothing) because
- * this driver refuses the feature -- alioth_refused counts every call that asks for one anyway -- whatever family
- * metal_profile= claims; off, each is Apple's own (_MTLDevice -> _MTLDeviceFeatureQueries, from the families), which
- * at the default profile 1 should already be NO for all of them (Apple3 and up, Mac2). System Check's metal.caps reads
- * both ways (work/out/w10/metal-caps.md).
+ * Unsupported features stay unavailable for every device profile.
  *   - tessellation (no tessellator: patch draws record nothing);
  *   - imageblocks and their sample coverage (no tile pipelines; supportsTileShaders is NO at all times, above);
  *   - raster order groups (the shader is translated, nothing orders its fragments: rwa_refusal_counts' RWA_RC_ROG);
@@ -7668,47 +7393,48 @@ static BOOL alioth_ca_metal_armed;      /* (a tentative definition: the variable
  *   - sparse tiles (no sparse textures: resourceStateCommandEncoder is nil);
  *   - one viewport (the encoder takes the first of several).
  */
-- (BOOL)supportsTessellation                  { return alioth_honest_caps() ? NO : [super supportsTessellation]; }
-- (BOOL)supportsIndirectTessellation          { return alioth_honest_caps() ? NO : [super supportsIndirectTessellation]; }
-- (BOOL)supportsImageBlocks                   { return alioth_honest_caps() ? NO : [super supportsImageBlocks]; }
+- (BOOL)supportsTessellation                  { return NO; }
+- (BOOL)supportsIndirectTessellation          { return NO; }
+- (BOOL)supportsImageBlocks                   { return NO; }
 - (BOOL)supportsImageBlockSampleCoverageControl
 {
-	return alioth_honest_caps() ? NO : [super supportsImageBlockSampleCoverageControl];
+	return NO;
 }
 - (BOOL)areRasterOrderGroupsSupported
 {
-	return alioth_ca_metal_armed || alioth_honest_caps() ? NO : [super areRasterOrderGroupsSupported];
+	return NO;
 }
-- (BOOL)supportsFunctionPointers              { return alioth_honest_caps() ? NO : [super supportsFunctionPointers]; }
+- (BOOL)supportsFunctionPointers              { return NO; }
 - (BOOL)supportsFunctionPointersFromRender
 {
-	return alioth_honest_caps() ? NO : [super supportsFunctionPointersFromRender];
+	return NO;
 }
 - (BOOL)supportsFunctionPointersFromMesh
 {
-	return alioth_honest_caps() ? NO : [super supportsFunctionPointersFromMesh];
+	return NO;
 }
-- (BOOL)supportsDynamicLibraries              { return alioth_honest_caps() ? NO : [super supportsDynamicLibraries]; }
+- (BOOL)supportsDynamicLibraries              { return NO; }
 - (BOOL)supportsRenderDynamicLibraries
 {
-	return alioth_honest_caps() ? NO : [super supportsRenderDynamicLibraries];
+	return NO;
 }
-- (BOOL)supportsRaytracing                    { return alioth_honest_caps() ? NO : [super supportsRaytracing]; }
-- (BOOL)supportsRaytracingFromRender          { return alioth_honest_caps() ? NO : [super supportsRaytracingFromRender]; }
-- (BOOL)supportsPrimitiveMotionBlur           { return alioth_honest_caps() ? NO : [super supportsPrimitiveMotionBlur]; }
+- (BOOL)supportsRaytracing                    { return NO; }
+- (BOOL)supportsRaytracingFromRender          { return NO; }
+- (BOOL)supportsPrimitiveMotionBlur           { return NO; }
 - (BOOL)supportsShaderBarycentricCoordinates
 {
-	return alioth_honest_caps() ? NO : [super supportsShaderBarycentricCoordinates];
+	return NO;
 }
-- (BOOL)areBarycentricCoordsSupported         { return alioth_honest_caps() ? NO : [super areBarycentricCoordsSupported]; }
-- (BOOL)supportsBCTextureCompression          { return alioth_honest_caps() ? NO : [super supportsBCTextureCompression]; }
-- (NSArray *)counterSets                      { return alioth_honest_caps() ? @[] : [super counterSets]; }
+- (BOOL)areBarycentricCoordsSupported         { return NO; }
+- (BOOL)supportsBCTextureCompression          { return NO; }
+- (NSArray *)counterSets                      { return @[]; }
 - (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)point
 {
-	return alioth_honest_caps() ? NO : [super supportsCounterSampling:point];
+	(void)point;
+	return NO;
 }
-- (NSUInteger)sparseTileSizeInBytes           { return alioth_honest_caps() ? 0 : [super sparseTileSizeInBytes]; }
-- (NSUInteger)maxViewportCount                { return alioth_honest_caps() ? 1 : [super maxViewportCount]; }
+- (NSUInteger)sparseTileSizeInBytes           { return 0; }
+- (NSUInteger)maxViewportCount                { return 1; }
 
 /*
  * One sample, STILL -- and this one needs its reason written down, because it is now the
@@ -8211,12 +7937,12 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 	}
 	AliothMetalTexture *made = [[AliothMetalTexture alloc] initWithAliothDevice:self texture:texture shape:&shape];
 
-	[made aliothSetImportedSurface:s];
+	[made aliothSetImported];
 	/*
 	 * (11-19) A CAMetalLayer's drawable (the descriptor's private isDrawable, plane 0): only GPUs touch its pixels --
 	 * the app draws into it through this driver, and a processor read or write of ours maps the GPU's buffer, which the
 	 * kernel sees (b->seen). Said to the kernel ("HakiosGPUOnly"), whose cache pass then need not push it out of this
-	 * processor's cache every gpu_push_ms for writers that say nothing (boot-arg gpu_push_gpuonly=1): the census of
+	 * processor's cache every gpu_push_ms for writers that say nothing: the census of
 	 * 11-19 night measured those pushes of drawables at 12 GB in 5 s while Flutter animates. A video frame's planes
 	 * (CVMetalTextureCache: written by a processor) are not drawables and are not said so.
 	 */
@@ -8257,20 +7983,8 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 		       options:(NSUInteger)options
 		   deallocator:(void (^)(void *, NSUInteger))deallocator
 {
-	/* (12-09, W9) said, because one caller does not look at the answer: CI::MetalContext::set_bitmap_destination
-	 * (CoreImage 0x194b1dd2c) wraps a -render:toBitmap: bitmap whose address and length are whole pages (and rows a
-	 * multiple of 64 bytes) with this + -newTextureWithDescriptor:offset:bytesPerRow:, keeps the nil texture as its
-	 * destination, and the bitmap is never written (System Check 1.5 pix.ci: 64x64 RGBAf outputs empty, the 8x8 and 64x1
-	 * ones drawn) */
-	if (!alioth_nocopy_on()) {
-		(void)bytes; (void)options; (void)deallocator;
-		RW_AGAIN("newBufferWithBytesNoCopy (%lu bytes) asked for: nil -- wrapping the caller's own pages needs the kernel "
-			 "to map them, not yet (Core Image's page-aligned -render:toBitmap: destinations stay unwritten; "
-			 "metal_nocopy=1 mirrors them)\n", (unsigned long)length);
-		return nil;   /* wrapping the caller's own pages needs the kernel to map them: not yet */
-	}
 	/*
-	 * (12-09, W9 A3.2) metal_nocopy=1: a MIRROR (AliothMirror): the caller's pages, which -contents answers, and a buffer
+	 * (12-09, W9 A3.2) A mirror (AliothMirror): the caller's pages, which -contents answers, and a buffer
 	 * of the compiler library's the GPU binds, kept in step around each command buffer. Metal's own rules first: an
 	 * address and a length of whole pages, and storage the processor shares (shared, or managed with -didModifyRange:).
 	 */
@@ -8638,7 +8352,7 @@ alioth_rwa_buffer(id b)
 	if (_caller != NULL) {
 		alioth_arg_forget_mirror(self);
 	}
-	/* (2026-12-10, W10 P7.1) its bytes out of the device's count, and back to its heap (metal_honest_caps=1) */
+	/* (2026-12-10, W10 P7.1) its bytes out of the device's count, and back to its heap */
 	__atomic_fetch_sub(&alioth_allocated[0], _accounted, __ATOMIC_RELAXED);
 	if (_heap != nil) {
 		[_heap aliothGiveBack:_heapBytes];
@@ -8647,7 +8361,7 @@ alioth_rwa_buffer(id b)
 	if (_mesa != NULL) {
 		mesa.buffer_destroy(_mesa);
 		if (_caller != NULL) {
-			/* (12-09, metal_nocopy=1) a mirror: no texture is over it any more (each retains it); the caller's pages
+			/* (12-09) a mirror: no texture is over it any more (each retains it); the caller's pages
 			 * go to their deallocator, as Metal does when the buffer goes */
 			if (_mirrorTextures != NULL) {
 				CFRelease(_mirrorTextures);
@@ -8675,7 +8389,7 @@ alioth_rwa_buffer(id b)
 	[super dealloc];
 }
 
-/* (12-09, metal_nocopy=1) a mirror's contents are the caller's own pages, as Metal promises; the GPU's copy is
+/* (12-09) a mirror's contents are the caller's own pages, as Metal promises; the GPU's copy is
  * -aliothGPUContents */
 - (void *)contents          { return _caller != NULL ? _caller : _contents; }
 - (NSUInteger)length        { return _length; }
@@ -8686,8 +8400,8 @@ alioth_rwa_buffer(id b)
 - (BOOL)aliothIsMirror      { return _caller != NULL; }
 
 /* The memory is write-combined and the GPU reads it through no cache of ours, so there is
- * nothing to push out; saying so is not the same as doing nothing by accident. (12-09,
- * metal_nocopy=1) A managed mirror's range is noted: it is what the next command buffer that
+ * nothing to push out; saying so is not the same as doing nothing by accident. (12-09)
+ * A managed mirror's range is noted: it is what the next command buffer that
  * uses it copies into the GPU's copy. */
 - (void)didModifyRange:(NSRange)range
 {
@@ -8701,14 +8415,14 @@ alioth_rwa_buffer(id b)
 }
 
 /*
- * (12-09, W9 A3.2) metal_nocopy=1: this buffer is the GPU's copy of the caller's `bytes` (AliothMirror). Filled at the
+ * (12-09, W9 A3.2) This buffer is the GPU's copy of the caller's `bytes` (AliothMirror). Filled at the
  * first command buffer that uses it, not here: nothing reads it before. Managed storage: the whole at that first use,
  * then what -didModifyRange: names.
  */
 - (BOOL)aliothMirror:(void *)bytes managed:(BOOL)managed deallocator:(void (^)(void *, NSUInteger))deallocator
 {
 	if (_mesa == NULL || _contents == NULL) {
-		rw_print("metal_nocopy: a no-copy buffer of %lu bytes needs a buffer of the compiler library for the GPU's copy; "
+		rw_print("Metal mirror: a no-copy buffer of %lu bytes needs a buffer of the compiler library for the GPU's copy; "
 		         "nil\n", (unsigned long)_length);
 		return NO;
 	}
@@ -8720,7 +8434,7 @@ alioth_rwa_buffer(id b)
 	_mirrorTextures = CFSetCreateMutable(NULL, 0, NULL);
 	__atomic_fetch_add(&alioth_mirrors, 1, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&alioth_mirror_counts[0], 1, __ATOMIC_RELAXED);     /* (W10 P0.3) */
-	RW_AGAIN("metal_nocopy=1: a no-copy buffer of %lu bytes%s is mirrored (the caller's pages and the GPU's copy)\n",
+	RW_AGAIN("Metal mirror: a no-copy buffer of %lu bytes%s is mirrored (the caller's pages and the GPU's copy)\n",
 		 (unsigned long)_length, managed ? " (managed)" : "");
 	return YES;
 }
@@ -8757,7 +8471,7 @@ alioth_rwa_buffer(id b)
 		return;
 	}
 	if (wait && mesa.buffer_wait != NULL && mesa.buffer_wait(_mesa, 0, why, sizeof(why)) != 0) {
-		RW_AGAIN("metal_nocopy: a no-copy buffer's GPU writes could not be waited for (%s); copied back as they are\n",
+		RW_AGAIN("Metal mirror: a no-copy buffer's GPU writes could not be waited for (%s); copied back as they are\n",
 			 why);
 	}
 	memcpy(_caller, _contents, _length);
@@ -8813,8 +8527,6 @@ alioth_rwa_buffer(id b)
  * a path that then believes the resource was purged: see -addPurgedResource: on the command
  * buffer.) */
 - (NSUInteger)setPurgeableState:(NSUInteger)state { (void)state; return 2; }
-/* (2026-12-10, W10 P7.1) the heap it was made from: set only with metal_honest_caps=1 (AliothMetalHeap), nil otherwise
- * as before */
 - (id)heap                      { return _heap; }
 - (void)aliothSetHeap:(id)heap bytes:(uint64_t)bytes
 {
@@ -8877,7 +8589,7 @@ alioth_rwa_buffer(id b)
 - (id)newTextureWithDescriptor:(id)descriptor offset:(NSUInteger)offset
 		   bytesPerRow:(NSUInteger)bytesPerRow
 {
-	/* (12-09, W9 A3.2) metal_nocopy=1, over a no-copy buffer: a texture standing for the caller's texels at `offset`,
+	/* (12-09, W9 A3.2) over a no-copy buffer: a texture standing for the caller's texels at `offset`,
 	 * kept in step with them as the buffer is (AliothMirror) -- Core Image's -render:toBitmap: destination */
 	if (_caller != NULL) {
 		return alioth_mirror_texture(_owner, descriptor, (char *)_caller, _length, offset, bytesPerRow, self, nil);
@@ -8885,7 +8597,7 @@ alioth_rwa_buffer(id b)
 	(void)descriptor; (void)offset; (void)bytesPerRow;
 	RW_ONCE("aliothmetal: a texture over a buffer was asked for; the contract lays a texture "
 		"over an IOSurface and over memory of its own, but not over a buffer this driver "
-		"already holds (metal_nocopy=1: over a no-copy buffer only)\n");
+		"already holds (over a no-copy buffer only)\n");
 	return nil;
 }
 
@@ -8955,128 +8667,6 @@ alioth_surface_calls(void)
 	    alioth_surface.base != NULL && alioth_surface.row != NULL && alioth_surface.width != NULL &&
 	    alioth_surface.height != NULL && alioth_surface.plane_base != NULL && alioth_surface.plane_row != NULL &&
 	    alioth_surface.plane_width != NULL && alioth_surface.plane_height != NULL;
-}
-
-/*
- * (the K40's, 11-16) metal_drawable_peek=1: once the GPU is done with a command buffer that drew or blitted into an
- * IOSurface (a drawable), what the surface's memory holds then -- 64 points of a grid, how many are not black, how
- * many have no opacity, and its centre -- one line every 2 s a process at most (the first 4 at once). Flutter's
- * screen stayed black whenever its drawable was resolved in the tiles (rounds b9, b10, b14, b15: straight in, by the
- * 2D engine, by a draw) while its own read-back checks passed. This says whether the picture is in the surface after
- * the GPU -- then the window server shows it wrong or reads it too early -- or is not, and the driver wrote it wrong.
- * Off by default: it reads the surface's memory on the completion queue.
- */
-static BOOL
-alioth_peek_on(void)
-{
-	static dispatch_once_t once;
-	static BOOL on;
-
-	dispatch_once(&once, ^{
-		char args[1024] = "";
-		size_t len = sizeof(args) - 1;
-
-		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 && strstr(args, "metal_drawable_peek=1") != NULL) {
-			on = alioth_surface_calls();
-			rw_print("metal_drawable_peek=1: %s\n", on ? "an IOSurface drawn into is read back after the GPU (a test)" :
-			    "no IOSurface calls found; nothing is read back");
-		}
-	});
-	return on;
-}
-
-static BOOL alioth_surface_plane(void *surface, NSUInteger plane, uint8_t **base, size_t *row, size_t *width,
-				 size_t *height);
-
-static uint64_t alioth_peek_last;
-static unsigned alioth_peek_told;
-
-/* whether the next peek prints (one line every 2 s a process, the first 4 at once) -- the facts are read only then */
-static BOOL
-alioth_peek_due(void)
-{
-	static mach_timebase_info_data_t tb;
-	uint64_t now = mach_absolute_time(), then = __atomic_load_n(&alioth_peek_last, __ATOMIC_RELAXED);
-
-	if (tb.denom == 0) {
-		mach_timebase_info(&tb);
-	}
-	return __atomic_load_n(&alioth_peek_told, __ATOMIC_RELAXED) < 4 || (now - then) * tb.numer / tb.denom >= 2000000000ull;
-}
-
-static void
-alioth_peek(void *surface, id texture, unsigned passes, unsigned tiled, NSString *census)
-{
-#define last alioth_peek_last
-#define told alioth_peek_told
-	uint64_t now = mach_absolute_time(), then = __atomic_load_n(&last, __ATOMIC_RELAXED);
-	static mach_timebase_info_data_t tb;
-	uint8_t *base;
-	size_t row, width, height;
-	unsigned lit = 0, clear = 0;
-	uint8_t c[4] = { 0, 0, 0, 0 };
-
-	if (tb.denom == 0) {
-		mach_timebase_info(&tb);
-	}
-	if (__atomic_load_n(&told, __ATOMIC_RELAXED) >= 4 && (now - then) * tb.numer / tb.denom < 2000000000ull) {
-		return;
-	}
-	if (!__atomic_compare_exchange_n(&last, &then, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-		return;         /* (another thread's line this time) */
-	}
-	__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED);
-	(void)alioth_surface.lock(surface, 1 /* kIOSurfaceLockReadOnly */, NULL);
-	if (alioth_surface.planes(surface) != 0 || !alioth_surface_plane(surface, 0, &base, &row, &width, &height) ||
-	    row < width * 4) {
-		(void)alioth_surface.unlock(surface, 1, NULL);
-		rw_print("peek: an IOSurface that is not one plane of 4-byte pixels\n");
-		return;
-	}
-	for (unsigned gy = 0; gy < 8; gy++) {
-		for (unsigned gx = 0; gx < 8; gx++) {
-			const uint8_t *px = base + row * ((2 * gy + 1) * height / 16) + 4 * ((2 * gx + 1) * width / 16);
-
-			lit += (px[0] | px[1] | px[2]) != 0;
-			clear += px[3] == 0;
-		}
-	}
-	memcpy(c, base + row * (height / 2) + 4 * (width / 2), 4);
-	/* and every second pixel of every second row: how many are not transparent and how many not black -- the 64
-	 * points miss sparse content (a frame of small circles), which left round b26 unreadable */
-	size_t opaque = 0, coloured = 0, looked = 0;
-
-	for (size_t y = 0; y < height; y += 2) {
-		const uint8_t *r = base + row * y;
-
-		for (size_t x = 0; x < width; x += 2, looked++) {
-			const uint8_t *px = r + 4 * x;
-
-			opaque += px[3] != 0;
-			coloured += (px[0] | px[1] | px[2]) != 0;
-		}
-	}
-	(void)alioth_surface.unlock(surface, 1, NULL);
-	/* the same centre through the GPU driver's own read (what an application's -getBytes: sees): if this has the picture
-	 * and the memory above has not, the processor's view of the surface is stale, not the drawing */
-	uint8_t g[4] = { 0, 0, 0, 0 };
-	BOOL read = NO;
-
-	if ([texture isKindOfClass:[AliothMetalTexture class]] && [texture width] == width && [texture height] == height) {
-		[texture getBytes:g bytesPerRow:4 fromRegion:MTLRegionMake2D(width / 2, height / 2, 1, 1) mipmapLevel:0];
-		read = YES;
-	}
-	rw_print("peek: after the GPU, an IOSurface of %zux%zu (%u passes into it, %u resolved in the tiles): of 64 "
-	    "points in its memory %u not black, %u with opacity 0; the centre B G R A %u %u %u %u in memory, %s %u %u %u %u\n",
-	    width, height, passes, tiled, lit, clear, c[0], c[1], c[2], c[3], read ? "through the driver" : "(not read through "
-	    "the driver)", g[0], g[1], g[2], g[3]);
-	rw_print("peek:   a quarter of its pixels looked at (%zu): %zu not transparent (%.1f%%), %zu not black (%.1f%%)\n", looked,
-	    opaque, looked ? 100.0 * opaque / looked : 0.0, coloured, looked ? 100.0 * coloured / looked : 0.0);
-	if ([census length] != 0) {
-		rw_print("peek:   its draws by pipeline label: %s\n", [census UTF8String]);
-	}
-#undef last
-#undef told
 }
 
 /*
@@ -9161,17 +8751,17 @@ alioth_present_after_gpu(void)
 	/* (2026-12-22, issue #11) metal_memoryless_pool=1: a memoryless texture that is nothing but its memory gives it back
 	 * to the pool for the next one of its shape (alioth_mlpool_put says why that is safe), before anything goes */
 	BOOL poolable = _lazy && _texture != NULL && _attachmentViews == nil && _parent == nil && !_imported &&
-	    !_swizzled && _shadowSurface == NULL && _peekSurface == NULL && _ycbcrSurface == NULL && _mirrorBytes == NULL &&
+	    !_swizzled && _shadowSurface == NULL && _ycbcrSurface == NULL && _mirrorBytes == NULL &&
 	    _mirrorBuffer == nil && _heap == nil && alioth_mlpool_on();
 
-	/* (12-09, metal_nocopy=1) out of its no-copy buffer's set before anything of it goes: another thread's command buffer
+	/* (12-09) out of its no-copy buffer's set before anything of it goes: another thread's command buffer
 	 * may be looking through that set (alioth_mirror_settle) */
 	[_mirrorBuffer aliothMirrorRemove:self];
 	if (_mirrorBytes != NULL) {
 		alioth_arg_forget_mirror(self);         /* (12-10, W10 P4.3: and out of every argument buffer's set) */
 	}
 	[_attachmentViews release];
-	/* (2026-12-10, W10 P7.1) its bytes out of the device's count, and back to its heap (metal_honest_caps=1) */
+	/* (2026-12-10, W10 P7.1) its bytes out of the device's count, and back to its heap */
 	__atomic_fetch_sub(&alioth_allocated[1], _accounted, __ATOMIC_RELAXED);
 	if (_heap != nil) {
 		[_heap aliothGiveBack:_heapBytes];
@@ -9185,15 +8775,12 @@ alioth_present_after_gpu(void)
 		CFRelease(_shadowSurface);
 		__atomic_fetch_sub(&alioth_shadows, 1, __ATOMIC_RELAXED);
 	}
-	if (_peekSurface != NULL) {
-		CFRelease(_peekSurface);
-	}
 	if (_ycbcrSurface != NULL) {
 		CFRelease(_ycbcrSurface);
 		__atomic_fetch_sub(&alioth_ycbcr_live, 1, __ATOMIC_RELAXED);
 	}
 	if (_mirrorBytes != NULL) {
-		/* (12-09, metal_nocopy=1) the buffer let go of (out of its set first thing, above), or its own pages to their
+		/* (12-09) the buffer let go of (out of its set first thing, above), or its own pages to their
 		 * deallocator */
 		if (_mirrorBuffer != nil) {
 			[_mirrorBuffer release];
@@ -9206,7 +8793,7 @@ alioth_present_after_gpu(void)
 	[super dealloc];
 }
 
-/* (12-09, W9 A3.2) metal_nocopy=1: the GPU's copy of caller memory (AliothMirror), filled at the first command buffer
+/* (12-09, W9 A3.2) the GPU's copy of caller memory (AliothMirror), filled at the first command buffer
  * that uses it */
 - (void)aliothMirrorBytes:(char *)bytes row:(NSUInteger)row texel:(NSUInteger)texel buffer:(id)buffer
 		   offset:(NSUInteger)offset length:(NSUInteger)length deallocator:(void (^)(void *, NSUInteger))deallocator
@@ -9221,7 +8808,7 @@ alioth_present_after_gpu(void)
 	[buffer aliothMirrorAdd:self];
 	__atomic_fetch_add(&alioth_mirrors, 1, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&alioth_mirror_counts[1], 1, __ATOMIC_RELAXED);     /* (W10 P0.3) */
-	RW_AGAIN("metal_nocopy=1: a %lux%lu texture of pixel format %lu over %s (rows of %lu bytes) is mirrored\n",
+	RW_AGAIN("Metal mirror: a %lux%lu texture of pixel format %lu over %s (rows of %lu bytes) is mirrored\n",
 		 (unsigned long)_shape.width, (unsigned long)_shape.height, (unsigned long)_shape.pixel_format,
 		 buffer != nil ? "a no-copy buffer" : "the caller's pages", (unsigned long)row);
 }
@@ -9248,7 +8835,7 @@ alioth_present_after_gpu(void)
 
 	if (_mirrorBytes != NULL && mesa.texture_write([self mesaTexture], 0, 0, origin, size, _mirrorBytes, _mirrorRow, why,
 	    sizeof(why)) != 0) {
-		RW_AGAIN("metal_nocopy: a mirrored texture was not filled from the caller's memory: %s\n", why);
+		RW_AGAIN("Metal mirror: a mirrored texture was not filled from the caller's memory: %s\n", why);
 	} else if (_mirrorBytes != NULL) {
 		alioth_mirror_count(2, (uint64_t)size[0] * _mirrorTexel * size[1]);
 	}
@@ -9263,7 +8850,7 @@ alioth_present_after_gpu(void)
 	(void)wait;
 	if (_mirrorBytes != NULL && mesa.texture_read([self mesaTexture], 0, 0, origin, size, _mirrorBytes, _mirrorRow, why,
 	    sizeof(why)) != 0) {
-		RW_AGAIN("metal_nocopy: a mirrored texture was not written back into the caller's memory: %s\n", why);
+		RW_AGAIN("Metal mirror: a mirrored texture was not written back into the caller's memory: %s\n", why);
 	} else if (_mirrorBytes != NULL) {
 		alioth_mirror_count(4, (uint64_t)size[0] * _mirrorTexel * size[1]);
 	}
@@ -9286,14 +8873,14 @@ alioth_present_after_gpu(void)
 	}
 	there += _mirrorOffset;
 	if (mesa.buffer_wait != NULL && mesa.buffer_wait(mb, into ? 1 : 0, why, sizeof(why)) != 0) {
-		RW_AGAIN("metal_nocopy: a no-copy buffer's GPU work could not be waited for (%s); its texture kept in step "
+		RW_AGAIN("Metal mirror: a no-copy buffer's GPU work could not be waited for (%s); its texture kept in step "
 			 "anyway\n", why);
 		why[0] = 0;
 	}
 	rc = into ? mesa.texture_read([self mesaTexture], 0, 0, origin, size, there, _mirrorRow, why, sizeof(why)) :
 	    mesa.texture_write([self mesaTexture], 0, 0, origin, size, there, _mirrorRow, why, sizeof(why));
 	if (rc != 0) {
-		RW_AGAIN("metal_nocopy: a texture over a no-copy buffer was not kept in step with the buffer's GPU copy (%s): "
+		RW_AGAIN("Metal mirror: a texture over a no-copy buffer was not kept in step with the buffer's GPU copy (%s): "
 			 "%s\n", into ? "its texels into the buffer's" : "the buffer's into its texels", why);
 		return NO;
 	}
@@ -9466,16 +9053,12 @@ alioth_surface_plane(void *surface, NSUInteger plane, uint8_t **base, size_t *ro
 - (void)aliothSetLazy { _lazy = YES; }
 - (void)aliothNoTileOnly { _noTileOnly = YES; }
 
-/* (the K40's, 11-17) boot-arg metal_tile_depth=0: a memoryless multisample depth/stencil texture gets all its samples
- * in memory, as before.
- * (2026-12-22, issue #11) metal_ds_real=1 is the same under the name the issue's notes use: a real N-sample texture
+/* metal_ds_real=1 gives memoryless depth and stencil attachments a real N-sample texture
  * (texture_create of the shape as asked) instead of a one-sample one used as N samples only in the tiles. Such a
  * texture has nowhere to keep its samples -- nor its separate stencil plane -- when freedreno ends the pass's batch
  * partway and starts another (System Check metal.stencil.levels' cut ways); other Metal layers give memoryless
  * attachments real memory, or store and load them at any split. Colour stays resolved in the tiles.
- * (2026-12-23) THE DEFAULT: System Check 47's metal.stencil.levels passed with it on the phone (owner: a fix the phone
- * proved is the default). Boot-arg metal_ds_real=0: the one-sample tile-only texture again, as from 11-17 to 12-23;
- * metal_tile_depth=0 asks for the default and changes nothing now. */
+ * metal_ds_real=0 selects the older single-sample, tile-only path. */
 static BOOL
 alioth_tile_depth_on(void)
 {
@@ -9489,7 +9072,7 @@ alioth_tile_depth_on(void)
 		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
 			return;
 		}
-		if (bootarg_off(args, "metal_ds_real") && strstr(args, "metal_tile_depth=0") == NULL) {
+		if (bootarg_off(args, "metal_ds_real")) {
 			on = YES;
 			rw_print("metal_ds_real=0: a memoryless multisample depth/stencil texture is one sample used "
 			    "as all its samples in the tiles only, as before 12-23\n");
@@ -9499,20 +9082,6 @@ alioth_tile_depth_on(void)
 }
 - (void)aliothSetImported { _imported = YES; }
 - (BOOL)aliothImported { return _imported || (_parent != nil && [_parent aliothImported]); }
-- (void)aliothSetImportedSurface:(void *)surface
-{
-	_imported = YES;
-	if (surface != NULL && _peekSurface == NULL && alioth_peek_on()) {
-		_peekSurface = (void *)CFRetain(surface);
-	}
-}
-- (void *)aliothPeekSurface
-{
-	if (_peekSurface != NULL) {
-		return _peekSurface;
-	}
-	return [_parent isKindOfClass:[AliothMetalTexture class]] ? [(AliothMetalTexture *)_parent aliothPeekSurface] : NULL;
-}
 
 - (struct rwa_texture *)mesaTexture
 {
@@ -9529,7 +9098,7 @@ alioth_tile_depth_on(void)
 				 * samples, as Metal's tile GPUs keep a memoryless attachment), and nothing may load, store or read
 				 * it. Flutter's Impeller makes a full-screen 4x Depth32Float_Stencil8 one: 55 MB from the kernel,
 				 * ~60 ms at every launch (b46), 13.7 MB this way. Not when a pass resolves its depth
-				 * (-aliothNoTileOnly). metal_tile_depth=0: as before. The library makes any other shape as asked.
+				 * (-aliothNoTileOnly). The library makes any other shape as asked.
 				 * (2026-12-23: only with metal_ds_real=0 now -- alioth_tile_depth_on)
 				 */
 				BOOL tile = !_noTileOnly && mesa.texture_create_tile_only != NULL && alioth_tile_depth_on();
@@ -9596,7 +9165,7 @@ alioth_rwa_texture(id t)
 - (id)parentTexture                { return _parent; }
 - (NSUInteger)parentRelativeLevel  { return _parentLevel; }
 - (NSUInteger)parentRelativeSlice  { return _parentSlice; }
-/* (12-09, metal_nocopy=1) a texture over a no-copy buffer says which, where and in rows of what length */
+/* (12-09) a texture over a no-copy buffer says which, where and in rows of what length */
 - (id)buffer                       { return _mirrorBuffer; }
 - (NSUInteger)bufferOffset         { return _mirrorBuffer != nil ? _mirrorOffset : 0; }
 - (NSUInteger)bufferBytesPerRow    { return _mirrorBuffer != nil ? _mirrorRow : 0; }
@@ -9617,9 +9186,9 @@ alioth_rwa_texture(id t)
 - (NSUInteger)cpuCacheMode         { return 1; }
 - (NSUInteger)resourceOptions      { return 0; }
 - (NSUInteger)hazardTrackingMode   { return 0; }
-/* (2026-12-10, W10 P7.1) metal_honest_caps=1: the estimate alioth_allocated counts for it (0 for a view, a texture over
+/* (2026-12-10, W10 P7.1) the estimate alioth_allocated counts for it (0 for a view, a texture over
  * an IOSurface, a memoryless one not yet given memory); off: 0, not accounted for, as before */
-- (NSUInteger)allocatedSize        { return alioth_honest_caps() ? (NSUInteger)_accounted : 0; }
+- (NSUInteger)allocatedSize        { return (NSUInteger)_accounted; }
 - (void)aliothAccount
 {
 	if (_accounted == 0 && _texture != NULL) {
@@ -9636,7 +9205,7 @@ alioth_rwa_texture(id t)
  * the compiler library's is held until it is destroyed, so there is no volatile state to
  * report and zero was not a state at all. */
 - (NSUInteger)setPurgeableState:(NSUInteger)state { (void)state; return 2; }
-- (id)heap                         { return _heap; }   /* (W10 P7.1: set only with metal_honest_caps=1) */
+- (id)heap                         { return _heap; }
 - (NSUInteger)heapOffset           { return 0; }
 - (BOOL)isAliasable                { return NO; }
 - (void)makeAliasable              { }
@@ -9682,7 +9251,7 @@ alioth_rwa_texture(id t)
 	free(pixels);
 }
 
-/* (12-09, metal_nocopy=1) the rows of a region of a mirrored texture copied between the caller's memory it stands for and
+/* (12-09) the rows of a region of a mirrored texture copied between the caller's memory it stands for and
  * `bytes` (rows of `stride` bytes, 0: packed); NO for anything else -- not a mirror, inside a command buffer's run, not
  * level 0 of slice 0, a 3D region, or a region outside the texture (the library's road says why) */
 - (BOOL)aliothMirrorRows:(void *)bytes stride:(NSUInteger)stride origin:(const unsigned *)origin
@@ -9740,7 +9309,7 @@ alioth_rwa_texture(id t)
 		[self aliothWritePVRTC:bytes level:level slice:slice region:region];
 		return;
 	}
-	/* (12-09, metal_nocopy=1) a mirrored texture written by the processor: into the caller's memory, which is what it
+	/* (12-09) a mirrored texture written by the processor: into the caller's memory, which is what it
 	 * stands for (the GPU's copy is filled from there before the next command buffer that uses it). Inside a command
 	 * buffer's run -- a blit done by the processor -- the GPU's copy, as for any texture. */
 	if ([self aliothMirrorRows:(void *)bytes stride:stride origin:origin size:size level:level slice:slice write:YES]) {
@@ -9788,7 +9357,7 @@ alioth_rwa_texture(id t)
 	unsigned size[3] = { (unsigned)region.size.width, (unsigned)region.size.height,
 			     (unsigned)region.size.depth };
 
-	/* (12-09, metal_nocopy=1) a mirrored texture read by the processor: from the caller's memory, as written above */
+	/* (12-09) a mirrored texture read by the processor: from the caller's memory, as written above */
 	if ([self aliothMirrorRows:bytes stride:stride origin:origin size:size level:level slice:slice write:NO]) {
 		return;
 	}
@@ -10613,7 +10182,7 @@ alioth_reflection_note(const char *what, const struct rwa_argument *args, unsign
 }
 
 /*
- * (12-09, W9 A3.2: metal_nocopy=1) The [[buffer(n)]] (written[0]) and [[texture(n)]] (written[1]) slots a function stores
+ * (12-09, W9 A3.2) The [[buffer(n)]] (written[0]) and [[texture(n)]] (written[1]) slots a function stores
  * to, one bit each, from its reflection: rwa_argument.access 1 (read-write) or 2 (write) -- the module's own air.read_write
  * / air.write, which a `device` pointer that is not const and a texture with access::write carry. What a command
  * buffer's mirrors are copied back after (AliothMirror): a buffer bound only where a function reads (`constant`, `const
@@ -10636,7 +10205,7 @@ alioth_written_slots(const struct rwa_argument *args, unsigned count, uint64_t w
 
 @implementation AliothMetalComputePipeline
 
-/* (12-09, metal_nocopy=1) the slots the kernel stores to (alioth_written_slots); every slot when it cannot be told */
+/* (12-09) the slots the kernel stores to (alioth_written_slots); every slot when it cannot be told */
 - (uint64_t)aliothWrittenSlots:(unsigned)stage textures:(BOOL)textures
 {
 	(void)stage;
@@ -10802,7 +10371,7 @@ alioth_written_slots(const struct rwa_argument *args, unsigned count, uint64_t w
 
 - (const struct alioth_trace_pipe *)aliothTrace { return _trace; }
 
-/* (12-09, metal_nocopy=1) the slots a stage stores to (alioth_written_slots); every slot when it cannot be told */
+/* (12-09) the slots a stage stores to (alioth_written_slots); every slot when it cannot be told */
 - (uint64_t)aliothWrittenSlots:(unsigned)stage textures:(BOOL)textures
 {
 	if (!__atomic_load_n(&_writtenKnown, __ATOMIC_ACQUIRE)) {
@@ -10915,29 +10484,14 @@ alioth_render_parts(AliothMetalRenderPipeline *p, unsigned *mask, unsigned *coun
  * malloc and free for them (round b10's psample of Runner: objc_alloc_init under -recordDraw: 7.3%,
  * small_free_list_add_ptr 5.9%; ~29000 draws a second). A work let go now goes back to a pool -- what the runtime
  * keeps for the object let go first (objc_destructInstance: side-table counts, weak references, associations) -- and
- * the next +allocWithZone: takes it back zeroed (objc_constructInstance), at most 512 kept, an exact AliothMetalWork
- * only. Boot-arg metal_work_pool=0: malloc and free every time, as before.
+ * the next +allocWithZone: takes it back zeroed (objc_constructInstance), at most 2048 kept, an exact AliothMetalWork
+ * only.
  */
 static os_unfair_lock alioth_work_lock = OS_UNFAIR_LOCK_INIT;
 /* (11-17: 2048, was 512 -- the run thread keeps ~9 of Flutter's 48-draw buffers in flight and their works alive until
  * each completes; 2048 x ~2.4 KB is at most ~5 MB kept, and only after such a peak) */
 static void *alioth_work_pool[2048];
 static unsigned alioth_work_pooled;
-
-static BOOL
-alioth_work_pool_on(void)
-{
-	static dispatch_once_t once;
-	static BOOL on = YES;
-
-	dispatch_once(&once, ^{
-		char args[1024] = "";
-		size_t len = sizeof(args) - 1;
-
-		on = !(sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 && strstr(args, "metal_work_pool=0") != NULL);
-	});
-	return on;
-}
 
 /*
  * (2026-12-09, W10 P2a) Boot-arg metal_work_lazy=1: A WORK CLEARED AT RECYCLE, UP TO WHAT IT USED. +allocWithZone:
@@ -10982,7 +10536,7 @@ alioth_work_lazy(void)
 			"textures", "samplers", "vertexTextures", "vertexSamplers" };
 		static const unsigned counts[8] = { 0, 0, 1, 1, 2, 3, 4, 5 };
 
-		if (!alioth_work_pool_on() || sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0 ||
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0 ||
 		    (at = strstr(args, "metal_work_lazy=")) == NULL || (at != args && at[-1] != ' ')) {
 			return;
 		}
@@ -11090,7 +10644,7 @@ alioth_work_check(Class cls, const unsigned char *bytes, size_t size)
 {
 	void *bytes = NULL;
 
-	if (self == [AliothMetalWork class] && alioth_work_pool_on()) {
+	if (self == [AliothMetalWork class]) {
 		os_unfair_lock_lock(&alioth_work_lock);
 		if (alioth_work_pooled != 0) {
 			bytes = alioth_work_pool[--alioth_work_pooled];
@@ -11228,7 +10782,7 @@ alioth_work_check(Class cls, const unsigned char *bytes, size_t size)
 		}
 	}
 	/* (the K40's, 11-16) back to the pool (+allocWithZone: says why), or freed as NSObject's -dealloc would */
-	if (object_getClass(self) == [AliothMetalWork class] && alioth_work_pool_on()) {
+	if (object_getClass(self) == [AliothMetalWork class]) {
 		BOOL kept = NO;
 
 		objc_destructInstance(self);
@@ -11360,22 +10914,7 @@ alioth_clear_semaphore_debt(id commandBuffer)
 	}
 }
 
-/* (2026-12-10, W11 A1, metal_wait_batch=1) a buffer flushed with a fence and waiting to be seen done: its fence, the device
- * it was flushed on, whether it ends a batch, and what is left of its completion once the fence is waited for */
-struct alioth_await {
-	void *fence;
-	struct rwa_device *device;
-	BOOL cut;
-	void (^complete)(int waited, const char *why, uint64_t end);      /* copied to the heap; let go once called */
-};
-
 @implementation AliothMetalCommandQueue {
-	/* (2026-12-10, W11 A1, metal_wait_batch=1) buffers flushed and not yet completed, in commit order; a drain of them is
-	 * on the wait queue (-aliothAwait:device:cut:then:) */
-	struct alioth_await *_awaits;
-	unsigned _awaitCount, _awaitRoom;
-	BOOL _awaitDraining;
-	os_unfair_lock _awaitLock;
 	AliothMetalDevice *_owner;
 	NSUInteger _outstanding;        /* buffers of this queue that still hold a slot */
 	NSUInteger _made, _returned;
@@ -11386,8 +10925,7 @@ struct alioth_await {
 	dispatch_queue_t _completionQueue;   /* only used when Apple's own ivar is missing */
 	dispatch_queue_t _waitQueue;         /* (the K40's) where this queue's buffers wait for the GPU, in order */
 	NSMutableArray *_order;              /* (the K40's) buffers enqueued and not yet run, in enqueue order */
-	BOOL _draining;                      /* (the K40's) a thread is running them (-aliothCommitInOrder:) */
-	dispatch_queue_t _runQueue;          /* (the K40's, 11-17) metal_run_thread=1: where they run instead */
+	dispatch_queue_t _runQueue;          /* serial execution in commit order */
 	dispatch_queue_t _submissionQueue;   /* (12-06) -setSubmissionQueue:'s, kept and not submitted from */
 }
 
@@ -11615,7 +11153,7 @@ struct alioth_await {
  * handlers run there one after another, which is Metal's promise -- a queue's buffers complete in commit order.
  * (2026-12-06, the idea of oosexgang/hakios-xnu-kernel common 529d602e: "metal: the completion waiter at the
  * user-interactive class") The queue had no class of its own: its waits usually inherit the run queue's
- * user-interactive class, but not when a buffer is committed at a lower class or with metal_run_thread=0, and then a
+ * user-interactive class, but not when a buffer is committed at a lower class. A
  * completion -- the next drawable for an app that waits on it -- can sit behind busier threads (upstream saw completions
  * held 150-350 ms under load). Boot-arg metal_wait_qos=1: the queue made at the user-interactive class; 0 (the default
  * for now): as before. */
@@ -11667,36 +11205,8 @@ struct alioth_await {
 	}
 }
 
-/*
- * (the K40's, 11-17) A committed buffer runs on a serial queue of the command queue's own, not on the thread that
- * committed it (boot-arg metal_run_thread=0: on that thread, as until 11-17). Running it -- the recorded draws into the compiler library, the
- * tiles' commands at the flush, the kernel's submit -- was 33% of Flutter's raster thread (psample, round b34), time in
- * which it could have been encoding its next frame; Metal's -commit promises nothing synchronous. The waits already
- * handle a buffer committed and not yet run (-waitUntilScheduled, -waitUntilCompleted wait for _ranGroup), as they had
- * to for one held back behind an earlier, uncommitted buffer.
- */
-static BOOL
-alioth_run_thread(void)
-{
-	static dispatch_once_t once;
-	static BOOL on = YES;
-
-	/* (11-17: the default since rounds b38/b39 -- Flutter's frame test 111-113 a second against 92-104, its slowest frame
-	 * 95-126 ms against 152-187, metal.engine.screen 65.7 against 59.4, screen2 50.3 against 40.6; Metal tab 84 pass,
-	 * GPU tab 83/83, Effects tab 17 scenarios at 121.4 a second, Map's Metal self-test drawn. metal_run_thread=0: each
-	 * buffer runs on the thread that commits it, as before) */
-	dispatch_once(&once, ^{
-		char args[1024] = "";
-		size_t len = sizeof(args) - 1;
-
-		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 && strstr(args, "metal_run_thread=0") != NULL) {
-			on = NO;
-			rw_print("metal_run_thread=0: command buffers run on the thread that commits them\n");
-		}
-	});
-	return on;
-}
-
+/* A serial queue drains committed buffers in enqueue order. The command
+ * buffer's run group covers buffers waiting behind uncommitted work. */
 - (dispatch_queue_t)aliothRunQueue
 {
 	@synchronized (self) {
@@ -11712,51 +11222,20 @@ alioth_run_thread(void)
 
 - (void)aliothCommitInOrder:(AliothMetalCommandBuffer *)buffer
 {
-	if (alioth_run_thread()) {
-		BOOL start = YES;
-
-		/*
-		 * (2026-12-10, W11 A1) metal_few_hops=1: no block when the run queue's drain is running -- it takes this buffer
-		 * in its turn. Decided under the lock the drain ends under: it ends (-aliothDrainInOrder: _draining NO) only
-		 * after seeing the list's head not committed or no head, and this buffer was committed (-commit) and is in the
-		 * list before the lock is taken here, so a drain seen running cannot miss it; one seen ended gets the block.
-		 */
-		if (alioth_w11.few_hops) {
-			@synchronized (self) {
-				[self aliothEnqueue:buffer];
-				start = !_draining;
-			}
-		} else {
-			[self aliothEnqueue:buffer];
-		}
-		if (start) {
-			alioth_sw_count(SW_RUN_HOP, 1);
-			/* (the block keeps this queue, and the buffer is in _order, which keeps it, until it has run) */
-			dispatch_async([self aliothRunQueue], ^{
-				[self aliothDrainInOrder];
-			});
-		}
-		return;
-	}
 	[self aliothEnqueue:buffer];
-	[self aliothDrainInOrder];
+	alioth_sw_count(SW_RUN_HOP, 1);
+	dispatch_async([self aliothRunQueue], ^{
+		[self aliothDrainInOrder];
+	});
 }
 
-/* the queue's committed buffers, run in enqueue order, by whichever thread got here first (-aliothCommitInOrder:) */
 - (void)aliothDrainInOrder
 {
-	@synchronized (self) {
-		if (_draining) {
-			return;         /* (the thread running this queue's buffers comes to it in its turn) */
-		}
-		_draining = YES;
-	}
 	for (;;) {
 		AliothMetalCommandBuffer *next;
 
 		@synchronized (self) {
 			if ([_order count] == 0 || ![[_order objectAtIndex:0] aliothCommitted]) {
-				_draining = NO;
 				return;
 			}
 			next = [[_order objectAtIndex:0] retain];
@@ -11767,115 +11246,8 @@ alioth_run_thread(void)
 	}
 }
 
-/*
- * (2026-12-10, W11 A1) metal_wait_batch=1: THE BUFFERS' WAITS FOR THE GPU, BATCHED. Without the switch each buffer puts a
- * block of its own on the wait queue that waits for its own fence -- a queue hop per buffer, and a WAIT_FENCE call into
- * the kernel for each one the GPU has not passed yet. With it a flushed buffer goes on this list, and a drain on the wait
- * queue -- put there only when none is there already -- takes the whole list, waits ONCE for the newest fence in it, and
- * then completes the buffers in commit order, each with the wait for its own fence as before (-aliothAwaitBatch:), which
- * by then freedreno answers from the GPU's fence word in memory without calling the kernel: each buffer's status and
- * error are still its own fence's. Sound because there is one ring and it runs in order: HakiosGPU puts every client's
- * submissions on the one ring, its fences one sequence (hakios_gpu_last(); a submit queue's priority is not kept), so the
- * newest fence passed means every one before it was reached. The price: a buffer is told complete when the newest of its
- * batch is, up to that one's GPU time later -- so a buffer whose presents wait for its GPU (metal_present_after_gpu=1)
- * ends its batch (`cut`). Completed handlers, -waitUntilCompleted and the events keep their order and promises.
- */
-- (void)aliothAwait:(void *)fence device:(struct rwa_device *)device cut:(BOOL)cut
-	       then:(void (^)(int waited, const char *why, uint64_t end))complete
-{
-	void (^kept)(int, const char *, uint64_t) = [complete copy];
-	BOOL start;
-
-	os_unfair_lock_lock(&_awaitLock);
-	if (_awaitCount == _awaitRoom) {
-		unsigned room = _awaitRoom != 0 ? _awaitRoom * 2 : 8;
-		struct alioth_await *grown = realloc(_awaits, room * sizeof(*grown));
-
-		if (grown == NULL) {
-			rw_print("out of memory for the list of command buffers waiting for the GPU\n");
-			abort();
-		}
-		_awaits = grown;
-		_awaitRoom = room;
-	}
-	_awaits[_awaitCount++] = (struct alioth_await) { .fence = fence, .device = device, .cut = cut, .complete = kept };
-	start = !_awaitDraining;
-	_awaitDraining = YES;
-	os_unfair_lock_unlock(&_awaitLock);
-	if (start) {
-		alioth_sw_count(SW_HOP, 1);
-		/* (the block keeps this queue until the list is empty) */
-		dispatch_async([self aliothWaitQueue], ^{
-			[self aliothAwaitDrain];
-		});
-	}
-}
-
-/* (W11 A1) on the wait queue: the list taken whole, again and again, until it is found empty under its lock */
-- (void)aliothAwaitDrain
-{
-	for (;;) {
-		struct alioth_await *batch;
-		unsigned count, room;
-
-		os_unfair_lock_lock(&_awaitLock);
-		if (_awaitCount == 0) {
-			_awaitDraining = NO;
-			os_unfair_lock_unlock(&_awaitLock);
-			return;
-		}
-		batch = _awaits;
-		count = _awaitCount;
-		room = _awaitRoom;
-		_awaits = NULL;
-		_awaitCount = _awaitRoom = 0;
-		os_unfair_lock_unlock(&_awaitLock);
-		[self aliothAwaitBatch:batch count:count];
-		/* (the array kept for the next batch when no other was made meanwhile) */
-		os_unfair_lock_lock(&_awaitLock);
-		if (_awaits == NULL) {
-			_awaits = batch;
-			_awaitRoom = room;
-			batch = NULL;
-		}
-		os_unfair_lock_unlock(&_awaitLock);
-		free(batch);
-	}
-}
-
-/* (W11 A1) one batch, in commit order: each run of it up to a `cut` waited for at its newest, then completed in order */
-- (void)aliothAwaitBatch:(struct alioth_await *)batch count:(unsigned)count
-{
-	unsigned first = 0;
-
-	while (first < count) {
-		unsigned last = first;
-		char why[512] = { 0 };
-
-		while (last + 1 < count && !batch[last].cut) {
-			last++;
-		}
-		int waited = alioth_fence_wait(batch[last].device, batch[last].fence, why, sizeof(why));
-		uint64_t end = mach_absolute_time();
-
-		for (unsigned i = first; i < last; i++) {
-			char own[512] = { 0 };
-			int w = alioth_fence_wait(batch[i].device, batch[i].fence, own, sizeof(own));
-
-			alioth_sw_count(SW_BATCHED, 1);
-			batch[i].complete(w, own, w == 0 ? end : mach_absolute_time());
-			[batch[i].complete release];
-		}
-		batch[last].complete(waited, why, end);
-		[batch[last].complete release];
-		first = last + 1;
-	}
-}
-
 - (void)dealloc
 {
-	/* (W11 A1: empty by now -- the drain's block keeps this queue until it is) */
-	free(_awaits);
 	/* Only the copy this driver keeps itself: the one in Apple's ivar belongs to
 	 * -[_MTLCommandQueue dealloc], and releasing it twice would be worse than leaking
 	 * one dispatch queue in the Metal where that dealloc does not. */
@@ -11995,7 +11367,7 @@ static int alioth_ca_metal_drill_fired;
 	AliothMetalQuery *_activeQuery;
 	BOOL _queriesBegun;             /* (2026-12-10, W11 A1) a query of its was begun (-aliothQueryStep:): results to read */
 	struct alioth_keep _keep;       /* (11-19) what its works refer to, kept once each until it goes */
-	/* (12-09, W9 A3.2) metal_nocopy=1: the mirrors its works name (retained), whether each may be written, and the serial
+	/* (12-09, W9 A3.2) the mirrors its works name (retained), whether each may be written, and the serial
 	 * its run took (AliothMirror) */
 	id *_mirrorUses;
 	BOOL *_mirrorWrites;
@@ -12516,7 +11888,7 @@ alioth_half_texels16(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t
 /*
  * (2026-12-23, metal_ds_blit=1: alioth_ds_blit_on says why) A copy between two depth/stencil textures by the processor,
  * each aspect the two share (air_metal.c rwa_texture_aspect_read, then _write). Only when the GPU's road --
- * rwa_texture_copy, freedreno's z/s blit of both planes -- was not taken: metal_gpu_t2t=0, or a texture not the
+ * rwa_texture_copy, freedreno's z/s blit of both planes -- was not taken, e.g. a texture not the
  * library's. 1 done, -1 failed and why.
  */
 - (int)aliothDepthStencilCopy:(AliothMetalBlit *)b from:(struct rwa_texture *)t why:(char *)why size:(size_t)size
@@ -12687,21 +12059,7 @@ alioth_half_texels16(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t
 	 * engine in the work's order). VectorKit makes about five a frame (1083 in 2 s, logs/105822), each read out and
 	 * written back by the processor after a finish.
 	 */
-	/*
-	 * (On unless boot-arg metal_gpu_t2t=0. It was off for an afternoon on suspicion: GL work in the same process
-	 * crashed with pc 0 after VectorKit had been copying textures this way. The crash was the GL library's -- a
-	 * context freed on one thread while current on another, its address reused (hk f7b94ce, "a freed context was
-	 * this thread's current one ... forgotten" in the rounds after) -- and the copy was clean with the fix.)
-	 */
-	static int gpu_t2t = -1;
-
-	if (gpu_t2t < 0) {
-		char args[1024] = "";
-		size_t len = sizeof(args) - 1;
-
-		gpu_t2t = !(sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 && strstr(args, "metal_gpu_t2t=0") != NULL);
-	}
-	if (b->kind == ALIOTH_BLIT_TEXTURE_TO_TEXTURE && mesa.texture_copy != NULL && gpu_t2t) {
+	if (b->kind == ALIOTH_BLIT_TEXTURE_TO_TEXTURE && mesa.texture_copy != NULL) {
 		struct rwa_texture *src = [b->source mesaTexture], *dst = [b->destination mesaTexture];
 
 		if (src != NULL && dst != NULL) {
@@ -12764,7 +12122,7 @@ alioth_half_texels16(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t
 		[self failWith:why];
 		return NO;
 	}
-	/* (12-09, metal_nocopy=1: a no-copy buffer's bytes here are its GPU copy -- alioth_gpu_bytes -- as the GPU's own
+	/* (12-09: a no-copy buffer's bytes here are its GPU copy -- alioth_gpu_bytes -- as the GPU's own
 	 * work in this buffer sees them; the caller's pages get them back after it, AliothMirror) */
 	/* (2026-12-23) metal_ds_blit=1: a depth or stencil texture's side an aspect at a time (alioth_ds_blit_on) */
 	if (alioth_ds_blit_on() && (b->kind == ALIOTH_BLIT_BUFFER_TO_TEXTURE ||
@@ -12945,7 +12303,7 @@ alioth_half_texels16(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t
  * texture's writes (GIVEN: it is copied back); the work being stepped names it (NAMED) and may write it (WRITTEN) */
 enum { ALIOTH_MS_DIRTY = 1, ALIOTH_MS_STALE = 2, ALIOTH_MS_GIVEN = 4, ALIOTH_MS_NAMED = 8, ALIOTH_MS_WRITTEN = 16 };
 
-/* (12-09, W9 A3.2: metal_nocopy=1) one thing a work names, noted if it is a mirror (a no-copy buffer, a texture over
+/* (12-09, W9 A3.2) one thing a work names, noted if it is a mirror (a no-copy buffer, a texture over
  * caller memory, or a view of one: its root), once, with whether the work may write it. (12-10, W10 P4.2) While
  * stepping through a run: the entry marked for -aliothMirrorStep: instead. (12-10, W10 P4.3) `taken`: found in an
  * argument buffer's set, which retains nothing -- taken with -_tryRetain, passed over if it is going already. */
@@ -12991,7 +12349,7 @@ enum { ALIOTH_MS_DIRTY = 1, ALIOTH_MS_STALE = 2, ALIOTH_MS_GIVEN = 4, ALIOTH_MS_
 			_mirrorUses = uses;
 		}
 		if (writes == NULL) {
-			RW_AGAIN("metal_nocopy: no memory to note a command buffer's mirrors; one is not kept in step\n");
+			RW_AGAIN("Metal mirror: no memory to note a command buffer's mirrors; one is not kept in step\n");
 			return;
 		}
 		_mirrorWrites = writes;
@@ -13034,7 +12392,7 @@ enum { ALIOTH_MS_DIRTY = 1, ALIOTH_MS_STALE = 2, ALIOTH_MS_GIVEN = 4, ALIOTH_MS_
 
 /* (12-10, W10 P4.3) -useResource:usage: and its kin, from any encoder of this buffer before it is committed (a parallel
  * encoder's on several threads: under alioth_mirror_lock): the resource's mirror noted for its whole run, written when
- * the usage has MTLResourceUsageWrite. Nothing while no mirror lives (without metal_nocopy=1, never). */
+ * the usage has MTLResourceUsageWrite. Nothing while no mirror lives. */
 - (void)aliothMirrorUse:(id)resource usage:(NSUInteger)usage
 {
 	if (resource == nil || __atomic_load_n(&alioth_mirrors, __ATOMIC_RELAXED) == 0) {
@@ -13131,7 +12489,7 @@ enum { ALIOTH_MS_DIRTY = 1, ALIOTH_MS_STALE = 2, ALIOTH_MS_GIVEN = 4, ALIOTH_MS_
 	_mirrorFamily = malloc(_mirrorCount * sizeof(int));
 	_mirrorState = calloc(_mirrorCount, 1);
 	if (_mirrorFamily == NULL || _mirrorState == NULL) {
-		RW_AGAIN("metal_nocopy: no memory to keep a no-copy buffer and the textures over it in step in one command "
+		RW_AGAIN("Metal mirror: no memory to keep a no-copy buffer and the textures over it in step in one command "
 			 "buffer; each keeps its own copy until it is done\n");
 		return;
 	}
@@ -13193,7 +12551,7 @@ enum { ALIOTH_MS_DIRTY = 1, ALIOTH_MS_STALE = 2, ALIOTH_MS_GIVEN = 4, ALIOTH_MS_
 				pthread_mutex_lock(&alioth_mirror_lock);
 				locked = YES;
 			}
-			RW_AGAIN("metal_nocopy: a no-copy buffer and a texture over it used in one command buffer: their GPU copies "
+			RW_AGAIN("Metal mirror: a no-copy buffer and a texture over it used in one command buffer: their GPU copies "
 				 "kept in step between its works\n");
 			for (unsigned i = 0; i < _mirrorCount; i++) {
 				if (i == f || _mirrorFamily[i] != (int)f || (_mirrorState[i] & ALIOTH_MS_DIRTY) == 0) {
@@ -13273,7 +12631,7 @@ enum { ALIOTH_MS_DIRTY = 1, ALIOTH_MS_STALE = 2, ALIOTH_MS_GIVEN = 4, ALIOTH_MS_
 }
 
 /*
- * (12-09, W9 A3.2: metal_nocopy=1) Before this buffer's work runs (AliothMirror): every mirror its draws, dispatches and
+ * (12-09, W9 A3.2) Before this buffer's work runs (AliothMirror): every mirror its draws, dispatches and
  * blits name -- written where its pipeline stage stores to that slot (its reflection), as a render pass's attachment or a
  * blit's destination; read anywhere else -- the earlier GPU writes of the same pages copied back first, then each
  * filled from the caller's memory; the ones it may write are this run's to copy back (-aliothMirrorsBack:).
@@ -13311,7 +12669,7 @@ enum { ALIOTH_MS_DIRTY = 1, ALIOTH_MS_STALE = 2, ALIOTH_MS_GIVEN = 4, ALIOTH_MS_
 }
 
 /*
- * (12-09, W9 A3.2: metal_nocopy=1) Once the GPU has finished this buffer, before its status, waiters and completed
+ * (12-09, W9 A3.2) Once the GPU has finished this buffer, before its status, waiters and completed
  * handlers hear of it: every mirror it may have written copied back into the caller's memory (buffers first, then the
  * textures over them) -- unless a later buffer's run did it already. `ok` NO (the buffer failed): let go of uncopied.
  */
@@ -13474,12 +12832,12 @@ alioth_strict(void)
 
 	_kernelStart = committed;
 	/* (2026-12-22, metal_gpu_times=1) where this buffer's own submissions will begin (rwa_submit_mark) */
-	if (alioth_w11.gpu_times && mesa.submit_mark != NULL) {
+	if (alioth_gpu_times && mesa.submit_mark != NULL) {
 		_submitMark = mesa.submit_mark([[_queue device] mesaDevice]);
 	}
 	alioth_stat(ST_ENCODE, _created);
 	_status = RW_CB_COMMITTED;
-	/* (12-09, metal_nocopy=1) the mirrors it uses filled from the caller's memory first; looked for only while any live */
+	/* (12-09) the mirrors it uses filled from the caller's memory first; looked for only while any live */
 	if (__atomic_load_n(&alioth_mirrors, __ATOMIC_RELAXED) != 0) {
 		[self aliothMirrorsIn];
 	}
@@ -13495,7 +12853,7 @@ alioth_strict(void)
 	for (id item in _work) {
 		AliothMetalWork *work = item;
 
-		/* (12-10, W10 P4.2, metal_nocopy=1) a no-copy buffer and a texture over it among its mirrors: kept in step */
+		/* (12-10, W10 P4.2) a no-copy buffer and a texture over it among its mirrors: kept in step */
 		if (_mirrorSync) {
 			[self aliothMirrorStep:item];
 		}
@@ -13742,81 +13100,6 @@ done:
  * two have different bindings -- a draw has them per stage -- and folding them together would
  * mean a struct whose fields mean different things depending on a flag. */
 /*
- * (the K40's, 11-16) boot-arg metal_tile_skip=PREFIX[,PREFIX...] (a test road): in a pass resolved in the tiles into an
- * IOSurface, the draws whose pipeline label begins with one of these are left out (a pass's first draw, which carries
- * its clears, never is). Flutter's on-screen pass so resolved is lost whole whenever freedreno bins it in hardware
- * (rounds b16-b24) while System Check's passes of every shape tried bin fine: leaving out one kind of Flutter's draws at
- * a time names the kind that empties the binning.
- */
-static BOOL
-alioth_tile_skips(NSString *label)
-{
-	static dispatch_once_t once;
-	static char prefixes[8][48];
-	static unsigned count;
-
-	dispatch_once(&once, ^{
-		char args[1024] = "";
-		size_t len = sizeof(args) - 1;
-		const char *at;
-
-		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0 || (at = strstr(args, "metal_tile_skip=")) == NULL) {
-			return;
-		}
-		at += strlen("metal_tile_skip=");
-		while (*at != '\0' && *at != ' ' && count < 8) {
-			size_t n = 0;
-
-			while (at[n] != '\0' && at[n] != ' ' && at[n] != ',' && n + 1 < sizeof(prefixes[0])) {
-				prefixes[count][n] = at[n] == '_' ? ' ' : at[n];       /* (a space in a label: written _) */
-				n++;
-			}
-			prefixes[count][n] = '\0';
-			if (n != 0) {
-				rw_print("metal_tile_skip: draws of pipelines labelled \"%s...\" left out of passes resolved in the "
-				    "tiles into IOSurfaces (a test road)\n", prefixes[count]);
-				count++;
-			}
-			at += n;
-			while (*at != '\0' && *at != ' ' && *at != ',') {
-				at++;
-			}
-			if (*at == ',') {
-				at++;
-			}
-		}
-	});
-	if (count == 0 || label == nil) {
-		return NO;
-	}
-	const char *l = [label UTF8String];
-
-	for (unsigned i = 0; i < count; i++) {
-		/* ("*": every draw -- and the pass's first, which keeps its clears, drawn into one pixel only: runDraw) */
-		if (strcmp(prefixes[i], "*") == 0 || (l != NULL && strncmp(l, prefixes[i], strlen(prefixes[i])) == 0)) {
-			return YES;
-		}
-	}
-	return NO;
-}
-
-/* (11-19) Whether metal_tile_skip= is there at all: runDraw asks this first, before the four sends the test takes. */
-static BOOL
-alioth_tile_skip_any(void)
-{
-	static dispatch_once_t once;
-	static BOOL any;
-
-	dispatch_once(&once, ^{
-		char args[1024] = "";
-		size_t len = sizeof(args) - 1;
-
-		any = sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 && strstr(args, "metal_tile_skip=") != NULL;
-	});
-	return any;
-}
-
-/*
  * (2026-12-23) boot-arg metal_skip_draws=PREFIX[,PREFIX...] (at most 8; a space in a label written _): A TEST ROAD, off
  * by default -- every draw whose render pipeline's label begins with one of them is left out, in any pass (a draw that
  * carries its pass's clears is drawn all the same: the clears would go with it). Made for Yamanote Rush's GPU hang,
@@ -13893,9 +13176,6 @@ alioth_draw_skip_any(void)
 
 - (BOOL)runDraw:(AliothMetalWork *)work why:(char *)why size:(size_t)size
 {
-	/* (metal_tile_skip=*: the pass's first draw, which carries its clears, into the top-left pixel only) */
-	static const unsigned one_pixel[4] = { 0, 0, 1, 1 };
-	BOOL pixel_only = NO;
 	/* (2026-12-23) metal_draw_phases=1: this method's own part, then the call (alioth_phase_draw) */
 	uint64_t phase_began = alioth_draw_phases ? mach_absolute_time() : 0;
 
@@ -13911,14 +13191,6 @@ alioth_draw_skip_any(void)
 			}
 			return YES;
 		}
-	}
-
-	if (work->tileMask != 0 && alioth_tile_skip_any() && [work->color[0] isKindOfClass:[AliothMetalTexture class]] &&
-	    [(AliothMetalTexture *)work->color[0] aliothImported] && alioth_tile_skips([work->render label])) {
-		if (!work->clears && !work->clearsDepth && !work->clearsStencil) {
-			return YES;
-		}
-		pixel_only = alioth_tile_skips(@"*");  /* (true only when the list has "*": no label begins with it) */
 	}
 	/*
 	 * (11-19) The tables are filled below for every index up to their counts, and the library reads none past its
@@ -14150,7 +13422,7 @@ alioth_draw_skip_any(void)
 		.viewport = work->hasViewport ? work->viewport : NULL,
 		.cull_mode = work->cullMode,
 		.front_ccw = work->frontCCW,
-		.scissor = pixel_only ? one_pixel : work->hasScissor ? work->scissor : NULL,
+		.scissor = work->hasScissor ? work->scissor : NULL,
 		.fill_lines = work->fillLines,
 		/* (the K40's) the draws of this buffer batched into one pass; -commit's flush and fence, or
 		 * -waitUntilCompleted's finish, say when they are done (each draw was waited for, 40 frames a second) */
@@ -14279,122 +13551,6 @@ alioth_draw_skip_any(void)
 	}
 }
 
-/* (the K40's, 11-16) metal_drawable_peek=1 (alioth_peek): the first IOSurface this buffer drew or blitted into, read
- * once the GPU is done with it, with how many of the buffer's draws went into it and how many of those resolved in
- * the tiles (into it, or into a proxy a blit then copied into it) */
-- (void)aliothPeekBack
-{
-	void *surface = NULL;
-	id texture = nil;
-	unsigned passes = 0, tiled = 0, facts_told = 0;
-	NSCountedSet *labels = nil;
-	NSMutableString *facts = nil;
-
-	if (!alioth_peek_on() || !alioth_peek_due()) {
-		return;
-	}
-	/* (the old road: a pass renders into a multisample texture and a resolve blit copies it into the surface -- its
-	 * draws are the works into that blit's source, so they are counted as the surface's too) */
-	NSMutableSet *sources = nil;
-
-	for (id item in _work) {
-		if ([item isKindOfClass:[AliothMetalBlit class]] && ((AliothMetalBlit *)item)->kind == ALIOTH_BLIT_RESOLVE) {
-			id d = ((AliothMetalBlit *)item)->destination;
-
-			if ([d isKindOfClass:[AliothMetalTexture class]] && [d aliothPeekSurface] != NULL &&
-			    ((AliothMetalBlit *)item)->source != nil) {
-				if (sources == nil) {
-					sources = [NSMutableSet set];
-				}
-				[sources addObject:((AliothMetalBlit *)item)->source];
-				if (surface == NULL) {
-					surface = [d aliothPeekSurface];
-					texture = d;
-				}
-			}
-		}
-	}
-	for (id item in _work) {
-		if ([item isKindOfClass:[AliothMetalWork class]]) {
-			AliothMetalWork *w = item;
-
-			if (w->pipeline != nil) {
-				continue;
-			}
-			for (unsigned i = 0; i < w->colorCount && i < 8; i++) {
-				void *s = [w->color[i] isKindOfClass:[AliothMetalTexture class]] ? [w->color[i] aliothPeekSurface] : NULL;
-
-				if (s == NULL && w->color[i] != nil && [sources containsObject:w->color[i]]) {
-					s = surface;    /* (an old-road pass into the surface: counted with it, its draws not tiled) */
-				}
-				if (s != NULL && (surface == NULL || s == surface)) {
-					surface = s;
-					texture = texture != nil ? texture : w->color[i];
-					passes++;
-					tiled += (w->tileMask >> i) & 1u;
-					if (labels == nil) {
-						labels = [NSCountedSet set];
-						facts = [NSMutableString string];
-					}
-					[labels addObject:w->render != nil ? ([w->render label] ?: @"(no label)") :
-					    w->clearOnly ? @"(clear only)" : @"(no pipeline)"];
-					/* the pass's clear colour, and what its texture-sampling draws read (size, imported, the centre
-					 * texel after the GPU), the first few */
-					if (w->clears && facts_told < 6) {
-						const float *cc = (w->clearMask & 1u) ? w->clearColors[0] : w->clearColor;
-
-						[facts appendFormat:@"; clear R G B A %.2f %.2f %.2f %.2f", cc[0], cc[1], cc[2], cc[3]];
-						facts_told++;
-					}
-					if (w->textureCount > 0 && facts_told < 6 && [w->textures[0] isKindOfClass:[AliothMetalTexture class]]) {
-						id t = w->textures[0];
-						uint8_t texel[8] = { 0 };
-						NSUInteger tw = [t width], th = [t height];
-
-						if ([t pixelFormat] == MTLPixelFormatBGRA8Unorm || [t pixelFormat] == MTLPixelFormatRGBA8Unorm) {
-							[t getBytes:texel bytesPerRow:4 fromRegion:MTLRegionMake2D(tw / 2, th / 2, 1, 1) mipmapLevel:0];
-						}
-						[facts appendFormat:@"; %@ samples a %lux%lu format %lu%s, centre %u %u %u %u",
-						    [w->render label] ?: @"(no label)", (unsigned long)tw, (unsigned long)th,
-						    (unsigned long)[t pixelFormat], [(AliothMetalTexture *)t aliothImported] ? " (an IOSurface)" : "",
-						    texel[0], texel[1], texel[2], texel[3]];
-						facts_told++;
-					}
-				}
-			}
-		} else if ([item isKindOfClass:[AliothMetalBlit class]]) {
-			id d = ((AliothMetalBlit *)item)->destination;
-			void *s = [d isKindOfClass:[AliothMetalTexture class]] ? [d aliothPeekSurface] : NULL;
-
-			if (s != NULL && (surface == NULL || s == surface)) {
-				surface = s;
-				texture = texture != nil ? texture : d;
-				passes++;
-			}
-		}
-	}
-	if (surface != NULL) {
-		NSMutableString *census = [NSMutableString string];
-		NSArray *byCount = [[labels allObjects] sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
-			NSUInteger ca = [labels countForObject:a], cb = [labels countForObject:b];
-
-			return ca > cb ? NSOrderedAscending : ca < cb ? NSOrderedDescending : [a compare:b];
-		}];
-
-		for (NSString *l in byCount) {
-			if ([census length] > 400) {
-				[census appendString:@" ..."];
-				break;
-			}
-			[census appendFormat:@"%@%@ x%lu", [census length] ? @", " : @"", l, (unsigned long)[labels countForObject:l]];
-		}
-		if ([facts length] != 0) {
-			[census appendString:facts];
-		}
-		alioth_peek(surface, texture, passes, tiled, census);
-	}
-}
-
 /*
  * (the K40's, 12-18) WHAT A BUFFER THE GPU DID NOT FINISH HELD, said under its "THE GPU DID NOT FINISH" line: its draws,
  * dispatches, clear-only passes and blits, and the labels of the pipelines it ran with the draws of each, in the order
@@ -14490,7 +13646,7 @@ alioth_draw_skip_any(void)
 		return;
 	}
 	[self aliothShadowsBack];
-	[self aliothMirrorsBack:YES];   /* (12-09, metal_nocopy=1) */
+	[self aliothMirrorsBack:YES];   /* (12-09) */
 	_status = RW_CB_COMPLETED;   /* the fence has been paid, and only now */
 	if (_gpuEnd == 0) {
 		_gpuStart = _kernelEnd != 0 ? _kernelEnd : waited;
@@ -14618,31 +13774,8 @@ alioth_draw_skip_any(void)
 	handler(self);
 }
 
-/*
- * (2026-12-10, W11 A1) A buffer's handlers of one kind, in the order they were added. metal_few_hops=1: for a named
- * completion queue, two or more of them go there as ONE block that calls them in that order -- the same queue, the same
- * order, the same thread kind; one hop instead of one each (on a serial queue, as CoreAnimation's is, nothing else can
- * differ: they ran one after another there before too).
- */
 - (void)aliothDeliverAll:(NSArray *)handlers
 {
-	NSUInteger count = [handlers count];
-	dispatch_queue_t queue;
-
-	if (count == 0) {
-		return;
-	}
-	if (alioth_w11.few_hops && count > 1 && (queue = [_queue aliothCompletionQueue]) != nil) {
-		alioth_sw_count(SW_HANDLER, count);
-		alioth_sw_count(SW_HANDLER_HOP, 1);
-		/* (the copied block retains the array and this buffer, as -aliothDeliver:'s does the handler) */
-		dispatch_async(queue, ^{
-			for (id handler in handlers) {
-				((void (^)(id))handler)(self);
-			}
-		});
-		return;
-	}
 	for (id handler in handlers) {
 		[self aliothDeliver:(void (^)(id))handler];
 	}
@@ -14719,18 +13852,8 @@ alioth_draw_skip_any(void)
 	if (device != NULL && mesa.flush != NULL && _status != RW_CB_ERROR) {
 		fence = mesa.flush(device, async ? 1 : 0);
 		alioth_sw_count(SW_FLUSH, 1);
-		/*
-		 * (2026-12-10, W11 A1) metal_submit_now=1: THE WORK TO THE KERNEL NOW. rwa_flush flushes the context's batch,
-		 * but freedreno keeps a submit of 30 buffers or fewer back to merge it with the next (should_defer,
-		 * freedreno_ringbuffer_sp.c) and sends what it kept only at a larger submit or at a wait -- the wait queue's
-		 * fence_finish for this buffer, which comes after the previous buffer's WAIT_FENCE has returned: the GPU may
-		 * stand idle in between, and the send runs on the wait queue against this thread's next submit (psynch on
-		 * freedreno's submit lock). rwa_fence_peek sends it here (its fence_finish of 0 flushes the kept submits; the
-		 * question it then asks is answered from memory). Order is kept: the kept submits go in the order made, all
-		 * before any later one, on the one ring; the fence and its wait below are the same as without the switch.
-		 */
-		if (async && fence != NULL && (alioth_w11.submit_now || alioth_w11.gpu_times) &&
-		    mesa.fence_peek != NULL) {
+		/* Kick deferred work before measuring it. Older libraries have no fence_peek. */
+		if (async && fence != NULL && alioth_gpu_times && mesa.fence_peek != NULL) {
 			(void)mesa.fence_peek(device, fence);
 			alioth_sw_count(SW_SENT, 1);
 		}
@@ -14742,7 +13865,7 @@ alioth_draw_skip_any(void)
 	BOOL late = async && [scheduled count] > 0 && alioth_present_after_gpu();
 
 	if (!late) {
-		[self aliothDeliverAll:scheduled];      /* (W11 A1: one by one as before, unless metal_few_hops=1) */
+		[self aliothDeliverAll:scheduled];
 		[scheduled release];
 		scheduled = nil;
 	}
@@ -14761,9 +13884,7 @@ alioth_draw_skip_any(void)
 
 		_done = done;
 		dispatch_group_enter(done);
-		/* (2026-12-10, W11 A1) what follows the GPU's wait, apart from it: after the wait made below, or after a batch's
-		 * (metal_wait_batch=1) -- `waited` and `why` are this buffer's own fence's either way, `end` when it was seen
-		 * done. On the wait queue, in commit order. */
+		/* Complete on the wait queue in commit order, after this buffer's fence. */
 		void (^complete)(int, const char *, uint64_t) = ^(int waited, const char *why, uint64_t end) {
 			alioth_stat(ST_GPU, flushed);
 			/* (this queue's buffers are waited for in order, here: the one before was seen done at its end) */
@@ -14803,8 +13924,7 @@ alioth_draw_skip_any(void)
 				_status = RW_CB_ERROR;
 			} else {
 				[self aliothShadowsBack];
-				[self aliothMirrorsBack:YES];   /* (12-09, metal_nocopy=1: before anyone hears it is done) */
-				[self aliothPeekBack];
+				[self aliothMirrorsBack:YES];   /* (12-09: before anyone hears it is done) */
 				_status = RW_CB_COMPLETED;
 			}
 			[self aliothQueriesBack:waited == 0];
@@ -14813,11 +13933,6 @@ alioth_draw_skip_any(void)
 			dispatch_group_leave(done);
 		};
 
-		if (alioth_w11.wait_batch) {
-			/* (copied there; a presenting buffer that waits for its GPU ends its batch: -aliothAwait:... says why) */
-			[_queue aliothAwait:fence device:device cut:late then:complete];
-			return;
-		}
 		alioth_sw_count(SW_HOP, 1);
 		dispatch_async([_queue aliothWaitQueue], ^{
 			char why[512] = { 0 };
@@ -14827,7 +13942,7 @@ alioth_draw_skip_any(void)
 
 			/* (2026-12-22) metal_gpu_times=1: the wait that also asks the kernel when the GPU began and
 			 * ended it */
-			if (alioth_w11.gpu_times && mesa.fence_wait_times != NULL) {
+			if (alioth_gpu_times && mesa.fence_wait_times != NULL) {
 				waited = mesa.fence_wait_times(device, fence, why, sizeof(why), _submitMark, &gs, &ge);
 			} else {
 				waited = alioth_fence_wait(device, fence, why, sizeof(why));
@@ -14845,7 +13960,7 @@ alioth_draw_skip_any(void)
 		[self waitUntilCompleted];
 	}
 	if (_status == RW_CB_ERROR) {
-		[self aliothMirrorsBack:NO];    /* (12-09, metal_nocopy=1: what it may have written, let go of) */
+		[self aliothMirrorsBack:NO];    /* (12-09: what it may have written, let go of) */
 	}
 	/* (the K40's, 11-16) visibility results: query_result waits for its own work here */
 	[self aliothQueriesBack:_status != RW_CB_ERROR];
@@ -16452,7 +15567,7 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
  * what Metal makes it owe: keeping the resource alive, and this driver turns a resource
  * destroyed after it was encoded into a sentence rather than a read of freed memory.
  *
- * (12-10, W10 P4.3) One thing they do say here, with metal_nocopy=1: a mirror (a no-copy
+ * (12-10, W10 P4.3) One thing they do say here: a mirror (a no-copy
  * buffer, a texture over caller memory) named is filled from the caller's memory for the
  * command buffer and, when the usage has MTLResourceUsageWrite, copied back after it --
  * what an argument buffer reaches is otherwise not among what its draws bind.
@@ -17541,31 +16656,22 @@ alioth_listener_queue(id listener)
 }
 - (NSUInteger)size                 { return size; }
 - (NSUInteger)type                 { return type; }
-/*
- * (2026-12-10, W10 P7.1) HONEST CAPS, heaps. With metal_honest_caps=1 a heap counts what its resources hold NOW (`live`,
- * in Metal's own measure: -heapBufferSizeAndAlignWithLength:options: and -heapTextureSizeAndAlignWithDescriptor:,
- * given back when the resource goes) and refuses a resource that does not fit, Metal's nil -- where `used` only grew
- * and nothing was ever refused. -currentAllocatedSize is that count too: no memory is set aside for a heap here, each
- * resource is an allocation of its own. Each resource answers -heap. Off: as before.
- */
+/* Each resource returns its bytes to the heap when released. */
 - (NSUInteger)usedSize
 {
-	return alioth_honest_caps() ? (NSUInteger)__atomic_load_n(&live, __ATOMIC_RELAXED) : MIN(used, size);
+	return (NSUInteger)__atomic_load_n(&live, __ATOMIC_RELAXED);
 }
 - (NSUInteger)currentAllocatedSize
 {
-	return alioth_honest_caps() ? (NSUInteger)__atomic_load_n(&live, __ATOMIC_RELAXED) : size;
+	return (NSUInteger)__atomic_load_n(&live, __ATOMIC_RELAXED);
 }
 
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment
 {
 	(void)alignment;
-	if (alioth_honest_caps()) {
-		uint64_t now = __atomic_load_n(&live, __ATOMIC_RELAXED);
+	uint64_t now = __atomic_load_n(&live, __ATOMIC_RELAXED);
 
-		return size > now ? size - (NSUInteger)now : 0;
-	}
-	return size > used ? size - used : 0;
+	return size > now ? size - (NSUInteger)now : 0;
 }
 
 - (void)aliothGiveBack:(uint64_t)bytes
@@ -17573,13 +16679,13 @@ alioth_listener_queue(id listener)
 	__atomic_fetch_sub(&live, bytes, __ATOMIC_RELAXED);
 }
 
-/* (W10 P7.1, metal_honest_caps=1) room for `bytes`? NO: Metal's nil, said once */
+/* (W10 P7.1) room for `bytes`? NO: Metal's nil, said once */
 - (BOOL)aliothFits:(uint64_t)bytes
 {
 	uint64_t now = __atomic_load_n(&live, __ATOMIC_RELAXED);
 
 	if (now + bytes > size) {
-		RW_ONCE("metal_honest_caps=1: a heap of %lu bytes holding %llu has no room for %llu more: nil, as Metal\n",
+		RW_ONCE("aliothmetal: a heap of %lu bytes holding %llu has no room for %llu more: nil, as Metal\n",
 			(unsigned long)size, (unsigned long long)now, (unsigned long long)bytes);
 		return NO;
 	}
@@ -17588,40 +16694,32 @@ alioth_listener_queue(id listener)
 
 - (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options
 {
-	BOOL honest = alioth_honest_caps();
-	uint64_t bytes = honest ? [device heapBufferSizeAndAlignWithLength:length options:options].size : length;
+	uint64_t bytes = [device heapBufferSizeAndAlignWithLength:length options:options].size;
 
-	if (honest && ![self aliothFits:bytes]) {
+	if (![self aliothFits:bytes]) {
 		return nil;
 	}
 	id buffer = [device newBufferWithLength:length options:options];
 
 	if (buffer != nil) {
-		used += length;
-		if (honest) {
-			__atomic_fetch_add(&live, bytes, __ATOMIC_RELAXED);
-			[buffer aliothSetHeap:self bytes:bytes];
-		}
+		__atomic_fetch_add(&live, bytes, __ATOMIC_RELAXED);
+		[buffer aliothSetHeap:self bytes:bytes];
 	}
 	return buffer;
 }
 
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
-	BOOL honest = alioth_honest_caps();
 	uint64_t bytes = [device heapTextureSizeAndAlignWithDescriptor:descriptor].size;
 
-	if (honest && ![self aliothFits:bytes]) {
+	if (![self aliothFits:bytes]) {
 		return nil;
 	}
 	id texture = [device newTextureWithDescriptor:descriptor];
 
 	if (texture != nil) {
-		used += bytes;
-		if (honest) {
-			__atomic_fetch_add(&live, bytes, __ATOMIC_RELAXED);
-			[texture aliothSetHeap:self bytes:bytes];
-		}
+		__atomic_fetch_add(&live, bytes, __ATOMIC_RELAXED);
+		[texture aliothSetHeap:self bytes:bytes];
 	}
 	return texture;
 }
@@ -18208,8 +17306,8 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 	[self dispatchThreadgroups:groups threadsPerThreadgroup:size];
 }
 
-/* (12-10, W10 P4.3) residency is nothing to arrange here (the render encoder's -useResource: says why); with
- * metal_nocopy=1 a mirror it names is filled for the command buffer and, for MTLResourceUsageWrite, copied back */
+/* (12-10, W10 P4.3) residency is nothing to arrange here (the render encoder's -useResource: says why).
+ * A mirror it names is filled for the command buffer and, for MTLResourceUsageWrite, copied back */
 - (void)useResource:(id)resource usage:(NSUInteger)usage
 {
 	[_commandBuffer aliothMirrorUse:resource usage:usage];
@@ -18613,7 +17711,7 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 				      [buffer mesaBuffer], offset, why, sizeof(why)) != 0) {
 		rw_print("%s\n", why);
 	} else if (buffer != nil && [(AliothMetalBuffer *)buffer aliothIsMirror]) {
-		/* (12-10, W10 P4.3, metal_nocopy=1) a mirror: filled whenever a work binds this argument buffer */
+		/* (12-10, W10 P4.3) a mirror: filled whenever a work binds this argument buffer */
 		alioth_arg_mirror_add(_destination, buffer);
 	}
 }
@@ -18645,7 +17743,7 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 				       [texture mesaTexture], why, sizeof(why)) != 0) {
 		rw_print("%s\n", why);
 	} else if (texture != nil && [(AliothMetalTexture *)texture aliothMirrorRoot] != nil) {
-		/* (12-10, W10 P4.3, metal_nocopy=1) a mirror (or a view of one): filled whenever a work binds this buffer */
+		/* (12-10, W10 P4.3) a mirror (or a view of one): filled whenever a work binds this buffer */
 		alioth_arg_mirror_add(_destination, [(AliothMetalTexture *)texture aliothMirrorRoot]);
 	}
 }

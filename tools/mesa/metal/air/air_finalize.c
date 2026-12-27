@@ -171,7 +171,7 @@ air_place_threadgroup_buffers(nir_shader *nir, const unsigned lengths[AIR_TG_BUF
 }
 
 /*
- * (the K40's, 11-27; HAKIOS_AIR_OUT_ONCE=1, boot-arg metal_out_once=1, off by default) AN OUTPUT STORED ON TWO PATHS.
+ * (the K40's, 11-27; HAKIOS_AIR_OUT_ONCE=1) AN OUTPUT STORED ON TWO PATHS.
  * A Metal function that returns from inside a branch stores its returned struct there (air_to_nir.c emit_return),
  * so an output is stored in more than one block. ir3 keeps the last store it compiles as THE output (its
  * outputs[] at nir->ir3), whichever path ran, and the end's collect then uses a value that does not dominate it --
@@ -243,7 +243,7 @@ env_on(const char *name)
  * to mediump), so the value is converted to 32 bits before the store, as they would have it; the fragment stage
  * may keep reading 16 bits where it interpolates -- ir3 interpolates in 32 and converts (vertices_uber's v_color is
  * that pair already) -- but not where it reads the input flat (widen_fs_flat_inputs16 below, 2026-12-22).
- * HAKIOS_AIR_VS_OUT32=1 (boot-arg metal_vs_out32=1); after nir_lower_io, on the store_output intrinsics.
+ * HAKIOS_AIR_VS_OUT32=1; after nir_lower_io, on the store_output intrinsics.
  */
 static bool
 widen_store_output16(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -338,7 +338,7 @@ widen_fs_flat_inputs16(nir_shader *nir)
  * logo: faint lines along the image quad's edges and its diagonal, those pixels sampled from the 1x1 level (alpha
  * 0.22, the image's mean alpha: (191,225,223) over the page's (244,251,248)). This sets the one field as
  * nir_gather_info would, for a texture instruction with an implicit derivative or a ddx/ddy.
- * HAKIOS_AIR_QUAD_HELPERS=1 (boot-arg metal_quad_helpers=1).
+ * HAKIOS_AIR_QUAD_HELPERS=1.
  */
 static bool
 fs_takes_derivatives(nir_shader *nir)

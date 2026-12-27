@@ -62,28 +62,16 @@
  * firmware.
  *
  * More boot-args:
- *   adreno_only=K      step K alone (what steps 6 to 10 need, they check for themselves: within
- *                      one session of the loader, power and clocks stay as an earlier run left them)
- *   adreno_skip=MASK   leave out the steps whose bits are set (bit 2 = step 2)
  *   adreno_pause=MS    how long the newest step waits after announcing a group of accesses
  *                      (default 2200). The loader, watching from another core (bootcpu=N), writes
  *                      the end of our log to storage every two seconds, and after a silent reset
  *                      that note is all there is.
- *   adreno_fine=1      the newest step waits like that before every single access
  *   adreno_keep=1      with adreno=21: the GPU is not stopped again but kept for the system to draw
  *                      with, through the service HakiosGPU (see "the GPU kept on" below); it is
- *                      given back when the run ends (adreno_dirty=1: left as a panic leaves it)
+ *                      given back when the run ends
  *   adreno_speed=N     step 17 asks the GMU for the 3D core's Nth speed: 1 315 MHz, 2 450 MHz,
  *                      3 550 MHz (the default: the most this phone's GPU is rated for)
- *   adreno_blind=1     step 20 starts the command processor with its microcode nowhere, and
- *   adreno_stream1=N   step 18 leaves the core's second stream out (0) or gives it an empty
- *                      context of its own (2): what the SMMU then records shows what the core
- *                      asks for. With 0 and the microcode in place the phone resets.
- *   adreno_watch=S     after the last step, say once a second for S seconds (default 20) that
- *                      the machine is still alive, and what was written last
  *   adreno_return=1    when all is over, go back to the loader instead of starting the system
- *   display_probe=1    before any step: read what the firmware left the display controller
- *                      doing (display_probe() below; two clocks are turned on, nothing else written)
  * The system does not go on starting until all of this is over, so that the end of the log is
  * ours; the touch screen driver's start would talk across it (leave touchscreen=1 out).
  *
@@ -114,7 +102,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);       /* pmap_paddr_t */
 
-static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
+static uint32_t last_step, skip_steps, pause_ms = 2200, watch_seconds = 20;
 static uint32_t step;                   /* the one being performed */
 static uint32_t speed_bin;              /* which of the GPUs of this kind the fuses say this is (step 2) */
 static uint32_t newest_step;            /* the highest one asked for: the one that has not been seen to work */
@@ -266,9 +254,9 @@ need(struct block *b)
 
 /* Time for the loader to note what has just been said, where it is not yet known to be harmless. */
 static void
-hold(bool single_access)
+hold(void)
 {
-	if (step == newest_step && pause_ms && (!single_access || fine)) {
+	if (step == newest_step && pause_ms) {
 		sleep_ms(pause_ms);
 	}
 }
@@ -278,7 +266,7 @@ static void
 announce(const char *what)
 {
 	printf("adreno: step %u: %s\n", step, what);
-	hold(false);
+	hold();
 }
 
 static uint32_t
@@ -292,7 +280,6 @@ get(struct block *b, const char *name, uint32_t offset)
 	}
 	if (step == newest_step) {
 		printf("adreno: %u: about to read %s %s at %#x\n", step, b->name, name, b->phys + offset);
-		hold(true);
 	}
 	value = rd(b->base + offset);
 	printf("adreno: %u: %s %s (%#x) = %#x\n", step, b->name, name, b->phys + offset, value);
@@ -307,7 +294,6 @@ put(struct block *b, const char *name, uint32_t offset, uint32_t value)
 		printf("adreno: %u: about to write %s %s at %#x: %#x\n", step, b->name, name, b->phys + offset, value);
 		snprintf(last_write, sizeof(last_write), "step %u wrote %#x to %s %s at %#x", step, value, b->name, name,
 		    b->phys + offset);
-		hold(true);
 	}
 	wr(b->base + offset, value);
 }
@@ -490,7 +476,6 @@ get8(struct block *b, const char *name, uint32_t offset)
 	need(b);
 	if (step == newest_step) {
 		printf("adreno: %u: about to read %s %s at %#x (a byte)\n", step, b->name, name, b->phys + offset);
-		hold(true);
 	}
 	value = rd8(b->base + offset);
 	printf("adreno: %u: %s %s (%#x) = %#x\n", step, b->name, name, b->phys + offset, value);
@@ -1670,7 +1655,6 @@ scm_call(const char *what, uint64_t function, uint64_t arguments, const uint64_t
 	}
 	snprintf(last_write, sizeof(last_write), "step %u asked TrustZone %#llx(%#llx, %#llx)", step, function, value[0],
 	    value[1]);
-	hold(true);
 	/* (resumed until done, as Linux does: given up halfway, a call left TrustZone with it open and the next one
 	 * never came back -- see work/wsl/fix-scm-retry.py) */
 	for (int i = 0; i < 1000000; i++) {
@@ -2523,7 +2507,6 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 		printf("adreno: %u: about to send the GMU %s: message %u, %u words, number %u\n", step, what, id, words, number);
 	}
 	snprintf(last_write, sizeof(last_write), "step %u sent the GMU message %u (%s)", step, id, what);
-	hold(true);
 	for (uint32_t i = 0; i < (words + 3) / 4 * 4; i++) {
 		data[at] = i < words ? message[i] : 0xfafafafa;
 		at = (at + 1) % HFI_QUEUE_WORDS;
@@ -2866,7 +2849,6 @@ step_core_power(void)
 #define CORE_SQE_ADDRESS        0x01100000u
 #define CORE_SCRATCH_ADDRESS    0x01200000u
 #define CORE_TARGET_ADDRESS     0x10000000u
-#define CORE_NOWHERE            0x7f000000u     /* never given anything */
 
 #define GBIF_QSB_SIDE0          (4 * 0x03)      /* of the bus interface (step 6) */
 #define RBBM_GBIF_CLIENT_QOS_CNTL GPU_WORD(0x0011)
@@ -3055,19 +3037,13 @@ hang_map_say(const uint64_t *now, const uint64_t *before, char *text, size_t siz
  * hangs. And the core has a second stream, 1 (dt: gfx3d_lpac; Linux's sc7280.dtsi gives the GPU
  * both): once started, the microcode starts a second command processor ("LPAC"), which fetches
  * its own part of the microcode as that stream at once -- seen on the phone as a request for
- * 0x7e60 into the microcode, refused by an empty context given to stream 1 (adreno_stream1=2).
- * With nothing at all set up for stream 1 the phone resets without a word the moment the
- * command processor is started (adreno_stream1=0); a start with the microcode nowhere
- * (adreno_blind=1) does not get that far.
+ * 0x7e60 into the microcode. This second stream must share the core context on that part.
+ * The A650 uses a different stream mask and needs no second mapping.
  */
 #define SMMU_SCTLR_SERVE_AFTER_FAULT (1u << 8)
 static struct gpu_space core_space = { .name = "the 3D core", .context = 0, .control = SMMU_SCTLR_SERVE_AFTER_FAULT };
-/* adreno_stream1=2: the second stream gets a context of its own with nothing in it, to see what it asks for */
-static struct gpu_space second_space = {
-	.name = "the 3D core's second stream", .context = 2, .control = SMMU_SCTLR_SERVE_AFTER_FAULT,
-};
 #define SECOND_MATCH            2
-static bool second_space_is_on, second_stream_is_on;
+static bool second_stream_is_on;
 static struct gpu_block core_ring, core_sqe, core_scratch, core_target;
 static bool core_space_is_on, core_runs, zap_is_loaded;
 #define RING_WORDS              (CORE_RING_SIZE / 4)
@@ -3124,7 +3100,6 @@ ring_run(const char *what)
 
 	printf("adreno: %u: about to have the 3D core %s: the ring up to word %u\n", step, what, ring_at);
 	snprintf(last_write, sizeof(last_write), "step %u had the 3D core %s", step, what);
-	hold(true);
 	ring_send();
 	for (int i = 0; i < 20000 && (taken != ring_at || (status & ~1u)); i++) {
 		sleep_us(100);
@@ -3155,15 +3130,8 @@ step_core_space(void)
 {
 	const uint8_t *microcode;
 	uint64_t size = 0;
-	uint32_t stream1 = umi_a650 ? 0 : 1;
 
 	if (!cx_ready() || !core_is_on) {
-		return false;
-	}
-	PE_parse_boot_argn("adreno_stream1", &stream1, sizeof(stream1));
-	if (umi_a650 && stream1 != 0) {
-		printf("adreno: %u: UMI secondary-stream probing is disabled; GPU user stream is ID 0/mask 0x401\n",
-		    step);
 		return false;
 	}
 	announce("make the 3D core's memory: its ring, its SQE microcode, and a page to try writing to");
@@ -3183,15 +3151,7 @@ step_core_space(void)
 	    umi_a650 ? CORE_STREAM_MASK_UMI : SMMU_STREAM_MASK_REDWOOD)) {
 		return false;
 	}
-	if (stream1 == 2) {
-		if ((second_space.root = space_new_table(&second_space)) == NULL) {
-			return false;
-		}
-		second_space_is_on = true;
-		if (!space_on(&second_space, SECOND_MATCH, 1, SMMU_STREAM_MASK_REDWOOD)) {
-			return false;
-		}
-	} else if (stream1 == 1) {
+	if (!umi_a650) {
 		second_stream_is_on = true;
 		if (!space_stream(&core_space, SECOND_MATCH, 1, SMMU_STREAM_MASK_REDWOOD)) {
 			return false;
@@ -3317,7 +3277,6 @@ step_zap_load(void)
 	}
 	printf("adreno: %u: about to write %llu bytes at %#llx\n", step, size, zap_phys);
 	snprintf(last_write, sizeof(last_write), "step %u wrote the zap shader into memory at %#llx", step, zap_phys);
-	hold(true);
 	for (uint64_t i = 0; i < zap_size; i++) {
 		memory[i] = i < size ? segment[i] : 0;
 	}
@@ -3546,7 +3505,6 @@ step_core_start(void)
 {
 	static const uint32_t address_modes[] = { 0x0842, 0x0c01, 0x8601, 0x8e05, 0x9e01, 0xbe05, 0xa601, 0x9601, 0x0e00, 0xae01,
 		                                  0xb601, 0xf810 };
-	uint32_t blind = 0;
 
 	if (!cx_ready() || !core_is_on || !core_space_is_on) {
 		return false;
@@ -3628,13 +3586,7 @@ step_core_start(void)
 		    "0 reads %#x)\n", step, (unsigned)HANG_MAP_N, rd(gpu.base + GPU_WORD(hang_map[0].select)));
 	}
 	core_reg_overrides();   /* (boot-arg gpu_reg=OFF:VALUE[,...], an experiment's register values; last, so they stand) */
-	/*
-	 * adreno_blind=1: the command processor is started with its microcode at an address where
-	 * nothing is. All it can do then is ask the SMMU for it, and the SMMU's record of the refusal
-	 * shows that its requests come through context 0 as meant, and what they look like.
-	 */
-	PE_parse_boot_argn("adreno_blind", &blind, sizeof(blind));
-	put64(&gpu, "cp_sqe_instr_base", CP_SQE_INSTR_BASE, blind ? CORE_NOWHERE : CORE_SQE_ADDRESS);
+	put64(&gpu, "cp_sqe_instr_base", CP_SQE_INSTR_BASE, CORE_SQE_ADDRESS);
 	put64(&gpu, "cp_rb_base", CP_RB_BASE, CORE_RING_ADDRESS);
 	put(&gpu, "cp_rb_cntl", CP_RB_CNTL, CP_RB_CNTL_VALUE);
 	get(&gpu, "cp_sqe_instr_base", CP_SQE_INSTR_BASE);
@@ -3643,10 +3595,9 @@ step_core_start(void)
 	get(&gpu, "cp_apriv_cntl", CP_APRIV_CNTL);
 	get(&gpu, "rbbm_status", RBBM_STATUS);
 	/* (gpu_ring_switch=1: the window opened at every start, as Linux's adreno_hw_init does) */
-	ring_window_open = ring_switch_wanted() && !blind && ring_window();
+	ring_window_open = ring_switch_wanted() && ring_window();
 
-	announce(blind ? "start the 3D core's command processor with its microcode nowhere" :
-	    "start the 3D core's command processor");
+	announce("start the 3D core's command processor");
 	core_runs = true;
 	put(&gpu, "cp_sqe_cntl", CP_SQE_CNTL, 1);
 	sleep_ms(20);
@@ -3657,13 +3608,6 @@ step_core_start(void)
 	get(&smmu, "sgfsr", SMMU_SGFSR);
 	get(&smmu, "sgfsynr0", SMMU_SGFSR + 8);
 	get(&smmu, "sgfsynr1", SMMU_SGFSR + 12);
-	if (blind) {
-		return space_faulted(&core_space);
-	}
-	if (second_space_is_on) {
-		sleep_ms(200);
-		return space_faulted(&second_space) | !space_faulted(&core_space);
-	}
 	if (space_faulted(&core_space)) {
 		return false;
 	}
@@ -3870,7 +3814,7 @@ stale_stop(void)
 	}
 	if (smmu_layout()) {
 		uint32_t matches[] = { CORE_MATCH, GMU_MATCH, SECOND_MATCH };
-		uint32_t contexts[] = { core_space.context, gmu_space.context, second_space.context };
+		uint32_t contexts[] = { core_space.context, gmu_space.context, 2 /* legacy secondary context */ };
 		uint32_t count = umi_a650 ? 2 : 3;
 
 		for (uint32_t i = 0; i < count; i++) {
@@ -4186,11 +4130,6 @@ gpu_block_stop(void)
 		gmu_space_is_on = false;
 		power_off = true;
 	}
-	if (second_space_is_on) {
-		space_faulted(&second_space);
-		space_off(&second_space, SECOND_MATCH);
-		second_space_is_on = false;
-	}
 	if (second_stream_is_on) {
 		put(&smmu, "smr", SMMU_SMR(SECOND_MATCH), 0);
 		put(&smmu, "s2cr", SMMU_S2CR(SECOND_MATCH), SMMU_S2CR_FAULT);
@@ -4264,14 +4203,6 @@ hakios_adreno_quiesce(void)
 		wr(smmu.base + smmu_context(&core_space) + SMMU_CB_SCTLR, 0);
 		core_space_is_on = false;
 	}
-	if (fault && second_space_is_on) {
-		wr(smmu.base + SMMU_SMR(SECOND_MATCH), 0);
-		wr(smmu.base + SMMU_S2CR(SECOND_MATCH), SMMU_S2CR_FAULT);
-	}
-	if (second_space_is_on) {
-		wr(smmu.base + smmu_context(&second_space) + SMMU_CB_SCTLR, 0);
-		second_space_is_on = false;
-	}
 }
 
 /* ---- the GPU kept on, for the system to draw with --------------------------------------------------- */
@@ -4334,8 +4265,7 @@ static void gpu_block_stop(void);
  * hakios_adreno_stop() first, from a thread that may wait -- gives the GPU back as the steps'
  * own ending does, and the next kernel finds the GPU block as the phone's start leaves it. A
  * panic cannot: it leaves the GPU block running but quiet (hakios_adreno_quiesce()), and the
- * next kernel's step 4 takes it down (stale_stop()). Boot-arg adreno_dirty=1 makes every ending
- * a panic's in this respect, to see that work.
+ * next kernel's step 4 takes it down (stale_stop()).
  */
 /*
  * Between the governor's speed votes and the end of the run: under it the governor sends a vote only while the GPU is
@@ -4530,9 +4460,7 @@ hakios_gpu_wake(void)
 void
 hakios_adreno_stop(void)
 {
-	uint32_t dirty = 0;
-
-	if (gpu_kept && !(PE_parse_boot_argn("adreno_dirty", &dirty, sizeof(dirty)) && dirty)) {
+	if (gpu_kept) {
 		HakiosGPUStop();
 	}
 }
@@ -4706,28 +4634,15 @@ hakios_gpu_unmap(uint64_t address, uint64_t size)
  * commands come next, with the core idle in between (its TTBR0 written here, its TLB emptied): one client's commands
  * cannot read or write another's memory, the window server's least of all. On the phone 2026-11-01: six clients
  * (backboardd, GPU Check, Minecraft, Terraria, The Sims 3), 33012 switches in 25 minutes, none refused, no SMMU
- * fault, the games at their 60-62 frames a second, a present 0.2-0.5 ms as without. Boot-arg gpu_spaces=0: one space
- * for all, as before. The `_in` functions take a client's space; NULL is the shared one.
+ * fault, the games at their 60-62 frames a second, a present 0.2-0.5 ms as without.
+ * The _in functions take a client space. NULL is the shared one.
  */
 void hakios_gpu_space_free(void *opaque);
 bool hakios_gpu_done(uint32_t fence);
 uint32_t hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
 
-static int gpu_spaces = -1;                     /* (-1: the boot-arg not read yet) */
 static struct gpu_space *gpu_space_now;         /* whose tables the 3D core's context has; NULL: core_space's */
 static uint32_t gpu_space_switches, gpu_space_refused, gpu_spaces_made;
-
-static bool
-gpu_spaces_on(void)
-{
-	if (gpu_spaces < 0) {
-		uint32_t value = 1;
-
-		PE_parse_boot_argn("gpu_spaces", &value, sizeof(value));
-		gpu_spaces = value != 0;
-	}
-	return gpu_spaces != 0;
-}
 
 void *
 hakios_gpu_space_new(void)
@@ -4743,9 +4658,9 @@ hakios_gpu_space_new(void)
 	vm_offset_t memory = 0;
 	kern_return_t kr = KERN_FAILURE;
 
-	if (!gpu_kept || !gpu_spaces_on() || (kr = kmem_alloc(kernel_map, &memory, round_page(sizeof(*space)),
+	if (!gpu_kept || (kr = kmem_alloc(kernel_map, &memory, round_page(sizeof(*space)),
 	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT)) != KERN_SUCCESS) {
-		if (gpu_spaces_on() && made++ < 8) {
+		if (made++ < 8) {
 			printf("adreno: gpu: no space of its own for a client (gpu kept %d, memory %d)\n", gpu_kept, kr);
 		}
 		return NULL;
@@ -4791,7 +4706,7 @@ space_load(struct gpu_space *to)
 	}
 	gpu_space_now = to == &core_space ? NULL : to;
 	if (gpu_space_switches++ == 0) {
-		printf("adreno: gpu: clients' own address spaces (gpu_spaces=1): the first switch, to %#llx\n", root);
+		printf("adreno: gpu: clients' own address spaces: the first switch, to %#llx\n", root);
 	}
 }
 
@@ -5018,9 +4933,6 @@ submit_in(void *space, const uint64_t *addresses, const uint32_t *words, uint32_
 	if ((hakios_gpu_fixes() & GPU_FIX_TLB_KEEP) && !gpu_kept) {
 		return 0;               /* (gpu_fixes 0x10: the GPU given back: no switch of its SMMU context either; gpu_submit()) */
 	}
-	if (!gpu_spaces_on()) {
-		return hakios_gpu_submit(addresses, words, count);
-	}
 	if (ring_window_open) {
 		/* (gpu_ring_switch=1: no wait for the core; the switch, if one is needed, goes into the ring) */
 		space_commit(to);
@@ -5177,24 +5089,23 @@ hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
 extern volatile uint64_t hakios_input_at;       /* hakios.input.c: the last touch or button */
 /*
  * (11-19, census c10) The numbers above as boot-args, for A/B censuses (the defaults are the numbers above):
- * gpugov_up, gpugov_down (percent), gpugov_down_ms, gpugov_touch_ms; gpugov_jump=1: from gpugov_up% straight to the
- * top, not one level. The GPU held at its top (gpugov=0) took the Effects tab's late swaps 9-12% -> 5.9% (Control
- * Center unchanged): the governor's steps cost frames in animations no finger drives. Speed against power: the owner's.
+ * gpugov_up, gpugov_down (percent), gpugov_down_ms and gpugov_touch_ms.
+ * Increase one level at a time when busy.
  */
 static uint32_t gov_up = GPU_GOV_UP, gov_down = GPU_GOV_DOWN, gov_down_ms = GPU_GOV_DOWN_MS;
-static uint32_t gov_touch_ms = GPU_GOV_TOUCH_MS, gov_jump;
+static uint32_t gov_touch_ms = GPU_GOV_TOUCH_MS;
 static uint64_t gov_level_us[16];               /* since the last minute's line */
 static uint32_t gov_votes, gov_refused;
 static bool gov_running;
 /*
- * (2026-11-26, WEEK-1121 N34) boot-arg gpugov_idle=1. At rest the governor's 20 looks a second find the GPU at its
+ * (2026-11-26, WEEK-1121 N34) At rest the governor's 20 looks a second find the GPU at its
  * lowest level with nothing submitted (a still home screen: 2 submissions a minute; ~19.6 wakes a second, census
  * 152831). Once it is at the lowest level, nothing has been submitted for GPU_GOV_IDLE_MS and no touch's window is
  * open, it waits for the next submission (the submit path wakes it) or a finger (hakios.input.c), GPU_GOV_NAP_MS at
  * most, instead of GPU_GOV_MS; each look does what it did. 0 / absent, the default: every GPU_GOV_MS, as before.
  */
 #define GPU_GOV_NAP_MS          1000
-static uint32_t gov_idle_on, gov_looks, gov_naps, gov_nap_submits, gov_nap_touches;
+static uint32_t gov_looks, gov_naps, gov_nap_submits, gov_nap_touches;
 /*
  * (2026-12-22, boot-arg gpugov_pending=1; Yamanote Rush at ~16 fps) Work the core has not finished counts. Yamanote
  * submits a frame and waits for it; at 370 MHz a frame took over 100 ms, so no submission came for GPU_GOV_IDLE_MS
@@ -5234,7 +5145,7 @@ gpu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 	uint64_t then = mach_absolute_time(), busy_then = gpu_busy_total, touch_window, low_since = 0, idle_since = then;
 	uint64_t idle_window, down_window;
 	uint32_t fence_then = gpu_fence, refused_in_row = 0, top = gov_levels - 1;
-	uint64_t last_input = hakios_input_at;  /* (gpugov_idle) */
+	uint64_t last_input = hakios_input_at;
 	bool nap_next = false;
 
 	nanoseconds_to_absolutetime((uint64_t)gov_touch_ms * NSEC_PER_MSEC, &touch_window);
@@ -5242,7 +5153,7 @@ gpu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 	nanoseconds_to_absolutetime((uint64_t)gov_down_ms * NSEC_PER_MSEC, &down_window);
 	printf("adreno: gpugov: the GPU's speed follows its load: every %u ms, %s from %u%% busy, down after %u ms "
 	    "under %u%%, the lowest after %u ms with nothing to do, the top for %u ms after a touch; levels", GPU_GOV_MS,
-	    gov_jump ? "the top" : "a level up", gov_up, gov_down_ms, gov_down, GPU_GOV_IDLE_MS, gov_touch_ms);
+	    "a level up", gov_up, gov_down_ms, gov_down, GPU_GOV_IDLE_MS, gov_touch_ms);
 	for (uint32_t i = 1; i < gov_levels; i++) {
 		printf(" %u", gov_khz[i] / 1000);
 	}
@@ -5311,7 +5222,7 @@ gpu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 			want = 1;
 			low_since = 0;
 		} else if (pct >= gov_up) {
-			want = gov_jump ? top : MIN(top, gov_level + 1);
+			want = MIN(top, gov_level + 1);
 			low_since = 0;
 		} else if (pct < gov_down) {
 			if (low_since == 0) {
@@ -5335,7 +5246,7 @@ gpu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 				gov_running = false;
 			}
 		}
-		nap_next = gov_idle_on && gov_level == 1 && now - idle_since >= idle_window &&
+		nap_next = gov_level == 1 && now - idle_since >= idle_window &&
 		    !(input_at != 0 && now - input_at < touch_window);
 		last_input = input_at;
 		then = now;
@@ -5368,20 +5279,15 @@ gpu_gov_start(void)
 	if (PE_parse_boot_argn("gpugov_touch_ms", &v, sizeof(v)) && v <= 5000) {
 		gov_touch_ms = v;
 	}
-	PE_parse_boot_argn("gpugov_jump", &gov_jump, sizeof(gov_jump));
-	PE_parse_boot_argn("gpugov_idle", &gov_idle_on, sizeof(gov_idle_on));
 	/* (the default since 2026-12-23, owner: what is fixed is the default; gpugov_pending=0: as before) */
 	gov_pending_on = 1;
 	PE_parse_boot_argn("gpugov_pending", &gov_pending_on, sizeof(gov_pending_on));
 	printf("adreno: gpugov: gpugov_pending=%u: %s\n", gov_pending_on ? 1 : 0,
 	    gov_pending_on ? "the lowest level only with nothing outstanding, and a look through which a submission "
 	    "stayed outstanding counts as busy" : "outstanding work not counted, as before 2026-12-23");
-	gov_idle_on = gov_idle_on == 1;
-	if (gov_idle_on) {
-		printf("adreno: gpugov: gpugov_idle=1: at its lowest level, nothing submitted for %u ms and no touch for %u ms, "
-		    "the governor waits for the next submission or a finger (%u ms at most) instead of looking every %u ms\n",
-		    GPU_GOV_IDLE_MS, gov_touch_ms, GPU_GOV_NAP_MS, GPU_GOV_MS);
-	}
+	printf("adreno: gpugov: at its lowest level, nothing submitted for %u ms and no touch for %u ms, "
+	    "the governor waits for the next submission or a finger (%u ms at most) instead of looking every %u ms\n",
+	    GPU_GOV_IDLE_MS, gov_touch_ms, GPU_GOV_NAP_MS, GPU_GOV_MS);
 	gov_running = true;
 	if (kernel_thread_start(gpu_gov_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_set_thread_name(thread, "adreno:gpu_gov_thread");
@@ -5481,7 +5387,7 @@ gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_
 	ring(0);
 	ring(gpu_fence);
 	ring_send();
-	__atomic_thread_fence(__ATOMIC_SEQ_CST);        /* (gpugov_idle: the number stored, a fence, the flag read) */
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);        /* (the number stored, a fence, the flag read) */
 	if (hakios_gpu_gov_napping) {
 		thread_wakeup((event_t)(uintptr_t)&hakios_gpu_gov_napping);
 	}
@@ -6034,15 +5940,13 @@ hakios_adreno_minute(void)
 		    gpu_asleep ? "ASLEEP" : "awake", gpu_sleeps, gpu_wakes, gpu_wake_failures, gpu_wake_us_last / 1000,
 		    gpu_wake_us_most / 1000);
 	}
-	if (gpu_spaces > 0) {
-		printf("adreno: gpu: clients' own spaces: %u made, %u switches, %u refused; the core in %s; %u submissions\n",
-		    gpu_spaces_made, gpu_space_switches, gpu_space_refused, gpu_space_now != NULL ? "a client's" : "the shared one",
-		    gpu_fence);
-		if (ring_switch_wanted()) {
-			printf("adreno: gpu: gpu_ring_switch=1: %u switches in the ring; TrustZone's window %s (asked %u times, "
-			    "refused %u)\n", ring_switches, ring_window_open ? "open" : "SHUT: this processor switches",
-			    ring_window_asked, ring_window_refused);
-		}
+	printf("adreno: gpu: clients' own spaces: %u made, %u switches, %u refused; the core in %s; %u submissions\n",
+	    gpu_spaces_made, gpu_space_switches, gpu_space_refused, gpu_space_now != NULL ? "a client's" : "the shared one",
+	    gpu_fence);
+	if (ring_switch_wanted()) {
+		printf("adreno: gpu: gpu_ring_switch=1: %u switches in the ring; TrustZone's window %s (asked %u times, "
+		    "refused %u)\n", ring_switches, ring_window_open ? "open" : "SHUT: this processor switches",
+		    ring_window_asked, ring_window_refused);
 	}
 	if (gov_running || gov_votes != 0) {
 		uint64_t all = 0;
@@ -6057,10 +5961,8 @@ hakios_adreno_minute(void)
 			at += snprintf(line + at, sizeof(line) - at, " %u MHz %llu%%", gov_khz[i] / 1000, 100 * gov_level_us[i] / all);
 		}
 		printf("%s; %u votes, %u refused%s\n", line, gov_votes, gov_refused, gov_running ? "" : " (STOPPED)");
-		if (gov_idle_on) {
-			printf("adreno: gpugov: gpugov_idle: since the last line %u looks, %u of them after a nap; %u naps ended by "
-			    "a submission, %u by a touch\n", gov_looks, gov_naps, gov_nap_submits, gov_nap_touches);
-		}
+		printf("adreno: gpugov: gpugov_idle: since the last line %u looks, %u of them after a nap; %u naps ended by "
+		    "a submission, %u by a touch\n", gov_looks, gov_naps, gov_nap_submits, gov_nap_touches);
 		if (gov_pending_on) {
 			printf("adreno: gpugov: gpugov_pending: %u looks counted busy with a submission outstanding "
 			    "through them\n", gov_pending_full);
@@ -6072,147 +5974,9 @@ hakios_adreno_minute(void)
 	}
 }
 
-/* ---- beside the steps: what the firmware left the display doing (boot-arg display_probe=1) ---------------- */
-
-/*
- * The panel is a DSI video panel (dt: qcom,mdss_dsi_m20_36_02_0a_dsc_vid: 1080 x 2400 at 120
- * frames a second, 2432 lines with the porches; or at 60 with a longer vertical front porch):
- * the display controller sends it the framebuffer over and over at the rate of its timing
- * registers, which nobody has touched since the firmware. This reads them. Each read is behind
- * a check that what it reads has its clock: the bus clock of the display's clock controller (by
- * GCC, which answers always; the firmware leaves it off, Linux keeps it on always, and so it is
- * turned on here: one write), in that controller the display block's power switch and the bus
- * clock of its registers (the firmware set the panel going and took that clock away again; it
- * is turned on here: the other write, and the last), then the timing of the interface the panel
- * hangs on (Linux's dpu_hw_intf.c has the registers' meaning) and its two counters, read twice a
- * known time apart: how many frames a second the panel is really sent. Neither clock is turned
- * off again. Every access is announced and waited for (adreno_pause), as in the newest step.
- *
- * Seen: 476 clocks a line (360 of them picture: the panel takes it compressed three to one),
- * 2432 lines a frame of which 2400 are shown, and 119.93 frames a second: the panel runs in
- * its 120 Hz mode, whatever is put into the framebuffer 60 times a second. The two counters
- * count although the register that enables them reads 0; the line counter goes from 0 to 2431,
- * 429 lines in 1.47 ms. (The first clock is found off again by the next kernel.)
- */
-static struct block dispcc = { "dispcc", 0x0af00000, 0x2000 };          /* dt: clock-controller@af00000 */
-static struct block disp_intf = { "intf1", 0x0ae36000, 0x300 };         /* dt: mdss_dsi0's mdp_intf_base */
-#define GCC_DISP_AHB_CBCR       0x27004
-#define DISPCC_MDSS_CORE_GDSCR  0x1004          /* dt: disp_cc_mdss_core_gdsc */
-#define DISPCC_MDSS_PCLK0_CBCR  0x1010
-#define DISPCC_MDSS_MDP_CBCR    0x1014
-#define DISPCC_MDSS_AHB_CBCR    0x1050
-#define INTF_TIMING_ENGINE_EN   0x000
-#define INTF_HSYNC_CTL          0x008           /* clocks a line << 16 | of which the pulse */
-#define INTF_VSYNC_PERIOD       0x00c           /* clocks a frame */
-#define INTF_DISPLAY_V_START    0x01c           /* clocks before the first line shown, and */
-#define INTF_DISPLAY_V_END      0x024           /* ... up to the last */
-#define INTF_DISPLAY_HCTL       0x03c
-#define INTF_FRAME_LINE_COUNT_EN 0x0a8
-#define INTF_FRAME_COUNT        0x0ac
-#define INTF_LINE_COUNT         0x0b0
-
-static void
-display_probe(void)
-{
-	uint32_t saved_fine = fine, line, frame, shown, counting, frames[2], lines[2], bus;
-	uint64_t times[2];
-
-	step = newest_step = 0;
-	fine = 1;
-	announce("the display: has its clock controller its bus clock (gcc 0x127004; GCC answers always)");
-	if (get(&gcc, "disp_ahb_cbcr", GCC_DISP_AHB_CBCR) & CBCR_OFF) {
-		announce("turn the bus clock of the display's clock controller on (gcc 0x127004 bit 0: THE ONE WRITE)");
-		put(&gcc, "disp_ahb_cbcr", GCC_DISP_AHB_CBCR, rd(gcc.base + GCC_DISP_AHB_CBCR) | CBCR_ENABLE);
-		sleep_ms(10);
-	}
-	/*
-	 * Turned on, the register still says the clock is off (seen: 0x8000000b). Its bit 1 is
-	 * set as the firmware left it: the clock is gated by the hardware itself while nobody
-	 * talks to the block, and that is what "off" then means. Linux turns the clock on the same
-	 * way, never looks at this bit and reads the clock controller next; so does this, if the
-	 * clock is at least asked for.
-	 */
-	if (!(get(&gcc, "disp_ahb_cbcr", GCC_DISP_AHB_CBCR) & CBCR_ENABLE)) {
-		printf("adreno: 0: the display's clock controller has no bus clock, and does not get one: nothing more is read\n");
-		goto out;
-	}
-	announce("the display block's power switch and clocks, in its clock controller (0xaf00000: NOT READ BEFORE)");
-	get(&dispcc, "mdss_mdp_cbcr", DISPCC_MDSS_MDP_CBCR);
-	get(&dispcc, "mdss_pclk0_cbcr", DISPCC_MDSS_PCLK0_CBCR);
-	if (!(get(&dispcc, "mdss_core_gdscr", DISPCC_MDSS_CORE_GDSCR) & GDSC_POWER_ON)) {
-		printf("adreno: 0: the display block is without power: nothing more is read\n");
-		goto out;
-	}
-	bus = get(&dispcc, "mdss_ahb_cbcr", DISPCC_MDSS_AHB_CBCR);
-	if (bus & CBCR_OFF) {
-		/* (seen: the power switch on, the display's own clock and the pixel clock running, this one off: 0x80000000) */
-		announce("turn the bus clock of the display block's registers on (dispcc 0xaf01050 bit 0: THE ONE WRITE THERE)");
-		put(&dispcc, "mdss_ahb_cbcr", DISPCC_MDSS_AHB_CBCR, bus | CBCR_ENABLE);
-		sleep_ms(10);
-		bus = get(&dispcc, "mdss_ahb_cbcr", DISPCC_MDSS_AHB_CBCR);
-	}
-	if (bus & CBCR_OFF) {
-		/* (Linux waits for this bit to go, and gives up if it does not: there is no clock to read the block with) */
-		printf("adreno: 0: the bus clock of the display block's registers does not run (%#x): nothing more is read\n", bus);
-		goto out;
-	}
-	announce("the timing of the interface the panel hangs on (0xae36000: NOT READ BEFORE)");
-	get(&disp_intf, "timing_engine_en", INTF_TIMING_ENGINE_EN);
-	line = get(&disp_intf, "hsync_ctl", INTF_HSYNC_CTL) >> 16;
-	frame = get(&disp_intf, "vsync_period", INTF_VSYNC_PERIOD);
-	shown = get(&disp_intf, "display_v_end", INTF_DISPLAY_V_END) - get(&disp_intf, "display_v_start", INTF_DISPLAY_V_START);
-	get(&disp_intf, "display_hctl", INTF_DISPLAY_HCTL);
-	counting = get(&disp_intf, "frame_line_count_en", INTF_FRAME_LINE_COUNT_EN);
-	frames[0] = get(&disp_intf, "frame_count", INTF_FRAME_COUNT);
-	lines[0] = get(&disp_intf, "line_count", INTF_LINE_COUNT);
-	/* the two counters together, twice, a second apart by our own clock */
-	quiet = true;
-	for (int i = 0; i < 2; i++) {
-		frames[i] = rd(disp_intf.base + INTF_FRAME_COUNT);
-		lines[i] = rd(disp_intf.base + INTF_LINE_COUNT);
-		absolutetime_to_nanoseconds(mach_absolute_time(), &times[i]);
-		if (rd(disp_intf.base + INTF_FRAME_COUNT) != frames[i]) {
-			i--;                            /* (a frame began between the two reads: once more) */
-			continue;
-		}
-		if (i == 0) {
-			sleep_ms(1000);
-		}
-	}
-	quiet = false;
-	if (line != 0) {
-		printf("adreno: 0: THE DISPLAY: %u lines a frame, of which %u shown, %u clocks a line (the device tree's timing "
-		    "for 120 frames a second has 2432 lines; for 60, about twice that)\n", frame / line, (shown + 1) / line, line);
-	}
-	printf("adreno: 0: the interface's counters (frame_line_count_en %#x): frame %u line %u, then frame %u line %u %llu us "
-	    "later\n", counting, frames[0], lines[0], frames[1], lines[1], (times[1] - times[0]) / 1000);
-	if (line != 0 && frame >= line && frames[1] != frames[0] && times[1] > times[0]) {
-		/* in thousandths of a frame a second: the frames gone by, and the part of one that the lines say */
-		uint64_t per_frame = frame / line;
-		uint64_t gone = (uint64_t)(frames[1] - frames[0]) * per_frame + lines[1] - lines[0];
-		uint64_t rate = gone * 1000000000ull / per_frame * 1000 / (times[1] - times[0]);
-
-		printf("adreno: 0: THE PANEL IS SENT %llu.%03llu FRAMES A SECOND (%llu lines in that time)\n", rate / 1000, rate % 1000,
-		    gone);
-	}
-	/* where the scan is, read eight times a millisecond and a bit apart: how fast it goes down the panel */
-	for (int i = 0; i < 8; i++) {
-		uint64_t nanos;
-
-		absolutetime_to_nanoseconds(mach_absolute_time(), &nanos);
-		printf("adreno: 0: the scan: at %llu us line %u of frame %u\n", nanos / 1000 % 1000000, rd(disp_intf.base + INTF_LINE_COUNT),
-		    rd(disp_intf.base + INTF_FRAME_COUNT));
-		sleep_us(1300);
-	}
-out:
-	fine = saved_fine;
-	newest_step = 0;
-}
-
 /*
  * Boot-arg gpu=1: is this the phone, and is its GPU's firmware in the small image? Then the
- * GPU is started and kept for the system to draw with, which is what
- * "adreno=21 adreno_skip=0x1c00 adreno_pause=0 adreno_keep=1" asks for at length: the steps
+ * GPU is started and kept for the system to draw with, with
  * that only look (10 to 12) left out on HK, no pauses, no watch. UMI keeps those steps
  * for its validated cold-boot SCM/PAS setup. Anywhere else -- QEMU, whose machine
  * has its peripherals elsewhere -- not one register of the above is touched.
@@ -6271,9 +6035,6 @@ hakios_adreno_init(void)
 	uint32_t only = 0, done = 0, failed = 0, keep = 0;
 	bool by_itself = false;
 
-	if (PE_parse_boot_argn("display_probe", &only, sizeof(only)) && only) {
-		display_probe();
-	}
 	if (!PE_parse_boot_argn("adreno", &last_step, sizeof(last_step))) {
 		if (!(PE_parse_boot_argn("gpu", &only, sizeof(only)) && only) || !start_by_itself()) {
 			return;
@@ -6289,13 +6050,7 @@ hakios_adreno_init(void)
 	if (!gpu_profile_known && !gpu_profile_select()) {
 		return;
 	}
-	PE_parse_boot_argn("adreno_skip", &skip_steps, sizeof(skip_steps));
-	if (PE_parse_boot_argn("adreno_only", &only, sizeof(only)) && only > 0 && only <= STEPS) {
-		last_step = only;
-		skip_steps = ~(1u << only);
-	}
 	PE_parse_boot_argn("adreno_pause", &pause_ms, sizeof(pause_ms));
-	PE_parse_boot_argn("adreno_fine", &fine, sizeof(fine));
 	if (hakios_gpu_fixes() != 0) {
 		/* (read here, with interrupts on: hakios_adreno_quiesce() only looks at the value) */
 		printf("adreno: gpu_fixes=%#x: upstream's review fixes of the GPU driver on (see hakios_gpu_fixes())\n",
@@ -6307,12 +6062,11 @@ hakios_adreno_init(void)
 	if (last_step > STEPS) {
 		last_step = STEPS;
 	}
-	PE_parse_boot_argn("adreno_watch", &watch_seconds, sizeof(watch_seconds));
 	for (newest_step = last_step; newest_step > 0 && (skip_steps & 1u << newest_step); newest_step--) {
 	}
 
-	printf("adreno: steps up to %u, without those in mask %#x; step %u is the new one and waits %u ms %s\n", last_step,
-	    skip_steps, newest_step, pause_ms, fine ? "before every access" : "after each announcement");
+	printf("adreno: steps up to %u, without those in mask %#x; step %u is the new one and waits %u ms after each announcement\n", last_step,
+	    skip_steps, newest_step, pause_ms);
 	for (step = 1; step <= last_step; step++) {
 		if (skip_steps & 1u << step) {
 			continue;

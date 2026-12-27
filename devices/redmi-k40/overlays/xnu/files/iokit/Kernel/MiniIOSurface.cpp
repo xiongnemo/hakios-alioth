@@ -198,17 +198,13 @@ static uint32_t         gSurfacesNotKept[2];    /* memory not kept: somebody els
 static IOLock *         gSurfaceKeptLock;
 static thread_call_t    gSurfaceClearing;
 static uint32_t         gSurfacesGivenAgain;    /* for MiniIOSurfaceCost() */
-/* boot-arg surf_clear=0: kept memory is given out as it is (to see what the clearing costs; a surface is then not all zeroes) */
-static TUNABLE(uint32_t, gSurfaceClear, "surf_clear", 1);
-/* (the K40's, 11-16) boot-arg surf_wrap=0: surfaces around a client's pictures refused, as before methodWrapClientImage */
-static TUNABLE(uint32_t, gSurfaceWrap, "surf_wrap", 1);
 /* (12-04) boot-arg surf_events=1: IOSurface shared events (selectors 36..42, 45); 0, the default: refused, as before */
 static TUNABLE(uint32_t, gSurfaceEvents, "surf_events", 0);
 
 void
 MiniIOSurfaceClearKept(void)
 {
-	if (gSurfaceKeptLock == NULL || !gSurfaceClear) {
+	if (gSurfaceKeptLock == NULL) {
 		return;
 	}
 	IOLockLock(gSurfaceKeptLock);
@@ -321,7 +317,7 @@ surfaceMemory(vm_size_t bytes)
 		gSurfacesGivenAgain += memory != NULL;
 		IOLockUnlock(gSurfaceKeptLock);
 		if (memory != NULL && !clear) {
-			bzero(memory->getBytesNoCopy(), gSurfaceClear ? bytes : PAGE_SIZE);
+			bzero(memory->getBytesNoCopy(), bytes);
 		}
 	}
 	if (memory == NULL) {
@@ -405,12 +401,10 @@ surfaceMemoryBack(IOBufferMemoryDescriptor * memory)
 			evicted->release();
 		}
 		if (memory == NULL) {
-			if (gSurfaceClear) {
-				AbsoluteTime deadline;
+			AbsoluteTime deadline;
 
-				clock_interval_to_deadline(SURFACE_CLEAR_MS, kMillisecondScale, &deadline);
-				thread_call_enter_delayed(gSurfaceClearing, deadline);
-			}
+			clock_interval_to_deadline(SURFACE_CLEAR_MS, kMillisecondScale, &deadline);
+			thread_call_enter_delayed(gSurfaceClearing, deadline);
 			return;
 		}
 	}
@@ -1636,7 +1630,7 @@ IOSurfaceRootUserClient::methodWrapClientImage(IOExternalMethodArguments * args)
 	IOLockLock(gSurfaceLock);
 	/*
 	 * (11-22, WEEK-1121 E6) marked as a client's picture: the pixels are a CGImage's, which does not change once made,
-	 * so the render server (eagl.c, gl_wrap_once=1) may copy it once and stop adding it up every frame
+	 * so the render server (eagl.c) may copy it once and stop adding it up every frame
 	 * (surface_changed: ~7 % of CoreAnimation's display thread in home flicks, census c6). Read with
 	 * IOSurfaceCopyValue(surface, "HakiosWrapped").
 	 */
@@ -1832,7 +1826,7 @@ IOSurfaceRootUserClient::methodSetValue(IOExternalMethodArguments * args, const 
 		ret = kIOReturnNotFound;
 	} else if (named != NULL && named->isEqualTo("HakiosGPUDrawn")) {
 		/*
-		 * (11-19, eagl.c gl_drawn_seed=1) "a GPU has drawn the pixels": the seed moves, as a lock would move it, and
+		 * (11-19, eagl.c) "a GPU has drawn the pixels": the seed moves, as a lock would move it, and
 		 * the move is counted as a GPU's (drawn_moves), which hakios.gpu.cpp's cache pass leaves out -- no processor
 		 * wrote them. Not kept as a value (a new number every time; nobody reads it back).
 		 */
@@ -2309,10 +2303,7 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	case kSurfaceMethodCreate:
 		return methodCreate(args);
 	case kSurfaceMethodWrapClientImage:
-		if (gSurfaceWrap) {
-			return methodWrapClientImage(args);
-		}
-		break;
+		return methodWrapClientImage(args);
 	case kSurfaceMethodLookup:
 		return methodLookup(args);
 	case kSurfaceMethodLookupFromPort:
