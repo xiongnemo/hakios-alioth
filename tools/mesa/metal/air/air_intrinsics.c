@@ -24,7 +24,20 @@
 #include <string.h>
 
 #include "nir_builtin_builder.h"
+#include "nir_format_convert.h"
 #include "util/u_math.h"
+
+/* air.{pack,unpack}.unorm4x8.srgb: the sRGB curve on the three colours of V, its
+ * alpha as it is (pack_float_to_srgb_unorm4x8 and unpack_unorm4x8_srgb_to_float) */
+static nir_def *
+air_srgb_rgb(struct air_ctx *c, nir_def *v, bool encode)
+{
+   nir_def *rgb = nir_trim_vector(&c->b, v, 3);
+   rgb = encode ? nir_format_linear_to_srgb(&c->b, nir_fsat(&c->b, rgb))
+                : nir_format_srgb_to_linear(&c->b, rgb);
+   return nir_vec4(&c->b, nir_channel(&c->b, rgb, 0), nir_channel(&c->b, rgb, 1),
+                   nir_channel(&c->b, rgb, 2), nir_channel(&c->b, v, 3));
+}
 
 /* the dot-separated parts of an air.* name, after "air." */
 #define AIR_MAX_PARTS 8
@@ -821,7 +834,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       else if (!strcmp(n->part[1], "snorm2x16"))
          r = nir_pack_snorm_2x16(&c->b, v);
       else if (!strcmp(n->part[1], "unorm4x8"))
-         r = nir_pack_unorm_4x8(&c->b, v);
+         r = nir_pack_unorm_4x8(&c->b, n->num >= 3 && !strcmp(n->part[2], "srgb") ? air_srgb_rgb(c, v, true) : v);
       else if (!strcmp(n->part[1], "snorm4x8"))
          r = nir_pack_snorm_4x8(&c->b, v);
       else {
@@ -1027,6 +1040,8 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
        * into four extract_u8 and a divide.
        */
       r = nir_unpack_unorm_4x8(&c->b, a[0]);
+      if (n->num >= 3 && !strcmp(n->part[2], "srgb"))
+         r = air_srgb_rgb(c, r, false);
       if (air_nir_bit_size(c, in->base.type) == 16)
          r = nir_f2f16(&c->b, r);
    } else if (!strcmp(op, "unpack") && n->num >= 2 &&
@@ -1281,7 +1296,7 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
    }
 
    nir_atomic_op aop;
-   if (!strcmp(op, "add")) aop = nir_atomic_op_iadd;
+   if (!strcmp(op, "add") || !strcmp(op, "sub")) aop = nir_atomic_op_iadd;
    else if (!strcmp(op, "min")) aop = is_signed ? nir_atomic_op_imin : nir_atomic_op_umin;
    else if (!strcmp(op, "max")) aop = is_signed ? nir_atomic_op_imax : nir_atomic_op_umax;
    else if (!strcmp(op, "and")) aop = nir_atomic_op_iand;
@@ -1293,6 +1308,8 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
    nir_def *v = air_get_ssa(c, in->operands[2]);
    if (!v)
       return false;
+   if (!strcmp(op, "sub"))
+      v = nir_ineg(&c->b, v);
    nir_def *r;
    if (shared) {
       r = nir_shared_atomic(&c->b, v->bit_size, off, v, .atomic_op = aop);
@@ -2008,6 +2025,78 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       air_set(c, &in->base, air_val_ssa(c, nir_fabs(&c->b, a)));
       return true;
    }
+   /* LLVM's minimum and maximum, which a later Metal compiler writes where an earlier wrote a compare
+    * and a select (iOS 27.2's stroke_arc_instanced_vert_*: llvm.umax.i32(n, 1)); scalars and vectors alike */
+   static const struct { const char *prefix; nir_op op; } minmax[] = {
+      { "llvm.umax.", nir_op_umax }, { "llvm.umin.", nir_op_umin },
+      { "llvm.smax.", nir_op_imax }, { "llvm.smin.", nir_op_imin },
+      { "llvm.maxnum.", nir_op_fmax }, { "llvm.minnum.", nir_op_fmin },
+   };
+   for (unsigned i = 0; i < sizeof(minmax) / sizeof(minmax[0]); i++) {
+      if (!strncmp(name, minmax[i].prefix, strlen(minmax[i].prefix))) {
+         nir_def *a = air_get_ssa(c, in->operands[1]);
+         nir_def *b = air_get_ssa(c, in->operands[2]);
+         if (!a || !b)
+            return false;
+         air_set(c, &in->base, air_val_ssa(c, nir_build_alu2(&c->b, minmax[i].op, a, b)));
+         return true;
+      }
+   }
+   if (!strncmp(name, "llvm.abs.", 9)) {     /* (its second operand: whether INT_MIN is undefined) */
+      nir_def *a = air_get_ssa(c, in->operands[1]);
+      if (!a)
+         return false;
+      air_set(c, &in->base, air_val_ssa(c, nir_iabs(&c->b, a)));
+      return true;
+   }
+   if (!strncmp(name, "llvm.bitreverse.", 16)) {
+      nir_def *a = air_get_ssa(c, in->operands[1]);
+      if (!a)
+         return false;
+      if (a->bit_size > 32)
+         return air_error(c, "intrinsic: %s", name);
+      nir_def *r = nir_bitfield_reverse(&c->b, nir_u2u32(&c->b, a));
+      if (a->bit_size < 32)
+         r = nir_u2uN(&c->b, nir_ushr_imm(&c->b, r, 32 - a->bit_size), a->bit_size);
+      air_set(c, &in->base, air_val_ssa(c, r));
+      return true;
+   }
+   /* llvm.usub.sat, llvm.uadd.sat: stop at nought and at all ones */
+   if (!strncmp(name, "llvm.usub.sat.", 14) || !strncmp(name, "llvm.uadd.sat.", 14)) {
+      nir_def *a = air_get_ssa(c, in->operands[1]);
+      nir_def *b = air_get_ssa(c, in->operands[2]);
+      if (!a || !b)
+         return false;
+      nir_def *r;
+      if (name[6] == 's') {
+         r = nir_isub(&c->b, a, nir_umin(&c->b, a, b));
+      } else {
+         r = nir_iadd(&c->b, a, nir_umin(&c->b, nir_inot(&c->b, a), b));
+      }
+      air_set(c, &in->base, air_val_ssa(c, r));
+      return true;
+   }
+   /* llvm.fshl(a, b, n): the high half of a:b shifted left by n modulo the
+    * width; llvm.fshr: the low half of it shifted right */
+   if (!strncmp(name, "llvm.fshl.", 10) || !strncmp(name, "llvm.fshr.", 10)) {
+      nir_def *a = air_get_ssa(c, in->operands[1]);
+      nir_def *b = air_get_ssa(c, in->operands[2]);
+      nir_def *s = air_get_ssa(c, in->operands[3]);
+      if (!a || !b || !s)
+         return false;
+      if (a->bit_size != 32 && a->bit_size != 16)
+         return air_error(c, "intrinsic: %s", name);
+      bool left = name[8] == 'l';
+      unsigned bits = a->bit_size;
+      nir_def *n = nir_iand_imm(&c->b, nir_u2u32(&c->b, s), bits - 1);
+      nir_def *m = nir_isub(&c->b, nir_imm_int(&c->b, bits), n);
+      nir_def *r = left ? nir_ior(&c->b, nir_ishl(&c->b, a, n), nir_ushr(&c->b, b, m))
+                        : nir_ior(&c->b, nir_ishl(&c->b, a, m), nir_ushr(&c->b, b, n));
+      /* (NIR's shifts count modulo the width: by all of it is by none) */
+      r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, n, 0), left ? a : b, r);
+      air_set(c, &in->base, air_val_ssa(c, r));
+      return true;
+   }
    if (!strcmp(name, "llvm.trap"))
       return air_error(c, "intrinsic: llvm.trap");
    return air_error(c, "intrinsic: %s", name);
@@ -2628,6 +2717,12 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       return air_error(c, "intrinsic: air.%s from a cube texture bound for sampling (a cube is read as a read-only "
                           "image only: a texturecube<T, access::read> argument)", n->part[0]);
 
+   /* a level query names no layer: every one has the same levels */
+   if (!strcmp(t.op, "lod")) {
+      ncoord -= t.is_array;
+      t.is_array = false;
+   }
+
    /* sample, gather, read: a texture instruction, or an image load */
    nir_def *coord = tex_coord_and_layer(c, in, &t, n, &arg, ncoord);
    if (!coord)
@@ -2809,6 +2904,13 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
          srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_offset,
                                        .src = nir_src_for_ssa(nir_u2u32(&c->b, offset)) };
       op = nir_texop_tg4;
+   } else if (!strcmp(t.op, "lod")) {
+      /* calculate_clamped_lod and calculate_unclamped_lod: the two components
+       * of NIR's query, picked below (it was taken for a read, whose picture
+       * the shader then used as a level) */
+      op = nir_texop_lod;
+      dest_type = nir_type_float32;
+      dest_bits = 32;
    } else {
       /* read: a fetch by integer coordinate, with a level or a sample. Neither
        * has to be a constant -- read_texture_2d_ms is called with a computed
@@ -2871,6 +2973,12 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    nir_builder_instr_insert(&c->b, &tex_instr->instr);
 
    nir_def *res = &tex_instr->def;
+   if (op == nir_texop_lod) {
+      res = nir_channel(&c->b, res, strstr(n->part[0], "unclamped") != NULL);
+      if (value_type->kind == AIR_TYPE_HALF)
+         res = nir_f2f16(&c->b, res);
+      nir_comps = 1;
+   }
    unsigned want = air_nir_components(value_type);
    if (want < nir_comps)
       res = nir_trim_vector(&c->b, res, want);

@@ -3689,9 +3689,10 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
     * outputs_written before it would add planes of its own; the library enables the
     * planes in the rasterizer (clip_plane_enable), without which fd6 ignores them.
     */
-   if (location == VARYING_SLOT_CLIP_DIST0 && t->kind == AIR_TYPE_ARRAY && t->elem &&
-       t->elem->kind == AIR_TYPE_FLOAT && t->count >= 1 && t->count <= 8) {
-      unsigned n = (unsigned)t->count;
+   if (location == VARYING_SLOT_CLIP_DIST0 &&
+       (t->kind == AIR_TYPE_FLOAT ||      /* one plane, `float d [[clip_distance]]`: no array around it */
+        (t->kind == AIR_TYPE_ARRAY && t->elem && t->elem->kind == AIR_TYPE_FLOAT && t->count >= 1 && t->count <= 8))) {
+      unsigned n = t->kind == AIR_TYPE_FLOAT ? 1 : (unsigned)t->count;
       nir_variable *var = nir_variable_create(c->nir, nir_var_shader_out,
                                               glsl_array_type(glsl_float_type(), n, 0),
                                               name ? name : "clip_distance");
