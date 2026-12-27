@@ -77,9 +77,8 @@ say(const char *format, ...)
  * The phone's one SIM slot, EMPTY -- what CommCenter says of an iPhone with no SIM in it (round 42: with no
  * subscription at all, About has no SIM section and so no IMEI row, though the IMEI was given). Slot 1, SIM not
  * present, not good; the preferred one for data and voice as the only one. The UUID is a constant of ours, nothing of
- * the phone's. Boot-arg tel_noslot=1: none (round 42's behaviour).
+ * the phone's.
  */
-static BOOL no_slot;
 
 static id
 slot_context(void)
@@ -380,9 +379,9 @@ block_classes(Protocol *proto, SEL selector, unsigned which, const char **whole)
 			[call retainArguments];
 			gave = value != nil;
 			[call setArgument:&value atIndex:(NSInteger)i];
-		} else if (!no_slot && ([cls isEqualToString:@"CTXPCServiceSubscriptionContext"] ||
+		} else if ([cls isEqualToString:@"CTXPCServiceSubscriptionContext"] ||
 		    [cls isEqualToString:@"CTXPCServiceSubscriptionInfo"] || [cls isEqualToString:@"CTXPCContexts"] ||
-		    ([cls isEqualToString:@"NSString"] && [name hasPrefix:@"getSIMStatus:"]))) {
+		    ([cls isEqualToString:@"NSString"] && [name hasPrefix:@"getSIMStatus:"])) {
 			keep = [cls isEqualToString:@"CTXPCServiceSubscriptionInfo"] ? slot_info() :
 			    [cls isEqualToString:@"CTXPCContexts"] ? slot_contexts() :
 			    [cls isEqualToString:@"NSString"] ? @"kCTSIMSupportSIMStatusNotInserted" : slot_context();
@@ -724,12 +723,11 @@ main(void)
 			char args[1024] = "";
 			size_t n = sizeof(args) - 1;
 
-			no_slot = sysctlbyname("kern.bootargs", args, &n, NULL, 0) == 0 && strstr(args, "tel_noslot=1") != NULL;
-			if (strstr(args, "tel_old=1") != NULL) {
+			if (sysctlbyname("kern.bootargs", args, &n, NULL, 0) == 0 && strstr(args, "tel_old=1") != NULL) {
 				old_service();
 			}
 		}
-		say("hk_telephony: the SIM slot: %s\n", no_slot ? "none said (tel_noslot=1)" : "one, slot 1, EMPTY (no SIM)");
+		say("hk_telephony: the SIM slot: one, slot 1, EMPTY (no SIM)\n");
 		listener = mach_listener(@"com.apple.commcenter.coretelephony.xpc");
 		if (listener == nil) {
 			say("hk_telephony: NSXPCListener has no initWithMachServiceName: here\n");

@@ -15,8 +15,7 @@
  * eligible to store FP library, skipping"). This port's kept data volume is HFS+ (it cannot write APFS).
  *
  * Here that one question is answered yes also for the volume mounted at /private/var when it is HFS+, local and
- * writable -- the kept data volume; any other volume (a USB disk, a disk image) gets Apple's answer. fpd_hfs=0: as
- * before.
+ * writable -- the kept data volume; any other volume (a USB disk, a disk image) gets Apple's answer.
  */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -29,7 +28,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mount.h>
-#include <sys/sysctl.h>
 #include <unistd.h>
 
 static void
@@ -58,23 +56,6 @@ say(const char *format, ...)
 		(void)write(f, line, (size_t)k);
 		close(f);
 	}
-}
-
-static bool
-boot_arg_on(const char *name, bool otherwise)
-{
-	char args[1100] = "";
-	size_t n = sizeof(args) - 1, len = strlen(name);
-
-	if (sysctlbyname("kern.bootargs", args, &n, NULL, 0) != 0) {
-		return otherwise;
-	}
-	for (char *p = strstr(args, name); p != NULL; p = strstr(p + 1, name)) {
-		if ((p == args || p[-1] == ' ') && p[len] == '=') {
-			return p[len + 1] != '0';
-		}
-	}
-	return otherwise;
 }
 
 static BOOL (*apple_eligible)(id, SEL, const struct statfs *);
@@ -127,7 +108,7 @@ install(void)
 		return true;
 	}
 	apple_eligible = (BOOL (*)(id, SEL, const struct statfs *))method_setImplementation(m, (IMP)eligible);
-	say("fpd_hfs: the kept HFS+ data volume can hold the file provider library (fpd_hfs=0: as before)\n");
+	say("fpd_hfs: the kept HFS+ data volume can hold the file provider library\n");
 	return true;
 }
 
@@ -142,7 +123,7 @@ __attribute__((constructor))
 static void
 fpd_init(void)
 {
-	if (strcmp(getprogname(), "fileproviderd") != 0 || !boot_arg_on("fpd_hfs", true)) {
+	if (strcmp(getprogname(), "fileproviderd") != 0) {
 		return;
 	}
 	if (!install()) {

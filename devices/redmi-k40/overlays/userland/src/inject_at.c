@@ -7,9 +7,9 @@
  * (IOHIDUserDeviceCreate). This kernel has no IOHIDResource, so there is no such device: assistivetouchd says
  * "_homeButtonUserDevice expectedly nil. Need to call warm" and nothing happens (runs 141613, 142232).
  *
- * With boot-arg at_home=1, while that device is nil, the press goes where `rwtouch button home` sends it and where it
+ * While that device is nil, the press goes where `rwtouch button home` sends it and where it
  * works: /dev/hakios-touch, HAKIOS_BUTTON_HOME down and up (the node is 0666: bsd/dev/hakios.input.c). Where the device
- * exists, and without the boot-arg, the method is left as it is.
+ * exists, the method is left as it is.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -19,7 +19,6 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include "hakios.input.h"
@@ -27,23 +26,6 @@
 typedef void (*dispatch_imp)(id, SEL, bool);
 static dispatch_imp original_dispatch;
 static Ivar device_ivar;
-
-static bool
-boot_arg_on(const char *name, bool otherwise)
-{
-	char args[1100] = "";
-	size_t n = sizeof(args) - 1, len = strlen(name);
-
-	if (sysctlbyname("kern.bootargs", args, &n, NULL, 0) != 0) {
-		return otherwise;
-	}
-	for (char *p = strstr(args, name); p != NULL; p = strstr(p + 1, name)) {
-		if ((p == args || p[-1] == ' ') && p[len] == '=') {
-			return p[len + 1] != '0';
-		}
-	}
-	return otherwise;                       /* (2026-11-26, 精简) absent: the caller's default */
-}
 
 static void
 home_dispatch(id self, SEL _cmd, bool down)
@@ -106,9 +88,6 @@ __attribute__((constructor))
 static void
 at_init(void)
 {
-	if (!boot_arg_on("at_home", true)) {
-		return;
-	}
 	if (!install()) {
 		/* (called at once for every image already there, then for each one loaded later) */
 		_dyld_register_func_for_add_image(image_added);

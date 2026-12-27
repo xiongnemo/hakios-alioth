@@ -849,32 +849,15 @@ text_of(id object)
  * The dimming itself is right and stays: two draws of a flat black at 11.4 per cent, which is the
  * shadow one expects to see. Only the wash is left out, because a wash of a colour that is not the
  * wallpaper's is worse than no wash at all. When something here can give PaperBoardUI a real
- * picture of the wallpaper, this hook is what should go -- and until then switcher_wallpaper=1
- * among the boot-args puts it back as iOS asks for it, so that whoever works on the wallpaper can
- * see at once whether their picture arrives, without rebuilding an image to find out.
+ * picture of the wallpaper, this hook can go.
  */
-static void (*original_switcher_wallpaper_overlay)(id self, SEL selector);
-
 static void
-switcher_wallpaper_overlay(id self, SEL selector)
+switcher_wallpaper_overlay(__unused id self, __unused SEL selector)
 {
-	static int wanted = -1;         /* boot-arg switcher_wallpaper=1: have it back, placeholder and all */
 	static unsigned told;
 
-	if (wanted < 0) {
-		char args[1024] = "";
-		size_t size = sizeof(args) - 1;
-		const char *at;
-
-		wanted = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
-		    (at = strstr(args, "switcher_wallpaper=1")) != NULL && (at == args || at[-1] == ' ');
-	}
 	if (told++ == 0) {
-		say("hakios: the switcher's wash of wallpaper is %s\n", wanted ?
-		    "drawn as iOS asks (switcher_wallpaper=1)" : "left out: there is no picture of the wallpaper for it");
-	}
-	if (wanted) {
-		original_switcher_wallpaper_overlay(self, selector);
+		say("hakios: the switcher's wash is left out: there is no picture of the wallpaper for it\n");
 	}
 }
 
@@ -1164,85 +1147,6 @@ switcher(void)
 }
 
 /*
- * Control Center's glyphs whole from its first frames. Its modules and their parts fade in as it
- * comes down: opacity animations, mostly springs that take up to a second to settle at 1. While a
- * layer's opacity is below 1, the window server's OpenGL ES renderer draws the vibrant glyphs in it
- * from a flattened copy that lacks the strokes composited against what is behind them, and draws them
- * whole only at full opacity: the strokes of the media controls, orientation lock, screen mirroring
- * and Focus came in only when the springs had settled, at the end of the presentation. (On an iPhone
- * they are whole all along.) So in Control Center's window an opacity animation is replaced with an
- * eased-out fade of cc_fade=MS between the same values: the modules still fade in and out, and are at
- * full opacity, glyphs whole, after a few frames. Off by default (iOS's own animations stay as they
- * are; the real fix belongs in the drawing, not in the animations): a workaround, for checks only.
- */
-#define CC_FADE_MS      0
-static void (*original_add_animation_cc)(id self, SEL selector, id animation, id key);
-static double cc_fade_s = CC_FADE_MS / 1000.0;
-static unsigned cc_fades;
-
-static bool
-in_control_center(id layer)
-{
-	for (int depth = 0; layer != NULL && depth < 64; depth++) {
-		id delegate = SEND(id, layer, "delegate");
-
-		if (delegate != NULL && strcmp(object_getClassName(delegate), "SBControlCenterWindow") == 0) {
-			return true;
-		}
-		layer = SEND(id, layer, "superlayer");
-	}
-	return false;
-}
-
-static void
-add_animation_cc(id self, SEL selector, id animation, id key)
-{
-	Class basic = objc_getClass("CABasicAnimation");
-	id path = animation != NULL && class_respondsToSelector(object_getClass(animation), sel_registerName("keyPath")) ?
-	    SEND(id, animation, "keyPath") : NULL;
-
-	if (path != NULL && strcmp(text_of(path), "opacity") == 0 &&
-	    class_respondsToSelector(object_getClass(animation), sel_registerName("fromValue")) && in_control_center(self)) {
-		id fade = SEND1(id, basic, "animationWithKeyPath:", id, path);
-		id ease = SEND1(id, objc_getClass("CAMediaTimingFunction"), "functionWithName:", id,
-		    SEND1(id, objc_getClass("NSString"), "stringWithUTF8String:", const char *, "easeOut"));
-
-		SEND1(void, fade, "setFromValue:", id, SEND(id, animation, "fromValue"));
-		SEND1(void, fade, "setToValue:", id, SEND(id, animation, "toValue"));
-		SEND1(void, fade, "setByValue:", id, SEND(id, animation, "byValue"));
-		SEND1(void, fade, "setAdditive:", BOOL, SEND(BOOL, animation, "isAdditive"));
-		SEND1(void, fade, "setBeginTime:", double, SEND(double, animation, "beginTime"));
-		SEND1(void, fade, "setFillMode:", id, SEND(id, animation, "fillMode"));
-		SEND1(void, fade, "setRemovedOnCompletion:", BOOL, SEND(BOOL, animation, "isRemovedOnCompletion"));
-		SEND1(void, fade, "setDelegate:", id, SEND(id, animation, "delegate"));
-		SEND1(void, fade, "setDuration:", double, cc_fade_s);
-		SEND1(void, fade, "setTimingFunction:", id, ease);
-		if (cc_fades++ < 3) {
-			say("hakios: Control Center: an opacity animation of %.3f s (%s) made a fade of %.3f s\n",
-			    SEND(double, animation, "duration"), object_getClassName(animation), cc_fade_s);
-		}
-		animation = fade;
-	}
-	original_add_animation_cc(self, selector, animation, key);
-}
-
-static void
-control_center_fades(const char *arguments)
-{
-	const char *setting = strstr(arguments, "cc_fade=");
-	Method add = class_getInstanceMethod(objc_getClass("CALayer"), sel_registerName("addAnimation:forKey:"));
-
-	if (setting != NULL) {
-		cc_fade_s = atof(setting + 8) / 1000.0;
-	}
-	if (cc_fade_s <= 0 || add == NULL) {
-		return;
-	}
-	original_add_animation_cc = (void (*)(id, SEL, id, id))method_getImplementation(add);
-	method_setImplementation(add, (IMP)add_animation_cc);
-}
-
-/*
  * Open the tweak loader of the package manager's prefix, when there is one. Nothing here depends on
  * it: without a prefix (or without ElleKit in it) the file is not there and this does nothing.
  */
@@ -1337,7 +1241,7 @@ hakios_springboard_init(void)
 	    (IMP)lock_long_press);
 	poster_switcher = replace_method("SBMainDisplayPolicyAggregator", "_allowsCapabilityPosterSwitcherWithExplanation:",
 	    0x1c507e0fcUL, (IMP)poster_switcher_allowed);
-	original_switcher_wallpaper_overlay = (void (*)(id, SEL))replace_method("SBAppSwitcherPageView",
+	(void)replace_method("SBAppSwitcherPageView",
 	    "_createOrDestroyWallpaperOverlayView", 0x1c4af7860UL, (IMP)switcher_wallpaper_overlay);
 	/*
 	 * Battery hooks on UIDevice: these are the methods every app and SpringBoard itself calls, so
@@ -1431,14 +1335,6 @@ hakios_springboard_init(void)
 			((void (*)(id, SEL, BOOL))objc_msgSend)(device, monitoring, YES);
 		}
 		watch_main_loop();
-		{
-			char arguments[1024] = "";
-			size_t size = sizeof(arguments) - 1;
-
-			if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
-				control_center_fades(arguments);
-			}
-		}
 		say("hakios: battery: SOC=%d%% battery=%d charger=%d charging=%d\n",
 		    sysctl_int("kern.hakios.battery_soc"), sysctl_int("kern.hakios.battery_present"),
 		    sysctl_int("kern.hakios.battery_charger_present"), sysctl_int("kern.hakios.battery_charging"));

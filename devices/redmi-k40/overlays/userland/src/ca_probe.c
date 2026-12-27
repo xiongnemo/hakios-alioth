@@ -8,12 +8,6 @@
  * its heartbeat, frame durations, packed current mode, the frame-interval ranges registered with it
  * and the server's frame interval.
  *
- * Boot-arg ca_poke=ADDR=VALUE[,ADDR=VALUE...]: writes VALUE -- a byte, or with a '.' in it a float --
- * at ADDR of QuartzCore's data, as the cache has it unslid, again and again for the first 30 s (so
- * that QuartzCore's own initialisation does not undo it): a debug switch of init_debug() is the byte
- * at 0x1e1f6b790 + the index of its name in the table at 0x1d5b57720, a value the float at
- * 0x1e1f6b670 + 4 * the index of its name in the table at 0x1d5b57be8.
- *
  * The addresses and offsets are those of iOS 16.5 (20F66) QuartzCore for arm64, found by disassembly
  * (work/wsl/qc-*.sh); with any other QuartzCore this says so and looks at nothing.
  */
@@ -53,36 +47,7 @@
 extern char **environ;
 static void (*say)(const char *format, ...);
 static intptr_t slide;
-static const char *pokes;
 static unsigned looks;
-
-static void
-poke_all(void)
-{
-	const char *at = pokes;
-
-	while (at != NULL && *at != 0 && *at != ' ') {
-		char *end;
-		uintptr_t address = (uintptr_t)strtoull(at, &end, 16);
-		const char *value;
-		size_t length;
-
-		if (*end != '=') {
-			return;
-		}
-		value = end + 1;
-		length = strcspn(value, ", ");
-		if (address >= 0x1dcf00000 && address < 0x1e2000000) {        /* QuartzCore's __DATA, __DATA_DIRTY */
-			if (memchr(value, '.', length) != NULL) {
-				*(volatile float *)(address + slide) = strtof(value, NULL);
-			} else {
-				*(volatile uint8_t *)(address + slide) = (uint8_t)strtoul(value, NULL, 0);
-			}
-		}
-		at = value + length;
-		at += *at == ',';
-	}
-}
 
 static void
 look_at_quartzcore(void)
@@ -191,21 +156,7 @@ probe(void *unused)
 	SEL running = sel_registerName("serverIfRunning"), displays = sel_registerName("displays");
 	id server = nil;
 
-	for (unsigned tenths = 0; tenths < 300; tenths++) {
-		if (server == nil && window_server != Nil) {
-			server = ((id (*)(Class, SEL))objc_msgSend)(window_server, running);
-		}
-		if (server != nil && pokes != NULL) {
-			poke_all();
-		}
-		if (tenths == 100 && looks != 0) {
-			break;
-		}
-		usleep(100000);
-	}
-	if (pokes != NULL) {
-		say("ca-probe: poked %s\n", pokes);
-	}
+	sleep(10);
 	for (unsigned look = 0; look < looks; look++) {
 		CFArrayRef list;
 
@@ -220,9 +171,6 @@ probe(void *unused)
 		}
 		if (list == NULL) {
 			say("ca-probe: no window server yet\n");
-		}
-		if (pokes != NULL && look < 6) {
-			poke_all();
 		}
 		sleep(5);
 	}
@@ -240,10 +188,7 @@ ca_probe_start(const char *arguments, void (*printer)(const char *format, ...))
 	if ((at = strstr(arguments, "ca_probe=")) != NULL) {
 		looks = (unsigned)strtoul(at + 9, NULL, 10);
 	}
-	if ((at = strstr(arguments, "ca_poke=")) != NULL) {
-		pokes = at + 8;
-	}
-	if (looks == 0 && pokes == NULL) {
+	if (looks == 0) {
 		return;
 	}
 	/* (CADevicePrefers60HzAPT is not exported: the slide is the shared cache's, QuartzCore's image's) */
@@ -265,8 +210,7 @@ ca_probe_start(const char *arguments, void (*printer)(const char *format, ...))
 		say("ca-probe: QuartzCore's tables are not where 20F66 has them: nothing done\n");
 		return;
 	}
-	say("ca-probe: QuartzCore slid by %#lx; %u looks%s%s\n", (long)slide, looks, pokes != NULL ? ", poking " : "",
-	    pokes != NULL ? pokes : "");
+	say("ca-probe: QuartzCore slid by %#lx; %u looks\n", (long)slide, looks);
 	pthread_create(&thread, NULL, probe, NULL);
 	pthread_detach(thread);
 }

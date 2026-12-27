@@ -27,9 +27,6 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <mach-o/dyld.h>
-#include <mach-o/loader.h>
-#include <mach/mach.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -914,87 +911,7 @@ trace_stream(struct h4_assembly *a, bool out, const uint8_t *p, size_t n)
 
 static struct h4_assembly from_host, from_controller;
 
-/*
- * Boot-arg bt_rpa=1 (bluetoothd only; 2026-11-30, runs 013507 and 021113): LE pairing failed with "Confirm Value
- * Failed" on every device. bluetoothd sets the controller's random address once (LE Set Random Address at its start:
- * its static random address), then connects with Own_Address_Type 1 (random) while its SMP computes the confirm with
- * a resolvable private address of its own that it never gives the controller (on Apple's controllers a vendor
- * command must do that; ours answers its one vendor command, fd48, "unknown"). tools/smp-c1.py: our Mconfirm is c1
- * with that RPA exactly; the peer sees the static address. So: just before an LE Create Connection with Own_Address_Type
- * 1 goes out, the address bluetoothd is connecting with -- the {type, address[6]} it fills in and logs as
- * "connectingAddress=" (16.5 20F66's bluetoothd: at 0x100855912, checked by the format string beside it) -- goes to the
- * controller first with LE Set Random Address. Its Command Complete reaches bluetoothd as an answer it did not ask for.
- */
-#define BLUETOOTHD_CONNECTING_ADDRESS   0x100855912ULL  /* {type, address[6]}, address lowest octet first? (see below) */
-#define BLUETOOTHD_CONNECTING_FORMAT    0x100701d2dULL  /* "Connecting with interval:%dms-%dms, ..." beside it */
-static int rpa_on = -1;
-static intptr_t rpa_slide;
-
-/*
- * (11-30 11:4x, run 112822) bluetoothd's own slide: the image whose header is MH_EXECUTE. _dyld_get_image_vmaddr_slide(0)
- * was not it (image 0 is not always the main executable here), so the check below read a random address: unmapped,
- * bluetoothd died of SIGSEGV (3 times in run 112822); mapped, the check failed and bt_rpa turned itself off without a
- * word ever reaching the kept log -- bt_rpa never did anything in any run. Memory is read with vm_read_overwrite now.
- */
-static intptr_t
-main_slide(void)
-{
-	for (uint32_t i = 0, n = _dyld_image_count(); i < n; i++) {
-		const struct mach_header *h = _dyld_get_image_header(i);
-
-		if (h != NULL && h->filetype == MH_EXECUTE) {
-			return _dyld_get_image_vmaddr_slide(i);
-		}
-	}
-	return 0;
-}
-
-static bool
-read_memory(uint64_t at, void *out, size_t size)
-{
-	vm_size_t got = 0;
-
-	return vm_read_overwrite(mach_task_self(), (vm_address_t)at, size, (vm_address_t)out, &got) == KERN_SUCCESS &&
-	    got == size;
-}
-
-static bool
-rpa(void)
-{
-	if (rpa_on < 0) {
-		char args[1100] = "";
-		size_t n = sizeof(args) - 1;
-
-		rpa_on = sysctlbyname("kern.bootargs", args, &n, NULL, 0) == 0 && strstr(args, "bt_rpa=1") != NULL &&
-		    strcmp(getprogname(), "bluetoothd") == 0;
-		if (rpa_on) {
-			char format[26] = "";
-
-			rpa_slide = main_slide();
-			if (!read_memory(BLUETOOTHD_CONNECTING_FORMAT + (uint64_t)rpa_slide, format, 25) ||
-			    strncmp(format, "Connecting with interval:", 25) != 0) {
-				say("bt_rpa=1: this bluetoothd is not 20F66's (no \"Connecting with\" at %#llx, slide %#lx): left alone\n",
-				    BLUETOOTHD_CONNECTING_FORMAT, (long)rpa_slide);
-				rpa_on = 0;
-			} else {
-				say("bt_rpa=1: the address bluetoothd connects with goes to the controller before each LE connection\n");
-			}
-		}
-	}
-	return rpa_on == 1;
-}
-
-/*
- * (11-30 11:1x, run 110206: bt_rpa never fired -- bluetoothd does not write a command as one whole 29-byte write.) The
- * H4 socket is a byte stream (umi_bluetooth.c: the kernel reassembles the host's packets itself), so with bt_rpa the
- * host's bytes are reassembled here and handed on a whole packet at a time: an incomplete packet's bytes are held
- * (and reported written) until the rest comes, which bluetoothd sends at once. LE Set Random Address then goes in
- * between two whole packets, just before the LE Create Connection, never inside one (inside one the kernel would
- * fault the stream). The sizes of bluetoothd's first 16 writes are said once: how it splits.
- */
-static struct h4_assembly rpa_host;
-static size_t rpa_sizes[16];
-static unsigned rpa_writes;
+static struct h4_assembly vsc_host;
 
 static bool
 write_all(int fd, const uint8_t *p, size_t n)
@@ -1016,12 +933,8 @@ write_all(int fd, const uint8_t *p, size_t n)
 	return true;
 }
 
-static bool rpa_command(uint8_t command[10]);
-
 /*
- * Boot-arg bt_vsc (bluetoothd only; on unless bt_vsc=0 since 2026-11-30 evening, after the owner's keyboard and mouse
- * paired with it, run 215947; 11:3x, run 111626: bt_rpa's address work was not the cause). Of
- * Apple's (Broadcom's) vendor commands one still reaches our QCA6390 -- 0xfd48 (inject_bluetooth.c turns the others
+ * In bluetoothd one Broadcom vendor command still reaches our QCA6390, 0xfd48 (inject_bluetooth.c turns the others
  * off): its parameters are 01 + a 6-byte address, the same address bluetoothd puts in the 0x2005 LE Set Random
  * Address that follows it (akshaynexus/iOSPlus10 patches/xnu/README-bluetooth.md, 0337 review). The QCA6390 answers it
  * status 0x01 with no data; bluetoothd's BCM_ByteStreamEventParser then logs "Invalid data size 0" and never calls
@@ -1040,14 +953,11 @@ static bool
 vsc(void)
 {
 	if (vsc_on < 0) {
-		char args[1100] = "";
-		size_t n = sizeof(args) - 1;
+		const char *name = getprogname();
 
-		/* (on unless bt_vsc=0, since 2026-11-30 as bt_hid) */
-		vsc_on = sysctlbyname("kern.bootargs", args, &n, NULL, 0) == 0 && !boot_word(args, "bt_vsc=0") &&
-		    strcmp(getprogname(), "bluetoothd") == 0;
+		vsc_on = name != NULL && strcmp(name, "bluetoothd") == 0;
 		if (vsc_on) {
-			say("bt_vsc=1: bluetoothd's vendor command 0xfd48 answered as done (status 0, one byte), as Apple's controller would\n");
+			say("bt_vsc: bluetoothd's vendor command 0xfd48 answered as done (status 0, one byte), as Apple's controller would\n");
 		}
 	}
 	return vsc_on == 1;
@@ -1072,7 +982,7 @@ vsc_packet(int fd, const uint8_t *p, size_t n, bool *ok)
 			for (size_t i = 4; i < n && at < (int)sizeof(line) - 4; i++) {
 				at += snprintf(line + at, sizeof(line) - (size_t)at, " %02x", p[i]);
 			}
-			say("bt_vsc=1: vendor command %02x%02x (%u bytes:%s) goes to the controller as it is\n", p[2], p[1],
+			say("bt_vsc: vendor command %02x%02x (%u bytes:%s) goes to the controller as it is\n", p[2], p[1],
 			    (unsigned)(n - 4), line);
 		}
 		return false;
@@ -1083,7 +993,7 @@ vsc_packet(int fd, const uint8_t *p, size_t n, bool *ok)
 	vsc_pending = 1;
 	*ok = write_all(fd, read_scan_enable, sizeof(read_scan_enable));
 	if (vsc_said++ < 8) {
-		say("bt_vsc=1: vendor command fd48 (%u bytes:%s) goes to the controller as 0c19; its answer comes back as fd48 "
+		say("bt_vsc: vendor command fd48 (%u bytes:%s) goes to the controller as 0c19; its answer comes back as fd48 "
 		    "status 0\n", (unsigned)(n - 4), line);
 	}
 	return true;
@@ -1132,11 +1042,11 @@ vsc_answer(uint8_t *p, size_t n)
 					p[j] = 0xfd;
 				} else {
 					vsc_in.changing = false;        /* (not it after all: a one-byte slip, said below) */
-					say("bt_vsc=1: an 0e answer 19 %02x half-changed (not 0c19)\n", p[j]);
+					say("bt_vsc: an 0e answer 19 %02x half-changed (not 0c19)\n", p[j]);
 				}
 			} else if (pos == 7 && vsc_in.changing) {
 				if (vsc_said++ < 8) {
-					say("bt_vsc=1: the 0c19 answer (status %02x) given to bluetoothd as fd48's, data 00\n",
+					say("bt_vsc: the 0c19 answer (status %02x) given to bluetoothd as fd48's, data 00\n",
 					    pos >= 1 && j >= 1 ? p[j - 1] : 0xff);
 				}
 				p[j] = 0x00;
@@ -1151,42 +1061,24 @@ vsc_answer(uint8_t *p, size_t n)
 	}
 }
 
-/* (bt_rpa / bt_vsc) one whole host packet out; LE Set Random Address first if it is an LE Create Connection, own
-   address random (bt_rpa); 0xfd48 as 0x0c19 (bt_vsc) */
+/* The H4 socket carries a byte stream. Translate only complete vendor commands. */
 static bool
-rpa_packet(int fd, const uint8_t *p, size_t n)
+vsc_send_packet(int fd, const uint8_t *p, size_t n)
 {
-	uint8_t command[10];
 	bool ok = true;
 
 	if (vsc_packet(fd, p, n, &ok)) {
 		return ok;
 	}
-	if (rpa() && n == 4 + 25 && p[0] == 1 && p[1] == 0x0d && p[2] == 0x20 && p[3] == 25 && p[4 + 12] == 1 &&
-	    rpa_command(command)) {
-		(void)write_all(fd, command, sizeof(command));
-	}
 	return write_all(fd, p, n);
 }
 
-/* (bt_rpa) bluetoothd's write on the H4 socket: whole packets on, a part held; n, or -1 (errno) */
+/* bluetoothd's write on the H4 socket: whole packets on, a part held; n, or -1 (errno) */
 static ssize_t
-rpa_write(int fd, const uint8_t *p, size_t n)
+vsc_write(int fd, const uint8_t *p, size_t n)
 {
-	struct h4_assembly *a = &rpa_host;
+	struct h4_assembly *a = &vsc_host;
 
-	if (rpa_writes < 16) {
-		rpa_sizes[rpa_writes++] = n;
-		if (rpa_writes == 16) {
-			char line[160];
-			int at = 0;
-
-			for (unsigned i = 0; i < 16 && at < (int)sizeof(line) - 8; i++) {
-				at += snprintf(line + at, sizeof(line) - (size_t)at, " %zu", rpa_sizes[i]);
-			}
-			say("bt_rpa=1: bluetoothd's first 16 writes on the H4 socket, bytes:%s\n", line);
-		}
-	}
 	for (size_t i = 0; i < n; i++) {
 		size_t need = 0;
 
@@ -1205,7 +1097,7 @@ rpa_write(int fd, const uint8_t *p, size_t n)
 		default: need = 1; break;               /* not a packet start: on as it is */
 		}
 		if (need != 0 && a->used >= need) {
-			bool ok = rpa_packet(fd, a->bytes, need);
+			bool ok = vsc_send_packet(fd, a->bytes, need);
 
 			a->used = 0;
 			if (!ok) {
@@ -1216,64 +1108,15 @@ rpa_write(int fd, const uint8_t *p, size_t n)
 	return (ssize_t)n;
 }
 
-/* (bt_rpa) LE Set Random Address with the address bluetoothd is connecting with; false if there is none to set */
-static bool
-rpa_command(uint8_t command[10])
-{
-	const uint8_t *at;
-	static uint8_t last[6];
-	static unsigned said;
-
-	command[0] = 1;
-	command[1] = 0x05;
-	command[2] = 0x20;
-	command[3] = 6;
-	static uint8_t stored[7];
-
-	if (!read_memory(BLUETOOTHD_CONNECTING_ADDRESS + (uint64_t)rpa_slide, stored, sizeof(stored))) {
-		return false;
-	}
-	at = stored;
-	if (at[0] == 0) {
-		if (said++ < 4) {
-			say("bt_rpa=1: bluetoothd connects with its public address: nothing to set\n");
-		}
-		return false;
-	}
-	/*
-	 * Which end of the six bytes is the most significant: bluetoothd's stack (Open Interface) keeps addresses most
-	 * significant first, as it prints them -- unless only the other end looks like a random address's top byte (an
-	 * RPA has 0b01 in its top two bits, a static random address 0b11). HCI wants the lowest octet first. The line
-	 * below says the stored bytes, to check against bluetoothd's own "connectingAddress=".
-	 */
-	bool top_first = (at[1] & 0xc0) == 0x40 || (at[1] & 0xc0) == 0xc0 ||
-	    !((at[6] & 0xc0) == 0x40 || (at[6] & 0xc0) == 0xc0);
-
-	if (top_first) {
-		for (int i = 0; i < 6; i++) {
-			command[4 + i] = at[6 - i];     /* (stored most significant first) */
-		}
-	} else {
-		memcpy(command + 4, at + 1, 6);
-	}
-	if (memcmp(last, command + 4, 6) != 0 || said++ < 4) {
-		memcpy(last, command + 4, 6);
-		say("bt_rpa=1: LE Set Random Address %02X:%02X:%02X:%02X:%02X:%02X before LE Create Connection (stored %02x %02x "
-		    "%02x %02x %02x %02x, type %u)\n", command[9], command[8], command[7], command[6], command[5], command[4],
-		    at[1], at[2], at[3], at[4], at[5], at[6], at[0]);
-	}
-	return true;
-}
-
 static int
 my_connect(int fd, const struct sockaddr *address, socklen_t length)
 {
 	int result = connect(fd, address, length);
 
-	if (result == 0 && address != NULL && address->sa_family == AF_SYSTEM && (tracing() | rpa() | vsc())) {
+	if (result == 0 && address != NULL && address->sa_family == AF_SYSTEM && (tracing() | vsc())) {
 		h4_fd = fd;
 		from_host.used = from_controller.used = 0;
-		say("bt_trace/bt_rpa: the H4 socket is fd %d\n", fd);
+		say("bt_trace/bt_vsc: the H4 socket is fd %d\n", fd);
 	}
 	return result;
 }
@@ -1283,8 +1126,8 @@ my_write(int fd, const void *buffer, size_t n)
 {
 	ssize_t result;
 
-	if (fd == h4_fd && h4_fd >= 0 && (rpa() | vsc())) {
-		result = rpa_write(fd, buffer, n);      /* (whole packets on; bt_rpa's address, bt_vsc's 0xfd48) */
+	if (fd == h4_fd && h4_fd >= 0 && vsc()) {
+		result = vsc_write(fd, buffer, n);      /* Translate 0xfd48 only at a packet boundary. */
 	} else {
 		result = write(fd, buffer, n);
 	}

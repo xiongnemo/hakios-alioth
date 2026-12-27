@@ -792,11 +792,7 @@ ab_handle_event(id self, SEL selector, void *event, IOHIDServiceClientRef servic
 }
 
 /*
- * Boot-arg cblog=1: CoreBrightness's own words on the console. They are os_log messages of the debug level, which
- * neither the subsystem's level in /private/var/preferences/Logging nor OS_ACTIVITY_MODE=debug brought out
- * (2026-10-30); libsystem_trace's in-process hook does (os_log_set_hook, which also turns those levels on in the
- * process: os_log_type_enabled() consults it). Only the messages whose format string is CoreBrightness's own --
- * its __TEXT, where its __oslogstring is -- are written out, formatted by os_log_copy_message_string().
+ * Only decode messages with a format string in CoreBrightness itself to track the ALS ramp.
  */
 typedef void (^os_log_hook_block_t)(uint8_t type, void *message);
 extern os_log_hook_block_t os_log_set_hook(uint8_t level, os_log_hook_block_t hook);
@@ -866,11 +862,11 @@ ramp_message(const char *text)
 	ramp_to(strtod(at + strlen("[BRT update: ALS]: Begin ramp: L_target="), NULL), strtod(tc + strlen("timeConstant="), NULL));
 }
 
-/* slpi=1: the ramps followed; cblog=1: and every message of CoreBrightness's written out, at all levels */
+/* Follow brightness ramps when the sensor service is active. */
 static void
-cb_log_on(bool everything)
+cb_log_on(void)
 {
-	os_log_set_hook(everything ? 2 /* OS_LOG_TYPE_DEBUG */ : 0 /* OS_LOG_TYPE_DEFAULT */, ^(uint8_t type, void *message) {
+	os_log_set_hook(0 /* OS_LOG_TYPE_DEFAULT */, ^(__unused uint8_t type, void *message) {
 		uintptr_t format = message ? *(const uintptr_t *)((const uint8_t *)message + OS_LOG_MESSAGE_FORMAT) : 0;
 		char *text;
 
@@ -878,14 +874,11 @@ cb_log_on(bool everything)
 			return;
 		}
 		if ((text = os_log_copy_message_string(message)) != NULL) {
-			if (everything) {
-				say("cb[%u]: %.400s\n", type, text);
-			}
 			ramp_message(text);
 			free(text);
 		}
 	});
-	say("hakios: CoreBrightness's ramps followed%s\n", everything ? ", and its own messages to the console (cblog=1)" : "");
+	say("hakios: CoreBrightness's ramps followed\n");
 }
 
 static void
@@ -1911,7 +1904,6 @@ static bool bt_hid;
  * pointer record; at 6 s setGlobalPointerPosition: to the middle of the screen once (a test boot's probe only).
  */
 static bool bt_pointer_probe;
-static bool pointer_ctx;                /* (boot-arg pointer_ctx, below) */
 
 /* the boot line has WORD (e.g. "bt_hid=0") as a word of its own */
 static bool
@@ -2093,14 +2085,14 @@ probe_layer_positions(int tick)
 }
 
 /*
- * Boot-arg pointer_ctx (on unless pointer_ctx=0 since 2026-11-30 evening; 11-30, runs 145938-155221): a mouse's
+ * (2026-11-30, runs 145938-155221) A mouse's
  * pointer moved in backboardd's model but its picture
  * stayed at 0,0. backboardd routes the pointer to pointeruid as an absolute pointer event whose X / Y it fills with
  * -convertCAScreenLocation:toContextID:displayUUID: (backboardd 0x100050b7c), the screen position in pointeruid's
  * context's space -- and here that answers 0,0 (our CoreAnimation server cannot answer the context's transform), so
  * pointeruid placed the pointer at the corner for ever. pointeruid's context covers the whole screen, in points: where
  * the conversion answers exactly 0,0 for a point that is not, the point / 3 (the screen's scale) is the answer. Hooked
- * on the class that implements it, only with the type encoding this wrapper is written for. Off: as before.
+ * on the class that implements it, only with the type encoding this wrapper is written for.
  */
 static IMP convert_original;
 static unsigned convert_fixed;
@@ -2117,7 +2109,7 @@ convert_screen_location(id self, SEL cmd, struct hk_point p, uint32_t context, i
 		struct hk_point q = { p.x / 3.0, p.y / 3.0 };
 
 		if (++convert_fixed <= 3 || convert_fixed % 2000 == 0) {
-			say("hakios: input: pointer_ctx=1: %.1f, %.1f converted to context %#x as 0,0: given as %.1f, %.1f (%u)\n", p.x,
+			say("hakios: input: pointer_ctx: %.1f, %.1f converted to context %#x as 0,0: given as %.1f, %.1f (%u)\n", p.x,
 			    p.y, context, q.x, q.y, convert_fixed);
 		}
 		return q;
@@ -2140,7 +2132,7 @@ pointer_ctx_install(void)
 			if (method_getName(methods[j]) == sel) {
 				const char *e = method_getTypeEncoding(methods[j]);
 
-				say("hakios: input: pointer_ctx=1: -[%s convertCAScreenLocation:toContextID:displayUUID:] %s\n",
+				say("hakios: input: pointer_ctx: -[%s convertCAScreenLocation:toContextID:displayUUID:] %s\n",
 				    class_getName(classes[i]), e ? e : "?");
 				if (e != NULL && strcmp(e, "{CGPoint=dd}44@0:8{CGPoint=dd}16I32@36") == 0      /* (-[BKDisplayController ...], run 160809) */) {
 					convert_original = method_setImplementation(methods[j], (IMP)convert_screen_location);
@@ -2151,7 +2143,7 @@ pointer_ctx_install(void)
 		free(methods);
 	}
 	free(classes);
-	say("hakios: input: pointer_ctx=1: %s\n", convert_original ? "hooked" : "NOT hooked (no such method, or another encoding)");
+	say("hakios: input: pointer_ctx: %s\n", convert_original ? "hooked" : "NOT hooked (no such method, or another encoding)");
 }
 
 static void
@@ -2365,11 +2357,8 @@ input_thread(__unused void *arg)
 			touch_latency = strstr(arguments, "touch_lat=1") != NULL;
 			/* (12-02) slpi: on unless =0, as the kernel's default now is (pexpert/arm/pe_bootargs.c) */
 			light_wanted = !boot_word(arguments, "slpi=0");
-			/* (bt_hid and pointer_ctx: on unless =0, built in since 2026-11-30 -- the phone's owner: the boot
-			   line is nearly full) */
 			bt_hid = !boot_word(arguments, "bt_hid=0");
 			bt_pointer_probe = bt_hid && strstr(arguments, "bt_hid_test=1") != NULL;
-			pointer_ctx = !boot_word(arguments, "pointer_ctx=0");
 			/* (2026-12-06) the proximity: off unless prox=1 */
 			prox_wanted = boot_word(arguments, "prox=1");
 		}
@@ -2388,9 +2377,7 @@ input_thread(__unused void *arg)
 		say("hakios: input: %s: %s\n", HAKIOS_TOUCH_DEVICE, strerror(errno));
 		return NULL;
 	}
-	if (pointer_ctx) {
-		pointer_ctx_install();          /* (boot-arg pointer_ctx=1: the pointer's picture where the pointer is) */
-	}
+	pointer_ctx_install();
 	sleep(3);                       /* let backboardd get as far as starting its event server */
 	for (unsigned i = 0; screen == NULL && i < sizeof(types) / sizeof(types[0]); i++) {
 		/* this waits until the server (this very program) answers */
@@ -2807,8 +2794,8 @@ hakios_init(void)
 		}
 		opengl_es();
 		window_server_fixes();
-		if (!boot_word(arguments, "slpi=0") || strstr(arguments, "cblog=1") != NULL) {
-			cb_log_on(strstr(arguments, "cblog=1") != NULL);
+		if (!boot_word(arguments, "slpi=0")) {
+			cb_log_on();
 		}
 		light_sensor_fixes();
 		if (!boot_word(arguments, "slpi=0")) {

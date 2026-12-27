@@ -26,7 +26,7 @@
 | 参数 | 取值 | 作用 | 实测 |
 |---|---|---|---|
 | `touch_lift=1` | 1（默认 0：和以前一样） | 250 ms 内没有一份可信的报告，按着的手指就当作抬起（`touch_lift_ms=N` 可改，50–5000）。同时，FocalTech 某个槽位的事件不是按下也不是接触时当作抬起；报告里手指数是 0、某个槽位却是按下的，这份报告不信。来自上游 5a0f8bff、fb456cc7 | 还没跑；要测按住不动的长按 |
-| `touch_guard=1` | 1（默认 0：和以前一样） | /dev/hakios-touch 只让一个程序读（第一个打开的，也就是 backboardd；root 除外，其他程序再打开会得到 EBUSY）。写只允许 root，以及 backboardd（USB 键盘的指示灯）、bluetoothd（`bt_hid`）、assistivetouchd（`at_home`）；这三个都按可执行文件路径和父进程是 launchd 来认。其他程序得到 EPERM。来自上游 cc73dc8c | 还没跑 |
+| `touch_guard=1` | 1（默认 0：和以前一样） | /dev/hakios-touch 只让一个程序读（第一个打开的，也就是 backboardd；root 除外，其他程序再打开会得到 EBUSY）。写只允许 root，以及 backboardd（USB 键盘的指示灯）、bluetoothd（`bt_hid`）、assistivetouchd；这三个都按可执行文件路径和父进程是 launchd 来认。其他程序得到 EPERM。来自上游 cc73dc8c | 还没跑 |
 | `touch_dark_stop=1` | 1（关） | 熄屏时触摸屏每 50 毫秒看一次；加上它，在 iOS 不要任何触摸时（backboardd 的 TouchDetectionMode 为 0xff：熄屏且轻点唤醒关闭）完全不看，直到亮屏。轻点唤醒打开时照旧每 50 毫秒 | 2026-12-06 写好，还没在手机上跑过 |
 
 ## 画面
@@ -114,7 +114,7 @@
 | `ca_metal_watchdog=S` | 1–120 秒（关）；配合 `ca_metal=1` | Metal 上的合成器的一帧（CoreAnimation 的 `render_update`）S 秒还没返回，就结束 backboardd，让一帧里任何地方的卡死都算作 `ca_metal=1` 的一次失败（驱动自己的 10 秒上限只管每次 flush 时的那一次等待）。结束之前在日志里写下渲染线程的地址和调用它的各层；开着时每 60 秒一行，写这段时间跑了多少帧、最长的一帧多久。只在 Metal 驱动已经在 backboardd 里注册了设备时才起作用：OpenGL ES 的合成器从不被盯 | 2026-12-12 写好，能编译；还没在手机上跑过 |
 | `metal_fncache_keep=1` | `1`（关） | 在这个 Metal 驱动所在的进程里，让 Apple 自己的「特化 Metal 函数」缓存跨重启保留（`FS_CACHE_REUSE_ON_REBOOT=1`，只在该进程内设置）。Metal 上的 CoreAnimation 合成器（`ca_metal=1`）用函数常量请求它的着色器变体；Metal 没缓存过的每个变体都要在渲染线程上向 MTLCompilerService 请求一次，在 K40 上要 21–52 毫秒——这就是界面第一次打开时合成器大部分的长帧（`ca_frames=1`）。对 backboardd 这样 `com.apple.*` 的程序，除非设置了这个变量，Apple 的缓存文件每次开机都会被丢掉。从第二次开机起生效，需要保留的 `/private/var`（`var_hfs=`）。 |
 | `ca_metal_drill=crash` | `crash`、`hang`、`waithang`（关）；配合 `ca_metal=1` | 演练：故意让 Metal 上的合成器失败，在信任 `ca_metal=1` 的退回机制之前先亲眼看它管用——应该看到的（还没看到过）：两次短暂黑屏启动，然后是 OpenGL ES 画的主屏幕和一行 "NOT registered"。`crash`：backboardd 在 Metal 上的第 10 个命令缓冲时结束。`hang`：它第一次要等待的 flush 永远不返回——这正是 `ca_metal_watchdog` 要管的；如果 30 秒后 backboardd 还在跑，演练自己结束它，并在日志里说看门狗没管住。`waithang`：它第一次要等待的 flush 去等一个从没发出的缓冲，由驱动自己的 10 秒上限结束它。只在设备已注册时起作用：遇到两次失败记录的那次启动不受影响。只在有人在手机旁时用 | 2026-12-12 写好，能编译；还没在手机上跑过 |
-| `xpcproxy_strict=1` | 1（默认 0：和以前一样） | exec 时保留身份版本（`xpcproxy_idversion`）只限 launchd（父进程 1）从根文件系统启动的 xpcproxy，不再是任何叫这个名字的程序都行。来自上游 65bfefa4、d11736c3 | 还没跑；要测 Safari 的网页进程 |
+| `xpcproxy_strict=1` | 1（默认 0：和以前一样） | exec 时保留身份版本只限 launchd（父进程 1）从根文件系统启动的 xpcproxy，不再是任何叫这个名字的程序都行。来自上游 65bfefa4、d11736c3 | 还没跑；要测 Safari 的网页进程 |
 | `ramfs_swap=1` | 1 | 内存文件系统支持 renamex 的 `RENAME_SWAP` / `RENAME_EXCL`，usermanagerd 能保存它的钥匙包 | 能用，但只开它的话 SpringBoard 晚约 10 秒出来：lsd 查人格的请求变成能成功了，成功比马上失败花得多 |
 
 ## 蜂窝网络（社区移植；组装 kit 时加 `MODEM=1`）

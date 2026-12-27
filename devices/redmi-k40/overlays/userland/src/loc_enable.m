@@ -252,20 +252,9 @@ allow_all(void)
 	}
 	tcc_everything = YES;
 	HKInstallWatch *watch = [HKInstallWatch new];
-	/*
-	 * (11-24, WEEK-1121 N22) boot-arg loc_photos_v2=0: the Photos rows left as TCCAccessSetForBundleId wrote them (no
-	 * edit, no tccd restart). The restart after the first look is followed by ~8 min of tccd at ~45 % of a core
-	 * (+ locationd ~14 %, launchd ~4 %) on every test boot (logs 051726 / 061348 / 063423: the look itself took ~2 s) --
-	 * is the restart the cost? 1 / absent, the default: edited and restarted, the old way (PhotoKit then sees v2).
-	 */
-	unsigned photos_v2 = boot_arg_uint("loc_photos_v2", 1);
 
 	if (poll != 10) {
 		printf("loc_enable: --all: a look every %u s (loc_poll)\n", poll);
-		fflush(stdout);
-	}
-	if (!photos_v2) {
-		printf("loc_enable: --all: the Photos rows left at version 1, tccd not restarted (loc_photos_v2=0)\n");
 		fflush(stdout);
 	}
 
@@ -291,10 +280,8 @@ allow_all(void)
 				printf("loc_enable: --all: %u more applications allowed everything (%lu in all, look %u)\n", added,
 				    (unsigned long)done.count, round);
 				fflush(stdout);
-				if (photos_v2) {
-					sleep(1);       /* (tccd's writes in first) */
-					photos_version_two();
-				}
+				sleep(1);       /* (tccd's writes in first) */
+				photos_version_two();
 			}
 		}
 		/* (loc_poll s, or until LaunchServices says something was installed: HKInstallWatch stops the run loop) */

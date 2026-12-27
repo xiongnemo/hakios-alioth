@@ -48,10 +48,6 @@
 #include <firehose/chunk_private.h>
 #include <firehose/tracepoint_private.h>
 
-#if DEVELOPMENT || DEBUG
-#define LOG_STREAM_VERIFY
-#endif /* DEVELOPMENT || DEBUG */
-
 #define LOG_MAX_SIZE            (1 << OS_LOG_MAX_SIZE_ORDER)
 #define LOG_SIZE_VALID(v)       ((v) > 0 && (v) <= LOG_MAX_SIZE)
 #define LOG_BLK_EXP             (6) // stream/cache block size order (64 bytes)
@@ -119,9 +115,6 @@ typedef struct {
 
 TUNABLE(size_t, log_stream_size, "oslog_stream_size", LOG_STREAM_MIN_SIZE);
 TUNABLE(size_t, log_stream_cache_size, "oslog_stream_csize", LOG_CACHE_MIN_SIZE);
-#ifdef LOG_STREAM_VERIFY
-TUNABLE(bool, log_stream_verify, "-oslog_stream_verify", false);
-#endif /* LOG_STREAM_VERIFY */
 
 LCK_GRP_DECLARE(log_stream_lock_grp, "oslog_stream");
 LCK_MTX_DECLARE(log_stream_lock, &log_stream_lock_grp);
@@ -151,10 +144,6 @@ static log_stream_t     log_stream;
 static log_cache_t      log_stream_cache;
 static log_stream_si_t  log_stream_si;
 
-#ifdef LOG_STREAM_VERIFY
-static const uint64_t log_stream_msg_tag = 0xaabbccddeeff7788;
-#endif /* LOG_STREAM_VERIFY */
-
 /*
  * OSLog Streaming
  *
@@ -182,11 +171,6 @@ static const uint64_t log_stream_msg_tag = 0xaabbccddeeff7788;
  *    Specifies a log stream cache size with LOG_CACHE_MIN_SIZE as minimum and
  *    default. LOG_STREAM_MAX_SIZE or 1/2 log stream size is maximum, whichever
  *    is smaller.
- *
- * 3) -oslog_stream_verify
- *    Alters each log timestamp with a tag. This allows to verify that internal
- *    logic properly stores and retrieves log messages to/from the log stream
- *    and the cache. Available only on DEBUG/DEVELOPMENT builds.
  */
 
 _Static_assert(LOG_BLK_SIZE > sizeof(log_stream_msg_t),
@@ -321,28 +305,6 @@ log_stream_wait(log_stream_t *ls, log_stream_ticket_t ticket)
 	}
 }
 
-static inline void
-log_stream_msg_alter(log_stream_msg_t __unused *msg)
-{
-#ifdef LOG_STREAM_VERIFY
-	if (__improbable(log_stream_verify)) {
-		msg->lsm_ts = log_stream_msg_tag; // alignment tag
-	}
-#endif /* LOG_STREAM_VERIFY */
-}
-
-static inline void
-log_stream_msg_verify(const log_stream_msg_t __unused *msg)
-{
-#ifdef LOG_STREAM_VERIFY
-	if (__improbable(log_stream_verify)) {
-		if (msg->lsm_ts != log_stream_msg_tag) {
-			panic("missing log stream message tag at %p\n", msg);
-		}
-	}
-#endif /* LOG_STREAM_VERIFY */
-}
-
 static size_t
 log_stream_msg_size(const log_stream_msg_t *m)
 {
@@ -358,7 +320,6 @@ log_stream_msg_make(log_stream_msg_t *msg, firehose_tracepoint_id_u ftid,
 	msg->lsm_ft.ft_thread = thread_tid(current_thread());
 	msg->lsm_ft.ft_id.ftid_value = ftid.ftid_value;
 	msg->lsm_ft.ft_length = data_len;
-	log_stream_msg_alter(msg);
 	return blocks_needed(log_stream_msg_size(msg));
 }
 
@@ -879,8 +840,6 @@ oslog_streamread(dev_t dev, struct uio *uio, int flag)
 	assert(log);
 	assert(log_size > 0);
 
-	log_stream_msg_verify(log);
-
 	if (log_size > MIN(uio_resid(uio), INT_MAX)) {
 		log_stream_unlock();
 		counter_inc(&oslog_s_error_count);
@@ -1058,8 +1017,5 @@ oslog_stream_init(void)
 
 	printf("OSLog stream configured: stream: %lu bytes, cache: %lu bytes\n",
 	    log_stream_size, log_stream_cache_size);
-#ifdef LOG_STREAM_VERIFY
-	printf("OSLog stream verification: %d\n", log_stream_verify);
-#endif /* LOG_STREAM_VERIFY */
 }
 STARTUP(OSLOG, STARTUP_RANK_SECOND, oslog_stream_init);

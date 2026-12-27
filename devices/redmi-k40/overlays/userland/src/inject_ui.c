@@ -123,9 +123,6 @@ gl_works(void)
 	return works;
 }
 
-static bool app_gl;                     /* this application draws OpenGL ES of ours (app_opengl_es()) */
-static bool app_ci_off;                 /* boot-arg appci=0: CoreImage kept off an application's OpenGL ES of ours */
-
 static id
 context_with_eagl(id self, SEL selector, id eagl, id options)
 {
@@ -133,7 +130,7 @@ context_with_eagl(id self, SEL selector, id eagl, id options)
 	 * An application with OpenGL ES of ours: its contexts have a table of functions and a sharegroup, CoreImage
 	 * may draw with them (GPU Check's coreimage.* tests; 2026-11-01, before that it was kept off them, untried).
 	 */
-	if ((app_gl && app_ci_off) || (eagl != nil ? !has_table(eagl) : !gl_works())) {
+	if (eagl != nil ? !has_table(eagl) : !gl_works()) {
 		return nil;
 	}
 	return orig_context_with_eagl(self, selector, eagl, options);
@@ -164,7 +161,7 @@ main_image(void)
  * Programs told another model in hw.machine (sysctlbyname, sysctl, uname) -- the program's own calls only, the
  * system's libraries in it still see the iPhone X. Minecraft 1.2 lays its controls out for the iPhone X's notch
  * when it sees iPhone10,3 or 10,6, and cuts its top row off doing so on a real iPhone X too (Mojang's MCPE-30223,
- * MCPE-31058): as an iPhone 8 Plus (the same A11) it lays them out on the whole screen. Boot-arg appmodel=0: none.
+ * MCPE-31058): as an iPhone 8 Plus (the same A11) it lays them out on the whole screen.
  */
 static const struct {
 	const char *program, *model;
@@ -180,8 +177,6 @@ model_decide(void)
 {
 	const struct mach_header_64 *header = (const struct mach_header_64 *)_dyld_get_image_header(main_image());
 	const struct load_command *command;
-	char arguments[1024] = "";
-	size_t size = sizeof(arguments) - 1;
 	const char *model = NULL;
 
 	for (size_t i = 0; i < sizeof(models) / sizeof(models[0]); i++) {
@@ -190,10 +185,6 @@ model_decide(void)
 		}
 	}
 	if (model == NULL || header == NULL || header->magic != MH_MAGIC_64) {
-		return;
-	}
-	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && strstr(arguments, "appmodel=0") != NULL) {
-		say("hw.machine: as it is, with appmodel=0\n");
 		return;
 	}
 	command = (const struct load_command *)(header + 1);
@@ -511,8 +502,7 @@ app_gl_load(const char *why)
  * B1 (2026-11-08): an application whose main program does not link OpenGLES gets it too, at the first EAGLContext it
  * asks for -- an engine that is an embedded framework of its own (Unity's UnityFramework, loaded by the program at
  * run time), or SpriteKit, SceneKit, GLKit and CoreImage drawing with OpenGL ES where there is no Metal. Before, such a
- * context was Apple's, over a Metal there is not: nil, and nothing drawn. Boot-arg appgl_lazy=1 (off by default until
- * measured): without it, the main program's own OpenGLES only, as before.
+ * context was Apple's, over a Metal there is not: nil, and nothing drawn.
  */
 static void
 app_opengl_es(void)
@@ -535,10 +525,9 @@ app_opengl_es(void)
 	if (access(HAKIOS_GL, R_OK) != 0) {
 		return;                 /* (an image without the library) */
 	}
-	app_ci_off = strstr(arguments, "appci=0") != NULL;
 	if (main_links_opengles()) {
 		app_gl_load("its program links OpenGLES");
-	} else if (strstr(arguments, "appgl_lazy=0") == NULL) {         /* (12-02: on unless =0, the daily line's) */
+	} else {
 		gl_lazy_wanted = true;
 		gl_lazy_hooks();        /* (OpenGLES may be in already; else the image callback, compass_hooks(), comes back) */
 	}
@@ -1633,118 +1622,6 @@ fr_hook(Class cls, const char *name, IMP imp)
 }
 
 /*
- * (2026-11-14, boot-arg layercheck=NAME: programs whose name begins with NAME) Flutter Check's intermittent black
- * launch, everything above the pixels found as in a drawn one (rounds 53-66): what the application gives Core
- * Animation as a layer's contents -- an IOSurface -- read back on this processor a second later: of a sample of its
- * pixels, how many are not 0. A black launch whose surfaces hold pixels: the render server shows them wrong; one whose
- * surfaces are empty: the frame was never stored into them (the Metal driver's pass into the drawable).
- */
-static IMP lc_set_contents_original;
-static unsigned lc_seen;
-
-static void
-lc_check(const void *surface)
-{
-	static unsigned long (*type_id)(void);
-	static int (*lock)(const void *, uint32_t, uint32_t *), (*unlock)(const void *, uint32_t, uint32_t *);
-	static void *(*base)(const void *);
-	static size_t (*alloc_size)(const void *), (*row)(const void *), (*height)(const void *), (*width)(const void *);
-	static uint32_t (*sid)(const void *);
-	static void (*release)(const void *);
-	uint32_t nonzero = 0, samples = 0, first = 0, middle = 0;
-	const uint8_t *p;
-	size_t size;
-
-	if (lock == NULL) {
-		*(void **)&lock = dlsym(RTLD_DEFAULT, "IOSurfaceLock");
-		*(void **)&unlock = dlsym(RTLD_DEFAULT, "IOSurfaceUnlock");
-		*(void **)&base = dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddress");
-		*(void **)&alloc_size = dlsym(RTLD_DEFAULT, "IOSurfaceGetAllocSize");
-		*(void **)&row = dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRow");
-		*(void **)&height = dlsym(RTLD_DEFAULT, "IOSurfaceGetHeight");
-		*(void **)&width = dlsym(RTLD_DEFAULT, "IOSurfaceGetWidth");
-		*(void **)&sid = dlsym(RTLD_DEFAULT, "IOSurfaceGetID");
-		*(void **)&release = dlsym(RTLD_DEFAULT, "CFRelease");
-		*(void **)&type_id = dlsym(RTLD_DEFAULT, "IOSurfaceGetTypeID");
-	}
-	if (lock == NULL || unlock == NULL || base == NULL || alloc_size == NULL || sid == NULL || release == NULL) {
-		return;
-	}
-	if (lock(surface, 1 /* read only */, NULL) == 0) {
-		p = base(surface);
-		size = alloc_size(surface);
-		for (size_t at = 0; p != NULL && at + 4 <= size; at += 4096) {
-			uint32_t v;
-
-			memcpy(&v, p + at, 4);
-			nonzero += v != 0;
-			samples++;
-		}
-		if (p != NULL && size >= 8) {
-			memcpy(&first, p, 4);
-			memcpy(&middle, p + (size / 2 & ~(size_t)3), 4);
-		}
-		unlock(surface, 1, NULL);
-		say("layercheck: surface %u (%zux%zu, %zu bytes a row): %u of %u samples not 0, the first %#010x, one in the "
-		    "middle %#010x (contents %u)\n", sid(surface), width ? width(surface) : 0, height ? height(surface) : 0,
-		    row ? row(surface) : 0, nonzero, samples, first, middle, lc_seen);
-	}
-	release(surface);
-}
-
-static void
-lc_set_contents(id self, SEL c, id contents)
-{
-	static unsigned long (*type_id)(void), (*get_type)(const void *);
-	static const void *(*retain)(const void *);
-
-	((void (*)(id, SEL, id))lc_set_contents_original)(self, c, contents);
-	if (type_id == NULL) {
-		*(void **)&type_id = dlsym(RTLD_DEFAULT, "IOSurfaceGetTypeID");
-		*(void **)&get_type = dlsym(RTLD_DEFAULT, "CFGetTypeID");
-		*(void **)&retain = dlsym(RTLD_DEFAULT, "CFRetain");
-	}
-	if (contents == nil || type_id == NULL || get_type == NULL || retain == NULL || get_type(contents) != type_id()) {
-		return;
-	}
-	/* (the first 8, then every 60th) */
-	if (lc_seen++ < 8 || lc_seen % 60 == 0) {
-		const void *surface = retain(contents);
-
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-			lc_check(surface);
-		});
-	}
-}
-
-static void
-lc_hooks(void)
-{
-	static bool done, checked, wanted;
-	Class layer = objc_getClass("CALayer");
-
-	if (!checked) {
-		char args[1024] = "";
-		size_t len = sizeof(args) - 1;
-		const char *at;
-
-		checked = true;
-		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 && (at = strstr(args, "layercheck=")) != NULL) {
-			size_t n = strcspn(at + 11, " ");
-
-			wanted = getprogname() != NULL && n > 0 && strncmp(getprogname(), at + 11, n) == 0;
-		}
-	}
-	if (done || !wanted || layer == Nil) {
-		return;
-	}
-	done = true;
-	lc_set_contents_original = fr_hook(layer, "setContents:", (IMP)lc_set_contents);
-	say("layercheck: %s: -[CALayer setContents:] %s: IOSurface contents read back a second after\n", getprogname(),
-	    lc_set_contents_original ? "hooked" : "MISSING");
-}
-
-/*
  * (2026-12-14) boot-arg cam_layerlog=1 (off by default): a camera preview layer's side of Magnifier's black viewfinder
  * (work notes magnifier-black-1214; mediaserverd's side is cam_sinklog=1, src/inject_media.c). Magnifier's viewfinder
  * is an AVSpatialOverCaptureVideoPreviewLayer and Camera's a plain AVCaptureVideoPreviewLayer; both get their frames
@@ -2088,7 +1965,6 @@ compass_hooks(const struct mach_header *header, intptr_t image_slide)
 	(void)header;
 	(void)image_slide;
 	fr_hooks();
-	lc_hooks();
 	pl_hooks();
 	gl_lazy_hooks();
 	if (!notify_checked) {
@@ -2114,15 +1990,6 @@ compass_hooks(const struct mach_header *header, intptr_t image_slide)
 		privacy_done = true;
 		hook(privacy, false, "_cachedLocationServicesAvailableValue", (IMP)location_services_available);
 		say("privacy: Location Services shown in Privacy & Security (no carrier bundle to ask)\n");
-	}
-	if (!motion_done) {
-		/* boot-arg motion_hook=0: CoreMotion left as it is (to tell what is ours from what is not) */
-		char args[1024] = "";
-		size_t len = sizeof(args) - 1;
-
-		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 && strstr(args, "motion_hook=0") != NULL) {
-			motion_done = true;
-		}
 	}
 	if (!motion_done && (motion = objc_getClass("CMMotionManager")) != Nil) {
 		motion_done = true;
@@ -2191,7 +2058,7 @@ hakios_compass_init(void)
  * Metal and IOKit are taken by dlopen and dlsym only when a list exists, so every other application loads nothing more
  * than before; dlopen runs their initialisers, CoreFoundation's among them, before anything of theirs is used.
  *
- * (2026-12-13) The rules themselves -- whose application, the lists, Flutter, MediaRemoteUI with mrui_metal=1 -- are in
+ * (2026-12-13) The rules themselves -- whose application, the lists, Flutter -- are in
  * metal_allow.h, one copy shared with the Metal plug-in that Metal's own discovery loads with the boot-arg
  * metal_plugin=1 (src/alioth_metal_plugin.m). With it Metal finds the device here by itself, and the call to its
  * discovery below then says "Metal has a device of its own already"; without it nothing here changed.
@@ -2296,14 +2163,11 @@ images_said(const void *cache, size_t length)
 }
 
 /*
- * (2026-12-01) mrui_nobackdrop: ON by default since the owner's word the same evening ("你直接打开吧", no boot-arg
- * needed); mrui_nobackdrop=0 leaves MediaRemoteUI as it is. The other way out of MediaRemoteUI's trap (see mrui_metal= in
- * metal_for_allowed()) -- no cover backdrop at all. CoverSheetBackgroundViewController's view is a plain, empty
+ * In MediaRemoteUI, CoverSheetBackgroundViewController's view is a plain, empty
  * UIView instead of CoverSheetBackgroundView (whose initialiser force-unwraps the Metal context that is not there),
  * and the controller's view callbacks are UIViewController's own: its Swift ones cast the view to the backdrop's
  * class with as! (a fatal error for any other). Only its ObjC entry points are replaced, none of its Swift code is
- * called; the lock screen's Now Playing platter is another scene's and stays as it is. Not when MediaRemoteUI has a
- * Metal device (mrui_metal=1): then the backdrop is drawn.
+ * called; the lock screen's Now Playing platter is another scene's and stays as it is.
  */
 static void
 mrui_backdrop_load_view(id self, SEL _cmd)
@@ -2311,7 +2175,7 @@ mrui_backdrop_load_view(id self, SEL _cmd)
 	static unsigned said;
 
 	if (said++ < 3) {
-		say("mrui_nobackdrop=1: -[%s loadView]: an empty view\n", object_getClassName(self));
+		say("mrui_nobackdrop: -[%s loadView]: an empty view\n", object_getClassName(self));
 	}
 	(void)_cmd;
 	id view = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIView"), sel_registerName("new"));
@@ -2346,7 +2210,7 @@ mrui_backdrop_artwork_view(id self, SEL _cmd)
 			objc_setAssociatedObject(self, &mrui_artwork_key, view, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 			((void (*)(id, SEL))objc_msgSend)(view, sel_registerName("release"));
 		}
-		say("mrui_nobackdrop=1: -artworkView: %s\n", view != nil ? "an MRUArtworkView off screen" : "none could be made");
+		say("mrui_nobackdrop: -artworkView: %s\n", view != nil ? "an MRUArtworkView off screen" : "none could be made");
 	}
 	return view;
 }
@@ -2374,38 +2238,30 @@ mrui_backdrop_ignore(id self, SEL _cmd, uintptr_t argument)
 static void
 mrui_no_backdrop(void)
 {
-	char args[1024] = "";
-	size_t size = sizeof(args) - 1;
 	Class vc = objc_getClass("_TtC13MediaRemoteUI34CoverSheetBackgroundViewController");
 	Class base = objc_getClass("UIViewController");
 	static const char *const callbacks[] = { "viewDidLoad", "viewWillAppear:", "viewDidDisappear:",
 	    "traitCollectionDidChange:" };
 	unsigned replaced = 0;
 
-	if (getprogname() == NULL || strcmp(getprogname(), "MediaRemoteUI") != 0 ||
-	    sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+	if (getprogname() == NULL || strcmp(getprogname(), "MediaRemoteUI") != 0) {
 		return;
 	}
-	say("mrui: libhakios.ui in MediaRemoteUI; mrui_nobackdrop %s, mrui_metal=1 %s; the backdrop's controller %s\n",
-	    strstr(args, "mrui_nobackdrop=0") ? "=0 (off)" : "on (the default)", strstr(args, "mrui_metal=1") ? "given" : "not given",
-	    vc != Nil ? "found" : "NOT found");
-	if (strstr(args, "mrui_nobackdrop=0") != NULL || strstr(args, "mrui_metal=1") != NULL) {
-		return;
-	}
+	say("mrui: the backdrop controller is %s\n", vc != Nil ? "present" : "missing");
 	if (vc == Nil || base == Nil) {
-		say("mrui_nobackdrop=1: no CoverSheetBackgroundViewController here: nothing changed\n");
+		say("mrui_nobackdrop: no CoverSheetBackgroundViewController here: nothing changed\n");
 		return;
 	}
 	Method load = class_getInstanceMethod(vc, sel_registerName("loadView"));
 
 	if (load == NULL || strcmp(method_getTypeEncoding(load), "v16@0:8") != 0) {
-		say("mrui_nobackdrop=1: its -loadView is not as expected: nothing changed\n");
+		say("mrui_nobackdrop: its -loadView is not as expected: nothing changed\n");
 		return;
 	}
 	Method artwork = class_getInstanceMethod(vc, sel_registerName("artworkView"));
 
 	if (artwork == NULL || strcmp(method_getTypeEncoding(artwork), "@16@0:8") != 0) {
-		say("mrui_nobackdrop=1: its -artworkView is %s: nothing changed\n", artwork == NULL ? "missing" : "not as expected");
+		say("mrui_nobackdrop: its -artworkView is %s: nothing changed\n", artwork == NULL ? "missing" : "not as expected");
 		return;
 	}
 	for (size_t i = 0; i < sizeof(callbacks) / sizeof(callbacks[0]); i++) {
@@ -2436,12 +2292,12 @@ mrui_no_backdrop(void)
 			method_setImplementation(m, (IMP)mrui_backdrop_ignore);
 			others++;
 		} else {
-			say("mrui_nobackdrop=1: -%s is %s: left as it is\n", container[i], m == NULL ? "missing" : type);
+			say("mrui_nobackdrop: -%s is %s: left as it is\n", container[i], m == NULL ? "missing" : type);
 		}
 	}
 	method_setImplementation(artwork, (IMP)mrui_backdrop_artwork_view);
 	method_setImplementation(load, (IMP)mrui_backdrop_load_view);
-	say("mrui_nobackdrop=1: the cover backdrop is an empty view (-loadView, -artworkView, %u more of its artwork "
+	say("mrui_nobackdrop: the cover backdrop is an empty view (-loadView, -artworkView, %u more of its artwork "
 	    "container's and %u view callbacks replaced)\n", others, replaced);
 }
 

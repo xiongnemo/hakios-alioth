@@ -397,7 +397,7 @@ hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
  *   reads    backboardd (mobile; libhakios.dylib, userland inject.c input_thread), from its start; rwtouch read (root)
  *   writes   rwtouch (root: run jobs, usbsh, netsh); backboardd (mobile; inject.c: the USB keyboards' lock lights,
  *            HAKIOS_OUTPUT); bluetoothd (mobile; bt_hid=1, inject_bthid.c: Bluetooth keyboards and mice);
- *            assistivetouchd (mobile; at_home=1, inject_at.c: AssistiveTouch's Home)
+ *            assistivetouchd (mobile; inject_at.c: AssistiveTouch's Home)
  * With the switch:
  *   - one program reads, the first to open the node for reading (backboardd, at its start): a second gets EBUSY while
  *     the first lives. Two readers share the queue, each taking samples from the other (touches lost to the screen),
@@ -422,7 +422,7 @@ static unsigned touch_writers_next;
 static const char *const touch_daemon_paths[] = {
 	"/usr/libexec/backboardd",                                              /* the lock lights (inject.c) */
 	"/usr/sbin/bluetoothd",                                                 /* bt_hid=1 (inject_bthid.c) */
-	"/System/Library/CoreServices/AssistiveTouch.app/assistivetouchd",      /* at_home=1 (inject_at.c) */
+	"/System/Library/CoreServices/AssistiveTouch.app/assistivetouchd",      /* inject_at.c */
 };
 
 static bool

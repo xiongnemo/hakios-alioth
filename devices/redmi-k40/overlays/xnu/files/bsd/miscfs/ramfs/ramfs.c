@@ -309,16 +309,7 @@ ramfs_node_alloc(struct ramfs_mount *rm, enum vtype type, struct vnode_attr *vap
 }
 
 /*
- * A page of a file's contents, and giving it back. Not from a kalloc zone, as it once was: all the
- * kernel's zones share one ceiling, and a few hundred MB of files in data.kalloc.16384 met it --
- * first writes failing with ENOSPC ("there isn't enough space" while most of this filesystem's own
- * allowance was free: dpkg's database could not be written), then, on an allocation that may not
- * fail, the kernel panicked with the zone map exhausted. Straight from the VM instead, a wired page
- * of kernel_map each, as the contents of a RAM disk are. wait=false: never wait for memory (the
- * page-out path, which may be the pageout daemon looking for some).
- */
-/*
- * Since 2026-11-03 (ramfs_physmap=1, the default) not even that: a page each from the VM, reached through the
+ * Get wired file pages directly from the VM. Page-out must never wait for memory. Use the
  * physical map, which takes none of the kernel's address space (hakios_file_page_alloc(), osfmk/arm64/
  * loader_return.c). A page of kernel_map each had put 1.3 GB of files as 333,000 allocations into the range the
  * GPU's buffers and the surfaces come from, and those of 4-11 MB were refused with 3 GB of memory free.
@@ -326,31 +317,6 @@ ramfs_node_alloc(struct ramfs_mount *rm, enum vtype type, struct vnode_attr *vap
 extern void hakios_file_pages_init(void);
 extern void *hakios_file_page_alloc(bool wait);
 extern void hakios_file_page_free(void *page);
-
-static bool ramfs_physmap = true;
-
-static void *
-ramfs_page_alloc(bool wait)
-{
-	vm_offset_t addr = 0;
-	kma_flags_t flags = KMA_KOBJECT | KMA_DATA | KMA_ZERO | (wait ? KMA_NONE : KMA_NOPAGEWAIT);
-
-	if (ramfs_physmap) {
-		return hakios_file_page_alloc(wait);
-	}
-	return kmem_alloc(kernel_map, &addr, PAGE_SIZE, flags, VM_KERN_MEMORY_FILE) == KERN_SUCCESS ?
-	       (void *)addr : NULL;
-}
-
-static void
-ramfs_page_free(void *page)
-{
-	if (ramfs_physmap) {
-		hakios_file_page_free(page);
-		return;
-	}
-	kmem_free(kernel_map, (vm_offset_t)page, PAGE_SIZE);
-}
 
 /*
  * Make the page array big enough for page `index`, before the mount lock is taken: under it the
@@ -400,7 +366,7 @@ ramfs_free_pages(struct ramfs_node *node, uint64_t from)
 {
 	for (uint64_t i = from; i < node->rn_nslots; i++) {
 		if (node->rn_pages[i] != NULL) {
-			ramfs_page_free(node->rn_pages[i]);
+			hakios_file_page_free(node->rn_pages[i]);
 			node->rn_pages[i] = NULL;
 			node->rn_nalloc--;
 			node->rn_mount->rm_pages--;
@@ -662,8 +628,7 @@ ramfs_store(struct ramfs_node *node, uint64_t off, const void *src, size_t len, 
 
 			if (told < 10 || told % 100 == 0) {
 				printf("ramfs: no new page (%s): volume %llu of %llu MB; memory that can be had %llu MB, critical "
-				    "line %llu MB, %llu MB in all volumes\n", *spare == NULL ? (ramfs_physmap ? "the VM gave none" :
-				    "kmem_alloc gave none") : "no room",
+				    "line %llu MB, %llu MB in all volumes\n", *spare == NULL ? "the VM gave none" : "no room",
 				    (unsigned long long)(ptoa_64(rm->rm_pages) >> 20), (unsigned long long)(ptoa_64(rm->rm_max_pages) >> 20),
 				    (unsigned long long)(ptoa_64((uint64_t)memorystatus_available_pages) >> 20),
 				    (unsigned long long)(ptoa_64((uint64_t)memorystatus_available_pages_critical) >> 20),
@@ -1441,7 +1406,7 @@ ramfs_write(struct vnop_write_args *ap)
 					waited = true;
 				}
 			}
-			spare = ramfs_page_alloc(true);
+			spare = hakios_file_page_alloc(true);
 		}
 		ramfs_reserve_slots(rm, node, off / PAGE_SIZE);
 		lck_mtx_lock(&rm->rm_lock);
@@ -1456,7 +1421,7 @@ ramfs_write(struct vnop_write_args *ap)
 	}
 	kfree_data(bounce, PAGE_SIZE);
 	if (spare != NULL) {
-		ramfs_page_free(spare);
+		hakios_file_page_free(spare);
 	}
 
 	if ((uint64_t)uio_offset(uio) > start) {
@@ -1737,11 +1702,11 @@ ramfs_pageout(struct vnop_pageout_args *ap)
 		size_t len = (size_t)MIN((uint64_t)PAGE_SIZE, node->rn_size - (off + done));
 		uint64_t index = (off + done) / PAGE_SIZE;
 		/* this may be the pageout daemon looking for memory: never wait for more of it here */
-		void *spare = index < node->rn_nslots && node->rn_pages[index] != NULL ? NULL : ramfs_page_alloc(false);
+		void *spare = index < node->rn_nslots && node->rn_pages[index] != NULL ? NULL : hakios_file_page_alloc(false);
 
 		error = ramfs_store(node, off + done, (const void *)(addr + done), len, &spare);
 		if (spare != NULL) {
-			ramfs_page_free(spare);
+			hakios_file_page_free(spare);
 		}
 	}
 	if (!error) {
@@ -2287,14 +2252,7 @@ ramfs_sync(__unused mount_t mp, __unused int waitfor, __unused vfs_context_t ctx
 static int
 ramfs_init(__unused struct vfsconf *vfsc)
 {
-	uint32_t physmap = 1;
-
-	if (PE_parse_boot_argn("ramfs_physmap", &physmap, sizeof(physmap)) && physmap == 0) {
-		ramfs_physmap = false;
-		printf("ramfs: ramfs_physmap=0: a page of a file is an allocation of kernel_map, as before 2026-11-03\n");
-	} else {
-		hakios_file_pages_init();
-	}
+	hakios_file_pages_init();
 	return 0;
 }
 

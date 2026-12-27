@@ -163,7 +163,6 @@ SILEO_BIN="chmod cp mkdir mv rm"
 # ours -- Settings, where a tweak's own pane belongs. Add a program's name to have tweaks in it.)
 INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
 /redwood/lib/libhakios.sb.dylib SpringBoard
-/redwood/lib/libhakios.np.dylib SpringBoard
 /redwood/lib/libhakios.media.dylib mediaserverd
 /redwood/lib/libhakios.app.dylib Sileo
 /redwood/lib/libhakios.tweaks.dylib Preferences
@@ -393,11 +392,11 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 			-weak_framework CoreVideo \
 			-o obj/libhakios.ui.dylib src/inject_ui.c
 		# ... and inside assistivetouchd, so that AssistiveTouch's Home presses the home button: iOS presses it
-		# through an IOHIDUserDevice this kernel cannot make (src/inject_at.c; boot-arg at_home, on by default since 2026-11-26; =0 off)
+		# through an IOHIDUserDevice this kernel cannot make (src/inject_at.c)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.at.dylib -lobjc -o obj/libhakios.at.dylib src/inject_at.c
 		# ... and inside PosterBoard: in a RAM boot it has no container, its wallpaper store's base is the shared
 		# Application Support and its store reset wipes ScreenTimeAgent's database there (src/inject_pb.m, from
-		# upstream's umi_posterboard.m; boot-arg pb_store, on by default since 2026-11-26; =0 off)
+		# upstream's umi_posterboard.m)
 		$DYN -dynamiclib -fobjc-arc -framework Foundation -install_name /redwood/lib/libhakios.pb.dylib \
 			-o obj/libhakios.pb.dylib src/inject_pb.m
 		# ... and inside searchd: a canned Spotlight model 16.5's image does not have is an error, not an abort of
@@ -405,26 +404,21 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		$DYN -dynamiclib -framework Foundation -install_name /redwood/lib/libhakios.search.dylib \
 			-o obj/libhakios.search.dylib src/inject_search.m
 		# ... and inside lsd (12-03): identifiers for vendor -- the clipboard of every app -- no longer wait for ever on
-		# mobileactivationd's activation record (src/inject_lsd.m; lsd_hrn=0: as before)
+		# mobileactivationd's activation record (src/inject_lsd.m)
 		$DYN -dynamiclib -framework Foundation -install_name /redwood/lib/libhakios.lsd.dylib \
 			-o obj/libhakios.lsd.dylib src/inject_lsd.m
 		# ... and inside apsd: MobileActivation's device identity at once (none), not a wait for mobileactivationd that
-		# kept apsd -- and fileproviderd's providers, "On My iPhone" -- from ever starting (src/inject_mad.m; mad_fast=0)
+		# kept apsd -- and fileproviderd's providers, "On My iPhone" -- from ever starting (src/inject_mad.m)
 		$DYN -dynamiclib -framework Foundation -install_name /redwood/lib/libhakios.mad.dylib \
 			-o obj/libhakios.mad.dylib src/inject_mad.m
 		# ... and inside fileproviderd (12-03): the kept HFS+ data volume may hold the file provider library (Apple's
-		# test takes APFS only) -- without it no provider has a domain: no "On My iPhone" (src/inject_fpd.m; fpd_hfs=0)
+		# test takes APFS only) -- without it no provider has a domain: no "On My iPhone" (src/inject_fpd.m)
 		$DYN -dynamiclib -framework Foundation -install_name /redwood/lib/libhakios.fpd.dylib \
 			-o obj/libhakios.fpd.dylib src/inject_fpd.m
 		# ... and inside UVFSService (12-04, usb_live=1 only): userfsd's per-disk host makes a USB disk's volume
 		# without lifs.kext -- its "grant the kext the device" step answered done (src/inject_uvfs.m)
 		$DYN -dynamiclib -framework Foundation -install_name /redwood/lib/libhakios.uvfs.dylib \
 			-o obj/libhakios.uvfs.dylib src/inject_uvfs.m
-		# ... and inside SpringBoard again: what the lock screen's Now Playing platter holds, which this port draws
-		# empty (src/inject_np.m; boot-arg np_probe, off by default)
-		$DYN -dynamiclib -fobjc-arc -framework Foundation -framework UIKit -framework QuartzCore \
-			-framework CoreGraphics -install_name /redwood/lib/libhakios.np.dylib \
-			-o obj/libhakios.np.dylib src/inject_np.m
 		$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.media.dylib -framework CoreFoundation -framework CoreMedia \
 			-framework CoreVideo -framework IOSurface -lobjc \
 			-o obj/libhakios.media.dylib src/inject_media.c src/camera_device.c src/camera_isp.c
@@ -607,7 +601,6 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	[ -f obj/libhakios.mad.dylib ] && cp obj/libhakios.mad.dylib root/lib/
 	[ -f obj/libhakios.fpd.dylib ] && cp obj/libhakios.fpd.dylib root/lib/
 	[ -f obj/libhakios.uvfs.dylib ] && cp obj/libhakios.uvfs.dylib root/lib/
-	[ -f obj/libhakios.np.dylib ] && cp obj/libhakios.np.dylib root/lib/
 	[ -f obj/libhakios.tweaks.dylib ] && cp obj/libhakios.tweaks.dylib root/lib/
 	[ -f obj/libhakios.prefs.dylib ] && cp obj/libhakios.prefs.dylib root/lib/
 	if [ -f obj/HakiosAudio ]; then

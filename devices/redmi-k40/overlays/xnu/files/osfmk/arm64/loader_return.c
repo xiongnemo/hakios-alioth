@@ -773,7 +773,7 @@ memory_report(void)
 /* ---- the pages of ramfs's files, out of the kernel's address space ------------------------------------------- */
 
 /*
- * (ramfs_physmap=1, bsd/miscfs/ramfs/ramfs.c.) A page of a file is a page of the VM's own: wired, in an object of
+ * (bsd/miscfs/ramfs/ramfs.c) A page of a file is a page of the VM's own: wired, in an object of
  * its own at its physical address, and reached through the physical map -- as the pmap keeps its tables
  * (arm/pmap/pmap_data.c). Before 2026-11-03 each was an allocation in kernel_map's DATA range: 1.3 GB of files were
  * 333,000 of them, scattered through the part of the range big buffers come from, and the GPU's and the surfaces'

@@ -945,23 +945,6 @@ mount_data_volume(void)
 	}
 	memset(&args, 0, sizeof(args));
 	args.fspec = dev;
-	/*
-	 * (2026-12-12, TODO A7) var_hfs_mask=1 (off by default): the mask for a catalog record that has no owner and mode
-	 * of its own (no BSD information) is 0755 instead of 0000. The arguments above are all zeros, and HFS takes a mask
-	 * of 0 as given -- only (mode_t)-1 means "none" (hfs_vfsops.c, hfs_mountfs) -- so such a record reads as mode 0000,
-	 * owned by 0:0 (hfs_catalog.c, getbsdattr: S_IFDIR | hfs_dir_mask). Every record this kernel's HFS makes carries
-	 * its own owner and mode and reads as before. It does not mend the directory measured on 12-12 either: that one's
-	 * owner was 4294967294, which a record without BSD information cannot show here (it would read 0:0) -- var_fix=
-	 * below is for that one.
-	 */
-	{
-		const char *mask = boot_arg("var_hfs_mask");
-
-		if (mask != NULL && strcmp(mask, "1") == 0) {
-			args.mask = 0755;
-			printf("  var_hfs_mask=1: a record with no owner and mode of its own reads 0755, not 0000\n");
-		}
-	}
 	if (mount("hfs", "/private/var", MNT_NOATIME_, &args) != 0) {
 		printf("  HFS Plus from %s: %s; a memory filesystem instead, empty at every boot\n", dev, strerror(errno));
 		var_new = 0;

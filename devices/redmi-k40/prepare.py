@@ -47,8 +47,12 @@ def kernel():
             subprocess.run(['git', '-C', str(KERNEL), 'apply', str(patch)], check=True)
         copy_changed(patch, applied)
     copy_overlay(DEVICE / 'overlays/xnu/files', KERNEL)
-    # (2026-12-01) HFS Plus, the data volume: Apple's hfs-627.100.6 fetched and patched in once (devices/redmi-k40/hfs)
-    if not (KERNEL / 'bsd/hfs/hfs_vfsops.c').exists():
+    # This tree is reused across branch changes. An existing HFS directory
+    # can still contain the previous port's fsctl implementation.
+    hfs_patch = DEVICE / 'hfs/hfs.patch'
+    if not (KERNEL / 'bsd/hfs/hfs_vfsops.c').exists() or subprocess.run(
+            ['git', '-C', str(KERNEL), 'apply', '--reverse', '--check', str(hfs_patch)],
+            capture_output=True).returncode:
         subprocess.run(['bash', str(DEVICE / 'hfs/hfs.sh'), 'put', str(KERNEL)], check=True)
     # (2026-12-02) FAT12/16/32 for a USB disk: Apple's msdosfs-788.100.31 kext sources, the same way (msdosfs/)
     if not (KERNEL / 'bsd/msdosfs/msdosfs_vfsops.c').exists():

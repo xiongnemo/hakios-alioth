@@ -840,9 +840,10 @@ static unsigned (*alioth_refusal_counts)(uint64_t *, unsigned);
 enum { RC_ROG, RC_ROG_REFUSED, RC_SATALPHA_REFUSED, RC_SATALPHA_PROBE, RC_SATALPHA_ONE, RC_N };
 static void alioth_refused_line(void);
 static void alioth_fold_line(void);     /* (2026-12-14, S2.5) metal_fnconst_fold's "stats: fnconst:" */
-enum { BC_DRAWS, BC_CB, BC_CB_SAME, BC_CB_SKIPPED, BC_COPY_OFFSET, BC_COPY_OFFSET_BYTES, BC_COPY_REST, BC_COPY_REST_BYTES,
-	BC_COPY_OTHER, BC_COPY_OTHER_BYTES, BC_COPY_TRIMMED_BYTES, BC_SB, BC_SB_SAME, BC_SB_SKIPPED, BC_VB, BC_VB_SAME,
-	BC_VB_SKIPPED, BC_VIEWS, BC_VIEWS_SAME, BC_SAMPLERS, BC_SAMPLERS_SAME,
+/* Keep the count indices in sync with air_metal.h, including its three reserved slots. */
+enum { BC_DRAWS, BC_CB, BC_CB_SAME, BC_COPY_OFFSET = 4, BC_COPY_OFFSET_BYTES, BC_COPY_REST, BC_COPY_REST_BYTES,
+	BC_COPY_OTHER, BC_COPY_OTHER_BYTES, BC_COPY_TRIMMED_BYTES, BC_SB, BC_SB_SAME, BC_VB = 14, BC_VB_SAME,
+	BC_VIEWS = 17, BC_VIEWS_SAME, BC_SAMPLERS, BC_SAMPLERS_SAME,
 	/* (2026-12-10, W11 A2) metal_draw_lean=1's, then freedreno's (metal_state_stream=1, metal_keep_desc=1) */
 	BC_LEAN_ATTACH, BC_LEAN_CHECKS, BC_LEAN_SCISSOR, BC_LEAN_IMAGES, BC_LEAN_IMAGES_SAME, BC_FD_STREAM_RINGS,
 	BC_FD_STREAM_SKIPS, BC_FD_STREAM_BOS, BC_FD_STREAM_BO_BYTES, BC_FD_TABLE_RESERVED, BC_FD_DESC_SETS, BC_FD_DESC_KEPT,
@@ -1389,12 +1390,12 @@ alioth_stats_commit(void)
 		pthread_mutex_unlock(&alioth_gpu);
 	}
 	if (bc[BC_DRAWS] != 0) {
-		rw_print("stats: binds in %llu draws: constant buffers %llu (%llu the same as held, %llu not bound again), "
-		    "shader buffers %llu (%llu, %llu), vertex buffers %llu (%llu, %llu), sampler views %llu (%llu kept), "
+		rw_print("stats: binds in %llu draws: constant buffers %llu (%llu the same as held), "
+		    "shader buffers %llu (%llu same), vertex buffers %llu (%llu same), sampler views %llu (%llu kept), "
 		    "samplers %llu (%llu kept)\n", (unsigned long long)bc[BC_DRAWS], (unsigned long long)bc[BC_CB],
-		    (unsigned long long)bc[BC_CB_SAME], (unsigned long long)bc[BC_CB_SKIPPED], (unsigned long long)bc[BC_SB],
-		    (unsigned long long)bc[BC_SB_SAME], (unsigned long long)bc[BC_SB_SKIPPED], (unsigned long long)bc[BC_VB],
-		    (unsigned long long)bc[BC_VB_SAME], (unsigned long long)bc[BC_VB_SKIPPED],
+		    (unsigned long long)bc[BC_CB_SAME], (unsigned long long)bc[BC_SB],
+		    (unsigned long long)bc[BC_SB_SAME], (unsigned long long)bc[BC_VB],
+		    (unsigned long long)bc[BC_VB_SAME],
 		    (unsigned long long)bc[BC_VIEWS], (unsigned long long)bc[BC_VIEWS_SAME],
 		    (unsigned long long)bc[BC_SAMPLERS], (unsigned long long)bc[BC_SAMPLERS_SAME]);
 		/* (2026-12-10, W11 A2) what the per-draw switches skipped; a library without them fills fewer and these read 0.

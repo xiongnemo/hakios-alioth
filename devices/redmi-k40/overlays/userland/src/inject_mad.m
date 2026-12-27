@@ -13,7 +13,6 @@
  * Here MadGate's legacy identity is NULL with an error at once, as for a device that has none (nothing is made up:
  * the port fakes no activation -- alioth-no-activation-bypass), and its activation record the same; apsd goes on
  * without an identity (it cannot reach Apple's push service here anyway) and answers its local clients.
- * mad_fast=0: as before.
  *
  * (2026-12-06) Also inside eapolclient (iOS's 802.1X client), with mad_eap=1 (off by default): MobileInBoxUpdate's
  * activation question answered at once with "no answer" -- see get_activation_state() below.
@@ -179,7 +178,7 @@ install(void)
 	bool a = replace(gate, "copyLegacyDeviceIdentity:", (IMP)copy_legacy_identity, "^{__SecIdentity=}24@0:8^@16");
 	bool b = replace(gate, "copyActivationRecord:", (IMP)copy_activation_record, "@24@0:8^@16");
 
-	say("mad_fast: MobileActivation's identity%s%s no longer waits for mobileactivationd (mad_fast=0: as before)\n",
+	say("mad_fast: MobileActivation's identity%s%s no longer waits for mobileactivationd\n",
 	    a ? "" : " (not)", b ? " and record" : "");
 	return true;
 }
@@ -197,7 +196,7 @@ mad_init(void)
 {
 	const char *name = getprogname();
 
-	if (!(strcmp(name, "apsd") == 0 && boot_arg_on("mad_fast", true)) &&
+	if (strcmp(name, "apsd") != 0 &&
 	    !(strcmp(name, "eapolclient") == 0 && boot_arg_on("mad_eap", false))) {
 		return;
 	}

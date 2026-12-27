@@ -29,16 +29,15 @@
  #endif /* hfs_iokit_h */
 --- a/bsd/hfs/hfs_readwrite.c
 +++ b/bsd/hfs/hfs_readwrite.c
-@@ -49,6 +49,8 @@
+@@ -49,6 +49,7 @@
  #include <sys/fsctl.h>
  #include <sys/ubc.h>
  #include <sys/fsevents.h>
 +#include <sys/xattr.h>          /* (port: vn_getxattr, hfs_apfs_fsctl) */
-+#include <pexpert/pexpert.h>     /* (port: PE_parse_boot_argn, hfs_apfs_fsctl) */
  #include <uuid/uuid.h>
  
  #include <libkern/OSDebug.h>
-@@ -1651,6 +1653,106 @@
+@@ -1651,6 +1652,94 @@
  }
  
  /*
@@ -52,7 +51,6 @@
 + *   _IOR('J', 74, uint64_t)  the file id of the nearest sync root above, 0 if none       (fpfs_fget_parent_syncroot)
 + * the mark an extended attribute on the directory (HFS_SYNCROOT_XATTR). Every other 'J' request answers ENOTSUP, which
 + * the sync engine takes for "this volume does not do that" (fpfs_is_evictable goes on with it), not ENOTTY.
-+ * Boot-arg hfs_fpfs=0: ENOTTY for all of them, as before.
 + */
 +/* (the kernel's own extended-attribute calls, bsd/sys/vnode_internal.h: HFS is built into this kernel) */
 +extern int vn_getxattr(vnode_t, const char *, uio_t, size_t *, int, vfs_context_t);
@@ -77,17 +75,6 @@
 +static int
 +hfs_apfs_fsctl(vnode_t vp, u_long command, caddr_t data, vfs_context_t ctx)
 +{
-+	static int enabled = -1;
-+
-+	if (enabled < 0) {
-+		int value = 1;
-+
-+		(void)PE_parse_boot_argn("hfs_fpfs", &value, sizeof(value));
-+		enabled = value != 0;
-+	}
-+	if (!enabled) {
-+		return ENOTTY;
-+	}
 +	if (command == HFS_APFSIOC_SYNCROOT_GET) {
 +		*(uint32_t *)data = hfs_is_syncroot(vp, ctx) ? 1 : 0;
 +		return 0;
@@ -145,7 +132,7 @@
   * Control filesystem operating characteristics.
   */
  int
-@@ -1709,6 +1811,11 @@
+@@ -1709,6 +1798,11 @@
  	}
  #endif /* CONFIG_PROTECT */
  

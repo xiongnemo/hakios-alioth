@@ -100,8 +100,7 @@ metal_allow_arg(const char *args, const char *name, char *value, size_t size)
 }
 
 enum metal_allow_answer {
-	METAL_ALLOW_QUIET_NO,   /* not allowed, and nothing to say: not an application of the owner's (nor MediaRemoteUI with
-				 * mrui_metal=1), an app extension or widget, or no list at all */
+	METAL_ALLOW_QUIET_NO,   /* system program, app extension, widget or no list */
 	METAL_ALLOW_NO,         /* not allowed; `why` says why */
 	METAL_ALLOW_YES,        /* allowed; `why` says why -- empty for an application named in a list, as before */
 };
@@ -123,20 +122,9 @@ metal_allow_application(const char *args, char *bundle_id, size_t bundle_id_size
 	const char *a;
 	int fd;
 
-	/*
-	 * (2026-12-01) mrui_metal=1: MediaRemoteUI as well, the one program of the system's ever given the device. Since
-	 * iOS 16.1 the lock screen's Now Playing is its scene, and for a song with a cover image it makes the cover's
-	 * backdrop, CoverSheetBackgroundView: MediaCoreUI's Backdrop.CompositeRenderer in an MTKView on
-	 * MetalContext.shared, which it force-unwraps -- nil without a device, so MediaRemoteUI trapped (brk #1 at
-	 * 0x100006c8c of 20F66's binary, -[_TtC13MediaRemoteUI24CoverSheetBackgroundView initWithFrame:]) every time
-	 * it was started, and the platter stayed an empty panel (runs 114714, 123043, 125236). Off by default.
-	 */
-	bool mrui = getprogname() != NULL && strcmp(getprogname(), "MediaRemoteUI") == 0;
-
 	why[0] = '\0';
 	bundle_id[0] = '\0';
-	mrui = mrui && strstr(args, "mrui_metal=1") != NULL;
-	if ((!metal_allow_third_party() && !mrui) || _NSGetExecutablePath(path, &path_size) != 0 ||
+	if (!metal_allow_third_party() || _NSGetExecutablePath(path, &path_size) != 0 ||
 	    strstr(path, ".appex/") != NULL) {
 		return METAL_ALLOW_QUIET_NO;
 	}
@@ -173,7 +161,7 @@ metal_allow_application(const char *args, char *bundle_id, size_t bundle_id_size
 			flutter = access(framework, F_OK) == 0;
 		}
 	}
-	if (apps[0] == '\0' && file[0] == '\0' && !flutter && !mrui) {
+	if (apps[0] == '\0' && file[0] == '\0' && !flutter) {
 		return METAL_ALLOW_QUIET_NO;    /* (no list: nothing allowed, nothing loaded, nothing said) */
 	}
 
@@ -202,10 +190,6 @@ metal_allow_application(const char *args, char *bundle_id, size_t bundle_id_size
 	char refused[260];
 
 	snprintf(refused, sizeof(refused), "-%s", bundle_id);
-	if (mrui) {
-		snprintf(why, why_size, "%s (mrui_metal=1): allowed, for the lock screen's cover backdrop", bundle_id);
-		return METAL_ALLOW_YES;
-	}
 	if (everyone && (metal_listed(refused, apps, ',') || metal_listed(refused, file, '\n'))) {
 		snprintf(why, why_size, "%s is left out of metal_apps=* (\"-%s\"); not allowed", bundle_id, bundle_id);
 		return METAL_ALLOW_NO;

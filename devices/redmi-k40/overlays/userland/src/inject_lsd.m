@@ -13,8 +13,7 @@
  *
  * HRN asks the activation record whether the device is set up for a particular mode before an identifier is made.
  * Here the answer is the one of an ordinary device: NO, at once -- the activation record is not read, nothing is said
- * about activation itself (the port fakes no activation: alioth-no-activation-bypass). lsd_hrn=0 leaves the method
- * as it is (the old hang).
+ * about activation itself (the port fakes no activation: alioth-no-activation-bypass).
  */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -25,7 +24,6 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/sysctl.h>
 #include <unistd.h>
 
 static void
@@ -57,23 +55,6 @@ say(const char *format, ...)
 	}
 }
 
-static bool
-boot_arg_on(const char *name, bool otherwise)
-{
-	char args[1100] = "";
-	size_t n = sizeof(args) - 1, len = strlen(name);
-
-	if (sysctlbyname("kern.bootargs", args, &n, NULL, 0) != 0) {
-		return otherwise;
-	}
-	for (char *p = strstr(args, name); p != NULL; p = strstr(p + 1, name)) {
-		if ((p == args || p[-1] == ' ') && p[len] == '=') {
-			return p[len + 1] != '0';
-		}
-	}
-	return otherwise;
-}
-
 static BOOL
 device_configured_for_hrn(id class_, SEL selector)
 {
@@ -91,7 +72,7 @@ __attribute__((constructor))
 static void
 lsd_init(void)
 {
-	if (strcmp(getprogname(), "lsd") != 0 || !boot_arg_on("lsd_hrn", true)) {
+	if (strcmp(getprogname(), "lsd") != 0) {
 		return;
 	}
 	Class hrn = objc_getClass("LSHRNSupport");
@@ -103,5 +84,5 @@ lsd_init(void)
 		return;
 	}
 	method_setImplementation(method, (IMP)device_configured_for_hrn);
-	say("lsd_hrn: identifiers for vendor no longer wait for mobileactivationd (lsd_hrn=0: as before)\n");
+	say("lsd_hrn: identifiers for vendor no longer wait for mobileactivationd\n");
 }
