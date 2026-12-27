@@ -1,10 +1,4 @@
-/*
- * (2026-11-24, WEEK-1121) boot-arg idle_set=1: every idle boot-arg of November 22-24 at the value measured for it
- * (WEEK-1121's boot-args table) in ten characters of the kernel's line. Spelled out they take ~200, and the line has
- * no room for them beside the rest of the week's (1104 of 1022 characters with a release's apps_token).
- * One given by its own name wins, 0 included (idle_set=1 bt_idle=0: Bluetooth as before). Absent: as idle_set=1
- * (the default since 2026-11-26); idle_set=0: each only by its own name, as before -- all off.
- */
+/* Per-service waits measured on K40. An explicit setting, including zero, takes precedence. */
 #ifndef _SYS_HAKIOS_IDLE_H_
 #define _SYS_HAKIOS_IDLE_H_
 
@@ -24,7 +18,7 @@
 #define HAKIOS_IDLE_TORCH               100     /* torch_idle: the torch service (hakios.torch.c) */
 
 /*
- * (2026-11-26, WEEK-1121 N31) boot-arg glink_irq=1, with glink_idle (idle_set's): IPCC's interrupt wakes the audio and
+ * With a nonzero glink_idle interval, IPCC's interrupt wakes the audio and
  * sensor DSPs' link threads (hakios.adsp.c, hakios.slpi.c; the shared part in hakios.slpi.c, where it is told).
  */
 #define HAKIOS_IPCC_ADSP                0u
@@ -56,21 +50,14 @@ void hakios_ipcc_begin(struct hakios_ipcc_link *l);
 void hakios_ipcc_looked(struct hakios_ipcc_link *l, uint32_t received, uint32_t rang, int kicked);
 void hakios_ipcc_leave(unsigned who);
 
-/* the boot-arg `name' if given; else `set_value' unless idle_set=0 (2026-11-26, 精简); else false and *value untouched */
+/* Use the board or command-line value when present, otherwise the measured default. */
 static inline int
 hakios_idle_arg(const char *name, uint32_t *value, uint32_t set_value)
 {
-	uint32_t set = 1;
-
-	if (PE_parse_boot_argn(name, value, sizeof(*value))) {
-		return 1;
-	}
-	(void)PE_parse_boot_argn("idle_set", &set, sizeof(set));
-	if (set != 0) {
+	if (!PE_parse_boot_argn(name, value, sizeof(*value))) {
 		*value = set_value;
-		return 1;
 	}
-	return 0;
+	return 1;
 }
 
 #endif

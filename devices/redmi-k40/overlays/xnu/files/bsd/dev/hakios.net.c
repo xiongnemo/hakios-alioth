@@ -69,51 +69,23 @@ net_if_unit(unsigned unit)
 
 /*
  * Boot-arg net_trace=N: a line in the log for each of the first N frames, either way.
- * Boot-arg net_names=1: a line for every name asked of a DNS server and for every TCP connection
- * begun from here -- which is how to see what a system that has just been given a network does
- * with it (up to NAMES_MAX lines).
  */
-#define NAMES_MAX       3000
-static uint32_t net_trace, net_names;
+static uint32_t net_trace;
 
 static void
 trace_frame(const char *way, const uint8_t *frame, size_t length, size_t whole)
 {
-	static uint32_t said, names;
+	static uint32_t said;
 	const uint8_t *end = frame + length, *ip = frame + ETHER_HDR_LEN, *l4;
 	uint16_t type;
 	bool ports;
 
-	if (length < ETHER_HDR_LEN + 28 || (said >= net_trace && (!net_names || names >= NAMES_MAX))) {
+	if (length < ETHER_HDR_LEN + 28 || said >= net_trace) {
 		return;
 	}
 	type = (uint16_t)(frame[12] << 8 | frame[13]);
 	l4 = ip + 4 * (ip[0] & 0xf);
 	ports = type == ETHERTYPE_IP && (ip[9] == IPPROTO_TCP || ip[9] == IPPROTO_UDP) && l4 + 4 <= end;
-	if (net_names && names < NAMES_MAX && ports && way[0] == 'o') {
-		if (ip[9] == IPPROTO_UDP && (l4[2] << 8 | l4[3]) == 53 && l4 + 8 + 12 < end) {
-			char name[128];
-			const uint8_t *label = l4 + 8 + 12;
-			size_t n = 0;
-
-			/* the question: lengths and labels, up to a zero */
-			while (label < end && *label != 0 && *label < 64 && label + 1 + *label < end && n + *label + 2 < sizeof(name)) {
-				memcpy(name + n, label + 1, *label);
-				n += *label;
-				name[n++] = '.';
-				label += 1 + *label;
-			}
-			name[n ? n - 1 : 0] = 0;
-			names++;
-			printf("net: asks for the name %s (type %u)\n", name, label + 2 < end ? label[1] << 8 | label[2] : 0);
-		} else if (ip[9] == IPPROTO_TCP && l4 + 14 <= end && (l4[13] & 0x12) == 0x02) {
-			names++;
-			printf("net: connects to %u.%u.%u.%u port %u\n", ip[16], ip[17], ip[18], ip[19], l4[2] << 8 | l4[3]);
-		}
-	}
-	if (said >= net_trace) {
-		return;
-	}
 	said++;
 	if (type == ETHERTYPE_IP) {
 		printf("net: %s %zu bytes: IPv4 %s %u.%u.%u.%u:%u -> %u.%u.%u.%u:%u%s\n", way, whole, ip[9] == IPPROTO_TCP ? "TCP" :
@@ -133,7 +105,7 @@ trace_packet(mbuf_t packet, size_t length)
 	uint8_t start[192];
 	size_t have = length < sizeof(start) ? length : sizeof(start);
 
-	if ((net_trace || net_names) && mbuf_copydata(packet, 0, have, start) == 0) {
+	if (net_trace && mbuf_copydata(packet, 0, have, start) == 0) {
 		trace_frame("out", start, have, length);
 	}
 }
@@ -329,7 +301,7 @@ net_thread(void *parameter, __unused wait_result_t result)
 	 * (11-24, WEEK-1121 N19) boot-arg net_idle=N (20..60000 ms): a link that is never asked (no poll: the radio's, lx)
 	 * leaves this thread nothing but the minute's line, yet it looks every 10 ms (~93 wakes a second on an idle phone,
 	 * census 001623). With N such a link's thread looks every N ms, the line by the clock (60 s) instead of every 8192
-	 * looks. A link that wants to be asked is asked as before. 0 / absent, the default: every 2 / 10 ms, the old way.
+	 * looks. A link that wants to be asked is asked as before. Explicit net_idle=0: every 2 / 10 ms, the old way.
 	 */
 	uint32_t idle_ms = 0;
 
@@ -454,6 +426,5 @@ void
 hakios_net_init(void)
 {
 	PE_parse_boot_argn("net_trace", &net_trace, sizeof(net_trace));
-	PE_parse_boot_argn("net_names", &net_names, sizeof(net_names));
 	hakios_virtio_net_init();
 }

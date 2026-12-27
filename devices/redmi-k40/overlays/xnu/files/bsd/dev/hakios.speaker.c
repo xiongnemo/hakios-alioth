@@ -1198,33 +1198,22 @@ probe_thread(__unused void *parameter, __unused wait_result_t result)
 	thread_terminate(current_thread());
 }
 
-/*
- * UMI uses Cirrus CS35L41 amplifiers on QUPv3 SE3 (I2C addresses 0x40 and 0x42),
- * not HK's AW88261 devices on GPIOs 12/13. This boot-arg is a read-only
- * staged diagnostics. umi_amp_probe=1 reads TLMM without changing pins,
- * =2 writes back the unchanged GPIO119 config, =3 briefly releases the SE3
- * pins and checks their levels, and =4 uses the stock CS35L41 reset pulse
- * before reading IDs. Pins are restored.
- */
+/* CS35L41 amplifiers on QUPv3 SE3. */
 #define UMI_I2C_SDA             119
 #define UMI_I2C_SCL             120
 /* Redmi K40 (live DT cirrus,cs35l41@40 "RCV", @41 right channel; mixer_paths_overlay_static.xml:
  * "RCV ASPRX1 Slot Position" 0, "ASPRX1 Slot Position" 1). Mi 10: speaker 0x40, receiver 0x42. */
 #define UMI_AMP_SPK_ADDR        0x41
 #define UMI_AMP_RCV_ADDR        0x40
-#define UMI_AMP_IRQ_RCV         113     /* alioth: @40 interrupt gpio 113, @41 gpio 112 */
-#define UMI_AMP_IRQ_SPK         112
 #define UMI_AMP_RESET           114
 #define UMI_TLMM_NORTH_PHYS     0x0f900000UL /* SM8250 GPIO119/120 are on TLMM NORTH */
 #define UMI_CS35L41_DEVID       0x00000000u
-#define UMI_CS35L41_REVID       0x00000004u
 #define UMI_CS35L41_CHIP_ID     0x00035a40u
 
 static uint32_t umi_saved_cfg[2], umi_saved_io[2];
-static uint32_t umi_amp_probe_level;
 
 /*
- * The bus's timing (sound_i2c_fix=0: as it was before 2026-11-03). A repeated START came within a microsecond of the
+ * A repeated START used to come within a microsecond of the
  * clock's fall on the ACK before it, while the low time is 4.7 us at the least and the ACK may still be driven then.
  * Now and then the amplifier missed that START and took the read for a write: the read address and the ones clocked
  * in after it went into the register asked for (233734-play.log: IRQ1_STATUS1 read as all ones, then 0 -- cleared by
@@ -1233,7 +1222,7 @@ static uint32_t umi_amp_probe_level;
  * delay counts, the clock stays low a whole low time before a START, the data line has to be seen high before the
  * clock goes up, and a clock held low by the other side for 500 us, or a data line it holds, fails the transfer.
  */
-static bool umi_i2c_careful = true, umi_i2c_fault;
+static bool umi_i2c_fault;
 
 static void
 umi_i2c_line(unsigned pin, bool release)
@@ -1241,9 +1230,7 @@ umi_i2c_line(unsigned pin, bool release)
 	/* GPIO function, 2 mA, no internal pull; the SE3 bus has board pull-ups. */
 	wr(GPIO_IO(pin), 0);
 	wr(GPIO_CFG(pin), release ? 0 : CFG_OUTPUT);
-	if (umi_i2c_careful) {
-		(void) rd(GPIO_CFG(pin));       /* (the write has reached the pin once this read is back) */
-	}
+	(void) rd(GPIO_CFG(pin));       /* (the write has reached the pin once this read is back) */
 }
 
 static bool
@@ -1294,7 +1281,7 @@ umi_i2c_clock_up(void)
 		spin_us(5);
 		waited++;
 	}
-	if (waited == 100 && umi_i2c_careful) {
+	if (waited == 100) {
 		umi_i2c_fault = true;
 	}
 }
@@ -1302,22 +1289,17 @@ umi_i2c_clock_up(void)
 static void
 umi_i2c_start(void)
 {
-	if (umi_i2c_careful) {
-		spin_us(5);                     /* (the clock low a whole low time: an ACK before is let go of) */
-		umi_i2c_line(UMI_I2C_SDA, true);
-		for (unsigned waited = 0; !umi_i2c_level(UMI_I2C_SDA); waited++) {
-			if (waited == 20) {
-				umi_i2c_fault = true;   /* (the other side holds the data line) */
-				break;
-			}
-			spin_us(5);
+	spin_us(5);                     /* (the clock low a whole low time: an ACK before is let go of) */
+	umi_i2c_line(UMI_I2C_SDA, true);
+	for (unsigned waited = 0; !umi_i2c_level(UMI_I2C_SDA); waited++) {
+		if (waited == 20) {
+			umi_i2c_fault = true;   /* (the other side holds the data line) */
+			break;
 		}
-		spin_us(1);
-		umi_i2c_clock_up();
-	} else {
-		umi_i2c_line(UMI_I2C_SDA, true);
-		umi_i2c_line(UMI_I2C_SCL, true);
+		spin_us(5);
 	}
+	spin_us(1);
+	umi_i2c_clock_up();
 	spin_us(5);
 	umi_i2c_line(UMI_I2C_SDA, false);
 	spin_us(5);
@@ -1330,11 +1312,7 @@ umi_i2c_stop(void)
 {
 	umi_i2c_line(UMI_I2C_SDA, false);
 	spin_us(5);
-	if (umi_i2c_careful) {
-		umi_i2c_clock_up();
-	} else {
-		umi_i2c_line(UMI_I2C_SCL, true);
-	}
+	umi_i2c_clock_up();
 	spin_us(5);
 	umi_i2c_line(UMI_I2C_SDA, true);
 	spin_us(5);
@@ -1345,20 +1323,11 @@ umi_i2c_bit(bool output)
 {
 	umi_i2c_line(UMI_I2C_SDA, output);
 	spin_us(5);
-	if (umi_i2c_careful) {
-		umi_i2c_clock_up();
-	} else {
-		umi_i2c_line(UMI_I2C_SCL, true);
-		for (unsigned waited = 0; !umi_i2c_level(UMI_I2C_SCL) && waited < 100; waited++) {
-			spin_us(5);
-		}
-	}
+	umi_i2c_clock_up();
 	spin_us(5);
 	bool input = umi_i2c_level(UMI_I2C_SDA);
 	umi_i2c_line(UMI_I2C_SCL, false);
-	if (umi_i2c_careful) {
-		spin_us(1);                     /* (the data line held past the clock's fall before it changes) */
-	}
+	spin_us(1);                     /* (the data line held past the clock's fall before it changes) */
 	return input;
 }
 
@@ -1491,7 +1460,7 @@ umi_cs35l41_memory(uint8_t address, uint32_t reg, const uint8_t *data, uint32_t 
 			if (read && memcmp(chunk, readback, n) == 0) {
 				break;
 			}
-			if (umi_i2c_careful && attempt < 2) {
+			if (attempt < 2) {
 				umi_chunks_again++;
 				continue;
 			}
@@ -1659,7 +1628,7 @@ umi_cs35l41_preload(uint8_t address)
 }
 
 /*
- * A register's other bits are written back as read -- read twice, and the same both times (sound_i2c_fix=1): with the
+ * A register's other bits are written back as read -- read twice, and the same both times: with the
  * bus's old timing a read could come back all ones, and every bit outside the mask was then set.
  */
 static bool
@@ -1667,7 +1636,7 @@ umi_cs35l41_update(uint8_t a, uint32_t reg, uint32_t mask, uint32_t value)
 {
 	uint32_t old = 0, again = 0, check = 0;
 	bool read = umi_cs35l41_read(a, reg, &old);
-	bool same = read && (!umi_i2c_careful || (umi_cs35l41_read(a, reg, &again) && again == old));
+	bool same = read && umi_cs35l41_read(a, reg, &again) && again == old;
 	bool ok = same && umi_cs35l41_write(a, reg, (old & ~mask) | (value & mask)) &&
 	    umi_cs35l41_read(a, reg, &check) && (check & mask) == (value & mask);
 	if (!ok) say("umi-audio: amp %#x register update failed at %#x: old %#x%s, readback %#x, mask %#x, wanted %#x\n",
@@ -1913,7 +1882,7 @@ umi_cs35l41_health_read(uint8_t a, uint32_t reg, uint32_t *value)
  * A word of all ones is what a read gives that the chip never drove, not what the chip holds: 2026-11-02 04:35:08
  * the speaker amp's protection DSP error word read 0xffffffff, IRQ1_STATUS1 had no fault bit, and the speaker stayed
  * silent for the rest of the run (Minecraft). Such a word -- or a DSP word of 24 ones -- is read again, with the
- * chip's ID as a check of the transfer, before it counts. (The cause was the bus's timing: umi_i2c_careful.)
+ * chip's ID as a check of the transfer, before it counts. (The cause was the bus's timing.)
  */
 static bool
 umi_cs35l41_health_word(uint8_t a, uint32_t reg, uint32_t *value)
@@ -2083,17 +2052,6 @@ umi_speaker_volume(uint32_t below, uint32_t step_ms)
 static bool
 umi_speaker_begin(bool keep)
 {
-	static bool args;
-
-	if (!args) {
-		uint32_t fix = 1;
-
-		args = true;
-		if (PE_parse_boot_argn("sound_i2c_fix", &fix, sizeof(fix)) && fix == 0) {
-			umi_i2c_careful = false;
-			say("umi-audio: sound_i2c_fix=0: the bus's timing as it was before 2026-11-03\n");
-		}
-	}
 	if (umi_setup_abort) return false;
 	if (tlmm == 0) tlmm = ml_io_map(UMI_TLMM_NORTH_PHYS, TLMM_SIZE);
 	if (tlmm == 0) return false;
@@ -2163,7 +2121,7 @@ umi_speaker_abort(void)
 
 /*
  * boot-arg sound_i2c_test=N: the chip's ID read N times from each amplifier, and what came back counted -- the bus's
- * timing tried (with sound_i2c_fix=0 the old one). A misframed read of it writes into a register that cannot be
+ * timing tried. A misframed read of it writes into a register that cannot be
  * written, so the test does no harm. On the sound's thread, the amplifiers set up and not playing.
  */
 void
@@ -2187,139 +2145,17 @@ umi_speaker_i2c_test(uint32_t reads)
 			}
 		}
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &took);
-		say("umi-audio: sound_i2c_test: amp %#x, %u reads of the chip ID in %llu ms (%s timing): %u wrong (%u all ones, "
-		    "the last %#x), %u not answered\n", a, reads, took / 1000000, umi_i2c_careful ? "the careful" : "the old",
+		say("umi-audio: sound_i2c_test: amp %#x, %u reads of the chip ID in %llu ms: %u wrong (%u all ones, "
+		    "the last %#x), %u not answered\n", a, reads, took / 1000000,
 		    wrong, ones, last_wrong, unanswered);
 	}
 }
 bool umi_speaker_calibrated(void) { return umi_output_ready && umi_unit_calibrated[0] && umi_unit_calibrated[1]; }
 
-static void
-umi_amp_probe_thread(__unused void *parameter, __unused wait_result_t result)
-{
-	static const struct { uint8_t address; const char *name; } amps[] = {
-		{ UMI_AMP_SPK_ADDR, "speaker amp" },
-		{ UMI_AMP_RCV_ADDR, "receiver amp" },
-	};
-	uint32_t devid, revid;
-
-	say("umi-audio: probe stage %u starting; mapping UMI TLMM NORTH at %#llx\n", umi_amp_probe_level,
-	    (uint64_t)UMI_TLMM_NORTH_PHYS);
-	if (tlmm == 0) {
-		tlmm = ml_io_map(UMI_TLMM_NORTH_PHYS, TLMM_SIZE);
-	}
-	if (tlmm == 0) {
-		say("umi-audio: TLMM mapping failed\n");
-		thread_terminate(current_thread());
-		return;
-	}
-	static const unsigned pins[] = {
-		UMI_AMP_IRQ_RCV, UMI_AMP_IRQ_SPK, UMI_AMP_RESET, UMI_I2C_SDA, UMI_I2C_SCL,
-	};
-	for (unsigned i = 0; i < sizeof(pins) / sizeof(pins[0]); i++) {
-		unsigned pin = pins[i];
-		say("umi-audio: GPIO%u cfg=%#x io=%#x\n", pin, rd(GPIO_CFG(pin)), rd(GPIO_IO(pin)));
-	}
-	if (umi_amp_probe_level == 1) {
-		say("umi-audio: passive GPIO read complete; no pins changed\n");
-		thread_terminate(current_thread());
-		return;
-	}
-	if (umi_amp_probe_level == 2) {
-		uint32_t before = rd(GPIO_CFG(UMI_I2C_SDA));
-		say("umi-audio: harmless same-value GPIO119 config write, value=%#x\n", before);
-		wr(GPIO_CFG(UMI_I2C_SDA), before);
-		say("umi-audio: GPIO119 config readback=%#x\n", rd(GPIO_CFG(UMI_I2C_SDA)));
-		say("umi-audio: same-value write check complete; no pin state changed\n");
-		thread_terminate(current_thread());
-		return;
-	}
-	if (umi_amp_probe_level == 3) {
-		bool idle = umi_i2c_bus_take();
-		bool sda = umi_i2c_level(UMI_I2C_SDA), scl = umi_i2c_level(UMI_I2C_SCL);
-		if (idle) {
-			say("umi-audio: SE3 lines released high (GPIO119=%u, GPIO120=%u); restoring pins\n", sda, scl);
-			umi_i2c_bus_give();
-		} else {
-			say("umi-audio: SE3 lines stayed low after release (GPIO119=%u, GPIO120=%u); pins restored\n", sda, scl);
-		}
-		say("umi-audio: pin-release check complete; no I2C transaction sent\n");
-		thread_terminate(current_thread());
-		return;
-	}
-	uint32_t reset_cfg = 0, reset_io = 0;
-	if (umi_amp_probe_level >= 4) {
-		reset_cfg = rd(GPIO_CFG(UMI_AMP_RESET));
-		reset_io = rd(GPIO_IO(UMI_AMP_RESET));
-		say("umi-audio: pulsing shared CS35L41 reset GPIO%u low 2 ms, then high; saved cfg=%#x io=%#x\n",
-		    UMI_AMP_RESET, reset_cfg, reset_io);
-		wr(GPIO_IO(UMI_AMP_RESET), 0);
-		wr(GPIO_CFG(UMI_AMP_RESET), CFG_OUTPUT);
-		__asm__ volatile("dmb oshst" ::: "memory");
-		spin_us(2000);
-		wr(GPIO_IO(UMI_AMP_RESET), 2);
-		__asm__ volatile("dmb oshst" ::: "memory");
-		spin_us(10000);
-		say("umi-audio: reset released; GPIO%u cfg=%#x io=%#x\n", UMI_AMP_RESET,
-		    rd(GPIO_CFG(UMI_AMP_RESET)), rd(GPIO_IO(UMI_AMP_RESET)));
-	}
-	say("umi-audio: read-only CS35L41 ID probe on SE3; amplifier registers are not written\n");
-	for (unsigned i = 0; i < sizeof(amps) / sizeof(amps[0]); i++) {
-		if (!umi_cs35l41_read(amps[i].address, UMI_CS35L41_DEVID, &devid)) {
-			say("umi-audio: %s at 0x%02x did not acknowledge the ID read\n", amps[i].name, amps[i].address);
-			continue;
-		}
-		if (!umi_cs35l41_read(amps[i].address, UMI_CS35L41_REVID, &revid)) {
-			say("umi-audio: %s at 0x%02x answered, but the revision read failed (ID %#x)\n",
-			    amps[i].name, amps[i].address, devid);
-			continue;
-		}
-		say("umi-audio: %s at 0x%02x: DEVID=%#x REVID=%#x%s\n", amps[i].name, amps[i].address,
-		    devid, revid, devid == UMI_CS35L41_CHIP_ID ? " (CS35L41 confirmed)" : " (unexpected chip ID)");
-	}
-	if (umi_amp_probe_level == 5) {
-		for (unsigned i = 0; i < sizeof(amps) / sizeof(amps[0]); i++) {
-			if (!umi_cs35l41_read(amps[i].address, UMI_CS35L41_DEVID, &devid) || devid != UMI_CS35L41_CHIP_ID ||
-			    !umi_cs35l41_read(amps[i].address, UMI_CS35L41_REVID, &revid) || revid != 0xb2 ||
-			    !umi_cs35l41_preload(amps[i].address)) {
-				say("umi-audio: amp %#x firmware staging failed; stopping before playback\n", amps[i].address);
-				break;
-			}
-		}
-		/* Clear staged DSP memory and leave reset state as found. */
-		wr(GPIO_IO(UMI_AMP_RESET), 0);
-		spin_us(2000);
-	}
-	say("umi-audio: probe complete; SE3 pins restored\n");
-	if (umi_amp_probe_level >= 4) {
-		wr(GPIO_IO(UMI_AMP_RESET), reset_io & 2);
-		wr(GPIO_CFG(UMI_AMP_RESET), reset_cfg);
-		__asm__ volatile("dmb oshst" ::: "memory");
-		say("umi-audio: reset pin restored to cfg=%#x io=%#x\n", rd(GPIO_CFG(UMI_AMP_RESET)),
-		    rd(GPIO_IO(UMI_AMP_RESET)));
-	}
-	thread_terminate(current_thread());
-}
-
 void
 hakios_speaker_init(void)
 {
 	thread_t thread;
-	uint32_t umi_amp_probe = 0;
-
-	if (PE_parse_boot_argn("umi_amp_probe", &umi_amp_probe, sizeof(umi_amp_probe))) {
-		if (umi_amp_probe >= 1 && umi_amp_probe <= 5) {
-			umi_amp_probe_level = umi_amp_probe;
-		}
-		if (umi_amp_probe_level != 0) {
-			if (kernel_thread_start(umi_amp_probe_thread, NULL, &thread) == KERN_SUCCESS) {
-				thread_set_thread_name(thread, "speaker:umi_amp_probe_thread");
-				thread_deallocate(thread);
-			}
-		}
-		return;
-	}
-
 	if (!PE_parse_boot_argn("speaker_probe", &probe_level, sizeof(probe_level)) || probe_level == 0) {
 		return;
 	}

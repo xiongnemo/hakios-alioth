@@ -622,8 +622,6 @@ static struct block aoss = { "mailbox", 0x0c300000, 0x400, 0 };
 
 #define IPCC_SEND               0x0c
 #define IPCC_RECEIVED           0x10
-#define IPCC_ENABLE             0x14
-#define IPCC_DISABLE            0x18
 #define IPCC_CLEAR              0x1c
 #define IPCC_NOBODY             0xffffffffu
 #define IPCC_AOP                0u
@@ -1316,7 +1314,6 @@ static void link_stop(void);
 static void rpc_space_release(void);
 static void rpc_space_block(void);
 static void rpc_heap_free(void);
-static bool ipcc_listening;             /* cdsp_ipcc=1: the DSP's two signals enabled in IPCC (else never: polled) */
 
 /*
  * Asked to stop, then shut down by TrustZone, then the always-on processor told that the image is gone. Only after
@@ -1350,11 +1347,6 @@ dsp_shutdown(const char *why)
 		}
 	}
 	need(&ipcc);
-	if (ipcc_listening) {
-		wr(ipcc.base + IPCC_DISABLE, IPCC_CDSP << 16 | IPCC_SMP2P);
-		wr(ipcc.base + IPCC_DISABLE, IPCC_CDSP << 16 | IPCC_GLINK);
-		ipcc_listening = false;
-	}
 	doorbells();
 	dsp_started = false;
 	mailbox_send("{class: image, res: load_state, name: cdsp, val: off}");
@@ -1391,9 +1383,9 @@ step_header(void)
 		if (!dsp_shutdown("it may be running")) {
 			return false;
 		}
-		if (!stopped_by_its_word && !option("cdsp_again")) {
+		if (!stopped_by_its_word) {
 			printf("cdsp: %u: THE COMPUTE DSP IS NOT STARTED AGAIN: it was shut down without having acknowledged a stop, and "
-			    "with the Wi-Fi's DSP a start after that reset the phone (cdsp_again=1 to try all the same)\n", step);
+			    "with the Wi-Fi's DSP a start after that reset the phone\n", step);
 			return false;
 		}
 	} else {
@@ -1780,10 +1772,9 @@ step_our_item(void)
 
 /*
  * Android's kernel brings the cDSP up the same way (qcom,pil-tz-generic: INIT_IMAGE, MEM_SETUP, the segments,
- * AUTH_AND_RESET; "error ready", then "proxy-unvote" = handover). The doorbells: with cdsp_ipcc=1 the DSP's two
- * signals are enabled in IPCC and its rings counted and cleared; by default they are not -- IPCC's interrupt is shared
- * with the audio and sensor DSPs' links (glink_irq=1), which give it up for good on a ring of a client neither listens
- * to -- and everything is read from the shared memory instead, which says the same (its SMP2P item, GLINK's marks).
+ * AUTH_AND_RESET; "error ready", then "proxy-unvote" = handover). Poll SMP2P and GLINK in shared memory.
+ * Keep the compute DSP's incoming IPCC signals disabled. The audio and sensor links share that interrupt
+ * and give it up when they receive a ring neither of them handles.
  */
 static bool
 step_start(void)
@@ -1807,13 +1798,7 @@ step_start(void)
 	for (unsigned i = 0; i < 8 && (rang = rd(ipcc.base + IPCC_RECEIVED)) != IPCC_NOBODY && rang >> 16 == IPCC_CDSP; i++) {
 		put(&ipcc, "heard", IPCC_CLEAR, rang);
 	}
-	if (option("cdsp_ipcc")) {
-		put(&ipcc, "listened for", IPCC_ENABLE, IPCC_CDSP << 16 | IPCC_SMP2P);
-		put(&ipcc, "listened for", IPCC_ENABLE, IPCC_CDSP << 16 | IPCC_GLINK);
-		ipcc_listening = true;
-	} else {
-		printf("cdsp: %u: the DSP's IPCC signals are not enabled (cdsp_ipcc=0): its state is read from the shared memory\n", step);
-	}
+	printf("cdsp: %u: polling the DSP state in shared memory\n", step);
 	bzero(&doorbell, sizeof(doorbell));
 	lck_mtx_lock(&dsp_lock);
 	if (stopping) {
@@ -3287,7 +3272,6 @@ rpc_wait(struct rpc_slot *slot, uint32_t timeout_ms)
  * timeout_ms, and the slot is not used again); the DSP's result in *result.
  */
 static uint32_t rpc_call_ms = 5000;     /* cdsp_call_ms= */
-static uint32_t rpc_vadsp32;            /* cdsp_vadsp32=1: apps_mem gives the DSP the low 32 bits of its address (before 12-10) */
 /*
  * (12-12) What Android's side does where ours differs -- check 4 fails under this kernel (remotectl open -> -1 once the
  * loader has read our skel, after the DSP asked apps_mem for 16 KB and 80 KB more), and the SAME skel opens, answers
@@ -4128,19 +4112,13 @@ rpc_serve(uint32_t handle, uint32_t scalars, const struct rpc_in *ins, struct rp
 			int error = rpc_call(RPC_SLOT_LISTENER, RPC_INIT_HANDLE, RPC_SCALARS(RPC_INIT_MMAP, 2, 1), args, true, rpc_call_ms,
 			    &result);
 
-			/*
-			 * (the DSP's answer is handed back WHOLE, as Linux's fastrpc_req_mmap() does -- req.vaddrout = rsp_msg.vaddr,
-			 * then apps_mem's *vadsp: the first boot's 0x180680000 has the stream in bit 32; its low 32 bits alone,
-			 * 0x80680000, were what this gave until 2026-12-10 -- cdsp_vadsp32=1 for those, to compare)
-			 */
+			/* Return the entire DSP address: bit 32 can carry the stream ID. */
 			uint64_t vapps = ring || rpc_vapps_ours ? (uint64_t)(uintptr_t)memory : 0;
-			uint64_t vadsp = rpc_vadsp32 ? theirs & 0xffffffffu : theirs;
 
 			rpc_note("the DSP asks for %llu bytes of memory (heap %u, flags %#x): ours at %#llx, %s (%d, %d), at %#llx for "
-			    "it -> %#llx, vapps %#llx%s%s%s", length, rpc_word(&first, 0), rflags, address,
-			    error == 0 && result == 0 ? "MAPPED" : "NOT MAPPED", error, result, theirs, vadsp, vapps,
-			    rpc_vadsp32 ? " (cdsp_vadsp32=1: low 32 bits)" : "", ring ? " -- adspmsgd's ring" : "",
-			    rpc_cached && !ring ? " (cdsp_cached=1: cacheable, inner shareable)" : "");
+			    "it, vapps %#llx%s%s", length, rpc_word(&first, 0), rflags, address,
+			    error == 0 && result == 0 ? "MAPPED" : "NOT MAPPED", error, result, theirs, vapps,
+			    ring ? " -- adspmsgd's ring" : "", rpc_cached && !ring ? " (cdsp_cached=1: cacheable, inner shareable)" : "");
 			if (error != 0 || result != 0) {
 				return AEE_EFAILED;
 			}
@@ -4151,7 +4129,7 @@ rpc_serve(uint32_t handle, uint32_t scalars, const struct rpc_in *ins, struct rp
 					rpc_added[rpc_added_n].bytes = (uint32_t)length;
 					rpc_added[rpc_added_n].rflags = rflags;
 					rpc_added[rpc_added_n].address = address;
-					rpc_added[rpc_added_n].theirs = vadsp;
+					rpc_added[rpc_added_n].theirs = theirs;
 					rpc_added_n++;
 				}
 				lck_mtx_unlock(&hakios_smmu_lock);
@@ -4161,12 +4139,12 @@ rpc_serve(uint32_t handle, uint32_t scalars, const struct rpc_in *ins, struct rp
 				msgd.ring = memory;
 				msgd.bytes = (uint32_t)length;
 				msgd.at = address;
-				msgd.theirs = vadsp;
+				msgd.theirs = theirs;
 				msgd.read = 0;
 				lck_mtx_unlock(&msgd_lock);
 			}
 			memcpy(o, &vapps, 8);
-			memcpy(o + 8, &vadsp, 8);
+			memcpy(o + 8, &theirs, 8);
 		}
 		return 0;
 	}
@@ -4421,7 +4399,7 @@ link_stop(void)
 	if (link_runs) {
 		link_wanted = false;
 		link_kick++;
-		thread_wakeup((event_t)(uintptr_t)&link_kick);     /* (glink_idle, glink_irq: it may be in a long wait) */
+		thread_wakeup((event_t)(uintptr_t)&link_kick);     /* End a long idle wait. */
 		for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
 			sleep_ms(1);
 		}
@@ -5540,8 +5518,6 @@ hakios_cdsp_quiesce(void)
  * cdsp=1 (the caller has tested the boot-arg; hakios.input.c): the checks on a thread of their own, after the root
  * is mounted. Boot-args (all of them only with cdsp=1):
  *   cdsp_stage=N     stop after check N (1-6), with the orderly stop       cdsp_wait=S     "ready" waited for (5 s)
- *   cdsp_again=1     start a DSP that a kernel before left without stop-ack (it reset the phone with the Wi-Fi's DSP)
- *   cdsp_ipcc=1      enable the DSP's IPCC signals (default: read from the shared memory only)
  *   cdsp_cx=N        cx.lvl corner while it boots (384; 0: no vote)        cdsp_pause=MS   wait after each announcement (500)
  *   cdsp_cb_sid=0x.. cdsp_cb_mask=0x..: the SMMU stream (0x1001, 0x460)    cdsp_calls=N    check 4's round trips (100)
  *   cdsp_call_ms=MS  a call's time limit (5000)                            cdsp_create_in=4: INIT_CREATE with 4 inputs
@@ -5576,7 +5552,6 @@ hakios_cdsp_init(void)
 	PE_parse_boot_argn("cdsp_pause", &pause_ms, sizeof(pause_ms));
 	PE_parse_boot_argn("cdsp_cx", &cx_corner, sizeof(cx_corner));
 	PE_parse_boot_argn("cdsp_calls", &rpc_calls_n, sizeof(rpc_calls_n));
-	PE_parse_boot_argn("cdsp_vadsp32", &rpc_vadsp32, sizeof(rpc_vadsp32));
 	PE_parse_boot_argn("cdsp_vapps", &rpc_vapps_ours, sizeof(rpc_vapps_ours));
 	if (PE_parse_boot_argn("cdsp_initmem_mb", &value, sizeof(value)) && value >= 1 && value <= 16) {
 		rpc_init_memory = value << 20;

@@ -2146,15 +2146,10 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 	 * the finger's lifting, among them. Then the lift was seen only at the 80 ms look, and a tap that came
 	 * before it, with the same finger number, was taken for the first finger moving: a tap lost. So the
 	 * line's falling edges are latched by the pin controller and a look reads a report for either.
-	 * Boot-arg touch_edge=0: the level only, as before.
 	 */
-	uint32_t edge = 1;
-	bool latching;
-
-	PE_parse_boot_argn("touch_edge", &edge, sizeof(edge));
-	latching = edge != 0 && gpio_latch_falling(PIN_INT);
+	bool latching = gpio_latch_falling(PIN_INT);
 	printf("goodix: %s touch screen ready; the interrupt line is looked at every %u us%s\n", chip_name(), poll_us,
-	    edge == 0 ? "" : latching ? ", its falling edges latched in between" : "; ITS EDGES CANNOT BE LATCHED (the level only)");
+	    latching ? ", its falling edges latched in between" : "; ITS EDGES CANNOT BE LATCHED (the level only)");
 	{
 		uint32_t rate = 0;
 

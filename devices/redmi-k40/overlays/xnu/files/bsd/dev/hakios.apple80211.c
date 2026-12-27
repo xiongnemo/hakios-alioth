@@ -35,8 +35,8 @@
  * enterprise upper type (eapolclient of 16.5 counts 1, 4, 0x80, 0x800, 0x4000, 0x8000 as such: its
  * wireless_is_wpa_enterprise() reads them back through AUTH_TYPE). wifid starts eapolclient for it
  * (WiFiDeviceEAPAssociate), and eapolclient does the EAP conversation itself over an ndrv socket on en0, so the
- * station associates, says so (event 9 at once, ASSOCIATE_RESULT 1; boot-arg wifi_eap_assoc=0: only when it is all
- * over, as for a passphrase), lets frames of type 0x888e pass while BSSID, SSID and AUTH_TYPE answer, and waits.
+ * station reports association immediately (event 9, ASSOCIATE_RESULT 1), lets frames of type 0x888e pass while
+ * BSSID, SSID and AUTH_TYPE answer, and waits.
  * eapolclient's key comes back as CIPHER_KEY (3): 148 bytes, the MSK (64) at 0x10 with cipher 7 and the access point
  * at 0x5c, or cipher 9 without it (read out of eapolclient: wireless_set_wpa_msk()). The first 32 bytes of the MSK are
  * the PMK (IEEE 802.11-2020 12.7.1.3); the station does the four-way handshake with it as with a passphrase's, and the
@@ -280,28 +280,8 @@ static unsigned result_next;                    /* which of what the last scan h
 static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
 static bool join_pending;                      /* only the caller's association owns its completion result */
 static bool assoc_told;                         /* event 9 has been posted for the 802.1X join under way (on association) */
-static uint8_t country[3];                      /* wifi_answers=1: the country code wifid set last (not told to the radio) */
+static uint8_t country[3];                      /* the country code wifid set last (not told to the radio) */
 static bool country_set;
-
-/*
- * (2026-11-22) Boot-arg wifi_answers: 0 refuses what is not built, as before; 1 (the default since 2026-11-26) also takes wifid's
- * SET_PROPERTY (383: its heartbeat, external power state and app-aware parameters, every 5 s -- taken, nothing done)
- * and its COUNTRY_CODE (51: kept and given back, the radio's own regulatory setting left as it is), which it
- * otherwise retries every second, then every 30 s, for the whole run.
- */
-static bool
-answers(void)
-{
-	static int value = -1;
-
-	if (value < 0) {
-		uint32_t on = 1;                /* (2026-11-26, 精简) wifi_answers=0: refused as before */
-
-		PE_parse_boot_argn("wifi_answers", &on, sizeof(on));
-		value = on != 0;
-	}
-	return value != 0;
-}
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
 
@@ -498,13 +478,10 @@ get(struct apple80211req *request)
 		request->req_val = (int32_t)join_result;
 		lck_mtx_unlock(&apple80211_lock);
 		return 0;
-	case 51: {                              /* wifi_answers=1: the country code as set (the 3 bytes alone); none yet: */
+	case 51: {                              /* the country code as set (the 3 bytes alone); none yet: */
 		uint8_t code[3];                /* refused as before */
 		bool have;
 
-		if (!answers()) {
-			return EOPNOTSUPP;
-		}
 		lck_mtx_lock(&apple80211_lock);
 		have = country_set;
 		memcpy(code, country, sizeof(code));
@@ -825,15 +802,12 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	case 10:
 		return set_scan(request, said, said_size);
-	case 383:                               /* wifi_answers=1: SET_PROPERTY, taken (nothing to do with it here) */
-		return answers() ? 0 : EOPNOTSUPP;
-	case 51: {                              /* wifi_answers=1: COUNTRY_CODE, 8 bytes: a version word, then the code's */
+	case 383:                               /* Acknowledge SET_PROPERTY without applying it. */
+		return 0;
+	case 51: {                              /* COUNTRY_CODE, 8 bytes: a version word, then the code's */
 		uint8_t asked[8];               /* 3 bytes (2 letters and an 802.11d qualifier) -- kept, never logged */
 		int error;
 
-		if (!answers()) {
-			return EOPNOTSUPP;
-		}
 		if (request->req_len < sizeof(asked) || (error = copyin(request->req_data, asked, sizeof(asked))) != 0) {
 			return request->req_len < sizeof(asked) ? EINVAL : error;
 		}
@@ -882,10 +856,9 @@ post(uint32_t code, const void *data, uint32_t length)
  * then the value -- RSSI (0 / int32 at 4), PER_CORE_RSSI (8 / bytes at 9, 10), SNR (0xb / int16 at 0xc), NOISE (0xe /
  * int16 at 0x10); the counters and rates after them stay 0. Never posted before: the bars SpringBoard read at its start
  * were all it had, and after any reconnect (Wi-Fi off and on, a join from Settings) the icon stayed at 0 bars, grey
- * (run 015423: a SpringBoard restart showed full bars). Boot-arg wifi_rssi_event=1: posted at each link-up and every
+ * (run 015423: a SpringBoard restart showed full bars). Post at each link-up and every
  * 5 s while joined.
  */
-static uint32_t rssi_event;
 static thread_call_t rssi_call;
 
 static void
@@ -947,12 +920,6 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 		break;
 	case HAKIOS_STA_ASSOCIATED: {
 		/* as a driver does for 802.1X: association done now; the link comes up after the handshake (LINK, 1) */
-		uint32_t early = 1;
-
-		PE_parse_boot_argn("wifi_eap_assoc", &early, sizeof(early));
-		if (early == 0) {
-			break;
-		}
 		lck_mtx_lock(&apple80211_lock);
 		join_result = 1;
 		assoc_told = true;
@@ -1002,16 +969,15 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 
 			if (!asked) {
 				asked = true;
-				PE_parse_boot_argn("wifi_rssi_event", &rssi_event, sizeof(rssi_event));
-				if (rssi_event != 0 && (rssi_call = thread_call_allocate(rssi_tick, NULL)) != NULL) {
+				if ((rssi_call = thread_call_allocate(rssi_tick, NULL)) != NULL) {
 					uint64_t deadline;
 
 					clock_interval_to_deadline(5, NSEC_PER_SEC, &deadline);
 					thread_call_enter_delayed(rssi_call, deadline);
-					printf("apple80211: the signal is told to wifid at each link-up and every 5 s (wifi_rssi_event=1)\n");
+					printf("apple80211: the signal is told to wifid at each link-up and every 5 s\n");
 				}
 			}
-			if (rssi_event != 0 && link.rssi < 0) {
+			if (link.rssi < 0) {
 				post_rssi((int16_t)link.rssi);
 			}
 		}

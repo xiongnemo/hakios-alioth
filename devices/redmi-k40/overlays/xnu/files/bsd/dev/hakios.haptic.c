@@ -215,21 +215,17 @@ half_bit(void)
 }
 
 /*
- * The bus's timing as hakios.speaker.c's (umi_i2c_careful; haptic_i2c_fix=0: as it was before 2026-11-03): a change
+ * Use the same bus timing as the speaker amplifiers. A change
  * of a line read back before its delay counts, the clock low a whole low time before a repeated START (it went up
  * within a microsecond of the ACK's clock, and a chip may then miss the START and take the read for a write), the
  * data line seen high before the clock goes up.
  */
-static bool careful = true;
-
 static void
 line(unsigned pin, bool high)
 {
 	wr(GPIO_IO(pin), 0);
 	wr(GPIO_CFG(pin), CFG_PULL_UP | (high ? 0 : CFG_OUTPUT));
-	if (careful) {
-		(void) rd(GPIO_CFG(pin));       /* (the write has reached the pin once this read is back) */
-	}
+	(void) rd(GPIO_CFG(pin));       /* (the write has reached the pin once this read is back) */
 }
 
 static bool
@@ -250,18 +246,13 @@ clock_up(void)
 static void
 i2c_start(void)
 {
-	if (careful) {
-		half_bit();                     /* (the clock low a whole low time: an ACK before is let go of) */
-		line(data_gpio(), true);
-		for (unsigned waited = 0; !level_of(data_gpio()) && waited < 20; waited++) {
-			half_bit();
-		}
-		spin_us(1);
-		clock_up();
-	} else {
-		line(data_gpio(), true);
-		line(clock_gpio(), true);
+	half_bit();                     /* (the clock low a whole low time: an ACK before is let go of) */
+	line(data_gpio(), true);
+	for (unsigned waited = 0; !level_of(data_gpio()) && waited < 20; waited++) {
+		half_bit();
 	}
+	spin_us(1);
+	clock_up();
 	half_bit();
 	line(data_gpio(), false);
 	half_bit();
@@ -274,11 +265,7 @@ i2c_stop(void)
 {
 	line(data_gpio(), false);
 	half_bit();
-	if (careful) {
-		clock_up();
-	} else {
-		line(clock_gpio(), true);
-	}
+	clock_up();
 	half_bit();
 	line(data_gpio(), true);
 	half_bit();
@@ -295,9 +282,7 @@ i2c_bit(bool out)
 	half_bit();
 	in = level_of(data_gpio());
 	line(clock_gpio(), false);
-	if (careful) {
-		spin_us(1);                     /* (the data line held past the clock's fall before it changes) */
-	}
+	spin_us(1);                     /* (the data line held past the clock's fall before it changes) */
 	return in;
 }
 
@@ -447,15 +432,6 @@ static uint32_t umi_bst_vo = 0x0c;
 static uint32_t umi_trim = 0x05;
 static uint32_t umi_cap = UMI_HAPTIC_MAX_GAIN;
 static bool faulted;                    /* (given up on because the chip reported a fault: serve() may set it up again) */
-/*
- * (2026-12-07, issue #5) haptic_bst_ignore=1: a BOOST SHORT CIRCUIT flag alone (0x80, no other fault) is said and played
- * through instead of putting the chip into reset. On a POCO F3 the chip raises it in Android too, with Android's own
- * driver: SYSINT read 0x81 after the first vibration after set-up, 0x01 after every later one, and the motor runs --
- * Android masks it (SYSINTM 0xb9) and never looks. Here every reset made the next tap a first one again, so the flag
- * came back at each and recover() gave up after three. Any other fault still stops the chip.
- */
-static uint32_t haptic_bst_ignore;
-static unsigned bst_ignored;
 
 static void
 give_up(const char *why)
@@ -512,13 +488,6 @@ healthy(const char *when)
 	if (!get(AW_SYSINT, &flags)) {
 		give_up("the flags could not be read");
 		return false;
-	}
-	if ((flags & SYSINT_FAULTS) == 0x80 && haptic_bst_ignore) {
-		if (bst_ignored++ < 8) {
-			say("haptic: %s: the chip reports %#04x: BOOST SHORT CIRCUIT alone -- played through (haptic_bst_ignore, %u)\n",
-			    when, flags, bst_ignored);
-		}
-		return true;
 	}
 	if (flags & SYSINT_FAULTS) {
 		int mv, ma, c, status, soc;
@@ -1116,7 +1085,7 @@ static unsigned taps, loops, capped;            /* what has been played, for the
  * (11-23, WEEK-1121 N18) boot-arg haptic_idle=N (1..1000 ms): serve() looks every 4 ms even with nothing playing (~225
  * wakes a second on an idle phone, census 212837). With N, while it is IDLE and nothing has been heard for ACTIVE_US,
  * it waits on onset_us for up to N ms instead: a write that begins a waveform wakes it at once (haptic_wake), and from
- * there it looks every 4 ms as before -- a tap still starts SETTLE_US after its onset. 0 / absent, the default: every
+ * there it looks every 4 ms as before -- a tap still starts SETTLE_US after its onset. Explicit haptic_idle=0: every
  * 4 ms, the old way.
  */
 static uint32_t haptic_idle_ms;
@@ -1182,35 +1151,6 @@ haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		}
 	}
 	return error;
-}
-
-/*
- * A test's stand-in for iOS's waveform (hakios.mic.c, mic_tap=1: the microphone hears the motor): as if
- * a write of this loudness (of 32767) had just come, or silence for 0. The service plays it with all its
- * own limits, as it plays iOS's.
- */
-void
-hakios_haptic_pretend(uint32_t peak)
-{
-	uint64_t now = now_us();
-
-	if (peak <= SILENT_BELOW) {
-		quiet_us = now;
-		return;
-	}
-	bool began = heard_us == 0 || quiet_us > heard_us || now - heard_us >= ACTIVE_US;
-
-	if (began) {
-		onset_us = now;
-		heard_peak = 0;
-	}
-	heard_us = now;
-	if (peak > heard_peak) {
-		heard_peak = peak;
-	}
-	if (began) {
-		haptic_wake();
-	}
 }
 
 static int
@@ -1318,15 +1258,13 @@ static uint32_t tap_floor_pct;  /* 0: five eighths, the old way */
 static unsigned tap_wave = 1;   /* boot-arg haptic_tap_wave: the RAM waveform a tap plays (Android's effect N - 1) */
 
 /*
- * Boot-arg haptic_warm=1 (11-29, N45): one waveform played at a gain nobody feels before iOS gets the motor. With
+ * On the AW8697, play a low-gain waveform before handing the motor to iOS. With
  * haptic_tap_floor=100 the run's FIRST tap (waveform 1 at 0x40, straight out of the chip's first activation) made
  * the AW8697 report a boost short circuit, twice -- while session A, whose first tap was 0x29, played waveform 1
  * at 0x3e and 0x40 later on without a word. So the first activation is the weak one; this spends it on the loop
  * waveform (11, peak 38 of 127) at gain 0x08 -- 304 against the 4838 of a first tap that played -- and waits for
  * standby. A fault here is handled as any other (the chip into reset, the motor given up).
  */
-static uint32_t haptic_warm;
-
 static void
 warm_up(void)
 {
@@ -1336,7 +1274,7 @@ warm_up(void)
 	if (!wait_standby(HAPTIC_MAX_MS)) {
 		(void)stop_waveform();
 	}
-	say("haptic: haptic_warm=1: a warm-up played (waveform 11 at gain 0x08); the chip's state %u\n", chip_state());
+	say("haptic: a warm-up played (waveform 11 at gain 0x08); the chip's state %u\n", chip_state());
 }
 
 static uint8_t
@@ -1353,11 +1291,9 @@ gain_for(uint32_t peak)
  * 11-29 cap 0x80 with BST_VO 0x11; every later tap of 11-29's runs at 0x3e..0x80 played): the chip out of reset and
  * set up again, the cap a step lower (0x80 -> 0x60 -> 0x40), at most HAPTIC_RECOVERIES times a run -- until 12-01 one
  * such report left the whole run without haptics. Any other fault, or an I2C error, still gives the motor up.
- * Boot-arg haptic_recover=0: the old way (given up at once).
  */
 #define HAPTIC_RECOVERIES       3
 static unsigned recoveries;
-static uint32_t haptic_recover = 1;
 
 static bool
 recover(void)
@@ -1365,7 +1301,7 @@ recover(void)
 	uint32_t was_cap = umi_cap;
 	bool ready;
 
-	if (!faulted || !umi_chip || !haptic_recover || recoveries >= HAPTIC_RECOVERIES || leaving) {
+	if (!faulted || !umi_chip || recoveries >= HAPTIC_RECOVERIES || leaving) {
 		return false;
 	}
 	recoveries++;
@@ -1380,7 +1316,7 @@ recover(void)
 	reset_pin(true);
 	wait_ms(8);
 	ready = umi_soft_reset() && configure() && load_waveforms();
-	if (ready && haptic_warm) {
+	if (ready) {
 		warm_up();
 	}
 	if (!ready || broken) {
@@ -1574,7 +1510,7 @@ haptic_thread(__unused void *parameter, __unused wait_result_t result)
 				}
 				(void)play_effect(effect);
 			} else if (ready && level == 5) {
-				if (haptic_warm) {
+				if (umi_chip) {
 					warm_up();
 				}
 				serve();
@@ -1615,25 +1551,18 @@ hakios_haptic_init(void)
 	 * an A/B by the owner's fingers. 11-29, the owner picked (V5, "this one; make it the default"): on this phone's
 	 * AW8697 (UMI path) taps play waveform 2 (it ends dying out: no spring after the tap, which waveform 1 had) with
 	 * every tap at the cap, the cap 0x80 and BST_VO 0x11 (the K40's own Android's gain and boost setting), after the
-	 * warm-up (haptic_warm). The old way back, each on its own: haptic_tap_wave=1 haptic_tap_floor=0 haptic_cap=0x40
-	 * haptic_bst_vo=0x0c haptic_warm=0.
+	 * warm-up. The waveform, floor, gain cap and boost voltage remain individually adjustable.
 	 */
 	if (umi_chip) {
 		tap_wave = 2;
 		tap_floor_pct = 100;
 		umi_cap = 0x80;
 		umi_bst_vo = 0x11;
-		haptic_warm = 1;
 	}
 	uint32_t wave = 0;
 	if (PE_parse_boot_argn("haptic_tap_wave", &wave, sizeof(wave)) && wave >= 1 && wave <= 10) {
 		tap_wave = wave;
 		say("haptic: haptic_tap_wave=%u: taps play Android's waveform %u\n", wave, wave);
-	}
-	(void)PE_parse_boot_argn("haptic_warm", &haptic_warm, sizeof(haptic_warm));
-	(void)PE_parse_boot_argn("haptic_recover", &haptic_recover, sizeof(haptic_recover));   /* (recover(): 0 = the old way) */
-	if (PE_parse_boot_argn("haptic_bst_ignore", &haptic_bst_ignore, sizeof(haptic_bst_ignore)) && haptic_bst_ignore) {
-		say("haptic: haptic_bst_ignore=1: a boost short circuit flag alone is played through, as Android does\n");
 	}
 	uint32_t v = 0;
 	if (PE_parse_boot_argn("haptic_bst_vo", &v, sizeof(v)) && v >= 0x0c && v <= 0x11) {
@@ -1659,14 +1588,8 @@ hakios_haptic_init(void)
 		    tap_floor_pct, tap_floor_pct);
 	}
 	if (umi_chip) {
-		say("haptic: taps: waveform %u, softest at %u%% of the cap %#x, BST_VO %#x, warm-up %s (the owner's 11-29 picks: "
-		    "2, 100, 0x80, 0x11, on)\n", tap_wave, tap_floor_pct ? tap_floor_pct : 62, umi_cap, umi_bst_vo,
-		    haptic_warm ? "on" : "off");
-	}
-	uint32_t fix = 1;
-	if (PE_parse_boot_argn("haptic_i2c_fix", &fix, sizeof(fix)) && fix == 0) {
-		careful = false;
-		say("haptic: haptic_i2c_fix=0: the bus's timing as it was before 2026-11-03\n");
+		say("haptic: taps: waveform %u, softest at %u%% of the cap %#x, BST_VO %#x, warm-up on\n",
+		    tap_wave, tap_floor_pct ? tap_floor_pct : 62, umi_cap, umi_bst_vo);
 	}
 	if (kernel_thread_start(haptic_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_set_thread_name(thread, "haptic:haptic_thread");

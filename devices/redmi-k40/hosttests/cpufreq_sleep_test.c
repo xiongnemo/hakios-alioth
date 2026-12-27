@@ -242,7 +242,38 @@ rows_of_the_others_kept(void)
 	CHECK(word(2, 0x320) == 3, "a cap after the wake: %u", word(2, 0x320));
 }
 
+/* EPSS may grant a rate between two table rows. The same limit must hold after a
+ * sleep or a thermal cap, while a missing readback leaves the table intact. */
+static void
+hardware_limits_survive_sleep(void)
+{
+	cores(7);
+	fake_rsr64_hook = rsr;
+	epss(false, true, false);
+	set_word(0, 0x20, 0);                   /* no readback */
+	set_word(1, 0x20, 16 + 5 * 13);         /* exactly row 13 */
+	set_word(2, 0x20, 16 + 5 * 17 + 4);     /* just below row 18 */
+	boot_args = "ddr=0 cpufreq=1 syssleep=1";
+	hakios_cpufreq_init();
+	CHECK(hakios_cpufreq_top(0) == 15 && word(0, 0x320) == 15, "table top if the clock is unknown");
+	CHECK(hakios_cpufreq_top(1) == 13 && word(1, 0x320) == 13 && word(1, 0x324) == 13 &&
+	    word(1, 0x328) == 13, "each core votes the highest row actually supplied");
+	CHECK(hakios_cpufreq_top(2) == 17 && word(2, 0x320) == 17 && !hakios_cpufreq_khz(2, 18),
+	    "round down and hide unreachable rows");
+	CHECK(psci_sleep_clock_hook == sleep_clock, "clock hook installed");
+	if (!psci_sleep_clock_hook) return;
+	psci_sleep_clock_hook(true);
+	CHECK(word(2, 0x320) == 0, "prime group asleep");
+	psci_sleep_clock_hook(false);
+	CHECK(word(2, 0x320) == 17, "wake restores the hardware-limited vote");
+	hakios_cpufreq_cap(2, 3);
+	CHECK(word(2, 0x320) == 3, "lower thermal cap honored");
+	hakios_cpufreq_cap(2, 20);
+	CHECK(word(2, 0x320) == 17, "lifting the thermal cap cannot exceed the observed ceiling");
+}
+
 static const struct fake_scenario scenarios[] = {
+	{ "hardware_limits_survive_sleep", hardware_limits_survive_sleep },
 	{ "hook_only_with_syssleep", hook_only_with_syssleep },
 	{ "no_hook_without_syssleep", no_hook_without_syssleep },
 	{ "no_hook_with_sleep_clock_0", no_hook_with_sleep_clock_0 },

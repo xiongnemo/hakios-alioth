@@ -50,9 +50,7 @@
  *            whatever is written, as on Android, are said so); any mismatch or a DSP command
  *            refused stops it all. Tests: mic_input=0 (decimator 1 fed from ZERO: exact silence),
  *            mic_adc=0 (ADC1 left off), mic_test=1 (no mic bias), mic_test=2 (ADC1's input held),
- *            mic_main=1 (the bus and ports of Android's one-microphone tables: a tone, not the room),
- *            mic_tap=1 with haptic=5 (the vibration motor from 2 s to 3 s of listening: the motor's
- *            175.5 Hz in the samples)
+ *            mic_main=1 (the bus and ports of Android's one-microphone tables: a tone, not the room).
  *
  * What is asked for is given back at the end, and before the DSP is shut down (hakios_mic_dsp_down()).
  */
@@ -950,7 +948,6 @@ codec_init(void)
 static uint8_t bank_now;
 static uint32_t adc_on = 1;             /* boot-arg mic_adc=0 (a test): ADC1 and its mic bias left off, the port alone */
 static uint32_t main_timing;            /* boot-arg mic_main=1 (a test): the bus and ports of Android's one-microphone tables */
-static uint32_t tap;                    /* boot-arg mic_tap=1 (a test): the vibration motor (haptic=5) runs from 2 s to 3 s of listening */
 static uint32_t test_bits;              /* boot-arg mic_test=N (tests): 1 no mic bias, 2 the ADC's input held (HPF init) */
 
 static bool
@@ -1471,7 +1468,7 @@ static volatile bool stopping;                  /* the run ends (hakios_mic_dsp_
 /*
  * (11-24, WEEK-1121 N19) boot-arg mic_idle=N (1..1000 ms): with the device closed the service looks at ios_wants every
  * 20 ms (~48 wakes a second on an idle phone, census 001623). With N it waits on ios_wants for up to N ms instead; the
- * open wakes it at once (and the run's end). 0 / absent, the default: every 20 ms, the old way.
+ * open wakes it at once (and the run's end). Explicit mic_idle=0: every 20 ms, the old way.
  */
 static uint32_t mic_idle_ms;
 
@@ -1596,12 +1593,6 @@ listen(bool for_ios)
 		}
 		if (!settled && elapsed_ms >= 300) {            /* TX_MACRO_AMIC_HPF_DELAY_MS */
 			settled = dec1_settled();
-		}
-		if (tap && elapsed_ms >= 2000 && elapsed_ms < 3000) {
-			hakios_haptic_pretend(20000);
-		} else if (tap == 1 && elapsed_ms >= 3000) {
-			hakios_haptic_pretend(0);
-			tap = 2;
 		}
 		if ((for_ios ? (!ios_wants || stopping) : elapsed_ms >= mic_secs * 1000ull) || broken ||
 		    __atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE)) {
@@ -1865,7 +1856,6 @@ hakios_mic_dsp_up(void)
 	PE_parse_boot_argn("mic_adc", &adc_on, sizeof(adc_on));
 	PE_parse_boot_argn("mic_main", &main_timing, sizeof(main_timing));
 	PE_parse_boot_argn("mic_test", &test_bits, sizeof(test_bits));
-	PE_parse_boot_argn("mic_tap", &tap, sizeof(tap));
 	mic_secs = mic_secs < 1 ? 1 : mic_secs > 600 ? 600 : mic_secs;
 	running = true;
 	if (kernel_thread_start(mic_thread, NULL, &thread) != KERN_SUCCESS) {

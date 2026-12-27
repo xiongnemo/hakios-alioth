@@ -635,7 +635,7 @@ step_pcie2(void)
 #define MDM_MSI_REGISTER        0x17a10040ull
 #define MDM_MSI_SPI             960u
 /*
- * (2026-11-26, WEEK-1121 N30) boot-arg mdm_irq=1 (with mdm_msi=1, and mdm_idle -- idle_set's): the modem's MHI
+ * (2026-11-26, WEEK-1121 N30) boot-arg mdm_irq=1 (with mdm_msi=1, and mdm_idle): the modem's MHI
  * interrupts -- its event rings are told vectors 1-3 (alioth_mhi.c event_vectors), MHI's own is 0 -- each wake the
  * listen's thread. MDM_MSI_SPI (960) is past this GIC's last line (GICD_TYPER 0x7b041d: INTIDs to 959, run
  * 081521), so the MSI's writes went nowhere; with mdm_irq the MSI's data is MDM_IRQ_SPI instead -- the DT's

@@ -1353,7 +1353,7 @@ dsp_shutdown(const char *why)
 	int32_t result;
 
 	printf("slpi: %u: %s: the sensor DSP is asked to stop, then TrustZone to shut it down\n", step, why);
-	hakios_ipcc_leave(HAKIOS_IPCC_SLPI);              /* (glink_irq) */
+	hakios_ipcc_leave(HAKIOS_IPCC_SLPI);
 	if (!leaving) {
 		link_stop();
 	}
@@ -1400,9 +1400,9 @@ step_header(void)
 		if (!dsp_shutdown("it may be running")) {
 			return false;
 		}
-		if (!stopped_by_its_word && !option("slpi_again")) {
+		if (!stopped_by_its_word) {
 			printf("slpi: %u: THE SENSOR DSP IS NOT STARTED AGAIN: it was shut down without having acknowledged a stop, and "
-			    "with the Wi-Fi's DSP a start after that reset the phone (slpi_again=1 to try all the same)\n", step);
+			    "with the Wi-Fi's DSP a start after that reset the phone\n", step);
 			return false;
 		}
 	} else {
@@ -2362,13 +2362,13 @@ static void
 link_wake(void)
 {
 	link_kick++;
-	if (hakios_ipcc_kick_wanted(HAKIOS_IPCC_SLPI)) {    /* (glink_irq: not while it waits for the interrupt) */
+	if (hakios_ipcc_kick_wanted(HAKIOS_IPCC_SLPI)) {
 		thread_wakeup((event_t)&link_kick);
 	}
 }
 
 /*
- * (2026-11-26, WEEK-1121 N31) boot-arg glink_irq=1, with glink_idle (idle_set's): IPCC's interrupt -- dt
+ * With a nonzero glink_idle interval, IPCC's interrupt -- dt
  * qcom,ipcc@408000, GIC SPI 229 = INTID 261, level, which nobody took -- wakes the audio and sensor DSPs' link threads.
  * One line for every client's rings: its handler masks it and wakes the link whose ring IPCC names; a link that has
  * heard and cleared its own rings unmasks it once IPCC names nobody, or wakes the other link when IPCC names that one's
@@ -2379,7 +2379,6 @@ link_wake(void)
  * GLINK_IRQ_STORM interrupts without a ring in a second (and more than rings); a ring of a client neither link listens
  * to; no interrupt in the first minute though rings came. Masked when both links have stopped (dsp_shutdown()).
  * Here, not in hakios.adsp.c: the sensor DSP starts on every boot, the audio DSP not in a second kernel.
- * 0 / absent, the default: not taken, as before.
  */
 #define IPCC_IRQ_SPI            261u
 #define IPCC_LPASS_CLIENT       3u              /* (hakios.adsp.c's IPCC_LPASS) */
@@ -2449,13 +2448,11 @@ ipcc_give_up(const struct hakios_ipcc_link *l, const char *why, uint32_t what)
 	}
 }
 
-/* A link's thread starts: with glink_irq=1 the interrupt is taken on the first one's join. 1: it waits for it. */
+/* The first link to join tries to attach the interrupt. Return 0 to keep polling. */
 int
 hakios_ipcc_join(struct hakios_ipcc_link *l, void *event, uintptr_t ipcc, uint32_t received)
 {
-	uint32_t want = 0;
-
-	if (!PE_parse_boot_argn("glink_irq", &want, sizeof(want)) || want == 0 || ipcc == 0) {
+	if (ipcc == 0) {
 		return 0;
 	}
 	hakios_ipcc_irq.event[l->who] = event;          /* (before the interrupt is on: an early one wakes it too) */
@@ -4095,14 +4092,14 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	(void)hakios_idle_arg("glink_idle", &idle_ms, HAKIOS_IDLE_GLINK);
 	if (idle_ms != 0) {
 		printf("slpi: link: looks %u ms apart after %u quiet ones (glink_idle)\n", idle_ms, LINK_QUIET);
-		(void)hakios_ipcc_join(&irq, (void *)&link_kick, ipcc.base, rd(ipcc.base + IPCC_RECEIVED)); /* (glink_irq) */
+		(void)hakios_ipcc_join(&irq, (void *)&link_kick, ipcc.base, rd(ipcc.base + IPCC_RECEIVED));
 	}
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
 	while (link_wanted) {
 		bool busy = false, kicked;
 		uint32_t rang;
-		uint32_t wait_ms = hakios_ipcc_wait(&irq);  /* (glink_irq: 0 but while the interrupt is on) */
+		uint32_t wait_ms = hakios_ipcc_wait(&irq);  /* Zero unless IPCC is armed. */
 
 		if (wait_ms != 0 || (idle_ms != 0 && quiet >= LINK_QUIET)) {
 			/*
@@ -4183,7 +4180,7 @@ link_stop(void)
 	if (link_runs) {
 		link_wanted = false;
 		link_kick++;
-		thread_wakeup((event_t)&link_kick);     /* (glink_idle, glink_irq: it may be in a long wait) */
+		thread_wakeup((event_t)&link_kick);     /* End a long idle wait. */
 		for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
 			sleep_ms(1);
 		}

@@ -439,7 +439,7 @@ static struct termios bt_control_termios;
 static uint32_t bt_kick;                /* (N17) what a waiting worker sleeps on: bytes of the host's queued, a client */
 
 /*
- * (2026-11-26, WEEK-1121 N32) boot-arg bt_irq=1, with bt_idle (idle_set's): the UART's own interrupt -- dt
+ * With a nonzero bt_idle interval, the UART's own interrupt -- dt
  * qcom,qup_uart@998000: GIC SPI 0x25f = INTID 639, level, which nobody took -- ends the worker's nap when the controller
  * sends (its WAKE_IND first: it cannot send more before our WAKE_ACK), so while it sleeps by IBS the worker naps up to
  * BT_IRQ_WAIT_MS instead of bt_idle's N ms (~91 wakes a second at rest, census 131949: ~53 IBS wakes a minute). The
@@ -449,7 +449,6 @@ static uint32_t bt_kick;                /* (N17) what a waiting worker sleeps on
  * the first interrupt the naps stay bt_idle's. Given up for good -- bt_idle's naps, the SE's registers put back -- on:
  * bytes found after a whole long nap without an interrupt, BT_IRQ_MISSES times in a minute; more than BT_IRQ_STORM
  * interrupts in a second that brought nothing; no interrupt in the first minute though the controller woke.
- * 0 / absent, the default: not taken, as before.
  */
 #define BT_IRQ_SPI              639u
 #define BT_IRQ_WAIT_MS          1000u
@@ -481,11 +480,9 @@ static void bt_irq_arrived(__unused void *context, __unused uint32_t intid)
     thread_wakeup((event_t)&bt_kick);
 }
 
-/* (bt_irq=1, with bt_idle) taken, masked until the first nap; false: not on (bt_idle's naps as before) */
+/* Masked until the first nap. If attachment fails, keep polling at bt_idle. */
 static bool bt_irq_start(vm_offset_t uart)
 {
-    uint32_t want=0;
-    if(!PE_parse_boot_argn("bt_irq",&want,sizeof(want)) || want==0) return false;
     bt_irq_old_en=bt_read(uart,GENI_S_IRQ_EN);
     bt_irq_old_wm=bt_read(uart,GENI_RX_WATERMARK);
     hakios_tl("UMI BT: bt_irq: S_IRQ_EN %#x, M_IRQ_EN %#x, RX watermark %#x, RFR watermark %#x, RX FIFO %#x\n",
@@ -616,21 +613,20 @@ static void bt_control_worker(void *unused,wait_result_t result)
      * second on an idle phone (census 192936/194009). While the controller is asleep by IBS (its SLEEP_IND, no WAKE_IND
      * since: bt_peer_asleep), nothing of ours is queued and nothing is owed, it waits up to N ms instead; the host's
      * bytes (bt_control_send) or a client coming or going end the wait at once, and the controller's WAKE_IND waits for
-     * our WAKE_ACK, so it is answered at most N ms later. 0 / absent, the default: every millisecond, the old way.
+     * our WAKE_ACK, so it is answered at most N ms later. With bt_idle=0, poll every millisecond.
      */
     uint32_t idle_ms=0;
     uint64_t naps=0,looks=0,say_at=0;
     (void)hakios_idle_arg("bt_idle",&idle_ms,HAKIOS_IDLE_BT);
     if(idle_ms>100) idle_ms=100;
     if(idle_ms) hakios_tl("UMI BT: the worker looks %u ms apart while the controller sleeps (bt_idle)\n",idle_ms);
-    /* (bt_irq, N32) */
     bt_irq_on=idle_ms && bt_irq_start(bt_control_uart);
     uint32_t irq_seen=bt_irqs,irq_minute=0,irq_naps=0,irq_long=0,irq_missed=0,irq_empty=0,irq_empty_from=0;
     unsigned rx_top=bt_rx_head,ibs_from=bt_ibs_wakes;
     bool after_long_quiet=false,after_irq=false,irq_first_minute=true;
     uint64_t irq_second_at=0;
     for(;;) {
-        rx_top=bt_rx_head;                /* (bt_irq: did this turn's look bring bytes?) */
+        rx_top=bt_rx_head;                /* (UART IRQ: did this turn's look bring bytes?) */
         lck_mtx_lock(&bt_control_lock);
         uint32_t unit=bt_control_unit;
         bool fault=bt_control_fault;
@@ -689,7 +685,7 @@ static void bt_control_worker(void *unused,wait_result_t result)
             if(queued!=ENOBUFS) receive_length=0;
         }
         if(bt_irq_on) {
-            /* (bt_irq: bytes after a whole long nap no interrupt ended: a miss; an interrupt that brought nothing: empty) */
+            /* (UART IRQ: bytes after a whole long nap no interrupt ended: a miss; an interrupt that brought nothing: empty) */
             bool brought=bt_rx_head!=rx_top;
             if(after_long_quiet && brought && ++irq_missed>=BT_IRQ_MISSES)
                 bt_irq_give_up(bt_control_uart,"bytes after whole naps without an interrupt, in a minute",irq_missed);
@@ -711,7 +707,7 @@ static void bt_control_worker(void *unused,wait_result_t result)
             /* (under the queue's lock: a send between the look and the sleep wakes it, it is not lost for N ms) */
             if(bt_tx_head==bt_tx_tail && generation==bt_control_generation) {
                 if(arm) {
-                    /* (bt_irq: armed first, then unmasked, then the lock let go -- an interrupt or a send after any
+                    /* (UART IRQ: armed first, then unmasked, then the lock let go -- an interrupt or a send after any
                      * of it ends the nap) */
                     irq_seen=bt_irqs;
                     assert_wait_deadline((event_t)&bt_kick,THREAD_UNINT,deadline);

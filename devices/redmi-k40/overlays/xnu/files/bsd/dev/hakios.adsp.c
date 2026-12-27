@@ -61,12 +61,12 @@
  * "master-kernel"), then TrustZone shuts it down, then the always-on processor hears "adsp: off".
  * A DSP that a kernel before this one left running is found by its item and treated the same way
  * before this one is started; one that was shut down without having said it stopped is not
- * started again unless adsp_again=1 (the Wi-Fi DSP reset the phone, twice, when that was tried).
+ * started again (the Wi-Fi DSP reset the phone, twice, when that was tried).
  *
  * More boot-args: adsp_umi=1 selects the Mi 10's PAS memory range (0x8bb00000, 37 MB; from its
  * reserved-memory node); adsp_new=K (steps K on have not been seen to work, and wait adsp_pause=MS after
  * each announcement, default 2200: what the loader needs to note the end of the log), adsp_wait=S
- * (how long step 7 watches for "up", default 10), adsp_keep=1, adsp_again=1, adsp_return=1 (back
+ * (how long step 7 watches for "up", default 10), adsp_keep=1, adsp_return=1 (back
  * to the loader when the steps are over).
  *
  * Nothing here writes a clock or changes a pin. One request goes to RPMh, as Linux makes it: the
@@ -1478,7 +1478,7 @@ dsp_shutdown(const char *why)
 	int32_t result;
 
 	printf("adsp: %u: %s: the audio DSP is asked to stop, then TrustZone to shut it down\n", step, why);
-	hakios_ipcc_leave(HAKIOS_IPCC_ADSP);              /* (glink_irq) */
+	hakios_ipcc_leave(HAKIOS_IPCC_ADSP);
 	if (!leaving) {
 		link_stop();
 	}
@@ -1521,9 +1521,9 @@ step_header(void)
 		if (!dsp_shutdown("it may be running")) {
 			return false;
 		}
-		if (!stopped_by_its_word && !option("adsp_again")) {
+		if (!stopped_by_its_word) {
 			printf("adsp: %u: THE AUDIO DSP IS NOT STARTED AGAIN: it was shut down without having acknowledged a stop, and "
-			    "with the Wi-Fi's DSP a start after that reset the phone (adsp_again=1 to try all the same)\n", step);
+			    "with the Wi-Fi's DSP a start after that reset the phone\n", step);
 			return false;
 		}
 	} else {
@@ -2512,7 +2512,7 @@ static void
 link_wake(void)
 {
 	link_kick++;
-	if (hakios_ipcc_kick_wanted(HAKIOS_IPCC_ADSP)) {    /* (glink_irq: not while it waits for the interrupt) */
+	if (hakios_ipcc_kick_wanted(HAKIOS_IPCC_ADSP)) {
 		thread_wakeup((event_t)&link_kick);
 	}
 }
@@ -3757,16 +3757,16 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	(void)hakios_idle_arg("glink_idle", &idle_ms, HAKIOS_IDLE_GLINK);
 	if (idle_ms != 0) {
 		printf("adsp: link: looks %u ms apart after %u quiet ones (glink_idle)\n", idle_ms, LINK_QUIET);
-		(void)hakios_ipcc_join(&irq, (void *)&link_kick, ipcc.base, rd(ipcc.base + IPCC_RECEIVED)); /* (glink_irq) */
+		(void)hakios_ipcc_join(&irq, (void *)&link_kick, ipcc.base, rd(ipcc.base + IPCC_RECEIVED));
 		/*
 		 * (11-24) Boot-arg glink_follow=N (1..LINK_QUIET): after a look that found only the DSP's own traffic -- its
 		 * rings or packets, no message of ours, no change of its state words -- N quick looks follow instead of
 		 * LINK_QUIET. At rest the feeder's silence brings a write-done ~49 times a second, and each kept the link at
 		 * 1 ms looks for 10 ms (~570 wakes a second, census 141823). A message of ours still brings LINK_QUIET quick
 		 * looks for its answer; a send nobody waits on (the feeder's writes, 11-24 run 171523: 75 sends a second kept the
-		 * link at 570 wakes) counts as the DSP's traffic. 0 / absent, the default: LINK_QUIET after anything, the old way.
+		 * link at 570 wakes) counts as the DSP's traffic. An explicit glink_follow=0 keeps LINK_QUIET.
 		 */
-		if (hakios_idle_arg("glink_follow", &follow, HAKIOS_IDLE_FOLLOW) && follow != 0) {     /* (idle_set: 2) */
+		if (hakios_idle_arg("glink_follow", &follow, HAKIOS_IDLE_FOLLOW) && follow != 0) {
 			follow = follow > LINK_QUIET ? LINK_QUIET : follow;
 			printf("adsp: link: %u quick looks after the DSP's own traffic, %u after ours (glink_follow)\n", follow,
 			    LINK_QUIET);
@@ -3777,7 +3777,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	while (link_wanted) {
 		bool busy = false, ours = false, kicked;
 		uint32_t rang;
-		uint32_t wait_ms = hakios_ipcc_wait(&irq);  /* (glink_irq: 0 but while the interrupt is on) */
+		uint32_t wait_ms = hakios_ipcc_wait(&irq);  /* Zero unless IPCC is armed. */
 
 		if (wait_ms != 0 || (idle_ms != 0 && quiet >= LINK_QUIET)) {
 			/*
@@ -3879,7 +3879,7 @@ link_stop(void)
 	if (link_runs) {
 		link_wanted = false;
 		link_kick++;
-		thread_wakeup((event_t)&link_kick);     /* (glink_idle, glink_irq: it may be in a long wait) */
+		thread_wakeup((event_t)&link_kick);     /* End a long idle wait. */
 		for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
 			sleep_ms(1);
 		}

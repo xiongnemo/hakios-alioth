@@ -76,12 +76,18 @@ static int kernel_thread_start(void (*f)(void *,wait_result_t),void *p,thread_t 
 void thread_set_thread_name(thread_t t,const char *n) {(void)t;(void)n;}
 static void thread_deallocate(thread_t t) {(void)t;}
 static void nanoseconds_to_absolutetime(uint64_t n,uint64_t *v) {*v=n;}
-/* (12-02) hakios.apple80211.c's signal report every 5 s (wifi_rssi_event=1): a timer the test never fires */
+/* Drive the delayed signal report without a wall clock. */
 #define NSEC_PER_SEC 1000000000ull
 typedef void *thread_call_t;
 typedef void *thread_call_param_t;
-static thread_call_t thread_call_allocate(void (*f)(thread_call_param_t,thread_call_param_t),thread_call_param_t p) {(void)f;(void)p;return NULL;}
-static bool thread_call_enter_delayed(thread_call_t c,uint64_t d) {(void)c;(void)d;return false;}
+static uint64_t signal_deadline;
+static void (*signal_tick)(thread_call_param_t,thread_call_param_t);
+static thread_call_t thread_call_allocate(void (*f)(thread_call_param_t,thread_call_param_t),thread_call_param_t p) {
+ assert(!p&&!signal_tick);signal_tick=f;return &signal_deadline;
+}
+static bool thread_call_enter_delayed(thread_call_t c,uint64_t d) {
+ assert(c==&signal_deadline);signal_deadline=d;return false;
+}
 static void clock_interval_to_deadline(uint32_t n,uint64_t scale,uint64_t *d) {*d=now+n*scale;}
 static uint64_t mach_absolute_time(void) {return now;}
 static bool PE_parse_boot_argn(const char *n,void *v,int size) {(void)n;(void)v;(void)size;return false;}
@@ -159,7 +165,7 @@ static void reset(void) {
  asked_power=asked_scan=asked_join=asked_leave=asked_join_report=false;
  memset(&standing,0,sizeof(standing));memset(&fallback,0,sizeof(fallback));
  memset(standings,0,sizeof(standings));memset(&asked_join_what,0,sizeof(asked_join_what));
- standing_count=standing_index=0;retry_at=retry_count=0;retry_blocked=retry_off=false;retry_checked=true;
+ standing_count=standing_index=0;retry_at=retry_count=0;retry_blocked=false;retry_checked=true;
  join_calls=scan_calls=0;join_error=scan_error=during_join=0;intent=now=0;
  memset(&radio,0,sizeof(radio));memset(events,0,sizeof(events));
  join_result=result_next=0;join_pending=assoc_told=false;heard_count=0;
@@ -218,9 +224,26 @@ int main(void) {
  a.key_cipher=CIPHER_PMK;a.key_length=32;memset(a.key,1,32);
  assert(ioctl_request(true,20,&a,sizeof(a),NULL)==0);drain();assert(standing.security==HAKIOS_STA_WPA2_PSK);
  assert(ioctl_request(true,10,NULL,sizeof(s),NULL)==EFAULT);
+ /* Properties are acknowledged and country codes round-trip without altering the radio. */
+ reset();uint8_t code[8]={1,0,0,0,'0','0',' ',0},got[3]={0};
+ assert(ioctl_request(true,383,NULL,0,NULL)==0);
+ assert(ioctl_request(false,51,got,sizeof(got),NULL)==EOPNOTSUPP);
+ assert(ioctl_request(true,51,code,7,NULL)==EINVAL);
+ assert(ioctl_request(true,51,code,sizeof(code),NULL)==0);
+ assert(ioctl_request(false,51,got,sizeof(got),NULL)==0&&!memcmp(got,code+4,3));
+ code[4]='?';assert(ioctl_request(true,51,code,sizeof(code),NULL)==EINVAL);
+ /* Link-up reports RSSI immediately and periodic updates require a joined network. */
+ radio.phase=HAKIOS_STA_JOINED;radio.bss.rssi=-54;hakios_apple80211_event(HAKIOS_STA_LINK,1);
+ assert(events[EVENT_RSSI_CHANGED]==1&&signal_tick&&signal_deadline==5*NSEC_PER_SEC);
+ now=signal_deadline;signal_tick(NULL,NULL);
+ assert(events[EVENT_RSSI_CHANGED]==2&&signal_deadline==now+5*NSEC_PER_SEC);
+ radio.phase=HAKIOS_STA_IDLE;now=signal_deadline;signal_tick(NULL,NULL);
+ assert(events[EVENT_RSSI_CHANGED]==2);
  /* Background enterprise associations still complete/clear their early notification. */
- reset();hakios_apple80211_event(HAKIOS_STA_ASSOCIATED,0);assert(assoc_told);
- hakios_apple80211_event(HAKIOS_STA_JOIN_DONE,EAUTH);assert(!assoc_told&&events[EVENT_LINK_CHANGED]==1);
+ reset();hakios_apple80211_event(HAKIOS_STA_ASSOCIATED,0);
+ assert(assoc_told&&join_result==1&&events[EVENT_ASSOC_DONE]==1);
+ hakios_apple80211_event(HAKIOS_STA_JOIN_DONE,EAUTH);
+ assert(!assoc_told&&events[EVENT_ASSOC_DONE]==1&&events[EVENT_LINK_CHANGED]==1);
  reset();select_network('A');assert(join_pending);
  assert(ioctl_request(true,22,NULL,0,NULL)==0);assert(!join_pending);drain();assert(!join_calls);
  reset();select_network('A');struct {uint32_t version,radios,state[4];} off={.version=1,.radios=1};

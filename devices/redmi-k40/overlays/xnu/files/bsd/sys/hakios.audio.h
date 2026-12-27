@@ -71,7 +71,6 @@ void hakios_virtio_sound_init(void);   /* boot-arg virtio_sound=1: QEMU's virtio
 void hakios_speaker_init(void);        /* boot-arg speaker_probe=N: a look at the phone's speaker amplifiers */
 void hakios_haptic_init(void);         /* boot-arg haptic=N: the phone's vibration motor (bsd/dev/hakios.haptic.c) */
 void hakios_haptic_quiesce(void);      /* its chip back into reset: at the run's end and on a panic's way out */
-void hakios_haptic_pretend(uint32_t peak); /* a test's stand-in for iOS's waveform: as if a write of this loudness came */
 void hakios_torch_init(void);          /* boot-arg torch=N: the phone's flashlight (bsd/dev/hakios.torch.c) */
 void hakios_torch_quiesce(void);       /* the light off: at the run's end and on a panic's way out */
 void hakios_camera_init(void);         /* boot-arg cam=N: the phone's cameras (bsd/dev/hakios.camera.c) */

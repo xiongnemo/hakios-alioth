@@ -3388,13 +3388,13 @@ umi_bootargs_ok(const struct payload_info *pi)
 		/* Narrowly allow the existing frame-latency diagnostics on UMI. */
 		"touch_lat=1", "cpuload=1000", "thermal=2",
 		"torch=1", "torch=2", "torch=3", "cam=1", "cam=2", "cam=3", "cam=4", "cam=5", "cam=6", "cam_fake=1",
-		"umi_haptic=", "haptic_effect=", "haptic_gain=", "adsp=", "sound=", "adsp_umi=", "adsp_step=", "adsp_return=", "umi_amp_probe=",
+		"umi_haptic=", "haptic_effect=", "haptic_gain=", "adsp=", "sound=", "adsp_umi=", "adsp_step=", "adsp_return=",
 		"gpu=", "metal=", "cpufreq=", "fb_scan=", "fb_filter=", "fb_threads=", "fbscale=", "adreno=", "adreno_pause=", "adreno_return=",
 		"umi_wifi_step=", "umi_wifi_return=", "wifi_mac=", "wifi=1", "umi_bt_probe=", "umi_bt=",
 		"glcopy=1",
 		"gltargetcopy=1",
 	};
-	int adsp_umi = 0, adsp_step = 0, adsp_return = 0, umi_amp_probe = 0, adsp_on = 0, sound = 0;
+	int adsp_umi = 0, adsp_step = 0, adsp_return = 0, adsp_on = 0, sound = 0;
 	int gpu = 0, metal = 0, cpufreq = 0, fb_filter = 0, fb_threads = 0, fbscale = 0, adreno = 0, adreno_return = 0;
 	int umi_wifi_step = 0, umi_wifi_return = 0, wifi_mac = 0, wifi_on = 0;
 	if (PLAT != &platform_umi) return 1;
@@ -3441,9 +3441,6 @@ umi_bootargs_ok(const struct payload_info *pi)
 			if (end - c != 8 || c[7] != '1') ok = 0;
 		} else if (starts_with(c, "umi_bt_probe=")) {
 			if (end - c != 14 || c[13] < '1' || c[13] > '5') ok = 0;
-		} else if (starts_with(c, "umi_amp_probe=")) {
-			if (umi_amp_probe || end - c != 15 || c[14] < '1' || c[14] > '5') ok = 0;
-			umi_amp_probe = 1;
 		} else if (starts_with(c, "umi_wifi_step=")) {
 			uint32_t n = 0;
 			if (umi_wifi_step || end - c <= 14) ok = 0;
@@ -3804,8 +3801,6 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* "dt_baseband=1" there too: the tree says the phone has a modem (the SDX55, bsd/dev/alioth_mdm.c) -- see below */
 	int baseband_requested = 0;
 	int baseband_cc = 0;
-	/* "dt_buttons=0" there too: no /buttons and /arm-io/multi-touch in the tree (see below; before 12-05) */
-	int buttons_off = 0;
 	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
 	gamut_p3 = 0;
 	/* a run that does not ask for writes does not get them, whatever an earlier run of this
@@ -3829,8 +3824,6 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		camera_requested |= starts_with(c, "cam=5") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == 0 || c[5] == ' ');
 		baseband_requested |= starts_with(c, "dt_baseband=1") && (c == pi.cmdline || c[-1] == ' ') &&
 		    (c[13] == 0 || c[13] == ' ');
-		buttons_off |= starts_with(c, "dt_buttons=0") && (c == pi.cmdline || c[-1] == ' ') &&
-		    (c[12] == 0 || c[12] == ' ');
 		{
 			int cc = (starts_with(c, "mdm_cc=1") && (c == pi.cmdline || c[-1] == ' ') && (c[8] == 0 || c[8] == ' ')) ||
 			         (starts_with(c, "pcie2_mhi=2") && (c == pi.cmdline || c[-1] == ' ') && (c[11] == 0 || c[11] == ' '));
@@ -4271,13 +4264,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * Without the node HomeButtonType was 0, and Accessibility (a Home Button pane, no Side Button one), Siri's
 	 * settings and others took this phone for one with a Home button (work/notes/capabilities-1205.md). Not
 	 * opposed-power-vol-buttons: the K40's side button and volume keys are on one edge (IsPwrOpposedVol stays NO);
-	 * no ringer switch. No compatible: nothing matches it. dt_buttons=0: left out.
+	 * no ringer switch. No compatible: nothing matches it.
 	 */
-	if (!buttons_off) {
-		dt_begin(&w, "buttons");
-		dt_prop_u32(&w, "home-button-type", 2);
-		dt_end(&w);
-	}
+	dt_begin(&w, "buttons");
+	dt_prop_u32(&w, "home-button-type", 2);
+	dt_end(&w);
 
 	/* the product: screen class, artwork scale, name ... as on the real phone */
 	dt_begin(&w, "product");
@@ -4397,13 +4388,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * (2026-12-05) The touch screen, where MobileGestalt's DeviceSupportsTapToWake looks (a node named multi-touch
 	 * anywhere under arm-io; ttw-supported there = yes): SpringBoard's Tap to Wake controller and Settings' row go by
 	 * it. The port follows the switch itself (libhakios.dylib: backboardd's TouchDetectionMode). Not force-supported:
-	 * that is 3D Touch. No compatible: nothing matches it. dt_buttons=0: left out too.
+	 * that is 3D Touch. No compatible: nothing matches it.
 	 */
-	if (!buttons_off) {
-		dt_begin(&w, "multi-touch");
-		dt_prop(&w, "ttw-supported", "", 0);
-		dt_end(&w);
-	}
+	dt_begin(&w, "multi-touch");
+	dt_prop(&w, "ttw-supported", "", 0);
+	dt_end(&w);
 	/*
 	 * With dt_baseband=1 (2026-11-14, plan B4): the phone has a modem -- the SDX55 behind PCIe 2, which the kernel boots
 	 * (alioth_mdm.c) -- and iOS finds that out from the tree: MobileGestalt's HasBaseband / cellular-data, by which

@@ -18,7 +18,7 @@
  * loader, which lent the controller, starts its own link again from scratch.
  *
  * Boot-args: otg=3 (with usb=2); otg_debug=1 has libpayload say what it does; otg_poll_us=N the polling interval
- * (default 2000); otg_step_ms=N (up to 5000): N ms after each line of the switch and of the stack's first 10 s.
+ * (default 2000).
  */
 #include <stdarg.h>
 #include <kern/clock.h>
@@ -49,9 +49,6 @@ void hakios_usbhost_counts(uint64_t *reports, uint64_t *keys, uint64_t *moves);
 
 unsigned lp_debugging;
 static volatile bool leaving;
-static volatile bool stepping;          /* the switch to host mode and its first seconds (otg_step_ms) */
-static uint32_t step_ms;
-static thread_t host_thread_self;       /* (only that thread waits after a line: never a caller holding a lock) */
 static bool host_running;               /* (the start went through: the thread runs) */
 static char last_line[200];
 
@@ -83,9 +80,6 @@ lp_say(const char *format, ...)
 	}
 	if (!leaving && ml_get_interrupts_enabled()) {
 		printf("%s", line);
-		if (stepping && step_ms != 0 && current_thread() == host_thread_self) {
-			delay((int)step_ms * 1000);     /* (otg_step_ms: the line out over Wi-Fi before the next step) */
-		}
 	}
 }
 
@@ -454,8 +448,7 @@ utmi_as_pipe_clock(bool on)
 
 /*
  * Device -> host, as research/otg-plan-1130.md step 3 has it (Linux __dwc3_set_mode + dwc3-qcom, UniXNU's
- * setCoreRole/selectUtmiClock/vbusOverride), each step said (otg_step_ms=N: and N ms given to the log after each line,
- * so that one taken over Wi-Fi has it before the next step runs). 12-01 run 204150 (the first otg=3): with only the
+ * setCoreRole/selectUtmiClock/vbusOverride). 12-01 run 204150 (the first otg=3): with only the
  * last two of these steps, at the kernel's start, the phone was reset 34 s in, before any log.
  */
 /*
@@ -604,7 +597,6 @@ host_thread(__unused void *parameter, __unused wait_result_t result)
 	bool said = false;
 
 	nanoseconds_to_absolutetime(60ull * NSEC_PER_SEC, &minute);
-	host_thread_self = current_thread();
 	for (;;) {
 		/* otg=3: not before the port has been free once (the computer's cable out: otg=2's dual role on), so not
 		 * while the loader's computer is on it, and with the run's log over Wi-Fi going by then */
@@ -628,11 +620,9 @@ host_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		host_active = true;
 		host_entries++;
-		stepping = host_entries == 1;
 		if (!switch_to_host()) {
 			switch_back();
 			host_active = false;
-			stepping = false;
 			if (!automatic) {
 				break;
 			}
@@ -645,7 +635,6 @@ host_thread(__unused void *parameter, __unused wait_result_t result)
 			lp_say("usbhost: the xHCI did not start (libpayload's xhci_init): host mode given up\n");
 			switch_back();
 			host_active = false;
-			stepping = false;
 			if (!automatic) {
 				break;
 			}
@@ -655,9 +644,6 @@ host_thread(__unused void *parameter, __unused wait_result_t result)
 		xhci_started = true;
 		lp_say("usbhost: the xHCI runs (host mode %u); polling every %u us for devices and their reports\n", host_entries,
 		    poll_us);
-		/* (no waits after the lines from here: 12-01 run 211255, a hub's debounce -- a look every ms for up to 1.5 s, each
-		 * "Unstable connection" said -- took 1.5 s a look with them, and the first poll never ended) */
-		stepping = false;
 		while (!leaving && (!automatic || host_wanted)) {
 			usb_poll();
 			polls++;
@@ -730,8 +716,6 @@ hakios_usbhost_start(bool automatic_roles)
 	if (!pool_init()) {
 		return -1;
 	}
-	(void)PE_parse_boot_argn("otg_step_ms", &step_ms, sizeof(step_ms));
-	step_ms = step_ms > 5000 ? 5000 : step_ms;
 	host_running = true;            /* (before the thread: its lines are not a refusal) */
 	if (kernel_thread_start(host_thread, NULL, &thread) != KERN_SUCCESS) {
 		host_running = false;

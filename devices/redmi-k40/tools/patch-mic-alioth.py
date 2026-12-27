@@ -165,5 +165,19 @@ rep('''	if (!PE_parse_boot_argn("mic", &level, sizeof(level)) || level == 0) {
 		say("mic: this is the Redmi K40's microphone path, and this is not a Redmi K40: nothing done\\n");
 		return;
 	}''')
+# The K40 overlay has no motor stimulus or simulated haptic writer.
+rep(''' *            mic_main=1 (the bus and ports of Android's one-microphone tables: a tone, not the room),
+ *            mic_tap=1 with haptic=5 (the vibration motor from 2 s to 3 s of listening: the motor's
+ *            175.5 Hz in the samples)
+''', " *            mic_main=1 (the bus and ports of Android's one-microphone tables: a tone, not the room).\n")
+rep('static uint32_t tap;                    /* boot-arg mic_tap=1 (a test): the vibration motor (haptic=5) runs from 2 s to 3 s of listening */\n', '')
+rep('''		if (tap && elapsed_ms >= 2000 && elapsed_ms < 3000) {
+			hakios_haptic_pretend(20000);
+		} else if (tap == 1 && elapsed_ms >= 3000) {
+			hakios_haptic_pretend(0);
+			tap = 2;
+		}
+''', '')
+rep('\tPE_parse_boot_argn("mic_tap", &tap, sizeof(tap));\n', '')
 dst.write_text(s)
 print('wrote', dst, len(s.splitlines()), 'lines')

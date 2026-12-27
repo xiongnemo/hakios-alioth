@@ -411,7 +411,7 @@ hakios_wifi_option(const char *name)
 	if (PE_parse_boot_argn(name, &value, sizeof(value))) {
 		return value;
 	}
-	/* (idle_set=1, sys/hakios.idle.h: lx's wifi_idle and wifi_wq_idle at their measured values) */
+	/* Use lx's measured waits unless an individual argument overrides them. */
 	if (strcmp(name, "wifi_idle") == 0 && hakios_idle_arg(name, &value, HAKIOS_IDLE_WIFI)) {
 		return value;
 	}

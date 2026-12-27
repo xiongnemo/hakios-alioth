@@ -64,7 +64,7 @@ static struct hakios_sta_channel channels[CHANNELS_MOST];
 static unsigned channel_count;
 
 /*
- * Redmi K40 overlay: the standing network tried again (boot-arg wifi_retry=0: not). It used to be joined once at the
+ * Redmi K40 overlay: the standing network tried again. It used to be joined once at the
  * start and once whenever the radio came back on, and a join that failed -- an access point that deauthenticated us
  * the whole run, 2026-11-02 -- left the phone off the network until somebody turned Wi-Fi off and on in Settings.
  * Now a failed join of the standing network, or its loss once joined (hakios_sta_lost()), brings it back after 5, 10,
@@ -74,20 +74,16 @@ static unsigned channel_count;
  */
 static uint64_t retry_at;                       /* mach time of the next try (0: none) */
 static unsigned retry_count;
-static bool retry_blocked, retry_checked, retry_off;
+static bool retry_blocked, retry_checked;
 static uint32_t test_fail_left;
 
 static void
 retry_args(void)                                /* (sta_lock held) */
 {
-	uint32_t on = 1;
-
 	if (retry_checked) {
 		return;
 	}
 	retry_checked = true;
-	PE_parse_boot_argn("wifi_retry", &on, sizeof(on));
-	retry_off = on == 0;
 	PE_parse_boot_argn("wifi_test_fail", &test_fail_left, sizeof(test_fail_left));
 }
 
@@ -97,7 +93,7 @@ retry_later(uint64_t after_ms)                  /* (sta_lock held) */
 	uint64_t interval;
 
 	retry_args();
-	if (retry_off || retry_blocked || standing.ssid_length == 0 || !sta_on) {
+	if (retry_blocked || standing.ssid_length == 0 || !sta_on) {
 		return;
 	}
 	nanoseconds_to_absolutetime(after_ms * NSEC_PER_MSEC, &interval);

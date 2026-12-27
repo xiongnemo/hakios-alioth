@@ -14,10 +14,7 @@
  *     607, slpi 608, gpu 609, display 610, the islands 613, apss 631), found as qcom_smem_get() finds them: in the
  *     partition shared with that subsystem, else the global one -- headers and items only read (as bsd/dev/hakios.adsp.c
  *     reads its own);
- *   - the APSS master stats, qcom,rpmh-master-stats-v1 at 0xb221200 (0x60, inside the PDC at 0xb220000): the vendor
- *     kernel's rpmh_master_stat.c reads four timestamp units of {valid, low, high} 0x14 apart there, written by the
- *     hardware when the application processors' subsystem powers down and up -- never, so far. ONLY with
- *     sleep_census_apss=1: on the phone (12-13) the first look's read here took a bus error (SError) and panicked;
+ *     Avoid the separate APSS master stats in PDC. Reading them triggered an SError on the K40.
  *   - the application processors' RPMh voter, DRV 2 of apps_rsc at 0x18220000 (tcs-offset 0xd00, 0x2a0 per command
  *     set, tcs-config ACTIVE 2, SLEEP 3, WAKE 3): its id, solver and config words and every command of its 8 sets
  *     (Linux rpmh-rsc.c's register layout, as bsd/dev/hakios.cpufreq.c ddr_slots() and umi_rpmh.c read them), the
@@ -41,7 +38,7 @@
  * compact lines, "sleep_census: ...", in the kernel's log and the loader's; the RPMh command sets only when the sleep
  * and wake ones have changed (and all of them at the first look). The whole of it, read when asked:
  *   sysctl kern.hakios.sleep_counters   one line of counters (name=count/ms, '*' while in that state now)
- *   sysctl kern.hakios.sleep_soc        the AOSS records, the SMEM records, the APSS master stats, the raw words
+ *   sysctl kern.hakios.sleep_soc        the AOSS records, the SMEM records, the raw words
  *   sysctl kern.hakios.sleep_rpmh       DRV 2's and the display RSC's command sets, every command
  *   sysctl kern.hakios.sleep_clocks     the power switches, the clock and PLL votes, the PLLs, UFS auto-hibernate
  * The SoC's records count in ticks of its 19.2 MHz always-on timer; ms below are ticks / 19200.
@@ -80,10 +77,6 @@ void hakios_sleep_census_init(void);
 #define AOSS_RPM_OFFSET         0x04u           /* the vendor DT's qcom,rpm-stats offset_addr (0xc3f0004), from 0xc300000 */
 #define AOSS_DDR_OFFSET         0x1cu           /* ... and qcom,ddr-stats' (0xc3f001c) */
 #define AOP_RAM_PHYS            0x0c300000ULL
-#define APSS_PHYS               0x0b221200ULL   /* qcom,rpmh-master-stats-v1, 0x60 (in the PDC, 0xb220000) */
-#define APSS_SIZE               0x60u
-#define APSS_UNITS              4u              /* rpmh_master_stat.c: power down start, power up end, power down end, power up start */
-#define APSS_UNIT_DIST          0x14u           /* ... each {valid, data low, data high} */
 #define RSC2_PHYS               0x18220000ULL   /* apps_rsc drv-2 */
 #define RSC2_TCS                0xd00u
 #define RSC2_DRV                2u
@@ -153,7 +146,6 @@ struct look {
 	uint32_t rpm_offset, ddr_offset;
 	struct record sub[SUBSYSTEMS];
 	uint32_t sub_size[SUBSYSTEMS];
-	uint32_t apss[APSS_SIZE / 4];
 	uint32_t rsc2_id, rsc2_solver, rsc2_config;
 	unsigned rsc2_sets;
 	struct tcs rsc2[RSC2_SETS];
@@ -171,10 +163,6 @@ struct look {
 static LCK_GRP_DECLARE(census_grp, "hakios-sleep-census");
 static LCK_MTX_DECLARE(census_mtx, &census_grp);
 static bool census_on;                  /* sleep_census=1, on this board, and everything mapped */
-/* (12-13) sleep_census_apss=1: read the APSS master stats too. Off by default: the first run on the phone (12-13 01:59)
- * took an SError (ESR 0xbe000411, "implementation specific error") in look_read's APSS loop at its first look -- the
- * block in the PDC answered the load with a bus error -- and the phone panicked. */
-static uint32_t census_apss;
 static struct look now_look, logged_look;
 static bool logged_any;
 static uint32_t looks;
@@ -246,12 +234,12 @@ static bool
 census_map(void)
 {
 	static const uint64_t windows[] = {
-		AOSS_PHYS, APSS_PHYS, RSC2_PHYS, DRSC_PHYS, DISPCC_PHYS + DISPCC_MDSS_GDSCR, DISPCC_PHYS + DISPCC_RSCC_AHB_CBCR,
+		AOSS_PHYS, RSC2_PHYS, DRSC_PHYS, DISPCC_PHYS + DISPCC_MDSS_GDSCR, DISPCC_PHYS + DISPCC_RSCC_AHB_CBCR,
 		GCC_PHYS + GCC_DISP_AHB_CBCR, UFSHC_PHYS,
 	};
 	uint64_t room = umi_camera_iomap_free();
 
-	/* (ml_io_map() takes from a fixed window and panics when it is full: 15 windows of 16 KB, with room to spare) */
+	/* (ml_io_map() takes from a fixed window and panics when it is full: allow 15 windows of 16 KB, with room to spare) */
 	if (room < (1ULL << 20)) {
 		printf("sleep_census: only %llu KB left for device mappings: nothing read\n", (unsigned long long)(room >> 10));
 		return false;
@@ -545,13 +533,6 @@ look_read(struct look *l)
 		}
 	}
 
-	if (census_apss == 1) {
-		stage("the APSS master stats (sleep_census_apss=1)");
-		for (uint32_t i = 0; i < APSS_SIZE / 4; i++) {
-			l->apss[i] = rd(APSS_PHYS + 4 * i);
-		}
-	}
-
 	stage("apps_rsc DRV 2");
 	l->rsc2_id = rd(RSC2_PHYS);
 	l->rsc2_solver = rd(RSC2_PHYS + 0x04);
@@ -736,19 +717,6 @@ look_log(const struct look *l, enum why why)
 	tadd(&x, "\n");
 	say(line);
 
-	if (census_apss == 1) {
-		x.len = 0;
-		tadd(&x, "sleep_census: apss master (pdc 0xb221200): ");
-		for (unsigned u = 0; u < APSS_UNITS; u++) {
-			const uint32_t *w = &l->apss[u * APSS_UNIT_DIST / 4];
-
-			tadd(&x, "%s%s valid %#x at %#llx", u ? ", " : "", u == 0 ? "down start" : u == 1 ? "up end" : u == 2 ?
-			    "down end" : "up start", w[0], (unsigned long long)((uint64_t)w[2] << 32 | w[1]));
-		}
-		tadd(&x, "\n");
-		say(line);
-	}
-
 	/* AHIT: [9:0] the timer, [12:10] its scale (0: 1 us ... 5: 100 ms); 0: no auto-hibernate */
 	x.len = 0;
 	tadd(&x, "sleep_census: gcc gdsc pcie0 %#x pcie2 %#x ufs_phy %#x usb30 %#x; votes %#x %#x %#x gpll %#x; "
@@ -861,7 +829,6 @@ hakios_sleep_census_init(void)
 		printf("sleep_census=1: the addresses are the Redmi K40's (SM8250) and this is not one: nothing read\n");
 		return;
 	}
-	(void)PE_parse_boot_argn("sleep_census_apss", &census_apss, sizeof(census_apss));
 	lck_mtx_lock(&census_mtx);
 	if (!census_map()) {
 		lck_mtx_unlock(&census_mtx);
@@ -924,33 +891,12 @@ soc_text(struct text *t, const struct look *l)
 		    (unsigned long long)x->accumulated, (unsigned long long)(x->accumulated / TICKS_PER_MS),
 		    in_state(x) ? ", in it now" : "");
 	}
-	if (census_apss != 1) {
-		tadd(t, "APSS master stats at %#llx: not read (sleep_census_apss=1 reads them; their read took a bus error, 12-13)\n",
-		    (unsigned long long)APSS_PHYS);
-	} else {
-		tadd(t, "APSS master stats at %#llx (rpmh_master_stat.c: {valid, low, high} 0x14 apart):\n",
-		    (unsigned long long)APSS_PHYS);
-		for (unsigned u = 0; u < APSS_UNITS; u++) {
-			const uint32_t *w = &l->apss[u * APSS_UNIT_DIST / 4];
-
-			tadd(t, "  %s: valid %#x, value %#llx\n", u == 0 ? "power down start" : u == 1 ? "power up end" : u == 2 ?
-			    "power down end" : "power up start", w[0], (unsigned long long)((uint64_t)w[2] << 32 | w[1]));
-		}
-	}
 	tadd(t, "syssleep: %u sleeps, the last %llu counter ticks\n", l->sleeps, (unsigned long long)l->last_sleep_ticks);
 	tadd(t, "raw %#llx..+%#x:\n", (unsigned long long)AOSS_PHYS, AOSS_SIZE);
 	for (unsigned i = 0; i < AOSS_SIZE / 4; i += 8) {
 		tadd(t, "  +%03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", 4 * i, l->aoss_raw[i], l->aoss_raw[i + 1],
 		    l->aoss_raw[i + 2], l->aoss_raw[i + 3], l->aoss_raw[i + 4], l->aoss_raw[i + 5], l->aoss_raw[i + 6],
 		    l->aoss_raw[i + 7]);
-	}
-	if (census_apss != 1) {
-		return;
-	}
-	tadd(t, "raw %#llx..+%#x:\n", (unsigned long long)APSS_PHYS, APSS_SIZE);
-	for (unsigned i = 0; i < APSS_SIZE / 4; i += 8) {
-		tadd(t, "  +%03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", 4 * i, l->apss[i], l->apss[i + 1], l->apss[i + 2],
-		    l->apss[i + 3], l->apss[i + 4], l->apss[i + 5], l->apss[i + 6], l->apss[i + 7]);
 	}
 }
 
@@ -1077,7 +1023,7 @@ sleep_clocks_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep_counters, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
     sleep_counters_sysctl, "A", "sleep_census=1: the SoC's and the subsystems' sleep counters, name=count/ms");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep_soc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sleep_soc_sysctl,
-    "A", "sleep_census=1: the AOSS and SMEM sleep records (and the APSS master stats with sleep_census_apss=1), read now");
+    "A", "sleep_census=1: the AOSS and SMEM sleep records, read now");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep_rpmh, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sleep_rpmh_sysctl,
     "A", "sleep_census=1: the apps RSC's and the display RSC's RPMh command sets, read now");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, sleep_clocks, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,

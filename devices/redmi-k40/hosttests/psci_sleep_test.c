@@ -226,8 +226,14 @@ void gic_v3_irq_signal_stop(uint32_t phys_id) { (void)phys_id; }
 void gic_v3_irq_quiesce(void) { quiesces++; }
 void gic_v3_irq_cpu_shutdown(void) { cpu_shutdowns[fake_this_cpu]++; }
 void gic_v3_irq_cpu_resume(void) {}
+static bool own_timer_irq;
+static unsigned timer_irqs;
 kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *, uint32_t), void *context)
-{ (void)intid; (void)edge; (void)handler; (void)context; return KERN_FAILURE; }
+{
+	timer_irqs++;
+	CHECK(intid == QTIMER_INTID_VIRT && !edge && handler == qt_fired && !context, "virtual timer level interrupt");
+	return own_timer_irq ? KERN_SUCCESS : KERN_FAILURE;
+}
 void loader_return(void) {}
 
 static void
@@ -256,6 +262,7 @@ arm_init_cpu(cpu_data_t *cpu_data_ptr)
 static jmp_buf core_gone;
 static uint64_t system_call[4][4];              /* SYSTEM_OFF / SYSTEM_RESET: function, x1, x2, x3 */
 static unsigned nsystem;
+static unsigned suspend_calls;
 static unsigned off_calls, off_token[MAX_CPUS], off_stage[MAX_CPUS], off_shutdowns[MAX_CPUS], off_quiesces[MAX_CPUS];
 static bool off_daif[MAX_CPUS], off_timer_masked[MAX_CPUS];
 
@@ -263,6 +270,11 @@ static uint64_t
 firmware(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
 {
 	(void)arg2; (void)arg3;
+	if (function == PSCI_CPU_SUSPEND_64) {
+		suspend_calls++;
+		CHECK(arg1 == IDLE_STATE_RAIL_PC && fake_this_cpu == 1, "only the selected secondary may suspend");
+		return (uint64_t)-3;    /* DENIED: caller must cancel the deadline */
+	}
 	if (function == PSCI_CPU_OFF) {
 		int cpu = fake_this_cpu;
 
@@ -708,7 +720,56 @@ system_off_and_reset_calls(void)
 	    (long long)reset);
 }
 
+/* Model a QTimer whose virtual frame is writable but whose SPI may be owned elsewhere. */
+static void
+rail_pc_setup(bool allow_irq)
+{
+	static uint32_t timer[(0x1000 + PAGE_SIZE) / sizeof(uint32_t)];
+
+	setup("");
+	psci_idle_start();
+	CHECK(!psci_idle_wanted() && !fake_nstarted && !psci_idle_hook, "rail power collapse is opt-in");
+	timer[QT_CNTACR0 / 4] = QT_ACR_RVCT | QT_ACR_RWVT;
+	fake_io_region(QTIMER_CTL_PHYS, timer, sizeof(timer));
+	own_timer_irq = allow_irq;
+	boot_args = "cpu_suspend=0x82";          /* the boot processor and one secondary */
+	psci_idle_start();
+	CHECK(psci_idle_wanted() && fake_nstarted == 1 && fake_started[0] == idle_setup, "single setup task");
+	if (fake_nstarted == 1) fake_started[0](NULL, 0);
+	CHECK(timer_irqs == 1, "attach exactly once");
+}
+
+static void
+rail_pc_no_interrupt(void)
+{
+	rail_pc_setup(false);
+	CHECK(!psci_idle_hook && !suspend_calls, "no idle hook without a wake interrupt");
+}
+
+static void
+rail_pc_deadline(void)
+{
+	rail_pc_setup(true);
+	CHECK(psci_idle_hook == idle_hook && idle.min_ticks == 10000000, "10 ms in the fake clock's nanoseconds");
+	if (!psci_idle_hook) return;
+	fake_cpu_data[0].rtcPop = EndOfAllTime;
+	psci_processor_idle(NULL, true, NULL);
+	CHECK(!suspend_calls, "never suspend the boot processor");
+	fake_this_cpu = 1;
+	fake_cpu_data[1].rtcPop = mach_absolute_time() + 9999999;
+	psci_processor_idle(NULL, true, NULL);
+	CHECK(!suspend_calls && idle.too_soon[1] == 1, "one tick below the threshold");
+	fake_cpu_data[1].rtcPop = mach_absolute_time() + 10000000;
+	psci_processor_idle(NULL, true, NULL);
+	CHECK(suspend_calls == 1 && idle.not_entered[1] == 1 && idle.last_status[1] == -3,
+	    "at the threshold the firmware can still decline");
+	CHECK(!idle.down[1] && !idle.want[1] && !idle.pop[1] && qt_read(QT_CNTV_CTL) == QT_CTL_IMASK,
+	    "cancel deadline and mask the timer after refusal");
+}
+
 static const struct fake_scenario scenarios[] = {
+	{ "rail_pc_no_interrupt", rail_pc_no_interrupt },
+	{ "rail_pc_deadline", rail_pc_deadline },
 	{ "system_off_and_reset_calls", system_off_and_reset_calls },
 	{ "every_core_says_it_goes_before_off", every_core_says_it_goes_before_off },
 	{ "system_end_still_quiesces", system_end_still_quiesces },

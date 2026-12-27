@@ -760,7 +760,7 @@ psci_cpu_suspend(uint32_t power_state)
  *
  * boot-arg cpu_suspend=MASK: the cores whose bit is set (physical index = MPIDR Aff1; never the boot core) power
  * down in idle -- PSCI power_state 0x40000004, "rail-pc" in the phone's qcom,lpm-levels (is-reset,
- * use-broadcast-timer) -- when their next timer is at least cpu_suspend_min microseconds away (10000; rail-pc's
+ * use-broadcast-timer) -- when their next timer is at least 10000 microseconds away (rail-pc's
  * own minimum residency is 3934 us silver, 4488 gold). The core's generic timer stops down there, so its deadline
  * goes to the QTimer's frame 0 (0x17c21000, "arm,armv7-timer-mem" in the phone's tree; Linux's broadcast timer
  * too), whose interrupt (SPI 8 physical / SPI 6 virtual) is routed to the boot core, which wakes the sleeper with
@@ -954,7 +954,8 @@ static void
 idle_setup(__unused void *arg, __unused wait_result_t wr)
 {
 	vm_offset_t ctl;
-	uint32_t acr, nsar, us = 10000;
+	uint32_t acr, nsar;
+	const uint32_t us = 10000;
 	uint64_t a, b, c;
 
 	thread_bind(master_processor);
@@ -983,7 +984,6 @@ idle_setup(__unused void *arg, __unused wait_result_t wr)
 	c = qt_count();
 	b = mach_absolute_time();
 	idle.offset = c - (a + (b - a) / 2);
-	PE_parse_boot_argn("cpu_suspend_min", &us, sizeof(us));
 	nanoseconds_to_absolutetime((uint64_t)us * NSEC_PER_USEC, &idle.min_ticks);
 	for (int i = 0; i < IDLE_CORES; i++) {
 		idle.cpu_of[i] = -1;
