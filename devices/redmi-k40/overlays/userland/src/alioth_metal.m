@@ -3496,11 +3496,13 @@ mesa_available(void)
 			rw_print("metal_dump_air=1: every pipeline's stage modules into %sair-*.bc\n", dir);
 		}
 		/* K40 AIR translation uses pointer slots and a single terminal output store.
-		 * A650 needs full-register vertex outputs and helpers for fragment derivatives. */
-		setenv("HAKIOS_AIR_PTR_SLOTS", "1", 0);
-		setenv("HAKIOS_AIR_OUT_ONCE", "1", 0);
-		setenv("HAKIOS_AIR_VS_OUT32", "1", 0);
-		setenv("HAKIOS_AIR_QUAD_HELPERS", "1", 0);
+		 * A650 needs full-register vertex outputs and helpers for fragment derivatives.
+		 * Force these settings even when inherited from an app. The shared host tools
+		 * keep their own overrides for comparison. */
+		setenv("HAKIOS_AIR_PTR_SLOTS", "1", 1);
+		setenv("HAKIOS_AIR_OUT_ONCE", "1", 1);
+		setenv("HAKIOS_AIR_VS_OUT32", "1", 1);
+		setenv("HAKIOS_AIR_QUAD_HELPERS", "1", 1);
 		/* (2026-12-21) metal_split_locals=1: an alloca that is only loaded and stored as 32-bit words through its own
 		 * getelementptrs is a local array of its own and not bytes of the one scratch block (air_to_nir.c
 		 * split_locals, HAKIOS_AIR_SPLIT_LOCALS) -- ir3 then keeps it in registers (up to 256 bytes) or as constant
@@ -3689,7 +3691,7 @@ mesa_available(void)
 				    "copied (the default; metal_ubo_align=0 turns it off)\n", align, align);
 			}
 		}
-		setenv("HAKIOS_METAL_UBO_RANGE", "1", 0);
+		setenv("HAKIOS_METAL_UBO_RANGE", "1", 1);
 		/* (2026-12-10, W11 A2) THE PER-DRAW REPLAY, three switches, off by default:
 		 *   metal_state_stream=1  freedreno streams a draw's state groups out of the submit's own BOs -- no BO
 		 *                         reference and release per group, no table lookup for a BO it just appended, tables made
