@@ -95,7 +95,7 @@
 #include <sys/stat.h>
 #include <sys/systm.h>
 #include <sys/vnode.h>
-#include "umi_voice_audio.h"     /* (3d: voice_qrtr_fwd, diagnostics) */
+#include "umi_voice_audio.h"     /* (servreg forwarding, diagnostics) */
 #include <sys/vnode_internal.h>
 #include <vm/vm_kern.h>
 #include <sys/hakios.audio.h>
@@ -2579,7 +2579,7 @@ glink_send(struct glink_channel *channel, const void *data, uint32_t length)
 
 #define QRTR_US                 1u
 #define QRTR_CONTROL            0xfffffffeu
-enum { QRTR_DATA = 1, QRTR_HELLO = 2, QRTR_BYE = 3, QRTR_NEW_SERVER = 4, QRTR_DEL_SERVER = 5, QRTR_DEL_CLIENT = 6, QRTR_RESUME_TX = 7,
+enum { QRTR_DATA = 1, QRTR_HELLO = 2, QRTR_BYE = 3, QRTR_NEW_SERVER = 4, QRTR_DEL_SERVER = 5, QRTR_RESUME_TX = 7,
        QRTR_NEW_LOOKUP = 10, QRTR_DEL_LOOKUP = 11 };
 
 struct qrtr_header {
@@ -2622,13 +2622,8 @@ qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to
 }
 
 /*
- * ---- (3d, call sound) voice_qrtr_fwd=1: QRTR between the SDX55 and this DSP, across the AP ----
- * Android's kernel on kona registers the modem's MHI link as QRTR net 3 and this DSP's GLINK link as net 2, and
- * forwards between neighbouring nets ("net: qrtr: Add forwarding support based on net id"; kona DT "qcom,net-id"):
- * the external modem and the audio DSP see each other's services and talk through the AP. HakiOS has two separate
- * QRTR ends (this file and alioth_mdm.c) that never met. With the boot-arg, datagrams to the other side's nodes are
- * queued for the other link's own thread (each link is only ever driven by its own thread), and the services of
- * each side are announced to the other, as the AP's name service would. Off by default: nothing changes.
+ * With voice_servreg_fwd, only service registry traffic crosses the AP between the SDX55
+ * and the DSP. Each link is driven by its own thread and consumes its own queue.
  */
 #define FWD_QUEUE       64
 #define FWD_BYTES       2048
@@ -2754,14 +2749,13 @@ hakios_adsp_is_servreg(uint32_t node, uint32_t port)
 
 /* (the link's thread) a NEW_SERVER of the modem's services to the DSP, as the AP's name service, to `node':`port' */
 static void
-fwd_announce_modem_services(uint32_t node, uint32_t port, uint32_t service)
+fwd_announce_modem_servreg(uint32_t node, uint32_t port)
 {
 	uint32_t list[48][4];
 	unsigned n = hakios_mdm_fwd_servers(list, 48);
 
 	for (unsigned i = 0; i < n; i++) {
-		if ((service == 0 || list[i][0] == service) &&
-		    (!hakios_servreg_fwd_on() || hakios_qrtr_fwd_on() || list[i][0] == HAKIOS_SERVREG_SERVICE)) {
+		if (list[i][0] == HAKIOS_SERVREG_SERVICE) {
 			/* (from the server's own node: the DSP learns that node is reached through us) */
 			struct qrtr_control c = { .command = QRTR_NEW_SERVER, .words = { list[i][0], list[i][1], list[i][2], list[i][3] } };
 
@@ -2794,7 +2788,7 @@ hakios_adsp_qrtr_report(void)
 	}
 	line[at] = 0;
 	tell("voice-audio: diag dsp-qrtr lookups=%u:%s fwd=%s to-dsp sent=%u dropped=%u from-dsp=%u dropped=%u\n",
-	    dsp_lookup_count, at ? line : " none", hakios_qrtr_fwd_on() ? "on" : hakios_servreg_fwd_on() ? "servreg" : "off", fwd_to_dsp_sent, fwd_to_dsp_dropped,
+	    dsp_lookup_count, at ? line : " none", hakios_servreg_fwd_on() ? "servreg" : "off", fwd_to_dsp_sent, fwd_to_dsp_dropped,
 	    fwd_from_dsp, fwd_from_dsp_dropped);
 }
 
@@ -2841,8 +2835,7 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		}
 		printf("adsp: qrtr: a service: %u (%#x), version %u, instance %u, at node %u port %u\n", control->words[0],
 		    control->words[0], control->words[1] & 0xff, control->words[1] >> 8, control->words[2], control->words[3]);
-		if ((hakios_qrtr_fwd_on() ||
-		    (hakios_servreg_fwd_on() && control->words[0] == HAKIOS_SERVREG_SERVICE)) &&
+		if (hakios_servreg_fwd_on() && control->words[0] == HAKIOS_SERVREG_SERVICE &&
 		    hakios_mdm_fwd_node() != 0) {
 			uint32_t c[5] = { QRTR_NEW_SERVER, control->words[0], control->words[1], control->words[2], control->words[3] };
 
@@ -2852,8 +2845,7 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		break;
 	case QRTR_DEL_SERVER:
 		printf("adsp: qrtr: service %u at node %u port %u has gone\n", control->words[0], control->words[2], control->words[3]);
-		if ((hakios_qrtr_fwd_on() ||
-		    (hakios_servreg_fwd_on() && control->words[0] == HAKIOS_SERVREG_SERVICE)) &&
+		if (hakios_servreg_fwd_on() && control->words[0] == HAKIOS_SERVREG_SERVICE &&
 		    hakios_mdm_fwd_node() != 0) {
 			uint32_t c[5] = { QRTR_DEL_SERVER, control->words[0], control->words[1], control->words[2], control->words[3] };
 
@@ -2882,26 +2874,17 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 			(void)hakios_adsp_fwd_queue(QRTR_NEW_SERVER, QRTR_US, QRTR_CONTROL, 0, header->from_node, header->from_port,
 			    &sr, sizeof(sr));
 		}
-		if (hakios_qrtr_fwd_on() ||
-		    (hakios_servreg_fwd_on() && control->words[0] == HAKIOS_SERVREG_SERVICE)) {
+		if (hakios_servreg_fwd_on() && control->words[0] == HAKIOS_SERVREG_SERVICE) {
 			/* (3d) the modem's services, then the end of the list, as the AP's name service answers a lookup */
 			struct qrtr_control end = { .command = QRTR_NEW_SERVER };
 
-			fwd_announce_modem_services(header->from_node, header->from_port, control->words[0]);
+			fwd_announce_modem_servreg(header->from_node, header->from_port);
 			(void)hakios_adsp_fwd_queue(QRTR_NEW_SERVER, QRTR_US, QRTR_CONTROL, 0, header->from_node, header->from_port, &end,
 			    sizeof(end));
 		}
-		if (qrtr_lookups++ < 16 && !hakios_qrtr_fwd_on() && (!voice_enabled() || control->words[0] != HAKIOS_SERVREG_SERVICE)) {
+		if (qrtr_lookups++ < 16 && (!voice_enabled() || control->words[0] != HAKIOS_SERVREG_SERVICE)) {
 			printf("adsp: qrtr: the DSP looks for service %u (%#x), instance %u: nobody here offers it\n", control->words[0],
 			    control->words[0], control->words[1]);
-		}
-		break;
-	case QRTR_DEL_CLIENT:
-		if (hakios_qrtr_fwd_on() && hakios_mdm_fwd_node() != 0) {
-			uint32_t c[5] = { QRTR_DEL_CLIENT, control->words[0], control->words[1], 0, 0 };
-
-			(void)hakios_mdm_fwd_queue(QRTR_DEL_CLIENT, control->words[0], QRTR_CONTROL, 0, hakios_mdm_fwd_node(), QRTR_CONTROL, c,
-			    sizeof(c));
 		}
 		break;
 	case QRTR_BYE:
@@ -2947,12 +2930,11 @@ qrtr_input(const uint8_t *data, uint32_t length)
 	if (qrtr_peer == 0) {
 		qrtr_peer = header.from_node;
 	}
-	/* (3d) a datagram (or its flow control) for a node of the modem's: across to the MHI link, untouched */
+	/* Only service registry data can be forwarded to the modem. */
 	if (header.to_node != QRTR_US && header.to_node != qrtr_peer && header.to_node != 0xffffffffu &&
-	    header.to_node != 0 && (header.type == QRTR_DATA || header.type == QRTR_RESUME_TX || header.type == QRTR_DEL_CLIENT) &&
-	    (hakios_qrtr_fwd_on() || (hakios_servreg_fwd_on() && header.type == QRTR_DATA &&
+	    header.to_node != 0 && header.type == QRTR_DATA && hakios_servreg_fwd_on() &&
 	    (hakios_mdm_is_servreg(header.to_node, header.to_port) ||
-	    hakios_adsp_is_servreg(header.from_node, header.from_port))))) {
+	    hakios_adsp_is_servreg(header.from_node, header.from_port))) {
 		if (hakios_mdm_fwd_queue(header.type, header.from_node, header.from_port, header.confirm, header.to_node,
 		    header.to_port, data + at, header.size) == 0) {
 			fwd_from_dsp++;
@@ -3855,7 +3837,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 		}
 		if (fwd_to_dsp_out != fwd_to_dsp_in && fwd_drain()) {
-			busy = true;    /* (3d, voice_qrtr_fwd) the modem's datagrams for the DSP */
+			busy = true;    /* The modem's service registry datagrams for the DSP. */
 		}
 		/* (glink_follow: the DSP's own traffic leaves at least `follow' quick looks, and never shortens a window of ours) */
 		quiet = !busy ? quiet + 1 : (follow != 0 && !ours) ? MIN(quiet, LINK_QUIET - follow) : 0;

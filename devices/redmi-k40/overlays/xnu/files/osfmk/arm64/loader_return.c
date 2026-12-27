@@ -13,7 +13,6 @@
  */
 #include <mach/mach_types.h>
 #include <machine/atomic.h>
-#include <kern/cpu_number.h>
 #include <kern/debug.h>
 #include <kern/startup.h>
 #include <kern/thread_call.h>
@@ -542,48 +541,24 @@ loader_checkpoint(uint64_t n)
  * after that long, whatever the kernel is doing. This is how the log gets out
  * when the kernel does not panic but simply waits (e.g. for a root device).
  */
-/*
- * For trying the ways out when there is more than one processor: boot-arg return_cpu=<n> has
- * that processor make the timed return, from an interrupt handler -- any but the boot processor
- * has to hand it over (psci_smp_stop_others()) --, and return_panic=1 makes a panic of it.
- */
-static void
-loader_return_test(void *as_panic)
-{
-	if (as_panic != (void *)1) {
-		panic("return_panic: the panic that was asked for, on cpu %d", cpu_number());
-	}
-	loader_return();
-}
-
 static void
 loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
 	static const char banner[] = "\n--- loader_return_after expired ---\n";
-	uint32_t cpu = 0, as_panic = 0;
 
 	for (const char *c = banner; *c; c++) {
 		loader_log_putc(*c);
 	}
-	PE_parse_boot_argn("return_panic", &as_panic, sizeof(as_panic));
-	if (!as_panic) {
-		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
-		hakios_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
-		hakios_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
-		hakios_adsp_stop();            /* and the audio DSP */
-		hakios_slpi_stop();            /* and the sensor DSP */
-		if (hakios_cdsp_active) {
-			hakios_cdsp_stop();    /* and the compute DSP (cdsp=1 only) */
-		}
-		hakios_mpss_stop();            /* and the modem */
+	hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
+	hakios_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
+	hakios_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
+	hakios_adsp_stop();            /* and the audio DSP */
+	hakios_slpi_stop();            /* and the sensor DSP */
+	if (hakios_cdsp_active) {
+		hakios_cdsp_stop();    /* and the compute DSP (cdsp=1 only) */
 	}
-	if (PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu)) && cpu <= (uint32_t)ml_get_max_cpu_number() &&
-	    cpu_xcall((int)cpu, loader_return_test, (void *)(uintptr_t)(as_panic ? 2 : 1)) == KERN_SUCCESS) {
-		for (;;) {
-			delay_for_interval(1000, NSEC_PER_MSEC);        /* that processor ends it */
-		}
-	}
-	loader_return_test((void *)(uintptr_t)(as_panic ? 2 : 1));
+	hakios_mpss_stop();            /* and the modem */
+	loader_return();
 }
 
 /*
@@ -909,8 +884,7 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, hv_wdt_pet_init);
  * The kernel's log, what the loader (and usbsh "dmesg") hands back, kept for what it is for: a DEVELOPMENT kernel logs
  * every TCP connection (bsd/netinet/tcp_log.c, TCP_LOG_ENABLE_DEFAULT: "so_gencnt ... tcp connected"), and with Wi-Fi
  * up that filled the 128 KB buffer in 17 s -- a run's boot was gone before anybody could read it (2026-11-06,
- * logs/223152-play.kernel.log: 120-137 s of a 240 s run). Off unless boot-arg tcp_log=FLAGS asks (those of the sysctl
- * net.inet.tcp.log.enable, which still works).
+ * logs/223152-play.kernel.log: 120-137 s of a 240 s run). The net.inet.tcp.log.enable sysctl can still enable it.
  */
 extern uint32_t tcp_log_enable_flags;
 
@@ -918,10 +892,7 @@ __startup_func
 static void
 tcp_log_quiet_init(void)
 {
-	uint32_t flags = 0;
-
-	PE_parse_boot_argn("tcp_log", &flags, sizeof(flags));
-	tcp_log_enable_flags = flags;
+	tcp_log_enable_flags = 0;
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, tcp_log_quiet_init);
 

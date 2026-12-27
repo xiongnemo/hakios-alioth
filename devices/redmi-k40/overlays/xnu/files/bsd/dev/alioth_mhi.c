@@ -354,10 +354,7 @@ alioth_mhi_bhi(struct alioth_mhi *host, const void *image, size_t size, unsigned
 	write_barrier();
 	wr(host, host->bhi + BHI_STATUS, 0);
 	wr(host, host->bhi + BHI_INTVEC, 0);
-	if (host->bhi_probe != 0) {
-		say(host, "MHI: BHI POINTED AT AN ADDRESS WITH NOTHING BEHIND IT (diagnosis): address", host->bhi_probe, 0, 0);
-	}
-	wr64(host, host->bhi + BHI_IMGADDR, host->bhi_probe != 0 ? host->bhi_probe : host->image.address);
+	wr64(host, host->bhi + BHI_IMGADDR, host->image.address);
 	wr(host, host->bhi + BHI_IMGSIZE, (uint32_t)size);
 	write_barrier();
 	wr(host, host->bhi + BHI_IMGTXDB, sequence);

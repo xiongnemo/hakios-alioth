@@ -21,9 +21,7 @@
  *   voice_mic=0     no microphone (downlink only)
  *   voice_vsid=X    the voice system ID as a number (default 0x11c05000, VoiceMMode1); see PLAN.md
  *   voice_cvp=N     CVP media-format API (2, default, or 1)
- *   voice_qrtr_fwd=1  (3d) forward QRTR between the SDX55 (MHI IPCR) and the audio DSP (GLINK IPCRTR), as Android's
- *                   kernel does on kona (mhi_qrtr net-id 3, adsp_qrtr net-id 2, net: qrtr: forwarding by net id):
- *                   each side learns the other's services and their datagrams cross the AP. Default 0 (off).
+ *   voice_servreg_fwd=1  forward service registry traffic only between the SDX55 and audio DSP (default off).
  * And, for a phone with a writable /var, the same as files /var/db/hakios-voice/{vsid,tx-topology,rx-topology,
  * cvp-api,volume-steps} (the Mi 10's), which win over the boot-args.
  */
@@ -65,8 +63,7 @@ void umi_voice_apr_events_log(void);                    /* umi_voice_audio_apr.i
 void hakios_adsp_qrtr_report(void);                     /* hakios.adsp.c: the DSP's services, lookups, forwarding */
 void hakios_mdm_qrtr_report(void);
 void hakios_mdm_sat_report(void); /* full6 diag: offload ids touched by ADSP */                      /* alioth_mdm.c: the modem's lookups, forwarding */
-/* (3d) voice_qrtr_fwd: the SDX55 <-> audio DSP QRTR route (alioth_mdm.c <-> hakios.adsp.c) */
-bool hakios_qrtr_fwd_on(void);
+/* Service registry forwarding between alioth_mdm.c and hakios.adsp.c. */
 bool hakios_servreg_fwd_on(void); /* full9: forward only servreg (64) between PDs */
 bool hakios_mdm_is_servreg(uint32_t node, uint32_t port);
 bool hakios_adsp_is_servreg(uint32_t node, uint32_t port);

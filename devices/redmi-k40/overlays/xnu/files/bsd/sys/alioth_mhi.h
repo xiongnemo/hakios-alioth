@@ -92,7 +92,6 @@ struct alioth_mhi {
 	uint64_t command_pending;
 	int command_code;
 	uint32_t events, bandwidth_requests, sequence;
-	uint64_t bhi_probe;                     /* (diagnosis: BHI is pointed here instead of at the image, if not 0) */
 	struct alioth_mhi_dma image, channel_contexts, event_contexts, command_context;
 	struct alioth_mhi_ring commands, event[ALIOTH_MHI_EVENT_RINGS];
 	struct alioth_mhi_channel open[ALIOTH_MHI_OPEN];

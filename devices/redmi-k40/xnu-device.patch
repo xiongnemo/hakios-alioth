@@ -885,3 +885,530 @@ diff --git a/bsd/dev/hakios.buttons.c b/bsd/dev/hakios.buttons.c
 +	if (kernel_thread_start(buttons_thread, NULL, &thread) == KERN_SUCCESS) {
  		thread_deallocate(thread);
  	}
+diff --git a/bsd/dev/hakios.cell.c b/bsd/dev/hakios.cell.c
+--- a/bsd/dev/hakios.cell.c
++++ b/bsd/dev/hakios.cell.c
+@@ -20,7 +20,6 @@
+ #include <kern/locks.h>
+ #include <libkern/libkern.h>
+ #include <mach/mach_types.h>
+-#include <pexpert/pexpert.h>
+ #include <sys/kpi_mbuf.h>
+ #include <sys/systm.h>
+ #include <sys/hakios.net.h>
+@@ -42,7 +41,7 @@
+ static struct {
+ 	uint64_t        arp, dhcp, to_modem, from_modem, dropped_out, dropped_in, not_ip4;
+ } cell_count;
+-static bool cell_attached, cell_trace;
++static bool cell_attached;
+
+ static inline uint32_t
+ get32(const uint8_t *p)
+@@ -101,9 +100,6 @@
+ 	memcpy(reply + 28, arp + 24, 4);
+ 	memcpy(reply + 32, arp + 8, 10);                /* the asker's addresses */
+ 	cell_count.arp++;
+-	if (cell_trace) {
+-		printf("cell: ARP: %u.%u.%u.%u is the router\n", arp[24], arp[25], arp[26], arp[27]);
+-	}
+ 	hakios_net_input_unit(CELL_UNIT, reply, sizeof(reply));
+ 	return true;
+ }
+@@ -259,7 +255,7 @@
+
+ /* A packet from the modem: an Ethernet frame from the router made around it. */
+ static void
+-cell_receive(uint8_t mux, const uint8_t *packet, size_t length)
++cell_receive(__unused uint8_t mux, const uint8_t *packet, size_t length)
+ {
+ 	uint8_t frame[HAKIOS_NET_FRAME_MAX];
+ 	uint32_t version = length > 0 ? packet[0] >> 4 : 0;
+@@ -267,9 +263,6 @@
+ 	if (length < 20 || length + 14 > sizeof(frame) || (version != 4 && version != 6)) {
+ 		cell_count.dropped_in++;
+ 		return;
+-	}
+-	if (cell_trace) {
+-		printf("cell: %zu bytes from the modem on mux %u (IPv%u)\n", length, mux, version);
+ 	}
+ 	memcpy(frame, cell_mac, 6);
+ 	memcpy(frame + 6, router_mac, 6);
+@@ -344,13 +337,9 @@
+ void
+ hakios_cell_attach(void)
+ {
+-	uint32_t t = 0;
+-
+ 	if (cell_attached || !hakios_ipa_data_ready()) {
+ 		return;
+ 	}
+-	PE_parse_boot_argn("modem_ipa_data_trace", &t, sizeof(t));
+-	cell_trace = t != 0;
+ 	cell_attached = hakios_net_attach(&cell_link);
+ 	if (cell_attached && session.up) {
+ 		hakios_net_link_state_unit(CELL_UNIT, true);
+diff --git a/bsd/dev/hakios.ipa.c b/bsd/dev/hakios.ipa.c
+--- a/bsd/dev/hakios.ipa.c
++++ b/bsd/dev/hakios.ipa.c
+@@ -31,7 +31,7 @@
+  * written back and dropped from the cache (dc civac) before the hardware looks at it and before
+  * we look at what the hardware wrote.
+  *
+- * modem_ipa_data_off=1: none of this. modem_ipa_data_trace=1: a line per packet.
++ * modem_ipa_data_off=1: none of this.
+  */
+ #include <kern/clock.h>
+ #include <kern/kalloc.h>
+@@ -248,7 +248,7 @@
+ #define AGGR_LIMIT_KB           12              /* the IPA closes a receive buffer once this much is in it (a page holds another 4 KB packet) */
+ #define AGGR_TIME_TICKS         5               /* ... or after 5 ticks of the first pulse generator: 500 us (TIMERS_PULSE_GRAN_CFG gran 0 = 100 us) */
+
+-static bool ready, trace;
++static bool ready;
+ static uint32_t mem_offset;                     /* the local memory's offset within the IPA's shared memory */
+ static struct dma table, zero;                  /* the tables' page (below) and a page of zeros */
+
+@@ -511,7 +511,6 @@
+ struct command_done {
+ 	uint64_t        tre;
+ 	bool            done;
+-	uint8_t         code;
+ };
+
+ static void
+@@ -521,7 +520,6 @@
+
+ 	if (e->xfer == waiting->tre) {
+ 		waiting->done = true;
+-		waiting->code = e->code;
+ 	}
+ 	command.done++;
+ }
+@@ -551,9 +549,6 @@
+ 		printf("ipa: the command %s (opcode %#x) is not answered in 200 ms; channel state %u\n", what, opcode, channel_state(&command));
+ 		gsi_error(what);
+ 		return false;
+-	}
+-	if (trace) {
+-		printf("ipa: the command %s (opcode %#x) done, code %u\n", what, opcode, waiting.code);
+ 	}
+ 	return true;
+ }
+@@ -664,10 +659,6 @@
+ 	}
+ 	dma_sync((vm_offset_t)buffer, length);
+ 	ch->bytes += length;
+-	if (trace) {
+-		printf("ipa: %s: slot %u: %u bytes (code %u): %02x %02x %02x %02x %02x %02x %02x %02x ...\n", ch->name, slot, length, e->code,
+-		    buffer[0], buffer[1], buffer[2], buffer[3], buffer[4], buffer[5], buffer[6], buffer[7]);
+-	}
+ 	if (ch->qmap) {
+ 		for (uint32_t at = 0; at + 4 <= length;) {
+ 			uint32_t pad = buffer[at] & 0x3f, cmd = buffer[at] & 0x80, mux = buffer[at + 1];
+@@ -682,8 +673,6 @@
+ 				if (rc->receive != NULL) {
+ 					rc->receive((uint8_t)mux, buffer + at + 4, packet - pad);
+ 				}
+-			} else if (trace) {
+-				printf("ipa: %s: a QMAP command (%u bytes) on mux %u\n", ch->name, packet, mux);
+ 			}
+ 			at += 4 + packet;
+ 		}
+@@ -736,9 +725,6 @@
+ 	channel_doorbell(ch);
+ 	ch->packets++;
+ 	ch->bytes += length;
+-	if (trace) {
+-		printf("ipa: %s: slot %u: %zu bytes on mux %u\n", ch->name, slot, length, mux);
+-	}
+ 	lck_mtx_unlock(&ipa_lock);
+ 	return true;
+ }
+@@ -799,8 +785,6 @@
+ 			printf("ipa: no data path (modem_ipa_data_off)\n");
+ 			return false;
+ 		}
+-		PE_parse_boot_argn("modem_ipa_data_trace", &off, sizeof(off));
+-		trace = off != 0;
+ 	}
+ 	if (PAGE_SIZE != RECEIVE_BUFFER) {
+ 		printf("ipa: pages of %lu bytes, not %u: no data path\n", (unsigned long)PAGE_SIZE, RECEIVE_BUFFER);
+diff --git a/bsd/dev/hakios.mpss.c b/bsd/dev/hakios.mpss.c
+--- a/bsd/dev/hakios.mpss.c
++++ b/bsd/dev/hakios.mpss.c
+@@ -52,9 +52,8 @@
+  *              the modem says it is registered and how strong the signal is
+  *
+  * What is started is stopped: when the steps are over (unless modem_keep=1, and then when the run
+- * ends), and on a panic's way back to the loader. More boot-args: modem_new=K, modem_pause=MS,
+- * modem_wait=S (step 7's watch, default 10), modem_listen=S (step 10, default 3), modem_again=1,
+- * modem_return=1, as the modem's.
++ * ends), and on a panic's way back to the loader. Other options include modem_wait=S
++ * (step 7's watch, default 10), modem_listen=S (step 10, default 3) and modem_return=1.
+  *
+  * Nothing here writes a clock or changes a pin. One request goes to RPMh (the two rails), as
+  * Linux's remoteproc makes it; the SIM is not touched, no call is made, no data session opened.
+@@ -1005,15 +1004,12 @@
+ 	 * ipa3_enable_clks(): "ICC Voting for BW", the paths ipa_to_llcc, llcc_to_ebi1 and appss_to_ipa of the
+ 	 * device tree): the BCMs of the sc7280 interconnect driver on that way -- SN8 (aggre2 noc, the IPA's
+ 	 * master), SH0 (gem noc to the last-level cache), MC0 and ACV (the memory controller) -- all in the
+-	 * command database. Whether a NoC that nobody votes for stays clocked for the IPA's own traffic is
+-	 * what this tells (modem_ipa_bus=0: not voted).
++	 * command database.
+ 	 */
+-	if (!option("modem_ipa_bus_off")) {
+-		static const char *const buses[] = { "SN8", "SH0", "MC0", "ACV" };
+-
+-		for (unsigned b = 0; b < sizeof(buses) / sizeof(buses[0]); b++) {
+-			rpmh_command(buses[b], BCM_VOTE(on, on ? 0x3fffu : 0));
+-		}
++	static const char *const buses[] = { "SN8", "SH0", "MC0", "ACV" };
++
++	for (unsigned b = 0; b < sizeof(buses) / sizeof(buses[0]); b++) {
++		rpmh_command(buses[b], BCM_VOTE(on, on ? 0x3fffu : 0));
+ 	}
+ 	return ok;
+ }
+@@ -1479,9 +1475,9 @@
+ 		if (!dsp_shutdown("it may be running")) {
+ 			return false;
+ 		}
+-		if (!stopped_by_its_word && !option("modem_again")) {
++		if (!stopped_by_its_word) {
+ 			printf("mpss: %u: THE MODEM IS NOT STARTED AGAIN: it was shut down without having acknowledged a stop, and "
+-			    "with the Wi-Fi's DSP a start after that reset the phone (modem_again=1 to try all the same)\n", step);
++			    "with the Wi-Fi's DSP a start after that reset the phone\n", step);
+ 			return false;
+ 		}
+ 	} else {
+@@ -1954,7 +1950,7 @@
+  * tables of ours. The IPA, though, is shown memory as it is: one table of 2 MB blocks maps the
+  * gigabyte of DDR from 0x80000000 (the shared memory, the modem's memory, our buffers) onto
+  * itself, uncached, and one block the SoC's internal memory at 0x146a8000 (Linux's ipa_mem_data:
+- * imem), as a device. Put back when the IPA is stopped (modem_ipa_smmu_off=1: not done at all).
++ * imem), as a device. Put back when the IPA is stopped.
+  *
+  * The hypervisor checks what is written to a match register against the masters it knows (the
+  * device tree's "iommus" entries, stream and mask): on 24 October one register with stream 0x480
+@@ -2204,9 +2200,7 @@
+ 		printf("mpss: %u: the IPA's clock is not on: its firmware is not loaded (a start without the clock ends the kernel)\n", step);
+ 		return false;
+ 	}
+-	if (!option("modem_ipa_smmu_off")) {
+-		ipa_space_on();
+-	}
++	ipa_space_on();
+ 	{
+ 		/* the IPA's firmware file is SoC-specific (dt: qcom,firmware-name of qcom,ipa_fws; "yupik_ipa_fws"
+ 		 * on the first phone, something else on another SoC); soc_ipa_fw= overrides the name */
+@@ -2345,31 +2339,16 @@
+ 		need(&gsi);
+ 		tell("mpss: %u: GSI_CFG %#x (bit 0 GSI enable, 1 MCS enable, 2 double MCS clock, 3 uC is MCS, 4 power collapse, 5 bypass matrix off, "
+ 		    "[11:8] sleep clock divider), MCS_CFG %#x (bit 0: the sequencer runs)\n", step, rd(gsi.base + 0), rd(gsi.base + 0xb000));
+-		if (option("modem_ipa_gsi_enable")) {
+-			/*
+-			 * What Android's gsi_enable_fw() writes when the firmware was put into the instruction memory by hand
+-			 * rather than by TrustZone (GSI 2.5 and later): the sequencer on, then GSI on with the doubled
+-			 * sequencer clock and the sleep clock divided by 2. TrustZone's start is supposed to do the same.
+-			 */
+-			wr(gsi.base + 0xb000, 1);
+-			wr(gsi.base + 0, 1u | 1u << 2 | 2u << 8);
+-			settle();
+-			need(&gsi_ee0);
+-			tell("mpss: %u: GSI enabled by hand: GSI_CFG %#x, MCS_CFG %#x, status %#x\n", step, rd(gsi.base + 0), rd(gsi.base + 0xb000),
+-			    rd(gsi_ee0.base + 0));
+-		}
+ 	}
+ 	sleep_ms(50);
+ 	if (!option("modem_ipa_quiet")) {
+ 		ipa_status("after its firmware's start");
+ 	}
+-	if (!option("modem_ipa_raw")) {
+-		ipa_memory_init();
+-		ipa_hardware_init();
+-		/* this processor's own channels and endpoints, and the IPA's tables, before the modem (hakios.ipa.c); then en1 on them */
+-		if (hakios_ipa_data_setup()) {
+-			hakios_cell_attach();
+-		}
++	ipa_memory_init();
++	ipa_hardware_init();
++	/* this processor's own channels and endpoints, and the IPA's tables, before the modem (hakios.ipa.c); then en1 on them */
++	if (hakios_ipa_data_setup()) {
++		hakios_cell_attach();
+ 	}
+ 	ok = true;
+ out:
+@@ -2443,9 +2422,7 @@
+ 		PE_parse_boot_argn("modem_ipa_fw", &ipa_fw, sizeof(ipa_fw));
+ 		ipa_loaded = ipa_fw != 0 && ipa_firmware_load();
+ 	}
+-	if (option("modem_share_off")) {
+-		printf("mpss: %u: the buffer is not shared with the modem (modem_share_off)\n", step);
+-	} else if (!rmtfs_buffer_make() || !rmtfs_share(true)) {
++	if (!rmtfs_buffer_make() || !rmtfs_share(true)) {
+ 		printf("mpss: %u: THE MODEM GETS NO BUFFER FOR ITS FILES: it is started all the same, and will offer little\n", step);
+ 	}
+ 	if (!rails(384)) {
+@@ -3725,13 +3702,6 @@
+ 	}
+ 	rmtfs_shared = in;
+ 	printf("mpss: %u: %s\n", step, in ? "THE MODEM MAY USE THE BUFFER" : "the buffer is ours alone again");
+-	if (in && option("modem_share_test")) {
+-		/* (an experiment: is the buffer still ours to write, now that it is shared? said aloud before and after) */
+-		tell("mpss: %u: about to write a word into the shared buffer at %#llx, and read it back\n", step, rmtfs_buffer_pa + 0x200);
+-		*(volatile uint32_t *)(rmtfs_window + 0x200) = 0x52545346;
+-		settle();
+-		tell("mpss: %u: the shared buffer takes our write: it reads %#x\n", step, *(volatile uint32_t *)(rmtfs_window + 0x200));
+-	}
+ 	return true;
+ }
+
+@@ -3852,31 +3822,6 @@
+ 		}
+ 		write = direction[0] != 0;
+ 		count = entries[0];
+-		{
+-			/* (an experiment: the first request waited on, said aloud before and after, for the log to catch what follows) */
+-			static bool first = true;
+-			uint32_t delay = 0;
+-
+-			if (first && PE_parse_boot_argn("modem_rmtfs_delay", &delay, sizeof(delay)) && delay != 0) {
+-				tell("mpss: rmtfs: the modem's first request (%s %u pieces of %s, from sector %u, %u sectors, to %#x): waiting %u s "
+-				    "before it is served\n", write ? "write" : "read", count, rmtfs_files[file].partition, le32(entries + 1),
+-				    le32(entries + 9), le32(entries + 5), delay);
+-				for (uint32_t ms = 0; ms < delay * 1000; ms++) {
+-					sleep_ms(1);
+-				}
+-				tell("mpss: rmtfs: serving it now\n");
+-			}
+-			first = false;
+-		}
+-		if (option("modem_rmtfs_rw_off")) {
+-			/* (an experiment: the modem is told no, and the buffer is not touched from here) */
+-			printf("mpss: rmtfs: the modem %s %u pieces of %s: REFUSED (modem_rmtfs_rw_off)\n", write ? "writes" : "reads", count,
+-			    rmtfs_files[file].partition);
+-			result = QMI_RESULT_FAILURE;
+-			error = QMI_ERR_INTERNAL;
+-			rmtfs_refused++;
+-			break;
+-		}
+ 		for (unsigned e = 0; e < count && result == 0; e++) {
+ 			uint64_t sector = le32(entries + 1 + 12 * e), physical = le32(entries + 5 + 12 * e), sectors = le32(entries + 9 + 12 * e);
+ 			uint64_t bytes = sectors * RMTFS_SECTOR;
+@@ -3903,14 +3848,6 @@
+ 			}
+ 		}
+ 		settle();
+-		if (option("modem_rmtfs_rw_fake")) {
+-			/* (an experiment: the buffer is filled as asked, but the modem is told no: does the filling alone end the run?) */
+-			tell("mpss: rmtfs: the buffer is filled for the modem's %s of %s, and it is told NO (modem_rmtfs_rw_fake)\n",
+-			    write ? "write" : "read", rmtfs_files[file].partition);
+-			result = QMI_RESULT_FAILURE;
+-			error = QMI_ERR_INTERNAL;
+-			break;
+-		}
+ 		rmtfs_reads += !write;
+ 		rmtfs_writes += write;
+ 		if (rmtfs_reads + rmtfs_writes <= 12) {
+@@ -4899,23 +4836,7 @@
+ 	at += qmi_put_u32(packet + at, 0x15, o + 0x0408);                       /* IPv6 filters */
+ 	at += qmi_put_pair(packet + at, 0x16, o + 0x27d8, 0x800);               /* the modem's own region (Android: modem_ofst 0x27d8, 0x800) */
+ 	at += qmi_put_u32(packet + at, 0x17, 16);                               /* our endpoint for its control messages (AP_MODEM_RX) */
+-	{
+-		/*
+-		 * TLV 0x18 is "is_ssr_bootup" to Android's driver (skip_uc_load to Linux's): whether the modem is
+-		 * being restarted with the IPA's microcontroller already loaded. Android leaves it out on the first
+-		 * boot (its log: "is_ssr_bootup 0", not sent), and the modem then loads the microcontroller itself
+-		 * (its "booted" events follow the answer). Sent as 1 with modem_ipa_skip_uc=1 only.
+-		 */
+-		uint32_t skip = 0;
+-
+-		PE_parse_boot_argn("modem_ipa_skip_uc", &skip, sizeof(skip));
+-		if (skip != 0) {
+-			packet[at++] = 0x18;
+-			packet[at++] = 1;
+-			packet[at++] = 0;
+-			packet[at++] = 1;
+-		}
+-	}
++	/* Omit is_ssr_bootup (TLV 0x18) so the modem loads the IPA microcontroller on first boot. */
+ 	at += qmi_put_pair(packet + at, 0x19, o + 0x0ad0, o + 0x0ad0 + 0x0ac0 - 1); /* the modem's processing contexts (Android: 0xad0, 0xac0) */
+ 	at += qmi_put_pair(packet + at, 0x1b, o + 0x0488, routes - 1);          /* hashed IPv4 routes */
+ 	at += qmi_put_pair(packet + at, 0x1c, o + 0x0588, routes - 1);          /* hashed IPv6 routes */
+@@ -4932,7 +4853,7 @@
+ 	if (qrtr_send(ipa_client_port, ipa_modem_node, ipa_modem_port, packet, at) != 0) {
+ 		printf("mpss: ipa: INIT_DRIVER not sent\n");
+ 	}
+-	if (!option("modem_ipa_no_probe")) {
++	{
+ 		/*
+ 		 * A probe: a request of a message the service has no handler for. A QMI service answers it with an
+ 		 * error (invalid message id) at once -- or, if the modem's IPA driver is stuck before its service's
+@@ -4966,9 +4887,6 @@
+ static bool
+ ipa_qmi_start(void)
+ {
+-	if (option("modem_no_ipa_qmi")) {
+-		return false;
+-	}
+ 	if (ipa_host_port == NULL) {
+ 		ipa_host_port = qrtr_open(ipa_host_receive, NULL, NULL);
+ 	}
+@@ -5369,7 +5287,6 @@
+  *   3. WDS Bind Mux Data Port, Set IP Family, Start Network Interface: wds_advance() below.
+  *
+  * Each step goes on when the one before has been answered, or after 20 s without an answer.
+- * modem_dpm_off=1 / modem_wda_off=1: those steps left out.
+  */
+ static void
+ wda_send_format(void)
+@@ -5428,7 +5345,7 @@
+ 	if (arrived) {
+ 		wda_node = node;
+ 		wda_port_number = port;
+-		if (dpm_done || option("modem_dpm_off")) {
++		if (dpm_done) {
+ 			wda_send_format();
+ 		}
+ 	} else if (node == wda_node && port == wda_port_number) {
+@@ -5610,13 +5527,13 @@
+ 			qrtr_lookup(wds_port, QMI_WDS, 0, 0);
+ 		}
+ 	}
+-	if (dpm_port == NULL && !option("modem_dpm_off") && !option("modem_data_off")) {
++	if (dpm_port == NULL && !option("modem_data_off")) {
+ 		dpm_port = qrtr_open(dpm_receive, dpm_server, NULL);
+ 		if (dpm_port != NULL) {
+ 			qrtr_lookup(dpm_port, QMI_DPM, 0, 0);
+ 		}
+ 	}
+-	if (wda_port == NULL && !option("modem_wda_off") && !option("modem_data_off")) {
++	if (wda_port == NULL && !option("modem_data_off")) {
+ 		wda_port = qrtr_open(wda_receive, wda_server, NULL);
+ 		if (wda_port != NULL) {
+ 			qrtr_lookup(wda_port, QMI_WDA, 0, 0);
+@@ -5647,16 +5564,16 @@
+ 	}
+ 	/* the port mapping and the data format first (or 20 s for them); a WDA that never came is not waited for */
+ 	if (!wds_bind_sent && now_us() - data_setup_began < 20000000ull) {
+-		if (!option("modem_dpm_off") && !dpm_done) {
++		if (!dpm_done) {
+ 			return;
+ 		}
+-		if (!option("modem_wda_off") && wda_port_number != 0 && !wda_done) {
++		if (wda_port_number != 0 && !wda_done) {
+ 			wda_send_format();      /* (if DPM answered before WDA was there) */
+ 			return;
+ 		}
+ 	}
+-	/* bind once (unless modem_data_nobind), before or after registration */
+-	if (!wds_bind_sent && !option("modem_data_nobind")) {
++	/* bind once, before or after registration */
++	if (!wds_bind_sent) {
+ 		wds_bind_sent = true;
+ 		wds_last_try = now_us();
+ 		tell("mpss: wds: about to bind the client to mux %u of the embedded port (the IPA)\n", DATA_MUX);
+@@ -6377,8 +6294,6 @@
+ 	}
+ 	keep = option("modem_keep");
+ 	new_from = last_step;
+-	PE_parse_boot_argn("modem_new", &new_from, sizeof(new_from));
+-	PE_parse_boot_argn("modem_pause", &pause_ms, sizeof(pause_ms));
+ 	printf("mpss: steps up to %u; those from %u on are new and wait %u ms after each announcement\n", last_step, new_from,
+ 	    pause_ms);
+ 	/*
+diff --git a/bsd/dev/hakios.ufshc.c b/bsd/dev/hakios.ufshc.c
+--- a/bsd/dev/hakios.ufshc.c
++++ b/bsd/dev/hakios.ufshc.c
+@@ -156,7 +156,6 @@
+ static uint32_t hc_slot_buffer = SLOT_BUFFER_DEFAULT;
+ static uint32_t hc_lun_mask = 1;                /* the logical units reads may go to: LUN 0 */
+ static bool hc_usable;
+-static uint32_t hc_leave;                       /* ufs_native_leave=1 (a test): the list left in at the end, for the loader */
+ static volatile bool hc_in, hc_closed, hc_dead;
+ static uint32_t hc_is_in, hc_cnr_in;            /* IS and UTRLCNR when this kernel's list went in */
+ static uint64_t hc_requests, hc_errors, hc_bytes, hc_wait_us, hc_refused, hc_most_in_flight, hc_proofs;
+@@ -537,37 +536,6 @@
+ 	return ok ? 0 : ENXIO;
+ }
+
+-/*
+- * ufs_native_hang=N (a test of the loader's side): once N reads are done, the thread that has just
+- * rung a doorbell stops the kernel -- every processor spinning with interrupts off, this one
+- * included -- with reads in flight and this kernel's list in. The heartbeat stops, and the
+- * loader (or the watchdog) must take it from there.
+- */
+-extern unsigned int cpu_broadcast_xcall(uint32_t *synch, boolean_t self_xcall, void (*func)(void *), void *parm);
+-static uint32_t hc_hang_after;
+-static volatile uint32_t hc_hanging;
+-
+-static void
+-hc_spin_forever(__unused void *parm)
+-{
+-	(void)ml_set_interrupts_enabled(FALSE);
+-	for (;;) {
+-		__builtin_arm_yield();
+-	}
+-}
+-
+-static void
+-hc_hang(uint32_t slot)
+-{
+-	static int parm;
+-
+-	/* (into the loader's log directly as well: a hung kernel's own log never comes back to it) */
+-	hc_say_late("ufs: native: ufs_native_hang=%u: the kernel stops HERE, every processor spinning with interrupts "
+-	    "off; slot %u just rung, doorbell %08x, %u reads in flight, this kernel's list in\n", hc_hang_after, slot,
+-	    hc_read(UFSHC_UTRLDBR), hc_in_flight);
+-	cpu_broadcast_xcall(NULL, TRUE, hc_spin_forever, &parm);
+-}
+-
+ /* Nothing more is sent from here on; whoever waits for a slot is told. */
+ static void
+ hc_off(void)
+@@ -778,10 +746,6 @@
+ 			if (e == 0) {
+ 				e = hc_ring(s);
+ 			}
+-			if (e == 0 && hc_hang_after != 0 && hc_requests >= hc_hang_after &&
+-			    os_atomic_cmpxchg(&hc_hanging, 0, 1, relaxed)) {
+-				hc_hang(s->number);
+-			}
+ 			if (e != 0) {
+ 				hc_give(s);
+ 				error = e;
+@@ -1149,8 +1113,6 @@
+ 	if (slots < 1 || slots > SLOTS - 1) {
+ 		slots = SLOTS - 1;
+ 	}
+-	PE_parse_boot_argn("ufs_native_leave", &hc_leave, sizeof(hc_leave));
+-	PE_parse_boot_argn("ufs_native_hang", &hc_hang_after, sizeof(hc_hang_after));
+ 	if (loader->hc_pa != UFSHC_PHYS || loader->area_pa == 0 || loader->slots != SLOTS || (loader->area_pa & 0x3ff) ||
+ 	    loader->ucd_size < UCD_PRDT + 16 * (hc_slot_buffer / PRD_MAX + 1) || (loader->ucd_offset & 0x7f) ||
+ 	    (loader->ucd_size & 0x7f) || loader->ucd_offset < SLOTS * 32 ||
+@@ -1283,9 +1245,8 @@
+ 	hc_nslots = slots;
+ 	hc_free = (uint32_t)(((1ULL << (slots + 1)) - 1) & ~1ULL);       /* slots 1..n */
+ 	hc_usable = true;
+-	hc_say("ufs: native: usable: a list of %u slots at %llx (the loader's), reads in %u of them, %u KB each (the logical units reads may go to are set by hakios.ufs.c)%s\n",
+-	    SLOTS, loader->area_pa, slots, hc_slot_buffer >> 10, hc_leave ? "; ufs_native_leave=1: the list is left in "
+-	    "at the end, for the loader to take back" : "");
++	hc_say("ufs: native: usable: a list of %u slots at %llx (the loader's), reads in %u of them, %u KB each (the logical units reads may go to are set by hakios.ufs.c)\n",
++	    SLOTS, loader->area_pa, slots, hc_slot_buffer >> 10);
+ 	return true;
+ }
+
+@@ -1321,12 +1282,6 @@
+ 		return;
+ 	}
+ 	hc_in = false;
+-	if (hc_leave) {
+-		hc_say_late("ufs: native: at the end: this kernel's list LEFT IN for the loader to take back "
+-		    "(ufs_native_leave=1; doorbell %08x)\n", hc_read(UFSHC_UTRLDBR));
+-		hc_report("at the end", true);
+-		return;
+-	}
+ 	hc_put_back(&r);
+ 	hc_put_back_print("at the end", &r, true);
+ 	hc_report("at the end", true);

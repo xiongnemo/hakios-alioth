@@ -72,7 +72,7 @@ TrustZone пускает модем вызовом `SCM MP ASSIGN` (HLOS + MSS_M
 
 ```sh
 ./xl enter && ./xl ramdisk userland/system.apfs    # образ с MODEM=1 SYSTEM=1 (один раз после входа в загрузчик)
-XL_CMDLINE="debug=0x8 rd=md0 hv_wdt_pet=1 bootcpu=7 cpus=8 cpufreq=1 sb_delay=600 ufs=2 modem_step=11 modem_return=1 modem_new=12 modem_nas_wait=60" XL_SECS=300 XL_FOLLOW=3 ./xl run
+XL_CMDLINE="debug=0x8 rd=md0 hv_wdt_pet=1 bootcpu=7 cpus=8 cpufreq=1 sb_delay=600 ufs=2 modem_step=11 modem_return=1 modem_nas_wait=60" XL_SECS=300 XL_FOLLOW=3 ./xl run
 ```
 
 `modem=1` в обычной загрузке делает всё то же на своём потоке и оставляет модем включённым,
@@ -98,9 +98,7 @@ XL_CMDLINE="debug=0x8 rd=md0 hv_wdt_pet=1 bootcpu=7 cpus=8 cpufreq=1 sb_delay=60
   «замка» модема проходит без сброса (цикл 2: сектор записан, модему отказано — ядро вернулось
   штатно). Обратная передача (`{HLOS, MSS, NAV} → {HLOS}`) при остановке отказывает
   (`-2`, ответ `0x56`): видимо, пока держится замок модема; на перезагрузку это не влияет;
-- опыты включаются ключами `modem_share_test=1` (пробная запись после передачи),
-  `modem_rmtfs_rw_off=1` (отказ в чтении), `modem_rmtfs_rw_fake=1` (запись есть, ответ «нет»),
-  `modem_rmtfs_delay=S` (пауза перед первым чтением), `modem_share_off=1`, `modem_no_nav=1`.
+- `modem_no_nav=1` исключает NAV из списка получателей общей памяти RMTFS.
 
 Паника `copyio.c:89 Assertion failed: pan != 0` в пользовательских процессах iOS встречалась в
 двух прогонах с модемом; её причина не найдена.

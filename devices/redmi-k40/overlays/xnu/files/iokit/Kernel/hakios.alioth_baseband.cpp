@@ -166,20 +166,6 @@ static int imsrtp_dev_ready;
 
 static errno_t bb_pdp_output(ifnet_t ifp, mbuf_t m);
 
-static void imsrtp_dev_push(const struct hakios_imsrtp_event *ev)
-{
-  if (!imsrtp_dev_lock || !ev) return;
-  IOLockLock(imsrtp_dev_lock);
-  if (imsrtp_ring_count == IMSRTP_RING_LEN) {
-    imsrtp_ring_head = (imsrtp_ring_head + 1u) % IMSRTP_RING_LEN;
-    imsrtp_ring_count--;
-  }
-  imsrtp_ring[(imsrtp_ring_head + imsrtp_ring_count) % IMSRTP_RING_LEN] = *ev;
-  imsrtp_ring_count++;
-  IOLockWakeup(imsrtp_dev_lock, &imsrtp_ring, false);
-  IOLockUnlock(imsrtp_dev_lock);
-}
-
 static bool imsrtp_rx_try_tap(uint32_t version, const uint8_t *ip, uint32_t n)
 {
   if (!imsrtp_route_active_fast || !imsrtp_dev_lock || !imsrtp_rx_ring) return false;
@@ -473,42 +459,6 @@ static void imsrtp_dev_init(void)
 }
 
 #include "../../bsd/dev/umi_ims.inc"
-
-// ------------------------------------------------- LTE VoPS override (boot argument umi_vops=1)
-/* CommCenter's "Ims Voice Support on LTE" capability has one input: TLV 0x21 ("LTE Voice Support", u8)
- * of the NAS System Info indication (0x4E) or of a Get System Info response (0x4D). The X55 reports 0,
- * so CommCenter keeps IMS voice out of Bambi's services mask and registers sms only. With umi_vops=1
- * -- off unless the boot argument says so -- the bridge rewrites that one value byte to 1 in its own
- * copy of the frame on the way to iOS (cbq_from_modem's copy, not the modem's SDU). Only NAS, only
- * while the message carries the LTE system/service info (TLV 0x14/0x19, i.e. an LTE camp) and only
- * when TLV 0x21 is present; lengths, every other TLV (emergency ones included) and the modem side are
- * untouched. One line the first time it applies; bb_report carries the count. */
-static bool bb_vops_on, bb_vops_logged;
-static uint32_t bb_vops_flips;
-
-static void bb_vops_claim(uint32_t service, uint8_t *frame, uint32_t len)
-{
-  if (!bb_vops_on || service != CBD_SVC_NAS || len < CBQ_HDR + 7u) return;
-  uint8_t *sdu = frame + CBQ_HDR;
-  const uint32_t n = len - CBQ_HDR;
-  const uint32_t message = umi_ims_rd16(sdu + 3);
-  if (!((sdu[0] == CBQ_QMI_INDICATION && message == 0x004eu) ||
-        (sdu[0] == CBQ_QMI_RESPONSE && message == 0x004du)))
-    return;
-  uint32_t other = 0;
-  // LTE System Info (0x14) or LTE Service Info (0x19): no LTE camp, no voice claim.
-  if (!umi_ims_find(sdu, n, 0x14u, &other) && !umi_ims_find(sdu, n, 0x19u, &other)) return;
-  uint32_t tlv_len = 0;
-  uint8_t *v = (uint8_t *)umi_ims_find(sdu, n, 0x21u, &tlv_len);
-  if (!v || tlv_len != 1u || v[0] == 1u) return;
-  const uint32_t was = v[0];
-  v[0] = 1u;
-  bb_vops_flips++;
-  if (!bb_vops_logged) {
-    bb_vops_logged = true;
-    hakios_tl("umi_vops: forcing LTE VoPS supported (msg 0x%04x tlv 0x%02x was %u)\n", message, 0x21u, was);
-  }
-}
 
 // ------------------------------------------------------------------ queues (bb_lock held)
 static void bb_complete(thread_call_param_t, thread_call_param_t);
@@ -2042,10 +1992,6 @@ extern "C" void umi_bb_publish(void)
   if (!ims_dad_call) IMS_LOG("DAD indication worker unavailable; synthesized DAD complete disabled\n");
   if (!ims_dad_hold_call) IMS_LOG("DAD hold timer unavailable; the modem poll releases held replies\n");
   if (!ims_rtp_trip_call) IMS_LOG("IMSRTP worker unavailable; 0x28 answers are delivered immediately\n");
-  int vops = 0;
-  bb_vops_on = PE_parse_boot_argn("umi_vops", &vops, sizeof vops) && vops == 1;
-  int rtpok = 0;   /* umi_rtpok=1: IMSRTP 0x28 session lifecycle answered success (umi_ims.inc) */
-  ims_rtpok_on = PE_parse_boot_argn("umi_rtpok", &rtpok, sizeof rtpok) && rtpok == 1;
   cbq_init(&bb_qmux);
   cbc_init(&bb_control);
   cbs_init(&bb_sahara, bb_sahara_images, sizeof bb_sahara_images / sizeof bb_sahara_images[0], 0x10000);
@@ -2279,7 +2225,6 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
     const uint32_t bb_channel = r.channel == 0 ? CBH_QMUX1 : CBH_QMUX2;
     if (!(r.service == CBD_SVC_WDS &&
           ims_dad_hold_response(bb_channel, dst_port - CBQ_PORT_BASE, sdu, size, bb_out, r.len))) {
-      bb_vops_claim(r.service, bb_out, r.len);   // umi_vops=1: NAS 0x4E/0x4D TLV 0x21 0 -> 1
       bb_push(bb_channel, bb_out, r.len);
     }
     // A Start Network refused with a 3GPP / Mobile IP reason: the Packet Service Status indication Apple's baseband sends with
@@ -2427,9 +2372,9 @@ extern "C" void umi_bb_report(unsigned second)
   for (uint32_t i = 0; i < CBQ_MAX_SERVERS; i++) servers += bb_qmux.server[i].present;
   uint32_t owed = 0;
   for (uint32_t i = 0; i < UBP_MAX; i++) owed += bb_pending.e[i].used;
-  BB_LOG("%u s: %u QMI services, %u clients, dropped %u/%u; sahara state %u, %u requests; board calls %u (%u unsupported); %u activations; trace %u lines, %u held; vops flips %u; restarts %u\n",
+  BB_LOG("%u s: %u QMI services, %u clients, dropped %u/%u; sahara state %u, %u requests; board calls %u (%u unsupported); %u activations; trace %u lines, %u held; restarts %u\n",
          second, servers, clients, bb_qmux.dropped, bb_tx_dropped, bb_sahara.state, bb_sahara.requests, bb_control.calls,
-         bb_control.unsupported, bb_activations, bb_trace_lines, bb_trace_held, bb_vops_flips, umi_modem_restarts());
+         bb_control.unsupported, bb_activations, bb_trace_lines, bb_trace_held, umi_modem_restarts());
   BB_LOG("%u s: requests answered by the X55 %u, by timeout %u, in flight %u, table full %u, dropped on a lost transport %u\n",
          second, bb_pending.answered, bb_pending.expired, owed, bb_pending.overflow, bb_lost_drops);
   BB_LOG("%u s: NAS5G: mode=%d nr5g_dis=%d (set=%d/%d #%u) pref=%u sys=%u reg=%d rat=%d lte_svc=%d vops=%d nr5g_svc=%d dom=%d cap=%d endc=%d dcnr=%d\n",

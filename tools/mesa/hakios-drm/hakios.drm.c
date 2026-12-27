@@ -82,36 +82,6 @@ call(unsigned number, void *data, size_t size)
 	}
 }
 
-/*
- * (2026-11-14, Flutter Check's intermittent black launch: the render server's texture of the app's surfaces is black
- * for the whole launch) Every surface made a buffer (its handle) and every buffer closed, this process's, appended to
- * /var/tmp/hkdrm.log with boot-arg hkdrm=1 (test rounds): a handle given again for a new surface
- * while freedreno still holds the old one under it would make the new texture the old buffer.
- */
-static void
-trace(const char *format, unsigned a, unsigned b)
-{
-	static int on = -1;
-	char line[160];
-	int fd, n;
-
-	if (on < 0) {
-		char args[1024] = "";
-		size_t size = sizeof(args) - 1;
-
-		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "hkdrm=1") != NULL;
-	}
-	if (!on) {
-		return;
-	}
-	n = snprintf(line, sizeof(line), "%s[%d] ", getprogname(), (int)getpid());
-	n += snprintf(line + n, sizeof(line) - (size_t)n, format, a, b);
-	if ((fd = open("/var/tmp/hkdrm.log", O_WRONLY | O_CREAT | O_APPEND, 0666)) >= 0) {
-		(void)write(fd, line, (size_t)n);
-		close(fd);
-	}
-}
-
 static bool rd_wanted(void);                    /* (2026-12-23, hkdrm_rd=NAME: below, before drmCommandWriteRead) */
 static void rd_buffer_closed(uint32_t handle);
 
@@ -121,7 +91,6 @@ drmIoctl(int fd, unsigned long request, void *arg)
 	int error;
 
 	if ((request & 0xff) == 0x09 && arg != NULL) {       /* DRM_IOCTL_GEM_CLOSE: { u32 handle; u32 pad; } */
-		trace("close handle %u%.0u\n", *(uint32_t *)arg, 0);
 		if (rd_wanted()) {
 			rd_buffer_closed(*(uint32_t *)arg);     /* (hkdrm_rd=NAME: its mapping of the buffer first) */
 		}
@@ -845,7 +814,6 @@ drmPrimeFDToHandle(int fd, int surface, uint32_t *handle)
 		return -1;
 	}
 	*handle = request.handle;
-	trace("surface %u -> handle %u\n", (unsigned)surface, request.handle);
 	return 0;
 }
 

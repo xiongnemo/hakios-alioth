@@ -51,7 +51,7 @@
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
 #include "umi_baseband.h"
-#include "umi_voice_audio.h"     /* (3d: voice_qrtr_fwd, diagnostics) */
+#include "umi_voice_audio.h"     /* (servreg forwarding, diagnostics) */
 #include "hakios.uim_status.h"
 #include "alioth_pcie2_phy.h"
 
@@ -1496,7 +1496,6 @@ step_mhi(void)
 		{ 20, ALIOTH_MHI_TO_DEVICE, 2 }, { 21, ALIOTH_MHI_FROM_DEVICE, 2 },
 		{ 100, ALIOTH_MHI_TO_DEVICE, 4 }, { 101, ALIOTH_MHI_FROM_DEVICE, 5 },
 	};
-	uint64_t size = sbl_size;
 	uint32_t ee = ~0u;
 	int error;
 
@@ -1541,15 +1540,6 @@ step_mhi(void)
 		}
 	}
 	error = alioth_mhi_probe(&mhi, &mhi_io);
-	{
-		/* boot-arg mdm_bhi_probe=1 (diagnosis): BHI given an address of the window with nothing mapped behind it --
-		 * if the modem's reads go through our context, it records a fault there */
-		uint32_t probe = 0;
-
-		if (PE_parse_boot_argn("mdm_bhi_probe", &probe, sizeof(probe)) && probe != 0) {
-			mhi.bhi_probe = MDM_WINDOW + MDM_WINDOW_SIZE - 0x100000;
-		}
-	}
 	if (error == 0) {
 		error = alioth_mhi_execution_environment(&mhi, &ee);
 	}
@@ -1558,42 +1548,11 @@ step_mhi(void)
 		error = EBUSY;
 	}
 	if (error == 0) {
-		const uint8_t *image = sbl;
-		uint32_t corrupt = 0, ats = 0;
+		uint32_t ats = 0;
 
-		/*
-		 * boot-arg mdm_bhi_corrupt=N (diagnosis: which of the PBL's checks gives 0xef0e0003?): the image given with
-		 * 1 the ELF magic's first byte flipped, 2 one byte flipped inside the first loaded segment (file offset
-		 * 0x10000), 3 one byte flipped in the signature at the end, 4 only its first 64 KB, 5 one byte flipped at
-		 * the file offset mdm_bhi_corrupt_at= says. (2026-10-31: 2 answers 0xef0a0105 after 26 ms -- a segment's hash
-		 * -- where the image as it is gets 0xef0e0003 after 38 ms: the signature passes, the segments' hashes are
-		 * checked one by one, and something after segment 5 stops the true image; 5 finds where.)
-		 */
-		if (PE_parse_boot_argn("mdm_bhi_corrupt", &corrupt, sizeof(corrupt)) && corrupt >= 1 && corrupt <= 5) {
-			vm_offset_t copy = 0;
-			uint64_t corrupt_at = 0;
-
-			(void)PE_parse_boot_argn("mdm_bhi_corrupt_at", &corrupt_at, sizeof(corrupt_at));
-			if (kmem_alloc(kernel_map, &copy, round_page(size), KMA_KOBJECT | KMA_DATA, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
-				uint8_t *c = (uint8_t *)copy;
-				uint64_t at = corrupt == 1 ? 0 : corrupt == 2 ? 0x10000 : corrupt == 5 ? corrupt_at : size - 16;
-
-				memcpy(c, sbl, (size_t)size);
-				if (corrupt == 4) {
-					size = 0x10000;
-				} else if (at < size) {
-					c[at] ^= 0xff;
-				}
-				image = c;
-				say("mdm: 4: THE IMAGE GIVEN IS MADE WRONG ON PURPOSE (mdm_bhi_corrupt=%u: %s, file offset %#llx)\n", corrupt,
-				    corrupt == 1 ? "the ELF magic" : corrupt == 2 ? "a byte of the first segment" :
-				    corrupt == 3 ? "a byte of the signature" : corrupt == 5 ? "a byte where mdm_bhi_corrupt_at says" :
-				    "only its first 64 KB", corrupt == 4 ? 0x10000ull : at);
-			}
-		}
 		pcie_errors("4: before BHI");
 		say("mdm: 4: BHI %llu ms after the reset (Android: some 300)\n", since_reset_ms());
-		error = alioth_mhi_bhi(&mhi, image, (size_t)size, 2000);
+		error = alioth_mhi_bhi(&mhi, sbl, (size_t)sbl_size, 2000);
 		pcie_errors("4: after BHI");
 		if (PE_parse_boot_argn("mdm_ats", &ats, sizeof(ats)) && ats != 0) {
 			smmu_translation_check();
@@ -1697,11 +1656,8 @@ ipcr_send(const uint8_t *packet, size_t length)
 }
 
 /*
- * ---- (3d, call sound) voice_qrtr_fwd=1: the audio DSP's QRTR (hakios.adsp.c) <-> this link's, across the AP ----
- * See hakios.adsp.c ("voice_qrtr_fwd"). Here: the DSP's datagrams for the modem's nodes are queued (from the DSP
- * link's thread) and sent by this, the modem's service thread, alone; the modem's datagrams for the DSP's node are
- * handed to the DSP's queue; NEW/DEL_SERVER of either side go to the other from the server's own node, and on a
- * sync request (the modem's HELLO, the DSP coming up, every call's start) each side's whole list is announced again.
+ * With voice_servreg_fwd the modem and DSP can see each other's service registry endpoints.
+ * Each link is driven only from its own thread. Cross-link traffic goes through the peer queue.
  */
 #define MDM_FWD_QUEUE   64
 #define MDM_FWD_BYTES   2048
@@ -1716,18 +1672,6 @@ static LCK_GRP_DECLARE(mdm_fwd_group, "alioth-mdm-fwd");
 static LCK_MTX_DECLARE(mdm_fwd_lock, &mdm_fwd_group);
 static struct { uint32_t node, service, instance; } mdm_lookups[16];
 static unsigned mdm_lookup_count;
-
-bool
-hakios_qrtr_fwd_on(void)
-{
-	static int on = -1;
-	uint32_t value = 0;
-
-	if (on < 0) {
-		on = PE_parse_boot_argn("voice_qrtr_fwd", &value, sizeof(value)) && value != 0;
-	}
-	return on > 0;
-}
 
 bool
 hakios_servreg_fwd_on(void)
@@ -1746,7 +1690,7 @@ bool
 hakios_mdm_is_servreg(uint32_t node, uint32_t port)
 {
 	for (unsigned i = 0; i < server_count; i++) {
-		if (servers[i].service == 64u && servers[i].node == node && servers[i].port == port) {
+		if (servers[i].service == SERVREG_SERVICE && servers[i].node == node && servers[i].port == port) {
 			return true;
 		}
 	}
@@ -1815,16 +1759,16 @@ hakios_mdm_fwd_queue(uint32_t type, uint32_t src_node, uint32_t src_port, uint32
 	return error;
 }
 
-/* (the modem's thread) a NEW_SERVER of each of the DSP's services to the modem, from the DSP's node */
+/* The modem thread announces only the DSP's service registry endpoints. */
 static void
-fwd_announce_dsp_services(uint32_t dst_node, uint32_t dst_port, uint32_t service)
+fwd_announce_dsp_servreg(uint32_t dst_node, uint32_t dst_port)
 {
 	static uint8_t out[QRTR_V1_HEADER + QRTR_CONTROL_SIZE];
 	uint32_t list[64][4];
 	unsigned n = hakios_adsp_fwd_servers(list, 64);
 
 	for (unsigned i = 0; i < n; i++) {
-		if (service == 0 || service == ~0u || list[i][0] == service) {
+		if (list[i][0] == SERVREG_SERVICE) {
 			const uint32_t msg[5] = { QRTR_TYPE_NEW_SERVER, list[i][0], list[i][1], list[i][2], list[i][3] };
 
 			(void)ipcr_send(out, qrtr_make(out, sizeof(out), QRTR_TYPE_NEW_SERVER, list[i][2], QRTR_PORT_CTRL, dst_node,
@@ -1833,14 +1777,14 @@ fwd_announce_dsp_services(uint32_t dst_node, uint32_t dst_port, uint32_t service
 	}
 }
 
-/* (the modem's thread) the queue to the modem; and a sync: each side's services told to the other */
+/* Drain the modem queue and synchronize the service registry endpoints. */
 static bool
 fwd_drain_to_modem(void)
 {
 	static uint8_t out[QRTR_V1_HEADER + MDM_FWD_BYTES];
 	bool did = false;
 
-	if ((!hakios_qrtr_fwd_on() && !hakios_servreg_fwd_on()) || !mdm_hello_heard) {
+	if (!hakios_servreg_fwd_on() || !mdm_hello_heard) {
 		return false;
 	}
 	if ((__atomic_load_n(&fwd_sync_wanted, __ATOMIC_ACQUIRE) || !fwd_synced_once) && hakios_adsp_fwd_node() != 0) {
@@ -1849,16 +1793,15 @@ fwd_drain_to_modem(void)
 		unsigned n;
 
 		__atomic_store_n(&fwd_sync_wanted, 0u, __ATOMIC_RELEASE);
-		uint32_t only = hakios_qrtr_fwd_on() ? ~0u : 64u; /* full9: servreg only */
 
-		fwd_announce_dsp_services(2u, QRTR_PORT_CTRL, only);
-		fwd_announce_dsp_services(3u, QRTR_PORT_CTRL, only);
+		fwd_announce_dsp_servreg(2u, QRTR_PORT_CTRL);
+		fwd_announce_dsp_servreg(3u, QRTR_PORT_CTRL);
 		if (mdm_modem_node != 2u && mdm_modem_node != 3u) {
-			fwd_announce_dsp_services(mdm_modem_node, QRTR_PORT_CTRL, only);
+			fwd_announce_dsp_servreg(mdm_modem_node, QRTR_PORT_CTRL);
 		}
 		n = hakios_mdm_fwd_servers(list, 48);
 		for (unsigned i = 0; i < n; i++) {
-			if (only != ~0u && list[i][0] != only) {
+			if (list[i][0] != SERVREG_SERVICE) {
 				continue;
 			}
 			const uint32_t msg[5] = { QRTR_TYPE_NEW_SERVER, list[i][0], list[i][1], list[i][2], list[i][3] };
@@ -1905,7 +1848,7 @@ hakios_mdm_qrtr_report(void)
 	say("voice-audio: diag mdm-qrtr node=%u services=%u lookups=%u (node:service:instance):%s\n",
 	    hakios_mdm_fwd_node(), server_count, mdm_lookup_count, at ? line : " none");
 	say("voice-audio: diag mdm-qrtr fwd=%s to-modem sent=%u dropped=%u from-modem=%u dropped=%u syncs=%u\n",
-	    hakios_qrtr_fwd_on() ? "on" : hakios_servreg_fwd_on() ? "servreg" : "off", fwd_to_mdm_sent, fwd_to_mdm_dropped, fwd_from_mdm, fwd_from_mdm_dropped,
+	    hakios_servreg_fwd_on() ? "servreg" : "off", fwd_to_mdm_sent, fwd_to_mdm_dropped, fwd_from_mdm, fwd_from_mdm_dropped,
 	    fwd_syncs);
 }
 
@@ -3277,11 +3220,10 @@ ipcr_handle(const uint8_t *bytes, uint32_t length)
 		    length > 1 ? bytes[1] : 0, length > 2 ? bytes[2] : 0, length > 3 ? bytes[3] : 0);
 		return 0;
 	}
-	/* (3d, voice_qrtr_fwd) a datagram (or its flow control) for the audio DSP's node: across, untouched */
-	if (hakios_adsp_fwd_node() != 0 && p.dst_node == hakios_adsp_fwd_node() &&
-	    (p.type == QRTR_TYPE_DATA || p.type == QRTR_TYPE_RESUME_TX || p.type == QRTR_TYPE_DEL_CLIENT) &&
-	    (hakios_qrtr_fwd_on() || (hakios_servreg_fwd_on() && p.type == QRTR_TYPE_DATA &&
-	    (hakios_adsp_is_servreg(p.dst_node, p.dst_port) || hakios_mdm_is_servreg(p.src_node, p.src_port))))) {
+	/* Forward only data to or from a known service registry endpoint. */
+	if (p.type == QRTR_TYPE_DATA && hakios_servreg_fwd_on() && hakios_adsp_fwd_node() != 0 &&
+	    p.dst_node == hakios_adsp_fwd_node() &&
+	    (hakios_adsp_is_servreg(p.dst_node, p.dst_port) || hakios_mdm_is_servreg(p.src_node, p.src_port))) {
 		if (hakios_adsp_fwd_queue(p.type, p.src_node, p.src_port, p.confirm_rx, p.dst_node, p.dst_port, p.payload,
 		    p.size) == 0) {
 			fwd_from_mdm++;
@@ -3295,7 +3237,7 @@ ipcr_handle(const uint8_t *bytes, uint32_t length)
 		say("mdm: 6: HELLO from node %u (QRTR version %u)\n", p.src_node, p.version);
 		mdm_modem_node = p.src_node;
 		mdm_hello_heard = true;
-		if (hakios_qrtr_fwd_on() || hakios_servreg_fwd_on()) {
+		if (hakios_servreg_fwd_on()) {
 			hakios_mdm_fwd_sync_request();
 		}
 		return tftp_announce();
@@ -3318,7 +3260,7 @@ ipcr_handle(const uint8_t *bytes, uint32_t length)
 			}
 			say("mdm: 6: GONE: service %u (%#x) version %u instance %u at node %u port %u\n",
 			    s.service, s.service, s.version, s.instance, s.node, s.port);
-			if ((hakios_qrtr_fwd_on() || (hakios_servreg_fwd_on() && s.service == 64u)) &&
+			if (hakios_servreg_fwd_on() && s.service == SERVREG_SERVICE &&
 			    hakios_adsp_fwd_node() != 0) {
 				(void)hakios_adsp_fwd_queue(QRTR_TYPE_DEL_SERVER, s.node, QRTR_PORT_CTRL, 0, hakios_adsp_fwd_node(),
 				    QRTR_PORT_CTRL, p.payload, QRTR_CONTROL_SIZE);
@@ -3338,7 +3280,7 @@ ipcr_handle(const uint8_t *bytes, uint32_t length)
 		say("mdm: 6: NEW service %u (%#x) version %u instance %u at node %u port %u%s\n",
 		    s.service, s.service, s.version, s.instance, s.node, s.port,
 		    s.service == QRTR_SERVICE_LOC ? ": LOCATION (QMI LOC)" : "");
-		if ((hakios_qrtr_fwd_on() || (hakios_servreg_fwd_on() && s.service == 64u)) &&
+		if (hakios_servreg_fwd_on() && s.service == SERVREG_SERVICE &&
 		    hakios_adsp_fwd_node() != 0) {
 			(void)hakios_adsp_fwd_queue(QRTR_TYPE_NEW_SERVER, s.node, QRTR_PORT_CTRL, 0, hakios_adsp_fwd_node(),
 			    QRTR_PORT_CTRL, p.payload, QRTR_CONTROL_SIZE);
@@ -3372,8 +3314,8 @@ ipcr_handle(const uint8_t *bytes, uint32_t length)
 			mdm_lookups[mdm_lookup_count].instance = wanted_inst;
 		}
 		mdm_lookup_count++;
-		if (hakios_qrtr_fwd_on() || (hakios_servreg_fwd_on() && wanted_svc == 64u)) {
-			fwd_announce_dsp_services(p.src_node, p.src_port, wanted_svc);      /* (3d) the DSP's, if it has it */
+		if (hakios_servreg_fwd_on() && wanted_svc == SERVREG_SERVICE) {
+			fwd_announce_dsp_servreg(p.src_node, p.src_port);
 		}
 		if (mdm_cc) {
 			(void)host_announce_to(p.src_node, p.src_port, wanted_svc == 0 ? ~0u : wanted_svc);
@@ -4795,9 +4737,9 @@ step_cc(void)
 		if (umi_bb_poll(cc_bb_send, cc_bb_release) != 0) {
 			cc_bb_active_ms = since_reset_ms();
 		}
-		if ((fwd_to_mdm_out != fwd_to_mdm_in || fwd_sync_wanted || (!fwd_synced_once && (hakios_qrtr_fwd_on() || hakios_servreg_fwd_on()))) &&
+		if ((fwd_to_mdm_out != fwd_to_mdm_in || fwd_sync_wanted || (!fwd_synced_once && hakios_servreg_fwd_on())) &&
 		    fwd_drain_to_modem()) {
-			cc_bb_active_ms = since_reset_ms();     /* (3d, voice_qrtr_fwd) */
+			cc_bb_active_ms = since_reset_ms();     /* servreg forwarding */
 		}
 		if (loc.wanted) {
 			(void)loc_tick();

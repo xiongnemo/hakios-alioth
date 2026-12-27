@@ -94,29 +94,17 @@ static uint8_t ims_wds_logged;   /* iOS's WDS 0x31/0xC2 values, one line per swi
  * INVESTIGATION-bambi-media). With the IMS switch on, the bridge allocates that client itself
  * (coachz_bb_qmux.h) and this answers its requests: INITIALIZE succeeds with the response's only
  * mandatory TLV (0x02 result, rtp-wire.h), which is all the driver needs to report the stack
- * controller initialized; UNINITIALIZE (0x0021) succeeds for symmetry; every other message is a
- * well-formed QMI_ERR_NOT_SUPPORTED, so a later call phase fails where it is logged instead of
+ * controller initialized. UNINITIALIZE, UNINITIALIZE_ALL and REGISTER_SERVICES also succeed.
+ * Session and link requests get QMI_ERR_NOT_SUPPORTED, so a later call phase fails where it is logged instead of
  * pretending to have media. Transactions are the request's. One line per event, never per packet. */
 #define IMS_RTP_INITIALIZE 0x0020u
 #define IMS_RTP_UNINITIALIZE 0x0021u
 #define IMS_RTP_REGISTER_SERVICES 0x0030u
 #define IMS_RTP_UNINITIALIZE_ALL 0x003Du
-#define IMS_RTP_SESSION_INITIALIZE 0x0022u   /* session lifecycle: answered only with umi_rtpok=1 */
-#define IMS_RTP_SESSION_UNINITIALIZE 0x0023u
-#define IMS_RTP_SESSION_CONFIGURE 0x0024u
-#define IMS_RTP_SESSION_START 0x0025u
-#define IMS_RTP_SESSION_STOP 0x0026u
-#define IMS_RTP_CONFIGURE_RTCP_REPORTS 0x0029u       /* per-session link settings, indication-carried */
-#define IMS_RTP_CONFIGURE_RTP_LINK_MONITOR 0x002Au
-#define IMS_RTP_CONFIGURE_RTCP_LINK_MONITOR 0x002Bu
 static uint8_t ims_rtp_out[CBQ_HDR + CBQ_SDU_HDR + 16u];   /* response 7, UNINITIALIZE_ALL indication 15 */
-static uint8_t ims_rtp_session_out[CBQ_HDR + CBQ_SDU_HDR + 24u];   /* session indication: 22 TLV bytes at most */
 static uint8_t ims_rtp_alloc[256];   /* client ids whose "allocated" line went out (cleared on release) */
 static uint8_t ims_rtp_init[256];    /* client ids whose "INITIALIZE ok" line went out */
 static uint8_t ims_rtp_uninit_ind[256];   /* client ids whose "0x003d indication sent" line went out */
-static bool ims_rtpok_on;            /* boot argument umi_rtpok=1: answer the session lifecycle */
-static uint8_t ims_rtp_session[256]; /* per client: the last session id handed to iOS (0 = none) */
-static uint64_t ims_rtp_session_seen[2];   /* session message ids already reported */
 static uint64_t ims_rtp_seen[2];     /* message ids already reported: one bit per id below 128 */
 
 /* ---- one round trip for the synthetic 0x28/0xe1 answers ----------------------------------------
@@ -191,229 +179,13 @@ static void ims_rtp_note(uint32_t message, bool ok)
     IMS_LOG("imsrtp stub: msg 0x%04x answered %s\n", message, ok ? "ok" : "unsupported");
 }
 
-/* ---- session-level lifecycle, boot argument umi_rtpok=1 (default off) ---------------------------
- * Media init succeeds (above), so iOS dials, and SipStack then asks the RTP stack for a session:
- * SESSION_INITIALIZE (0x0022) with the RTP ports it wants in the SDP. The bridge answered
- * QMI_ERR_NOT_SUPPORTED, RTPManager reported rtp::SessionInitialize::Error, the call went
- * kCallDisconnectionReasonMediaError and the SIP session was hung up in the NULL state: the INVITE
- * was never sent (v29t INVESTIGATION-volte-call-1402 §0.2, 93803-93882). With umi_rtpok=1 the
- * session lifecycle is answered like the service-level messages are: result 0 in the response (the
- * response's only field, rtp-wire.h) and, after it, the matching indication, because the driver's
- * session state changes on indications (v29m §7.2 for 0x003D). Neither side carries media: the
- * bridge does not touch RTP, so a call can ring and be answered with no audio, and nothing here
- * reaches the modem. umi_rtpok=0 keeps today's byte-identical NOT_SUPPORTED answers.
- *
- * TLV ids (the generated tables in rtp-wire.c: each message's array carries its TLV id, so they are
- * read, not guessed): initialize ind status 0x01 (4-byte enum, 0 = IMSRTP_SUCCESS), app_id 0x02
- * (mandatory), session_id 0x10, cookie 0x11; uninitialize ind 0x01 status, 0x02 session_id, 0x10
- * app_id; configure ind 0x01, 0x02, 0x12 app_id, 0x11 cookie; start/stop ind 0x01, 0x02, 0x11
- * app_id; configure RTCP reports ind 0x01, 0x02, 0x10 app_id; both link monitors ind 0x01, 0x02,
- * 0x10 app_id. In the requests session_id is 0x01, app_id 0x10 (0x0023) / 0x11 (0x0025, 0x0026,
- * 0x002A, 0x002B) / 0x12 (0x0029) / 0x40 (0x0024), cookie 0x18 (0x0022) / 0x23 (0x0024). iOS sends
- * no app_id in any of these (the start request is session_id + 8-byte direction only), so the app
- * echo is there for completeness and omitted, as the IDL allows. The session id is the bridge's
- * own: iOS echoes it in every later session request, and it is copied back into that message's
- * indication. Direction is optional and omitted. One line per message id, never per packet. */
-static uint32_t ims_rtp_session_tlvs(uint32_t message, uint8_t client, const uint8_t *sdu, uint32_t n, uint8_t *t)
-{
-    uint32_t at = 0, len = 0;
-    const uint8_t *v;
-    t[at] = 0x01; t[at + 1] = 4; t[at + 2] = 0;   /* status = IMSRTP_SUCCESS */
-    t[at + 3] = t[at + 4] = t[at + 5] = t[at + 6] = 0;
-    at += 7u;
-    if (message == IMS_RTP_SESSION_INITIALIZE) {
-        uint8_t app = 0xffu;   /* SipStack's configured default, as the 0x003D indication uses */
-        if ((v = umi_ims_find(sdu, n, 0x01u, &len)) && len == 1u) app = v[0];
-        const uint8_t session = ims_rtp_session[client] = (uint8_t)(ims_rtp_session[client] % 254u) + 1u;
-        t[at] = 0x02; t[at + 1] = 1; t[at + 2] = 0; t[at + 3] = app; at += 4u;              /* app_id */
-        t[at] = 0x10; t[at + 1] = 1; t[at + 2] = 0; t[at + 3] = session; at += 4u;          /* session_id */
-        if ((v = umi_ims_find(sdu, n, 0x18u, &len)) && len == 4u) {                         /* cookie */
-            t[at] = 0x11; t[at + 1] = 4; t[at + 2] = 0;
-            memcpy(t + at + 3, v, 4);
-            at += 7u;
-        }
-        return at;
-    }
-    if ((v = umi_ims_find(sdu, n, 0x01u, &len)) && len == 1u) {                             /* session_id */
-        t[at] = 0x02; t[at + 1] = 1; t[at + 2] = 0; t[at + 3] = v[0]; at += 4u;
-    } else if (ims_rtp_session[client]) {
-        t[at] = 0x02; t[at + 1] = 1; t[at + 2] = 0; t[at + 3] = ims_rtp_session[client]; at += 4u;
-    }
-    uint32_t in, out;
-    if (message == IMS_RTP_SESSION_UNINITIALIZE) {          /* app_id: request 0x10, indication 0x10 */
-        in = out = 0x10u;
-    } else if (message == IMS_RTP_SESSION_CONFIGURE) {      /* request 0x40, indication 0x12 */
-        in = 0x40u; out = 0x12u;
-    } else if (message == IMS_RTP_CONFIGURE_RTCP_REPORTS) { /* request 0x12, indication 0x10 */
-        in = 0x12u; out = 0x10u;
-    } else if (message == IMS_RTP_CONFIGURE_RTP_LINK_MONITOR ||
-               message == IMS_RTP_CONFIGURE_RTCP_LINK_MONITOR) {   /* request 0x11, indication 0x10 */
-        in = 0x11u; out = 0x10u;
-    } else {                                                /* start/stop: request 0x11, indication 0x11 */
-        in = out = 0x11u;
-    }
-    if ((v = umi_ims_find(sdu, n, in, &len)) && len == 1u) {                                /* app_id */
-        t[at] = (uint8_t)out;
-        t[at + 1] = 1; t[at + 2] = 0; t[at + 3] = v[0];
-        at += 4u;
-    }
-    if (message == IMS_RTP_SESSION_CONFIGURE && (v = umi_ims_find(sdu, n, 0x23u, &len)) && len == 4u) {
-        t[at] = 0x11; t[at + 1] = 4; t[at + 2] = 0;                                         /* cookie */
-        memcpy(t + at + 3, v, 4);
-        at += 7u;
-    }
-    return at;
-}
-
-static void ims_rtp_session_note(uint32_t message)
-{
-    if (message < 128u) {
-        const uint64_t bit = 1ull << (message & 63u);
-        if (ims_rtp_session_seen[message >> 6] & bit) return;
-        ims_rtp_session_seen[message >> 6] |= bit;
-    }
-    IMS_LOG("imsrtp stub: session 0x%04x answered ok (umi_rtpok)\n", message);
-}
-
-/* One line per link-monitor message id whose answer is the response alone (0x002A/0x002B): their
- * indication is a link state event, so it is never synthesized. Dedupes like ims_rtp_note(). */
-static void ims_rtp_link_note(uint32_t message)
-{
-    if (message < 128u) {
-        const uint64_t bit = 1ull << (message & 63u);
-        if (ims_rtp_seen[message >> 6] & bit) return;
-        ims_rtp_seen[message >> 6] |= bit;
-    }
-    IMS_LOG("imsrtp stub: 0x%04x response only (link monitor)\n", message);
-}
-
 /* A request to 0x28 (CBQ_PRIVATE, either IMS owner): answer it, same transaction. 1 when answered. */
 static int ims_rtp_answer(uint32_t channel, const struct cbq_result &r, const uint8_t *sdu)
 {
     if (!ims_owner_on() || r.service != CBQ_SVC_IMSRTP) return 0;
     const uint32_t message = umi_ims_rd16(sdu + 3);
-    const bool session = message >= IMS_RTP_SESSION_INITIALIZE && message <= IMS_RTP_SESSION_STOP;
-    /* umi_rtpok=1: the per-session link settings sent between SESSION_START and the answer
-     * (0x0027..0x002F: ConfigureRTPLinkMonitor 0x002a, ConfigureRTCPLinkMonitor 0x002b, 0x0029 ...).
-     * NOT_SUPPORTED there ends the call as kMediaTimeout right after SIP 183 (v29u 15:45:20,
-     * logs/v29-snap/v29u-call-1545.log 94823-94887). Response-only success: nothing is monitored.
-     *
-     * Only 0x0029 also gets its indication. It has one in the IDL and the driver's
-     * CONFIGURE_RTCP_REPORTS request timer is cancelled from it: v29v logged "Timer for request
-     * CONFIGURE_RTCP_REPORTS already exists" while two 0x0029 requests a millisecond apart each got
-     * only a response (logs/v29-snap/v29v-call-1604.log 81187). The driver logs it as
-     * "imsrtpConfigureRTCP: Indicator" and carries on.
-     *
-     * 0x002A/0x002B must NOT get one: their indication is a link monitor EVENT, not a config ack.
-     * The driver turned each one straight into a media error on the live v32 call
-     * (logs/v29-snap/v32-rtpok-ims-oslog-0825.txt, 08:25:27.729/27.736: "rtp::ConfigureRTPLinkMonitor: Success" then
-     * handleMediaSessionMediaError error=5, "rtp::ConfigureRTCPLinkMonitor: Success" then error=6,
-     * CANCEL "Reason: SIP;cause=200;text=\"RTP Timeout\""): the indication's status enum is the
-     * RTP/RTCP link state (0x07 TX only active, 0x08 RX only active, ...), so a synthesized success
-     * event reads as a timeout. Their requests arm no request timer at all (no startTimerForRequest
-     * line for them; 0x0029's is requestId 41), so the response alone is complete. Response only,
-     * one line per id.
-     *
-     * 0x0027/0x0028 and 0x002C..0x002F have no indication in the IDL, so a response is all they get. */
-    /* Parse IMSRTP session/media parameters and publish to /dev/hakios-imsrtp for userland RTP engine. */
-    static struct hakios_imsrtp_event ims_rtp_active;
-    if (ims_rtpok_on && (session || message == 0x0027u || message == 0x0028u)) {
-        const uint32_t body = umi_ims_rd16(sdu + 5);
-        uint32_t tl = 0;
-        const uint8_t *v = nullptr;
-        if (message == IMS_RTP_SESSION_INITIALIZE) {
-            memset(&ims_rtp_active, 0, sizeof ims_rtp_active);
-            ims_rtp_active.kind = HAKIOS_IMSRTP_INIT;
-            ims_rtp_active.session_id = (uint8_t)((ims_rtp_session[r.cid] % 254u) + 1u);
-            ims_rtp_active.ptime_ms = 20;
-            ims_rtp_active.mode_set = 0xff;
-            if ((v = umi_ims_find(sdu, r.len, 0x02u, &tl)) && tl >= 2u)
-                ims_rtp_active.local_port = (uint16_t)(v[0] | (v[1] << 8));
-            if ((v = umi_ims_find(sdu, r.len, 0x03u, &tl)) && tl >= 6u) {
-                uint32_t ver = (uint32_t)v[0] | ((uint32_t)v[1] << 8);
-                ims_rtp_active.ip_version = (ver == 1u) ? 6u : 4u;
-                uint32_t slen = v[4];
-                if (5u + slen <= tl) {
-                    if (slen >= sizeof(ims_rtp_active.local_ip)) slen = sizeof(ims_rtp_active.local_ip) - 1u;
-                    memcpy(ims_rtp_active.local_ip, v + 5, slen);
-                    ims_rtp_active.local_ip[slen] = 0;
-                }
-            }
-            IMS_LOG("imsrtp media INIT sid=%u local=[%s]:%u (v%u)\n",
-                    ims_rtp_active.session_id, ims_rtp_active.local_ip, ims_rtp_active.local_port, ims_rtp_active.ip_version);
-            imsrtp_dev_push(&ims_rtp_active);
-        } else if (message == IMS_RTP_SESSION_CONFIGURE) {
-            ims_rtp_active.kind = HAKIOS_IMSRTP_CONFIG;
-            if ((v = umi_ims_find(sdu, r.len, 0x01u, &tl)) && tl >= 1u) ims_rtp_active.session_id = v[0];
-            if ((v = umi_ims_find(sdu, r.len, 0x10u, &tl)) && tl >= 2u)
-                ims_rtp_active.local_port = (uint16_t)(v[0] | (v[1] << 8));
-            if ((v = umi_ims_find(sdu, r.len, 0x12u, &tl)) && tl >= 6u) {
-                uint32_t ver = (uint32_t)v[0] | ((uint32_t)v[1] << 8);
-                ims_rtp_active.ip_version = (ver == 1u) ? 6u : 4u;
-                uint32_t slen = v[4];
-                if (5u + slen <= tl) {
-                    if (slen >= sizeof(ims_rtp_active.remote_ip)) slen = sizeof(ims_rtp_active.remote_ip) - 1u;
-                    memcpy(ims_rtp_active.remote_ip, v + 5, slen);
-                    ims_rtp_active.remote_ip[slen] = 0;
-                }
-            }
-            if ((v = umi_ims_find(sdu, r.len, 0x13u, &tl)) && tl >= 2u)
-                ims_rtp_active.remote_port = (uint16_t)(v[0] | (v[1] << 8));
-            if ((v = umi_ims_find(sdu, r.len, 0x21u, &tl)) && tl >= 2u)
-                ims_rtp_active.remote_rtcp = (uint16_t)(v[0] | (v[1] << 8));
-            if ((v = umi_ims_find(sdu, r.len, 0x14u, &tl)) && tl >= 8u)
-                ims_rtp_active.codec = v[4];
-            if ((v = umi_ims_find(sdu, r.len, 0x15u, &tl)) && tl >= 9u) {
-                ims_rtp_active.rx_pt = v[0];
-                ims_rtp_active.tx_pt = v[1];
-                ims_rtp_active.ptime_ms = (uint16_t)(v[2] | (v[3] << 8));
-                ims_rtp_active.clock_rate = (uint16_t)(v[6] | (v[7] << 8));
-                ims_rtp_active.dtmf_pt = v[8];
-            }
-            if ((v = umi_ims_find(sdu, r.len, 0x16u, &tl)) && tl >= 4u) {
-                ims_rtp_active.octet_align = v[0];
-                ims_rtp_active.mode_set = v[3];
-            }
-            IMS_LOG("imsrtp media CONFIG sid=%u [%s]:%u <-> [%s]:%u codec=%u rate=%u pt=%u/%u dtmf=%u oa=%u\n",
-                    ims_rtp_active.session_id, ims_rtp_active.local_ip, ims_rtp_active.local_port,
-                    ims_rtp_active.remote_ip, ims_rtp_active.remote_port, ims_rtp_active.codec,
-                    ims_rtp_active.clock_rate, ims_rtp_active.rx_pt, ims_rtp_active.tx_pt,
-                    ims_rtp_active.dtmf_pt, ims_rtp_active.octet_align);
-            imsrtp_dev_push(&ims_rtp_active);
-        } else if (message == IMS_RTP_SESSION_START) {
-            ims_rtp_active.kind = HAKIOS_IMSRTP_START;
-            if ((v = umi_ims_find(sdu, r.len, 0x01u, &tl)) && tl >= 1u) ims_rtp_active.session_id = v[0];
-            if ((v = umi_ims_find(sdu, r.len, 0x10u, &tl)) && tl >= 1u) ims_rtp_active.direction = v[0];
-            IMS_LOG("imsrtp media START sid=%u dir=0x%x\n", ims_rtp_active.session_id, ims_rtp_active.direction);
-            imsrtp_dev_push(&ims_rtp_active);
-        } else if (message == IMS_RTP_SESSION_STOP) {
-            struct hakios_imsrtp_event ev = ims_rtp_active;
-            ev.kind = HAKIOS_IMSRTP_STOP;
-            IMS_LOG("imsrtp media STOP sid=%u\n", ev.session_id);
-            imsrtp_dev_push(&ev);
-        } else if (message == IMS_RTP_SESSION_UNINITIALIZE) {
-            struct hakios_imsrtp_event ev = ims_rtp_active;
-            ev.kind = HAKIOS_IMSRTP_UNINIT;
-            IMS_LOG("imsrtp media UNINIT sid=%u\n", ev.session_id);
-            imsrtp_dev_push(&ev);
-        } else if (message == 0x0027u) {
-            struct hakios_imsrtp_event ev = ims_rtp_active;
-            ev.kind = HAKIOS_IMSRTP_DTMF;
-            ev.dtmf_duration = 160;
-            ev.dtmf_volume = 10;
-            if ((v = umi_ims_find(sdu, r.len, 0x10u, &tl)) && tl >= 1u) ev.dtmf_digit = v[0];
-            else if ((v = umi_ims_find(sdu, r.len, 0x02u, &tl)) && tl >= 1u) ev.dtmf_digit = v[0];
-            if ((v = umi_ims_find(sdu, r.len, 0x11u, &tl)) && tl >= 2u) ev.dtmf_duration = (uint16_t)(v[0] | (v[1] << 8));
-            if ((v = umi_ims_find(sdu, r.len, 0x12u, &tl)) && tl >= 1u) ev.dtmf_volume = v[0];
-            IMS_LOG("imsrtp media DTMF sid=%u digit=%u dur=%u body=%u\n", ev.session_id, ev.dtmf_digit, ev.dtmf_duration, body);
-            imsrtp_dev_push(&ev);
-        }
-    }
-    const bool link = ims_rtpok_on && message >= 0x0027u && message <= 0x002Fu;
-    const bool link_ind = link && message == IMS_RTP_CONFIGURE_RTCP_REPORTS;
     const bool ok = message == IMS_RTP_INITIALIZE || message == IMS_RTP_UNINITIALIZE ||
-                    message == IMS_RTP_REGISTER_SERVICES || message == IMS_RTP_UNINITIALIZE_ALL ||
-                    (session && ims_rtpok_on) || link;
+                    message == IMS_RTP_REGISTER_SERVICES || message == IMS_RTP_UNINITIALIZE_ALL;
     const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, ok ? 0u : CBQ_ERR_NOT_SUPPORTED, nullptr, 0,
                                           ims_rtp_out, sizeof ims_rtp_out);
     if (!n) return 0;
@@ -462,23 +234,10 @@ static int ims_rtp_answer(uint32_t channel, const struct cbq_result &r, const ui
             }
         }
     }
-    if ((session || link_ind) && ok) {
-        /* umi_rtpok=1: response first, then the indication the session state machine advances on
-         * (same channel and cid; ims_rtp_send holds its own copy). No media: the RTP stream
-         * itself is not touched, so audio stays silent and nothing reaches the modem. */
-        uint8_t tlvs[24];
-        const uint32_t k = ims_rtp_session_tlvs(message, r.cid, sdu, r.len, tlvs);
-        const uint32_t m = cbq_private_indication(message, r.service, r.cid, tlvs, k,
-                                                  ims_rtp_session_out, sizeof ims_rtp_session_out);
-        if (m) ims_rtp_send(channel, ims_rtp_session_out, m);
-        ims_rtp_session_note(message);
-    } else if (message == IMS_RTP_INITIALIZE) {
+    if (message == IMS_RTP_INITIALIZE) {
         if (ims_rtp_init[r.cid]) return 1;
         ims_rtp_init[r.cid] = 1;
         IMS_LOG("imsrtp stub: INITIALIZE ok\n");
-    } else if (link && (message == IMS_RTP_CONFIGURE_RTP_LINK_MONITOR ||
-                        message == IMS_RTP_CONFIGURE_RTCP_LINK_MONITOR)) {
-        ims_rtp_link_note(message);   /* response only: the indication is a link event, not an ack */
     } else {
         ims_rtp_note(message, ok);
     }
@@ -723,8 +482,6 @@ static void ims_state(bool enabled)
     bzero(ims_rtp_alloc, sizeof ims_rtp_alloc);
     bzero(ims_rtp_init, sizeof ims_rtp_init);
     bzero(ims_rtp_uninit_ind, sizeof ims_rtp_uninit_ind);
-    bzero(ims_rtp_session, sizeof ims_rtp_session);
-    bzero(ims_rtp_session_seen, sizeof ims_rtp_session_seen);
     ims_rtp_trip_flush();   /* answers already promised to CommCenter still belong to it */
     ims_audio_seen = 0;
     IMS_LOG("switch %s; IPv6-only IMS bearer and address ioctls %s\n", enabled ? "on" : "off", enabled ? "enabled" : "disabled");

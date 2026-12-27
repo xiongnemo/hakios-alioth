@@ -300,7 +300,7 @@ static void uva_work_serial(void)
   error = uva_configure_mailbox(&stage, &dsp_result);
   if (error) goto transport;
  }
- if (hakios_qrtr_fwd_on() || hakios_servreg_fwd_on()) hakios_mdm_fwd_sync_request();
+ if (hakios_servreg_fwd_on()) hakios_mdm_fwd_sync_request();
  uva_diag_full("before-session");
  if (uva_stage() < 2) { stage = "mailbox-only"; goto done; }
  IOLockLock(bb_lock);
