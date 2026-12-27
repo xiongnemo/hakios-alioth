@@ -892,7 +892,10 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       if (bits != 32)
          r = nir_u2uN(&c->b, r, bits);
    } else if (!strcmp(op, "reverse_bits")) {
-      r = nir_bitfield_reverse(&c->b, a[0]);
+      /* (NIR's is of 32 bits: of a narrower number, the high end of it) */
+      r = nir_bitfield_reverse(&c->b, nir_u2u32(&c->b, a[0]));
+      if (a[0]->bit_size < 32)
+         r = nir_u2uN(&c->b, nir_ushr_imm(&c->b, r, 32 - a[0]->bit_size), a[0]->bit_size);
    } else if (!strcmp(op, "rotate")) {
       r = nir_urol(&c->b, a[0], nir_u2u32(&c->b, a[1]));
    } else if (!strcmp(op, "extract_bits")) {
