@@ -670,13 +670,13 @@ void rwa_translation_disk(uint64_t out[3]);
 /* (2026-12-09, W10 P0.3) What draws and dispatches bound since the last call, zeroed, as RWA_BC_* counts in out[0 .. n-1]
  * (a caller built against fewer entries asks for fewer). Counted always -- a few additions a bind, under the caller's
  * lock; the K40's metal_stats=1 says them. "The same" is what the stage's slot held already, as this library last
- * bound it: a resource at the same offset and size (a copy is never the same). Answers how many it filled. */
+ * bound it: a resource at the same offset and size (a copy is never the same). Answers how many it filled.
+ * Slots 3, 13 and 16 stay reserved for binary compatibility with older drivers. */
 enum {
    RWA_BC_DRAWS,              /* draws that bound their stages */
    RWA_BC_CB,                 /* constant buffers bound, draws' stages and dispatches */
    RWA_BC_CB_SAME,            /* ... a draw's, the same as its slot held */
-   RWA_BC_CB_SKIPPED,         /* ... of those, not bound again (HAKIOS_METAL_BIND_FILTER=1) */
-   RWA_BC_COPY_OFFSET,        /* constant buffers served by a copy (a user_buffer): an offset not a multiple of the
+   RWA_BC_COPY_OFFSET = 4,    /* constant buffers served by a copy (a user_buffer): an offset not a multiple of the
                                * screen's alignment (ubo_offset_align: 64 on a6xx, HAKIOS_METAL_UBO_ALIGN) */
    RWA_BC_COPY_OFFSET_BYTES,
    RWA_BC_COPY_REST,          /* ... of them, sized as the rest of the buffer: no air.buffer_size (or a bigger one) */
@@ -686,11 +686,9 @@ enum {
    RWA_BC_COPY_TRIMMED_BYTES, /* bytes a copy left out, past the stage's last read (HAKIOS_METAL_UBO_RANGE=1) */
    RWA_BC_SB,                 /* a draw's stage's shader buffers bound (one set_shader_buffers) */
    RWA_BC_SB_SAME,
-   RWA_BC_SB_SKIPPED,
-   RWA_BC_VB,                 /* a draw's vertex buffers bound (one set_vertex_buffers) */
+   RWA_BC_VB = 14,            /* a draw's vertex buffers bound (one set_vertex_buffers) */
    RWA_BC_VB_SAME,
-   RWA_BC_VB_SKIPPED,
-   RWA_BC_VIEWS,              /* a keep_bound draw's stage's sampler views: asked for */
+   RWA_BC_VIEWS = 17,         /* a keep_bound draw's stage's sampler views: asked for */
    RWA_BC_VIEWS_SAME,         /* ... the same as kept, so not bound (rwa_device.kept, since 11-16) */
    RWA_BC_SAMPLERS,
    RWA_BC_SAMPLERS_SAME,

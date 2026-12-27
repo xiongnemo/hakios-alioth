@@ -2329,19 +2329,23 @@ air_fc_locations_enabled(void)
 unsigned
 air_simd32_width(void)
 {
+#if defined(__APPLE__) && defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
+   return 32;
+#else
    static int width = -1;
    if (width < 0) {
       const char *e = getenv("HAKIOS_AIR_SIMD32");
       bool on = e != NULL && e[0] == '1';
+      const char *l = getenv("HAKIOS_AIR_SIMD32_LANES");
+      unsigned w = l && (!strcmp(l, "4") || !strcmp(l, "8") || !strcmp(l, "16")) ? (unsigned)atoi(l) : 32;
 #ifdef __APPLE__
       if (e == NULL)
          on = true;
 #endif
-      const char *l = getenv("HAKIOS_AIR_SIMD32_LANES");
-      unsigned w = l && (!strcmp(l, "4") || !strcmp(l, "8") || !strcmp(l, "16")) ? (unsigned)atoi(l) : 32;
       width = on ? (int)w : 0;
    }
    return (unsigned)width;
+#endif
 }
 
 static int function_constant_index(struct air_ctx *c, const struct air_global *g);
