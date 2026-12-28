@@ -65,3 +65,14 @@ and see it fail. A scenario that no break of its code makes fail checks nothing.
 - The low-battery shutdown past its own file: `hakios.battery.c` handing its readings over, the kernel's
   `reboot_kernel()` (processes, sync, unmount) and `loader_return()`'s power off (`loader_return_power_off()`): only
   read. What the firmware does with SYSTEM_OFF on this phone (a power off, or a restart) only the phone can say.
+
+### Shared Metal imports
+
+`gpu_host_test` compiles the actual handle allocation, import, close and
+deferred reclamation methods with a small I/O model. It exercises the page
+and task checks, prepare and map failures, queue saturation, stopped hardware,
+deferred fences, TLB failures and release order. The cache test observes the
+decision to clean CPU lines. Actual coherence needs a device test.
+Run `bash devices/redmi-k40/hosttests/run.sh --mutations gpu_host_test` to
+check the four deliberate regressions. The user-space test is
+`python3 -B tools/mesa/metal/host-buffer-test.py`.

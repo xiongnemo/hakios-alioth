@@ -229,3 +229,14 @@ m lowbatt_test $F 'lowbatt_force_s = value;' '' \
 	'lowbatt_force_s= ignored'
 m lowbatt_test $F $'\thakios_var_save_on_return();' '' \
 	'the way out forced without the data volume synced'
+
+F=iokit/Kernel/hakios.gpu.cpp
+m gpu_host_test "$F" 'left->host = b->host;' 'left->host = NULL;' \
+	'a handle returned before its fence loses its wired pages'
+m gpu_host_test "$F" 'if (!b && !pinned) gpuHostFinish(pin);' 'if (!b) gpuHostFinish(pin);' \
+	'a partial map is unwired despite a failed TLB sync'
+F=iokit/Kernel/hakios.gpu_host.h
+m gpu_host_test "$F" 'pin != NULL || (seen && cached)' 'seen && cached' \
+	'caller pages bypass cache maintenance with gpu_cached off'
+m gpu_host_test "$F" 'pin->memory->complete();' '(void)pin;' \
+	'the last descriptor reference is released without completing the prepare'

@@ -5595,13 +5595,16 @@ alioth_keep_release(struct alioth_keep *k)
 @end
 
 /*
- * (12-09, W9 A3.2) Memory the CALLER allocated, served as Metal promises it -- a MIRROR.
+ * Caller memory normally follows the mirror protocol below. With metal_nocopy enabled,
+ * a shared buffer may instead use those very pages. It stays on the use lists so that
+ * a later texture view can switch the whole family after the last GPU use. Upload and
+ * write-back do nothing while the storage is direct.
  *
- * -newBufferWithBytesNoCopy:length:options:deallocator: answered nil (the kernel maps no caller's pages into the GPU),
+ * -newBufferWithBytesNoCopy:length:options:deallocator: used to answer nil before the mirror was available,
  * and one caller does not look: CI::MetalContext::set_bitmap_destination (CoreImage 0x194b1dd2c) wraps a -render:toBitmap:
  * bitmap of whole pages that way, lays a texture over the buffer (-newTextureWithDescriptor:offset:bytesPerRow:), keeps
  * the nil as its destination, and the bitmap is never written (System Check's pix.ci: 64x64 RGBAf outputs empty). With
- * the boot-arg such a buffer is the caller's pages -- what -contents answers -- AND a buffer of the compiler library's,
+ * the mirror such a buffer is the caller's pages -- what -contents answers -- AND a buffer of the compiler library's,
  * which is what the GPU binds; a texture over it, or over -newTextureWithBytesNoCopy:'s pages, is an ordinary texture of
  * the library's standing for the texels there (rows of the caller's length). The two are kept in step around the GPU:
  *
