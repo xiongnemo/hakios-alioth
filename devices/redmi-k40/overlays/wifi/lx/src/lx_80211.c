@@ -130,6 +130,16 @@ struct lx_radio {
 	uint8_t eap_pending[14 + LX_WPA_REPLY_MOST];
 	volatile int handshake;			/* the last thing lx_wpa_message() said */
 	const char *handshake_why;
+	/*
+	 * (12-28, wifi_early=1) The access point sends message 1 right behind its association response, while the driver is still
+	 * being told of the association. Answered there and then (as before), mostly the answer was lost and message 1 came again
+	 * 100 ms later; at times the whole handshake went through early, and then the access point dropped us 3 s after the join
+	 * with reason 15: in this port's logs since 11-04, 56 of the 77 joins whose keys came within 60 ms, none of the other 1202.
+	 * (The wait for message 4's acknowledgement below, made for that drop on 11-03, does not cure it.) So it is left alone
+	 * until the driver knows, and the access point sends it again. Not with 802.1X, whose messages wait for the key anyway.
+	 */
+	volatile bool leave_early;		/* message 1 is not answered yet */
+	unsigned left_alone;
 	struct work_struct group_work;		/* a new group key, later on */
 	/*
 	 * (2026-12-06, W8) boot-arg wifi_wpa_strict=MASK as read at this join (lx_wpa.h: LX_WPA_STRICT_...); with 16 the key
@@ -929,6 +939,10 @@ handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 	int said;
 
 	radio->eapol++;
+	if (radio->leave_early) {
+		radio->left_alone++;
+		return;
+	}
 	if (radio->sta == NULL || memcmp(frame + 6, radio->target.address, ETH_ALEN) != 0) {
 		return;
 	}
@@ -2250,6 +2264,8 @@ station_join_once(struct lx_radio *radio, const struct hakios_sta_join *what)
 		radio->wpa.pairwise_length = pairwise_cipher == 2 ? 32 : 16;
 		radio->wpa.descriptor_version = pairwise_cipher == 2 ? 1 : 2;
 		radio->handshake = LX_WPA_NOTHING;
+		radio->left_alone = 0;
+		radio->leave_early = !radio->eap && lx_os_option("wifi_early") == 1;
 		if (!radio->eap) {
 			printf("lx: the key of the name (%u bytes) and the passphrase (%u bytes; 0: the key itself was given) is there: "
 			    "%llu ms\n", name_length, what->passphrase_length, (lx_os_nanoseconds() - began) / 1000000ull);
@@ -2513,6 +2529,13 @@ station_join_once(struct lx_radio *radio, const struct hakios_sta_join *what)
 
 	/* the handshake: the access point begins it; its messages come in as frames and are answered where they come in */
 	began = lx_os_nanoseconds();
+	if (radio->leave_early) {
+		radio->leave_early = false;
+		if (radio->left_alone != 0) {
+			lx_tell("lx: the access point began the handshake before the driver knew of the association: %u of its messages "
+			    "left alone, it sends them again\n", radio->left_alone);
+		}
+	}
 	lx_os_lock();
 	/*
 	 * (11-16, oosexgang b8a901b) A message that is not good does not end the wait: it may be a forged frame, and a frame
