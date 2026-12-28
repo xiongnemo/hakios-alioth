@@ -2085,6 +2085,73 @@ rwa_buffer_create(struct rwa_device *device, size_t size, char *why, size_t why_
    return buffer;
 }
 
+struct rwa_buffer *
+rwa_buffer_host(struct rwa_device *device, void *bytes, size_t size,
+                char *why, size_t why_size)
+{
+   if (!device || device->software || !device->screen ||
+       !device->screen->resource_from_user_memory) {
+      say(why, why_size, "the screen cannot import application memory");
+      return NULL;
+   }
+   if (!bytes || !size || size > UINT32_MAX || (((uintptr_t)bytes | size) & 16383) ||
+       (uintptr_t)bytes > UINTPTR_MAX - size) {
+      say(why, why_size, "host buffer needs whole aligned 16 KiB pages within a 32-bit size");
+      return NULL;
+   }
+   struct rwa_buffer *buffer = calloc(1, sizeof(*buffer));
+   if (!buffer) {
+      say(why, why_size, "out of memory importing a buffer");
+      return NULL;
+   }
+   struct pipe_resource tmpl = {
+      .target = PIPE_BUFFER, .format = PIPE_FORMAT_R8_UNORM,
+      .width0 = size, .height0 = 1, .depth0 = 1, .array_size = 1,
+      .bind = PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER |
+              PIPE_BIND_INDEX_BUFFER | PIPE_BIND_SHARED,
+      .usage = PIPE_USAGE_STAGING,
+   };
+   struct pipe_screen *screen = device->screen;
+   buffer->res = screen->resource_from_user_memory(screen, &tmpl, bytes);
+   if (!buffer->res) {
+      say(why, why_size, "GPU could not import %zu bytes of application memory", size);
+      free(buffer);
+      return NULL;
+   }
+   buffer->device = device;
+   buffer->size = size;
+   buffer->map = bytes;   /* caller-owned, no transfer to unmap */
+   return buffer;
+}
+
+int
+rwa_buffer_demote(struct rwa_buffer *buffer, char *why, size_t why_size)
+{
+   if (!buffer) {
+      say(why, why_size, "no buffer to demote");
+      return -1;
+   }
+   if (buffer->xfer)
+      return 0;  /* ordinary mapped buffer already */
+
+   if (rwa_finish(buffer->device, why, why_size))
+      return -1;
+   struct rwa_buffer *fresh = rwa_buffer_create(buffer->device, buffer->size, why, why_size);
+   if (!fresh)
+      return -1;
+
+   /* No failure after this point. Argument encodings refer to the wrapper,
+    * so move just the storage, leave its list links intact and force rebinds. */
+   struct pipe_resource *old = buffer->res;
+   buffer->res = fresh->res;
+   buffer->xfer = fresh->xfer;
+   buffer->map = fresh->map;
+   buffer->device->lean_gen++;
+   free(fresh);
+   pipe_resource_reference(&old, NULL);
+   return 0;
+}
+
 void *
 rwa_buffer_map(struct rwa_buffer *buffer)
 {
@@ -2163,7 +2230,8 @@ rwa_buffer_destroy(struct rwa_buffer *buffer)
    argbuf_scrub(buffer->device, buffer, NULL, NULL);
    argbuf_forget_all(buffer);
    buffer->device->lean_gen++;   /* (W11 A2: its address may come back as a new buffer; rwa_device.draw_lean) */
-   pipe_buffer_unmap(buffer->device->pipe, buffer->xfer);
+   if (buffer->xfer)
+      pipe_buffer_unmap(buffer->device->pipe, buffer->xfer);
    pipe_resource_reference(&buffer->res, NULL);
    free(buffer);
 }

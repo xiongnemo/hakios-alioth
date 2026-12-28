@@ -73,6 +73,13 @@ const char *rwa_device_name(struct rwa_device *device);
  * memory that can be any of them rather than asking what it will be used for. */
 struct rwa_buffer *rwa_buffer_create(struct rwa_device *device, size_t size,
 				     char *why, size_t why_size);
+/* Whole, aligned 16 KiB pages. The application owns the bytes throughout.
+ * Demotion waits for outstanding work, then replaces storage in place without
+ * uploading. The caller supplies the first upload, while still serialized.
+ * On failure (-1) the imported resource and all bindings remain usable. */
+struct rwa_buffer *rwa_buffer_host(struct rwa_device *device, void *bytes, size_t size,
+				   char *why, size_t why_size);
+int rwa_buffer_demote(struct rwa_buffer *buffer, char *why, size_t why_size);
 void *rwa_buffer_map(struct rwa_buffer *buffer);
 size_t rwa_buffer_size(struct rwa_buffer *buffer);
 void rwa_buffer_destroy(struct rwa_buffer *buffer);

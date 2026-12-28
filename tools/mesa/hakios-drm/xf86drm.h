@@ -54,6 +54,9 @@ int drmSyncobjImportSyncFile(int fd, uint32_t handle, int sync_file_fd);
 int drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file_fd);
 
 /* Not libdrm's: a buffer's memory in this process, in place of mmap() on the device (freedreno_bo.c is patched to call these). */
+/* Import whole 16 KiB pages. A successful call hands out a fresh GEM handle. */
+int hakios_drm_host_buffer(void *bytes, uint32_t size, uint32_t *handle);
+
 void *hakios_drm_map(int fd, uint32_t handle, uint64_t size);
 void hakios_drm_unmap(int fd, uint32_t handle, void *address);
 

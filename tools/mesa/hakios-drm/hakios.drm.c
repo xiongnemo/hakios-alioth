@@ -768,6 +768,30 @@ hakios_drm_unmap(int fd, uint32_t handle, void *address)
 	IOConnectUnmapMemory64(connection, handle, mach_task_self(), (mach_vm_address_t)(uintptr_t)address);
 }
 
+#define HAKIOS_GPU_HOST 0x7c
+
+int
+hakios_drm_host_buffer(void *bytes, uint32_t size, uint32_t *handle)
+{
+	struct {
+		uint64_t address, bytes;
+		uint32_t handle, flags;
+	} req = { .address = (uintptr_t)bytes, .bytes = size };
+	if (!connection || !handle || !bytes || !size || (((uintptr_t)bytes | size) & 16383) ||
+	    (uintptr_t)bytes > UINTPTR_MAX - size) {
+		errno = EINVAL;
+		return -1;
+	}
+	int error = call(HAKIOS_GPU_HOST, &req, sizeof(req));
+	if (error || !req.handle) {
+		errno = error ? error : EIO;
+		return -1;
+	}
+	/* Do not add application-owned pages to the optional command dump. */
+	*handle = req.handle;
+	return 0;
+}
+
 int
 hakios_drm_surface(int fd, struct hakios_drm_surface *surface)
 {

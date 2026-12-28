@@ -1,0 +1,66 @@
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -1577,4 +1577,55 @@
+ }
+
++#ifdef __APPLE__
++#include <xf86drm.h>
++
++/* Only the Darwin Metal library uses this hook. No resource_create followed by
++ * replacement: that would allocate the entire object twice. Allocate all
++ * bookkeeping before asking for a fresh, process-local GEM handle. */
++static struct pipe_resource *
++fd_resource_from_user_memory(struct pipe_screen *pscreen,
++                             const struct pipe_resource *tmpl, void *bytes)
++{
++   if (tmpl->target != PIPE_BUFFER || tmpl->format != PIPE_FORMAT_R8_UNORM ||
++       tmpl->last_level || tmpl->array_size != 1 || tmpl->height0 != 1 ||
++       tmpl->depth0 != 1 || tmpl->nr_samples > 1 || tmpl->nr_storage_samples > 1 ||
++       !bytes || !tmpl->width0 || (((uintptr_t)bytes | tmpl->width0) & 16383))
++      return NULL;
++
++   struct fd_resource *rsc = alloc_resource_struct(pscreen, tmpl);
++   if (!rsc)
++      return NULL;
++
++   struct pipe_resource *prsc = &rsc->b.b;
++   rsc->b.is_shared = true;
++   tc_buffer_disable_cpu_storage(prsc);
++   fd_resource_layout_init(prsc);
++   rsc->internal_format = prsc->format;
++   fdl_layout_buffer(&rsc->layout, prsc->width0);
++
++   uint32_t handle;
++   if (hakios_drm_host_buffer(bytes, prsc->width0, &handle))
++      goto fail;
++
++   /* fd_bo_from_handle consumes this fresh handle (including on allocation
++    * failure), imports it as shared, and keeps it out of the BO cache. Its
++    * optional CPU mapping belongs to DRM, never install the caller's pointer. */
++   struct fd_bo *bo = fd_bo_from_handle(fd_screen(pscreen)->dev, handle, prsc->width0);
++   if (!bo)
++      goto fail;
++   fd_resource_set_bo(rsc, bo);
++   if (!bo->iova)
++      goto fail;
++
++   util_range_add(prsc, &rsc->valid_buffer_range, 0, prsc->width0);
++   rsc->valid = true;
++   return prsc;
++
++fail:
++   fd_resource_destroy(pscreen, prsc);
++   return NULL;
++}
++#endif
++
+ bool
+ fd_render_condition_check(struct pipe_context *pctx)
+@@ -1774,4 +1825,7 @@
+    pscreen->resource_create_with_modifiers = fd_resource_create_with_modifiers;
+    pscreen->resource_from_handle = fd_resource_from_handle;
++#ifdef __APPLE__
++   pscreen->resource_from_user_memory = fd_resource_from_user_memory;
++#endif
+    pscreen->resource_get_handle = fd_resource_get_handle;
+    pscreen->resource_get_param = fd_resource_get_param;
