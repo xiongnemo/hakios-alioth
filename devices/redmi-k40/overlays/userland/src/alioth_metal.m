@@ -801,6 +801,7 @@ static bool alioth_stats_on;
  * variant, mid-animation is one long stall, not a higher average */
 static uint64_t alioth_stats_t[ST_N], alioth_stats_n[ST_N], alioth_stats_max[ST_N], alioth_stats_buffers,
 	alioth_stats_since;
+static uint64_t alioth_upload_saved;     /* payload bytes whose redundant zero was skipped */
 static uint64_t alioth_blit_kinds[8];   /* the processor's blits by AliothMetalBlit kind (fill, b2b, b2t, t2b, t2t, mips) */
 /* (the K40's, 11-17) the window's longest hold of the library's lock, and by which call (alioth_lock_letting_go) */
 static uint64_t alioth_lock_hold_max;
@@ -1426,6 +1427,9 @@ alioth_stats_commit(void)
 	alioth_refused_line();          /* (2026-12-10, W10 P7.1) */
 	alioth_fold_line();             /* (2026-12-14, S2.5) */
 	alioth_sw_line(alioth_ms(now - since) / 1000.0);        /* (2026-12-10, W11 A1) */
+	uint64_t saved = __atomic_exchange_n(&alioth_upload_saved, 0, __ATOMIC_RELAXED);
+	if (saved)
+		rw_print("stats: metal_upload_once skipped %llu bytes of zeroing\n", (unsigned long long)saved);
 	if (n[ST_BLIT] != 0) {
 		rw_print("stats: the processor's blits: %llu fill, %llu buffer to buffer, %llu buffer to texture, %llu texture "
 		         "to buffer, %llu texture to texture, %llu mipmaps\n", (unsigned long long)kinds[0],
@@ -3118,6 +3122,7 @@ alioth_time_functions(BOOL timed_too)
 	}
 }
 
+static BOOL alioth_upload_once_enabled;
 static BOOL alioth_buffer_blit_enabled;
 static BOOL alioth_host_enabled;        /* metal_nocopy=1 or exact, comma-separated process names */
 
@@ -3136,6 +3141,8 @@ alioth_stats_setup(void)
 		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
 			return;
 		}
+		alioth_upload_once_enabled = alioth_process_select(args, getprogname(), "metal_upload_once=") &&
+		    alioth_zero_new();
 		alioth_buffer_blit_enabled = alioth_process_select(args, getprogname(), "metal_buffer_blit=");
 		alioth_host_enabled = alioth_host_select(args, getprogname());
 		alioth_fold_setup(args);        /* (2026-12-14, S2.5) metal_fnconst_fold= */
@@ -11556,6 +11563,7 @@ static int alioth_ca_metal_drill_fired;
 	NSUInteger _uploadUsed, _uploadSize;
 	NSMutableArray *_uploads;
 	char *_uploadBase;              /* (11-16) _upload's contents, and the lock the area is filled under */
+	BOOL _uploadPartial;            /* this private area's unused tail still needs clearing */
 	os_unfair_lock _uploadLock;
 	/* (the K40's, 11-16) render passes made on it; the visibility step whose query runs now (-aliothQueryStep:) */
 	unsigned _passes;
@@ -11667,6 +11675,44 @@ static int alioth_ca_metal_drill_fired;
 	}
 }
 
+/* The area is private to this command buffer. No shader may read it until
+ * commit publishes the work. Keep the same capacity and offsets as before.
+ * Reject requests too large for the 32-bit buffer allocation. */
+static size_t
+alioth_upload_area(size_t used, size_t size, size_t length, size_t *at)
+{
+	if (used > size || size > UINT32_MAX || used > SIZE_MAX - 255 || length > UINT32_MAX)
+		return 0;
+	*at = (used + 255) & ~(size_t)255;
+	if (size && *at <= size && length <= size - *at)
+		return size;
+	*at = 0;
+	uint64_t grown = size ? (uint64_t)size * 2 : 65536;
+	while (grown < length)
+		grown *= 2;
+	return grown <= UINT32_MAX ? (size_t)grown : 0;
+}
+
+static void
+alioth_upload_write(char *base, size_t used, size_t at, const void *bytes, size_t length)
+{
+	if (at > used)
+		memset(base + used, 0, at - used);
+	if (length) {
+		if (bytes)
+			memcpy(base + at, bytes, length);
+		else
+			memset(base + at, 0, length);
+	}
+}
+
+static void
+alioth_upload_tail(char *base, size_t used, size_t size)
+{
+	if (used < size)
+		memset(base + used, 0, size - used);
+}
+
 /*
  * (the K40's, 11-16) -setBytes: / -setVertexBytes: / -setFragmentBytes: made a buffer of their own at every call -- an
  * allocation of GPU memory and its mapping into the GPU's space each time, for what is usually a few dozen bytes of
@@ -11679,17 +11725,20 @@ static int alioth_ca_metal_drill_fired;
 	/* (11-16) an unfair lock, not @synchronized: one is taken at every -setBytes:, and @synchronized looks its lock up
 	 * in a table each time (id2data -- Flutter's own @synchronized was 14% of its raster thread, round b10) */
 	id upload;
+	NSUInteger at, size;
 
 	os_unfair_lock_lock(&_uploadLock);
-	NSUInteger at = (_uploadUsed + 255) & ~(NSUInteger)255;
-
-	if (_upload == nil || at + length > _uploadSize) {
-		NSUInteger size = _uploadSize != 0 ? _uploadSize * 2 : 65536;
-
-		while (size < length) {
-			size *= 2;
-		}
-		id made = [[self device] newBufferWithLength:size options:0];
+	if ((alioth_upload_once_enabled && _committed) ||
+	    !(size = alioth_upload_area(_uploadUsed, _uploadSize, length, &at))) {
+		os_unfair_lock_unlock(&_uploadLock);
+		return nil;
+	}
+	if (size != _uploadSize) {
+		AliothMetalDevice *device = [self device];
+		BOOL partial = alioth_upload_once_enabled && [device mesaDevice] != NULL;
+		id made = partial ?
+		    [[AliothMetalBuffer alloc] initWithDevice:device gpu:IO_OBJECT_NULL length:size] :
+		    [device newBufferWithLength:size options:0];
 
 		if (made == nil || [made contents] == NULL) {
 			[made release];
@@ -11698,15 +11747,29 @@ static int alioth_ca_metal_drill_fired;
 		}
 		if (_uploads == nil) {
 			_uploads = [[NSMutableArray alloc] init];
+			if (!_uploads) {
+				[made release];
+				os_unfair_lock_unlock(&_uploadLock);
+				return nil;
+			}
 		}
 		[_uploads addObject:made];
 		[made release];
+		if (_uploadPartial)
+			alioth_upload_tail(_uploadBase, _uploadUsed, _uploadSize);
 		_upload = made;
 		_uploadBase = (char *)[made contents];
 		_uploadSize = size;
-		at = 0;
+		_uploadUsed = 0;
+		_uploadPartial = partial;
+		if (partial)
+			RW_ONCE("metal_upload_once: private setBytes area, zero gaps and tail\n");
 	}
-	if (bytes != NULL && length != 0) {
+	if (_uploadPartial) {
+		alioth_upload_write(_uploadBase, _uploadUsed, at, bytes, length);
+		if (alioth_stats_on && bytes != NULL)
+			__atomic_fetch_add(&alioth_upload_saved, length, __ATOMIC_RELAXED);
+	} else if (bytes != NULL && length != 0) {
 		memcpy(_uploadBase + at, bytes, length);
 	}
 	_uploadUsed = at + length;
@@ -11836,7 +11899,10 @@ static int alioth_ca_metal_drill_fired;
 	[super dealloc];
 }
 
-- (BOOL)aliothCommitted { return _committed; }
+- (BOOL)aliothCommitted
+{
+	return alioth_upload_once_enabled ? __atomic_load_n(&_committed, __ATOMIC_ACQUIRE) : _committed;
+}
 
 - (id)device       { return [_queue device]; }
 - (id)commandQueue { return _queue; }
@@ -12461,7 +12527,17 @@ alioth_half_texels16(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t
 	if (_committed) {
 		return;         /* (committed twice: Metal's validation would stop the application; once is what ran) */
 	}
-	_committed = YES;
+	if (alioth_upload_once_enabled) {
+		/* A preceding buffer can drain this one as soon as it sees
+		 * aliothCommitted, even before our own aliothCommitInOrder:. */
+		os_unfair_lock_lock(&_uploadLock);
+		if (_uploadPartial)
+			alioth_upload_tail(_uploadBase, _uploadUsed, _uploadSize);
+		__atomic_store_n(&_committed, YES, __ATOMIC_RELEASE);
+		os_unfair_lock_unlock(&_uploadLock);
+	} else {
+		_committed = YES;
+	}
 	_status = RW_CB_COMMITTED;
 	if (alioth_ca_metal_armed) {
 		uint64_t n = __atomic_add_fetch(&alioth_ca_metal_buffers, 1, __ATOMIC_RELAXED);    /* (12-06: ca_metal=1's count) */
