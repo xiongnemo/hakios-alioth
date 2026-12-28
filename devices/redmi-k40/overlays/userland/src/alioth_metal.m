@@ -104,6 +104,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 
+#include "alioth_host_buffer.h"
 #include "alioth_drawable.h"
 #include "pvrtc.h"                  /* (the K40's) PVRTC decoded for an Adreno, as the GL library does */
 #include <stdarg.h>
@@ -580,6 +581,8 @@ static struct {
 	void (*device_close)(struct rwa_device *);
 	const char *(*device_name)(struct rwa_device *);
 	struct rwa_buffer *(*buffer_create)(struct rwa_device *, size_t, char *, size_t);
+	struct rwa_buffer *(*buffer_host)(struct rwa_device *, void *, size_t, char *, size_t);
+	int (*buffer_demote)(struct rwa_buffer *, char *, size_t);
 	void *(*buffer_map)(struct rwa_buffer *);
 	size_t (*buffer_size)(struct rwa_buffer *);
 	void (*buffer_destroy)(struct rwa_buffer *);
@@ -3114,7 +3117,9 @@ alioth_time_functions(BOOL timed_too)
 	}
 }
 
-/* once, when the device is made: the boot-arg read, and -nextDrawable timed when it is on */
+static BOOL alioth_host_enabled;        /* metal_nocopy=1 or exact, comma-separated process names */
+
+/* Once, when the device is made, before making any buffers. */
 static void
 alioth_stats_setup(void)
 {
@@ -3129,6 +3134,7 @@ alioth_stats_setup(void)
 		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
 			return;
 		}
+		alioth_host_enabled = alioth_host_select(args, getprogname());
 		alioth_fold_setup(args);        /* (2026-12-14, S2.5) metal_fnconst_fold= */
 		if (strstr(args, "metal_stats=1") == NULL) {
 			if (alioth_fold_mode != 0) {
@@ -3306,6 +3312,9 @@ alioth_lock_letting_go(void)
 GPU_LOCKED(struct rwa_device *, device_open, (char *w, size_t ws), (w, ws))
 GPU_LOCKED_VOID(device_close, (struct rwa_device *d), (d))
 GPU_LOCKED(struct rwa_buffer *, buffer_create, (struct rwa_device *d, size_t n, char *w, size_t ws), (d, n, w, ws))
+GPU_LOCKED(struct rwa_buffer *, buffer_host, (struct rwa_device *d, void *p, size_t n, char *w, size_t ws),
+    (d, p, n, w, ws))
+GPU_LOCKED(int, buffer_demote, (struct rwa_buffer *b, char *w, size_t ws), (b, w, ws))
 GPU_LOCKED_VOID(buffer_destroy, (struct rwa_buffer *b), (b))
 GPU_LOCKED(struct rwa_compute *, compute_create, (struct rwa_device *d, const void *bc, size_t n, const char *e,
     struct rwa_compute_info *i, char *w, size_t ws), (d, bc, n, e, i, w, ws))
@@ -4037,6 +4046,8 @@ mesa_available(void)
 	*(void **)&mesa.device_close = dlsym(mesa.handle, "rwa_device_close");
 	*(void **)&mesa.device_name = dlsym(mesa.handle, "rwa_device_name");
 	*(void **)&mesa.buffer_create = dlsym(mesa.handle, "rwa_buffer_create");
+	*(void **)&mesa.buffer_host = dlsym(mesa.handle, "rwa_buffer_host");
+	*(void **)&mesa.buffer_demote = dlsym(mesa.handle, "rwa_buffer_demote");
 	*(void **)&mesa.buffer_map = dlsym(mesa.handle, "rwa_buffer_map");
 	*(void **)&mesa.buffer_size = dlsym(mesa.handle, "rwa_buffer_size");
 	*(void **)&mesa.buffer_destroy = dlsym(mesa.handle, "rwa_buffer_destroy");
@@ -4142,6 +4153,8 @@ mesa_available(void)
 	/* (the K40's) every call that touches the context, under the one lock (alioth_gpu says why) */
 	GPU_LOCK_WRAP(device_open);
 	GPU_LOCK_WRAP(device_close);
+	GPU_LOCK_WRAP(buffer_host);
+	GPU_LOCK_WRAP(buffer_demote);
 	GPU_LOCK_WRAP(buffer_create);
 	GPU_LOCK_WRAP(buffer_destroy);
 	GPU_LOCK_WRAP(compute_create);
@@ -5429,6 +5442,7 @@ alioth_keep_release(struct alioth_keep *k)
 	/* (12-09, W9 A3.2) a texture laid over a caller's memory (a no-copy buffer's at an offset, or the
 	 * pages -newTextureWithBytesNoCopy: was given) -- its texel (0, 0) there, the rows' length and a texel's; the buffer,
 	 * retained (nil: pages of its own, with their deallocator); the serials of alioth_mirror_* */
+	struct alioth_host_range _hostPages;   /* only a standalone caller texture */
 	char *_mirrorBytes;
 	NSUInteger _mirrorRow, _mirrorTexel, _mirrorOffset, _mirrorLength;
 	id _mirrorBuffer;
@@ -5547,6 +5561,7 @@ alioth_keep_release(struct alioth_keep *k)
 	void *_caller;
 	void (^_callerFree)(void *, NSUInteger);
 	BOOL _managed;
+	struct alioth_host_range _host;
 	NSUInteger _dirtyFrom, _dirtyTo;
 	uint64_t _mirrorSerial[2];
 	CFMutableSetRef _mirrorTextures;
@@ -5558,6 +5573,10 @@ alioth_keep_release(struct alioth_keep *k)
 - (instancetype)initWithDevice:(AliothMetalDevice *)device
 			   gpu:(io_connect_t)gpu
 			length:(NSUInteger)length;
+- (instancetype)initWithDevice:(AliothMetalDevice *)device gpu:(io_connect_t)gpu
+			length:(NSUInteger)length host:(void *)bytes;
+- (BOOL)aliothPrepareView;
+- (void)aliothHostEncoding:(BOOL)begin;
 /* (12-09) this buffer made the GPU's copy of `bytes` (its length), which -contents answers from now on */
 - (BOOL)aliothMirror:(void *)bytes managed:(BOOL)managed deallocator:(void (^)(void *, NSUInteger))deallocator;
 - (BOOL)aliothIsMirror;
@@ -5631,6 +5650,22 @@ alioth_keep_release(struct alioth_keep *k)
 
 /* recursive: a texture let go of while it is held takes itself out of its buffer's set under it */
 static pthread_mutex_t alioth_mirror_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
+static struct alioth_host_range *alioth_host_ranges;
+/* Not retained here. Deallocation removes a range before invoking the caller. */
+static void
+alioth_host_forget(struct alioth_host_range *range)
+{
+	if (!range->bytes)
+		return;
+	pthread_mutex_lock(&alioth_mirror_lock);
+	struct alioth_host_range **p = &alioth_host_ranges;
+	while (*p && *p != range)
+		p = &(*p)->next;
+	if (*p)
+		*p = range->next;
+	pthread_mutex_unlock(&alioth_mirror_lock);
+}
+
 static unsigned alioth_mirrors;         /* mirrored buffers and textures alive (__atomic_*): none, none looked for */
 static uint64_t alioth_mirror_serial;   /* under alioth_mirror_lock: the last command buffer run that used one */
 static __thread unsigned alioth_running;        /* this thread runs a command buffer's work (-aliothRun) */
@@ -5776,7 +5811,8 @@ alioth_mirror_texture(id device, MTLTextureDescriptor *d, char *base, NSUInteger
 	if (base == NULL || texel == 0 || zs || format == ALIOTH_YCBCR8_420_2P || [d mipmapLevelCount] > 1 ||
 	    [d sampleCount] > 1 || [d depth] > 1 || [d arrayLength] > 1 || w == 0 ||
 	    (type != MTLTextureType2D && type != MTLTextureType1D && type != MTLTextureTypeTextureBuffer) ||
-	    row < w * texel || offset > length || (h - 1) * row + w * texel > length - offset) {
+	    w > NSUIntegerMax / texel || row < w * texel || offset > length || w * texel > length - offset ||
+	    h - 1 > (length - offset - w * texel) / row) {
 		RW_AGAIN("Metal mirror: a texture over %s refused -- pixel format %lu (%lu bytes a texel), %lux%lu, type %lu, %lu "
 			 "levels, %lu samples, rows of %lu bytes at offset %lu of %lu: one level of a 1D or 2D texture whose "
 			 "texels are whole bytes, colour, inside the memory\n", buffer != nil ? "a no-copy buffer" :
@@ -5789,6 +5825,28 @@ alioth_mirror_texture(id device, MTLTextureDescriptor *d, char *base, NSUInteger
 
 	if (made == nil) {
 		return nil;     /* (the device said why) */
+	}
+	/* Allocate first. A bad descriptor or a failed allocation must not
+	 * change how the existing buffer is bound. */
+	if (buffer && alioth_host_enabled && ![(AliothMetalBuffer *)buffer aliothPrepareView]) {
+		[made release];
+		return nil;
+	}
+	if (!buffer && alioth_host_enabled) {
+		pthread_mutex_lock(&alioth_mirror_lock);
+		@try {
+			if ((uintptr_t)base > UINTPTR_MAX - length ||
+			    (alioth_host_conflicts(alioth_host_ranges, NULL, (uintptr_t)base, length) & ALIOTH_HOST_DIRECT)) {
+				[made release];
+				RW_AGAIN("metal-nocopy: standalone texture refused over active host pages\n");
+				return nil;
+			}
+			[made aliothMirrorBytes:base + offset row:row texel:texel buffer:nil offset:offset length:length
+			    deallocator:deallocator];
+			return made;
+		} @finally {
+			pthread_mutex_unlock(&alioth_mirror_lock);
+		}
 	}
 	[made aliothMirrorBytes:base + offset row:row texel:texel buffer:buffer offset:offset length:length
 		    deallocator:deallocator];
@@ -7993,15 +8051,41 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 	 */
 	NSUInteger page = (NSUInteger)getpagesize(), storage = (options >> MTLResourceStorageModeShift) & 0xf;
 
-	if (bytes == NULL || length == 0 || ((uintptr_t)bytes & (page - 1)) != 0 || (length & (page - 1)) != 0) {
-		RW_AGAIN("newBufferWithBytesNoCopy (%p, %lu bytes): nil -- Metal wants an address and a length of whole pages "
-			 "(%lu bytes)\n", bytes, (unsigned long)length, (unsigned long)page);
+	if (bytes == NULL || length == 0 || (uintptr_t)bytes > UINTPTR_MAX - length ||
+	    ((uintptr_t)bytes & (page - 1)) != 0 || (length & (page - 1)) != 0) {
+		RW_AGAIN("newBufferWithBytesNoCopy (%lu bytes): nil -- Metal wants an address and a length of whole pages "
+			 "(%lu bytes)\n", (unsigned long)length, (unsigned long)page);
 		return nil;
 	}
 	if (storage != MTLStorageModeShared && storage != 1 /* MTLStorageModeManaged */) {
 		RW_AGAIN("newBufferWithBytesNoCopy (%lu bytes, storage mode %lu): nil -- memory the caller allocated is shared "
 			 "or managed, never private or memoryless\n", (unsigned long)length, (unsigned long)storage);
 		return nil;
+	}
+	if (alioth_host_enabled) {
+		/* The mirror registry is also the lifetime and argument-buffer tracker
+		 * for direct imports. Take the mirror lock before entering Mesa. */
+		pthread_mutex_lock(&alioth_mirror_lock);
+		@try {
+			unsigned conflicts = alioth_host_conflicts(alioth_host_ranges, NULL, (uintptr_t)bytes, length);
+			if (conflicts & ALIOTH_HOST_DIRECT) {
+				RW_AGAIN("metal-nocopy: refused overlapping direct pages, no second handle\n");
+				return nil;
+			}
+			void *host = bytes;
+			if (storage == 1 || conflicts) {
+				RW_AGAIN("metal-nocopy: mirror, %s\n", storage == 1 ? "managed storage" : "existing mirror");
+				host = NULL;
+			}
+			AliothMetalBuffer *b = [[AliothMetalBuffer alloc] initWithDevice:self gpu:_gpu length:length host:host];
+			if (b && ![b aliothMirror:bytes managed:storage == 1 deallocator:deallocator]) {
+				[b release];
+				return nil;
+			}
+			return b;
+		} @finally {
+			pthread_mutex_unlock(&alioth_mirror_lock);
+		}
 	}
 	AliothMetalBuffer *buffer = [[AliothMetalBuffer alloc] initWithDevice:self gpu:_gpu length:length];
 
@@ -8256,6 +8340,12 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 			   gpu:(io_connect_t)gpu
 			length:(NSUInteger)length
 {
+	return [self initWithDevice:device gpu:gpu length:length host:NULL];
+}
+
+- (instancetype)initWithDevice:(AliothMetalDevice *)device gpu:(io_connect_t)gpu
+			length:(NSUInteger)length host:(void *)bytes
+{
 	struct gem_new request = { .size = length, .flags = 0, .handle = 0 };
 	size_t size = sizeof(request);
 
@@ -8271,7 +8361,19 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 	if (mesa_available() && [device mesaDevice] != NULL) {
 		char why[256] = { 0 };
 
-		_mesa = mesa.buffer_create([device mesaDevice], length, why, sizeof(why));
+		if (bytes) {
+			if (mesa.buffer_host && mesa.buffer_demote && mesa.buffer_wait) {
+				_mesa = mesa.buffer_host([device mesaDevice], bytes, length, why, sizeof(why));
+			}
+			if (!_mesa) {
+				RW_AGAIN("metal-nocopy: mirror, %s\n", why[0] ? why : "host entry points unavailable");
+				why[0] = 0;
+			} else {
+				_host.direct = true;
+			}
+		}
+		if (!_mesa)
+			_mesa = mesa.buffer_create([device mesaDevice], length, why, sizeof(why));
 		if (_mesa == NULL) {
 			rw_print("Mesa would not allocate %lu bytes: %s\n",
 			         (unsigned long)length, why);
@@ -8364,6 +8466,7 @@ alioth_rwa_buffer(id b)
 	if (_mesa != NULL) {
 		mesa.buffer_destroy(_mesa);
 		if (_caller != NULL) {
+			alioth_host_forget(&_host);
 			/* (12-09) a mirror: no texture is over it any more (each retains it); the caller's pages
 			 * go to their deallocator, as Metal does when the buffer goes */
 			if (_mirrorTextures != NULL) {
@@ -8436,10 +8539,64 @@ alioth_rwa_buffer(id b)
 	_dirtyTo = _length;
 	_mirrorTextures = CFSetCreateMutable(NULL, 0, NULL);
 	__atomic_fetch_add(&alioth_mirrors, 1, __ATOMIC_RELAXED);
+	if (alioth_host_enabled) {
+		_host.address = (uintptr_t)bytes;
+		_host.bytes = _length;
+		_host.next = alioth_host_ranges;
+		alioth_host_ranges = &_host;
+		if (_host.direct) {
+			RW_ONCE("metal-nocopy: direct shared buffer, %lu bytes, caller pages\n", (unsigned long)_length);
+			return YES;
+		}
+	}
 	__atomic_fetch_add(&alioth_mirror_counts[0], 1, __ATOMIC_RELAXED);     /* (W10 P0.3) */
 	RW_AGAIN("Metal mirror: a no-copy buffer of %lu bytes%s is mirrored (the caller's pages and the GPU's copy)\n",
 		 (unsigned long)_length, managed ? " (managed)" : "");
 	return YES;
+}
+
+/* While a command buffer encodes its work, two successive calls into
+ * Mesa may use this buffer. Never exchange its storage between them. */
+- (void)aliothHostEncoding:(BOOL)begin
+{
+	if (_host.direct) {
+		if (begin)
+			_host.active++;
+		else if (_host.active)
+			_host.active--;
+	}
+}
+
+- (BOOL)aliothPrepareView
+{
+	pthread_mutex_lock(&alioth_mirror_lock);
+	@try {
+		if (!_host.direct)
+			return _mirrorTextures != NULL;
+		if (!_mirrorTextures || !alioth_host_can_demote(alioth_host_ranges, &_host)) {
+			RW_AGAIN("metal-nocopy: view refused while encoding, aliased or no texture tracker\n");
+			return NO;
+		}
+		/* This wait never waits for a completion handler (which needs this
+		 * lock). The buffer wait also covers a previous submission for
+		 * which flushing an empty context might give no new fence. */
+		char why[256] = { 0 };
+		if (mesa.buffer_wait(_mesa, 1, why, sizeof(why)) != 0 ||
+		    mesa.buffer_demote(_mesa, why, sizeof(why)) != 0) {
+			RW_AGAIN("metal-nocopy: view refused, direct import unchanged, %s\n", why);
+			return NO;
+		}
+		_contents = mesa.buffer_map(_mesa);
+		_host.direct = false;
+		_mirrorSerial[1] = _mirrorSerial[0];    /* old completions used the caller's bytes */
+		_dirtyFrom = 0;
+		_dirtyTo = _length;
+		__atomic_fetch_add(&alioth_mirror_counts[0], 1, __ATOMIC_RELAXED);
+		RW_ONCE("metal-nocopy: texture view, buffer now mirrored after fence\n");
+		return YES;
+	} @finally {
+		pthread_mutex_unlock(&alioth_mirror_lock);
+	}
 }
 
 - (uint64_t *)aliothMirrorSerials { return _mirrorSerial; }
@@ -8448,7 +8605,7 @@ alioth_rwa_buffer(id b)
  * written any), or a managed buffer's named range */
 - (void)aliothMirrorUpload
 {
-	if (_caller == NULL) {
+	if (_caller == NULL || _host.direct) {
 		return;
 	}
 	if (!_managed) {
@@ -8470,7 +8627,7 @@ alioth_rwa_buffer(id b)
 {
 	char why[256] = { 0 };
 
-	if (_caller == NULL) {
+	if (_caller == NULL || _host.direct) {
 		return;
 	}
 	if (wait && mesa.buffer_wait != NULL && mesa.buffer_wait(_mesa, 0, why, sizeof(why)) != 0) {
@@ -8787,8 +8944,10 @@ alioth_present_after_gpu(void)
 		 * deallocator */
 		if (_mirrorBuffer != nil) {
 			[_mirrorBuffer release];
-		} else if (_mirrorFree != NULL) {
-			_mirrorFree(_mirrorBytes - _mirrorOffset, _mirrorLength);
+		} else {
+			alioth_host_forget(&_hostPages);
+			if (_mirrorFree)
+				_mirrorFree(_mirrorBytes - _mirrorOffset, _mirrorLength);
 		}
 		[_mirrorFree release];
 		__atomic_fetch_sub(&alioth_mirrors, 1, __ATOMIC_RELAXED);
@@ -8808,6 +8967,12 @@ alioth_present_after_gpu(void)
 	_mirrorLength = length;
 	_mirrorBuffer = [buffer retain];
 	_mirrorFree = [deallocator copy];
+	if (!buffer && alioth_host_enabled) {
+		_hostPages.address = (uintptr_t)(bytes - offset);
+		_hostPages.bytes = length;
+		_hostPages.next = alioth_host_ranges;
+		alioth_host_ranges = &_hostPages;
+	}
 	[buffer aliothMirrorAdd:self];
 	__atomic_fetch_add(&alioth_mirrors, 1, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&alioth_mirror_counts[1], 1, __ATOMIC_RELAXED);     /* (W10 P0.3) */
@@ -11381,7 +11546,7 @@ static int alioth_ca_metal_drill_fired;
 	 * through the run (-aliothMirrorStep:); _mirrorStepping: -aliothMirrorNote: marks instead of noting */
 	int *_mirrorFamily;
 	unsigned char *_mirrorState;
-	BOOL _mirrorSync, _mirrorStepping;
+	BOOL _mirrorSync, _mirrorStepping, _hostNoteLost;
 }
 
 - (unsigned)aliothNextPass
@@ -12352,6 +12517,8 @@ enum { ALIOTH_MS_DIRTY = 1, ALIOTH_MS_STALE = 2, ALIOTH_MS_GIVEN = 4, ALIOTH_MS_
 			_mirrorUses = uses;
 		}
 		if (writes == NULL) {
+			if (alioth_host_enabled)
+				_hostNoteLost = YES;
 			RW_AGAIN("Metal mirror: no memory to note a command buffer's mirrors; one is not kept in step\n");
 			return;
 		}
@@ -12381,6 +12548,8 @@ enum { ALIOTH_MS_DIRTY = 1, ALIOTH_MS_STALE = 2, ALIOTH_MS_GIVEN = 4, ALIOTH_MS_
 	CFIndex n = CFSetGetCount(set);
 	const void *small[16], **all = n <= 16 ? small : malloc((size_t)n * sizeof(void *));
 
+	if (n && !all && alioth_host_enabled)
+		_hostNoteLost = YES;
 	if (n == 0 || all == NULL) {
 		return;
 	}
@@ -12633,6 +12802,17 @@ enum { ALIOTH_MS_DIRTY = 1, ALIOTH_MS_STALE = 2, ALIOTH_MS_GIVEN = 4, ALIOTH_MS_
 	pthread_mutex_unlock(&alioth_mirror_lock);
 }
 
+- (void)aliothHostEncoding:(BOOL)begin
+{
+	if (alioth_host_enabled && _mirrorRun) {
+		pthread_mutex_lock(&alioth_mirror_lock);
+		for (unsigned i = 0; i < _mirrorCount; ++i)
+			if ([_mirrorUses[i] isKindOfClass:[AliothMetalBuffer class]])
+				[(AliothMetalBuffer *)_mirrorUses[i] aliothHostEncoding:begin];
+		pthread_mutex_unlock(&alioth_mirror_lock);
+	}
+}
+
 /*
  * (12-09, W9 A3.2) Before this buffer's work runs (AliothMirror): every mirror its draws, dispatches and
  * blits name -- written where its pipeline stage stores to that slot (its reflection), as a render pass's attachment or a
@@ -12668,6 +12848,8 @@ enum { ALIOTH_MS_DIRTY = 1, ALIOTH_MS_STALE = 2, ALIOTH_MS_GIVEN = 4, ALIOTH_MS_
 			[_mirrorUses[i] aliothMirrorSerials][0] = _mirrorRun;
 		}
 	}
+	if (alioth_host_enabled)
+		[self aliothHostEncoding:YES];
 	pthread_mutex_unlock(&alioth_mirror_lock);
 }
 
@@ -12827,24 +13009,14 @@ alioth_strict(void)
 	return YES;
 }
 
-/* Metal's own rule, kept: the recorded dispatches run here and not when they were encoded. */
-- (void)aliothRun
+- (void)aliothEncodeRecorded
 {
 	char why[512] = { 0 };
-	uint64_t committed = mach_absolute_time();
 
-	_kernelStart = committed;
-	/* (2026-12-22, metal_gpu_times=1) where this buffer's own submissions will begin (rwa_submit_mark) */
-	if (alioth_gpu_times && mesa.submit_mark != NULL) {
-		_submitMark = mesa.submit_mark([[_queue device] mesaDevice]);
+	if (_hostNoteLost) {
+		[self failWith:"no storage to track host buffer lifetimes"];
+		return;
 	}
-	alioth_stat(ST_ENCODE, _created);
-	_status = RW_CB_COMMITTED;
-	/* (12-09) the mirrors it uses filled from the caller's memory first; looked for only while any live */
-	if (__atomic_load_n(&alioth_mirrors, __ATOMIC_RELAXED) != 0) {
-		[self aliothMirrorsIn];
-	}
-	alioth_running++;
 	/*
 	 * (11-19) A draw or a dispatch -- nearly every item -- is an AliothMetalWork exactly (it has no subclasses; the
 	 * queries, blits and signals are classes of their own): known by its class alone, without the three
@@ -12868,7 +13040,7 @@ alioth_strict(void)
 			if (![(AliothMetalSplitZS *)item finish:why size:sizeof(why)]) {
 				RW_AGAIN("a pass's separate depth/stencil store: %s\n", why);
 				[self failWith:why];
-				goto done;
+				return;
 			}
 			continue;
 		}
@@ -12882,7 +13054,7 @@ alioth_strict(void)
 				if ([self aliothSkipRefused:item why:why]) {
 					continue;
 				}
-				goto done;
+				return;
 			}
 			continue;
 		}
@@ -12922,7 +13094,7 @@ alioth_strict(void)
 		if ([item isKindOfClass:[AliothMetalRefusal class]]) {
 			rw_print("%s: the command buffer fails\n", ((AliothMetalRefusal *)item)->why);
 			[self failWith:((AliothMetalRefusal *)item)->why];
-			goto done;
+			return;
 		}
 	a_work:
 		if (work->render != nil) {
@@ -12930,7 +13102,7 @@ alioth_strict(void)
 				if ([self aliothSkipRefused:work why:why]) {
 					continue;
 				}
-				goto done;
+				return;
 			}
 			continue;
 		}
@@ -12939,7 +13111,7 @@ alioth_strict(void)
 				if (work->splitZS != nil) {
 					RW_AGAIN("a pass that only clears split depth/stencil: %s\n", why);
 					[self failWith:why];
-					goto done;
+					return;
 				}
 				rw_print("a pass that only clears: %s\n", why);
 			}
@@ -12996,11 +13168,11 @@ alioth_strict(void)
 				snprintf(why, sizeof(why), "an indirect dispatch whose grid (3 words at %lu) is not in its "
 					 "buffer", (unsigned long)work->indirectOffset);
 				[self failWith:why];
-				goto done;
+				return;
 			}
 			if (![self aliothWaitForWrites:work->indirectBuffer why:why size:sizeof(why)]) {
 				[self failWith:why];
-				goto done;
+				return;
 			}
 			const uint32_t *g = (const uint32_t *)(base + work->indirectOffset);
 
@@ -13033,7 +13205,7 @@ alioth_strict(void)
 			if (tg_failed) {
 				rw_print("the dispatch's threadgroup memory: %s\n", why);
 				[self failWith:why];
-				goto done;
+				return;
 			}
 		}
 		/* rwa_dispatch_buffers when the library has it, which is the same call with
@@ -13068,12 +13240,36 @@ alioth_strict(void)
 							      [NSString stringWithUTF8String:why] }]
 				     retain];
 			_status = RW_CB_ERROR;
-			goto done;
+			return;
 		}
 	}
 	_status = RW_CB_SCHEDULED;   /* submitted; the fence below is what makes it completed */
-done:
-	alioth_running--;
+}
+
+/* Metal's own rule, kept: the recorded dispatches run here and not when they were encoded. */
+- (void)aliothRun
+{
+	uint64_t committed = mach_absolute_time();
+
+	_kernelStart = committed;
+	/* (2026-12-22, metal_gpu_times=1) where this buffer's own submissions will begin (rwa_submit_mark) */
+	if (alioth_gpu_times && mesa.submit_mark != NULL) {
+		_submitMark = mesa.submit_mark([[_queue device] mesaDevice]);
+	}
+	alioth_stat(ST_ENCODE, _created);
+	_status = RW_CB_COMMITTED;
+	/* (12-09) the mirrors it uses filled from the caller's memory first; looked for only while any live */
+	if (__atomic_load_n(&alioth_mirrors, __ATOMIC_RELAXED) != 0) {
+		[self aliothMirrorsIn];
+	}
+	alioth_running++;
+	@try {
+		[self aliothEncodeRecorded];
+	} @finally {
+		alioth_running--;
+		if (alioth_host_enabled && _mirrorRun)
+			[self aliothHostEncoding:NO];
+	}
 	if (_mirrorSync) {
 		[self aliothMirrorSyncEnd];     /* (12-10, W10 P4.2: what is copied back, before anyone can) */
 	}

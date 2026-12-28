@@ -21,6 +21,7 @@ def body(source, start):
 
 code = r'''
 #include <assert.h>
+#include "alioth_host_buffer.h"
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -130,6 +131,29 @@ static struct rwa_buffer *rwa_buffer_create(struct rwa_device *d, size_t n, char
     body(air, 'void\nrwa_buffer_destroy('),
 ]) + r'''
 int main(void) {
+   assert(!alioth_host_select(NULL,"SpringBoard"));
+   assert(!alioth_host_select("metal_nocopy=1",NULL));
+   assert(!alioth_host_select("foo=metal_nocopy=1 metal_nocopy_tex=1","SpringBoard"));
+   assert(!alioth_host_select("metal_nocopy=0","SpringBoard"));
+   assert(!alioth_host_select("metal_nocopy=11","SpringBoard"));
+   assert(!alioth_host_select("metal_nocopy=SpringBoardX,XSpringBoard","SpringBoard"));
+   assert(alioth_host_select("foo=1 metal_nocopy=1 bar=2","SpringBoard"));
+   assert(alioth_host_select("foo=1 metal_nocopy=Notes,SpringBoard,Other bar=2","SpringBoard"));
+   assert(!alioth_host_select("metal_nocopy=SpringBoard","springboard"));
+   struct alioth_host_range m = {.address=0x10000,.bytes=0x4000};
+   struct alioth_host_range a = {.next=&m,.address=0x14000,.bytes=0x8000,.direct=true};
+   assert(alioth_host_conflicts(&a,NULL,0x10000,0x4000)==ALIOTH_HOST_MIRROR);
+   assert(alioth_host_conflicts(&a,NULL,0x14000,0x4000)==ALIOTH_HOST_DIRECT);
+   assert(alioth_host_conflicts(&a,NULL,0x12000,0x4000)==(ALIOTH_HOST_DIRECT|ALIOTH_HOST_MIRROR));
+   assert(!alioth_host_conflicts(&a,NULL,0x1c000,0x4000));
+   assert(!alioth_host_conflicts(&a,NULL,0xc000,0x4000));
+   assert(alioth_host_can_demote(&a,&a));
+   assert(!alioth_host_can_demote(&a,&m));
+   a.active=2;
+   assert(!alioth_host_can_demote(&a,&a));
+   a.active=0;
+   m.bytes++;
+   assert(!alioth_host_can_demote(&a,&a));
    struct pipe_screen s={fd_resource_from_user_memory,pages};
    struct rwa_device d={.screen=&s};
    char msg[200];
@@ -177,8 +201,9 @@ int main(void) {
 '''
 with tempfile.TemporaryDirectory() as tmp:
     test = Path(tmp) / 'host-buf'
+    src = here.parents[2] / "devices/redmi-k40/overlays/userland/src"
     subprocess.run(shlex.split(os.environ.get("CC", "cc")) +
-                   ["-std=c11", "-O0", "-fno-strict-aliasing", "-Wall", "-Wextra",
+                   ["-I", str(src), "-std=c11", "-O0", "-fno-strict-aliasing", "-Wall", "-Wextra",
                     "-Werror", "-x", "c", "-", "-o", str(test)],
                    input=code, text=True, check=True)
     subprocess.run([str(test)], check=True)
