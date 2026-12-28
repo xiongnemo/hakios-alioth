@@ -4592,9 +4592,9 @@ hakios_gpu_mapped(void)
  * GPU's, not given back
  */
 static bool
-tlb_synced(uint32_t context, uint64_t address, uint64_t size)
+tlb_synced(uint32_t context, uint64_t address, uint64_t size, bool host)
 {
-	bool timed = (hakios_gpu_fixes() & GPU_FIX_TLB_KEEP) != 0;
+	bool timed = host || (hakios_gpu_fixes() & GPU_FIX_TLB_KEEP) != 0;
 
 	for (int i = 0; i < 1000 && (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1); i++) {
 		if (timed) {
@@ -4602,6 +4602,7 @@ tlb_synced(uint32_t context, uint64_t address, uint64_t size)
 		}
 	}
 	if (timed && (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1)) {
+		if (host) return false;   /* caller logs the quarantine without addresses */
 		printf("adreno: gpu: the SMMU's TLB did not say it had forgotten %#llx..%#llx: the 3D core may yet reach them, and "
 		    "they stay its own (gpu_fixes 0x10)\n", address, address + size);
 		return false;
@@ -4624,7 +4625,7 @@ hakios_gpu_unmap(uint64_t address, uint64_t size)
 	}
 	wr(smmu.base + context + SMMU_CB_TLBIASID, core_space.context);
 	wr(smmu.base + context + SMMU_CB_TLBSYNC, 1);
-	(void)tlb_synced(context, address, size);
+	(void)tlb_synced(context, address, size, false);
 }
 
 /*
@@ -4883,10 +4884,13 @@ hakios_gpu_mapped_in(void *space)
 
 bool hakios_gpu_unmap_in(void *space, uint64_t address, uint64_t size);
 
-/* (true: the TLB let go of them; false only with gpu_fixes 0x10, see tlb_synced()) */
-bool
-hakios_gpu_unmap_in(void *space, uint64_t address, uint64_t size)
+bool hakios_gpu_unmap_host_in(void *space, uint64_t address, uint64_t size);
+
+/* Host mappings always require the TLB acknowledgement, even with gpu_fixes=0. */
+static bool
+gpu_unmap_in(void *space, uint64_t address, uint64_t size, bool host)
 {
+	if (host && !gpu_kept) return false;
 	struct gpu_space *s = space != NULL ? space : &core_space;
 	uint32_t context = smmu_context(&core_space);
 
@@ -4894,8 +4898,8 @@ hakios_gpu_unmap_in(void *space, uint64_t address, uint64_t size)
 		space_map(s, address + offset, 0, 0);
 	}
 	space_commit(s);
-	if ((hakios_gpu_fixes() & GPU_FIX_TLB_KEEP) && !gpu_kept) {
-		return true;            /* (gpu_fixes 0x10: the GPU given back: its SMMU context is off, its registers not touched) */
+	if ((host || (hakios_gpu_fixes() & GPU_FIX_TLB_KEEP)) && !gpu_kept) {
+		return !host;            /* (gpu_fixes 0x10: the GPU given back: its SMMU context is off, its registers not touched) */
 	}
 	/*
 	 * (2026-11-14) The TLB entries of THIS space's ASID: it said core_space.context, so a client's own space kept the
@@ -4906,7 +4910,19 @@ hakios_gpu_unmap_in(void *space, uint64_t address, uint64_t size)
 	 */
 	wr(smmu.base + context + SMMU_CB_TLBIASID, s->context);
 	wr(smmu.base + context + SMMU_CB_TLBSYNC, 1);
-	return tlb_synced(context, address, size);
+	return tlb_synced(context, address, size, host);
+}
+
+bool
+hakios_gpu_unmap_in(void *space, uint64_t address, uint64_t size)
+{
+	return gpu_unmap_in(space, address, size, false);
+}
+
+bool
+hakios_gpu_unmap_host_in(void *space, uint64_t address, uint64_t size)
+{
+	return gpu_unmap_in(space, address, size, true);
 }
 
 static uint32_t gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_t *words, uint32_t count);

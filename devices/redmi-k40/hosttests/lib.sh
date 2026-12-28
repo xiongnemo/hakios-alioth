@@ -7,7 +7,7 @@ HT_TESTS="psci_sleep_test gic_v3_irq_test umi_keys_test cpufreq_sleep_test batte
 # the overlay's files the tests compile (at their paths under the overlay)
 HT_SOURCES="osfmk/arm64/psci_smp.c osfmk/arm64/psci_smp.h osfmk/arm64/gic_v3_irq.c bsd/dev/umi_keys.c
 	bsd/dev/hakios.cpufreq.c iokit/Kernel/hakios.battery.cpp bsd/sys/hakios.input.h bsd/sys/hakios.board.h
-	iokit/Kernel/MiniFBCompose.h bsd/dev/hakios.lowbatt.c iokit/Kernel/hakios.gpu_host.h iokit/Kernel/hakios.gpu.cpp"
+	iokit/Kernel/MiniFBCompose.h bsd/dev/hakios.lowbatt.c iokit/Kernel/hakios.gpu_host.h iokit/Kernel/hakios.gpu.cpp bsd/dev/hakios.adreno.c"
 # the kernel's headers they include, each a stand-in that includes the fake kernel
 HT_STUBS="mach/mach_types.h mach/vm_types.h kern/clock.h kern/cpu_number.h kern/debug.h kern/kalloc.h kern/misc_protos.h
 	kern/processor.h kern/sched_prim.h kern/simple_lock.h kern/thread.h kern/timer_queue.h kern/locks.h
@@ -66,6 +66,8 @@ ht_build() {
 	mkdir -p "$dir/bin" "$dir/obj"
 	if [ "$name" = gpu_host_test ]; then
 		# Compile the actual driver methods, including its handle close and deferred reclaim.
+		awk '/^tlb_synced\(/ { print prev; body=1 }
+		     body { print } /^}/ { body=0 } { prev=$0 }' "$dir/src/bsd/dev/hakios.adreno.c" > "$dir/src/gpu_host_tlb.inc" || return 1
 		local gpu="$dir/src/iokit/Kernel/hakios.gpu.cpp"
 		sed -n '/^struct gpu_buffer {/,/^};/p; /^struct gpu_left {/,/^};/p; /^#define GPU_LEFT /p' \
 		    "$gpu" > "$dir/src/gpu_host_layout.inc" || return 1

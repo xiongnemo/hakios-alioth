@@ -74,5 +74,5 @@ and task checks, prepare and map failures, queue saturation, stopped hardware,
 deferred fences, TLB failures and release order. The cache test observes the
 decision to clean CPU lines. Actual coherence needs a device test.
 Run `bash devices/redmi-k40/hosttests/run.sh --mutations gpu_host_test` to
-check the four deliberate regressions. The user-space test is
+check the five deliberate regressions. The user-space test is
 `python3 -B tools/mesa/metal/host-buffer-test.py`.

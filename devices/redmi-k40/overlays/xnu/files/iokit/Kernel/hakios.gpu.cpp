@@ -63,6 +63,7 @@ void * hakios_gpu_space_new(void);
 void hakios_gpu_space_free(void * space);
 bool hakios_gpu_map_in(void * space, uint64_t address, uint64_t phys, bool read_only);
 void hakios_gpu_mapped_in(void * space);
+bool hakios_gpu_unmap_host_in(void * space, uint64_t address, uint64_t size);
 bool hakios_gpu_unmap_in(void * space, uint64_t address, uint64_t size);       /* (false: gpu_fixes 0x10's TLB not synced) */
 uint32_t hakios_gpu_submit_in(void * space, const uint64_t * addresses, const uint32_t * words, uint32_t count);
 uint32_t hakios_gpu_fixes(void);                /* (12-06, W8) boot-arg gpu_fixes=MASK: hakios.adreno.c says each bit */
@@ -1233,7 +1234,9 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 	}
 	hakios_gpu_mapped_in(fSpace);
 	if (!mapped) {
-		if (!hakios_gpu_unmap_in(fSpace, b->address, size) && pinned) {
+		if (pinned == NULL) {
+			(void) hakios_gpu_unmap_in(fSpace, b->address, size);
+		} else if (!hakios_gpu_unmap_host_in(fSpace, b->address, size)) {
 			*pinned = true;
 			IOLog("HakiosGPU: incomplete host mapping remains wired after failed unmap\n");
 			return NULL;

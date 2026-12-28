@@ -240,3 +240,5 @@ m gpu_host_test "$F" 'pin != NULL || (seen && cached)' 'seen && cached' \
 	'caller pages bypass cache maintenance with gpu_cached off'
 m gpu_host_test "$F" 'pin->memory->complete();' '(void)pin;' \
 	'the last descriptor reference is released without completing the prepare'
+m gpu_host_test bsd/dev/hakios.adreno.c 'bool timed = host || (hakios_gpu_fixes()' 'bool timed = (hakios_gpu_fixes()' \
+	'a host unmap silently ignores a busy TLB with gpu_fixes off'

@@ -45,7 +45,17 @@ static bool hakios_gpu_map_in(void*, uint64_t at, uint64_t phys, bool ro) {
 	return ++pages != 3 || fault != "map3";
 }
 static void hakios_gpu_mapped_in(void*) {}
-static bool hakios_gpu_unmap_in(void*, uint64_t, uint64_t) { events += "u"; return syncOK; }
+static unsigned polls;
+static constexpr unsigned GPU_FIX_TLB_KEEP = 16, SMMU_CB_TLBSTATUS = 4;
+static struct { unsigned base; } smmu;
+static unsigned hakios_gpu_fixes() { return 0; }
+static unsigned rd(unsigned) { ++polls; return syncOK ? 0 : 1; }
+static void sleep_us(unsigned us) { assert(us == 10); }
+#define printf(...) ((void)0)
+#include "gpu_host_tlb.inc"
+#undef printf
+static bool hakios_gpu_unmap_in(void*, uint64_t a, uint64_t n) { events += "u"; return tlb_synced(0,a,n,false); }
+static bool hakios_gpu_unmap_host_in(void*, uint64_t a, uint64_t n) { events += "u"; return tlb_synced(0,a,n,true); }
 static void hakios_gpu_address_free(uint64_t, uint64_t) { assert(syncOK); events += "f"; }
 struct IOMemoryMap {
 	uintptr_t getVirtualAddress() { return 0x200000; }
@@ -106,6 +116,13 @@ static void run(std::string name)
 	HakiosGPUUserClient c;
 	hakios_host r = {0x100000, PAGE_SIZE, 0, 0};
 	fault = name;
+	if (name == "strict_sync") {
+		syncOK = false;
+		assert(tlb_synced(0, 0, 0, false));   // the original gpu_fixes=0 mode
+		polls = 0;
+		assert(!tlb_synced(0, 0, 0, true) && polls == 1001);
+		return;
+	}
 	if (name == "selection") {
 		assert(!gpuHostSelected("", "Client") && !gpuHostSelected("0", "Client"));
 		assert(!gpuHostSelected("Client2,Other", "Client") && !gpuHostSelected("Cli", "Client"));
@@ -177,7 +194,7 @@ static void run(std::string name)
 int main(int argc, char **argv)
 {
 	if (argc == 1) {
-		for (auto s : {"selection","range","owner","worker","no_mem","prepare","no_kva","short","closed","no_va",
+		for (auto s : {"strict_sync","selection","range","owner","worker","no_mem","prepare","no_kva","short","closed","no_va",
 		               "map3","fragment","partial_tlb","immediate","deferred","full","tlb","deferred_tlb","stopped"}) puts(s);
 	} else run(argv[1]);
 }

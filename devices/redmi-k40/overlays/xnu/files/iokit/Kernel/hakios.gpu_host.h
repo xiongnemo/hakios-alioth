@@ -83,7 +83,7 @@ static inline bool
 gpuHostRetire(void * space, struct gpu_host_pin * pin, uint64_t address, uint64_t size,
     bool busy, void (*later)(struct gpu_host_pin *))
 {
-	if (busy || !hakios_gpu_ready() || !hakios_gpu_unmap_in(space, address, size)) return false;
+	if (busy || !hakios_gpu_ready() || !hakios_gpu_unmap_host_in(space, address, size)) return false;
 	hakios_gpu_address_free(address, size);
 	later(pin);
 	return true;
