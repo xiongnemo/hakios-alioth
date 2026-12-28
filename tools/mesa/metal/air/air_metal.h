@@ -1807,6 +1807,9 @@ int rwa_texture_copy(struct rwa_texture *dst, unsigned dst_level, unsigned dst_s
 		     const unsigned dst_origin[3], struct rwa_texture *src, unsigned src_level,
 		     unsigned src_slice, const unsigned src_origin[3], const unsigned size[3],
 		     char *why, size_t why_size);
+/* 1 if submitted, 0 if declined before emitting anything. upload = buffer to texture. */
+int rwa_buffer_texture(struct rwa_buffer *, struct rwa_texture *, size_t offset, size_t pitch,
+                        size_t x, size_t y, size_t w, size_t h, unsigned upload);
 int rwa_buffer_wait(struct rwa_buffer *buffer, unsigned for_write, char *why, size_t why_size);
 
 /* stage 0 the vertex function (nothing for a generated vertex stage), 1 the fragment one.

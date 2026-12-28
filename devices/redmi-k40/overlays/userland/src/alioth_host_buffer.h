@@ -9,9 +9,9 @@
 #include <string.h>
 
 static inline bool
-alioth_host_select(const char *args, const char *name)
+alioth_process_select(const char *args, const char *name, const char *key)
 {
-	const char key[] = "metal_nocopy=";
+	const size_t prefix = strlen(key);
 	const size_t n = name ? strlen(name) : 0;
 	if (!n)
 		return false;
@@ -19,12 +19,12 @@ alioth_host_select(const char *args, const char *name)
 	while (args && *args) {
 		args += strspn(args, " \t");
 		const char *end = args + strcspn(args, " \t");
-		if ((size_t)(end - args) >= sizeof(key) - 1 && !memcmp(args, key, sizeof(key) - 1)) {
-			const char *v = args + sizeof(key) - 1;
+		if ((size_t)(end - args) >= prefix && !memcmp(args, key, prefix)) {
+			const char *v = args + prefix;
 			if (end - v == 1 && (*v == '0' || *v == '1'))
 				return *v == '1';
 			while (n && v < end) {
-				const char *comma = memchr(v, ',', (size_t)(end - v));
+				const char *comma = (const char *)memchr(v, ',', (size_t)(end - v));
 				if ((size_t)((comma ? comma : end) - v) == n && !memcmp(v, name, n))
 					return true;
 				if (!comma)
@@ -36,6 +36,12 @@ alioth_host_select(const char *args, const char *name)
 		args = end;
 	}
 	return false;
+}
+
+static inline bool
+alioth_host_select(const char *args, const char *name)
+{
+	return alioth_process_select(args, name, "metal_nocopy=");
 }
 
 struct alioth_host_range {

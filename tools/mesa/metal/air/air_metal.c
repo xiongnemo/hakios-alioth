@@ -48,6 +48,8 @@
 /* Private freedreno helpers for split Z/S; the resource owns the returned plane. */
 struct pipe_resource *fd_resource_stencil_blit_plane(struct pipe_resource *prsc);
 bool fd_blit(struct pipe_context *pipe, const struct pipe_blit_info *blit);
+bool fd6_hakios_buffer_texture(struct pipe_context *, struct pipe_resource *, struct pipe_resource *,
+                               unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, bool);
 #ifdef __APPLE__
 #include "freedreno/freedreno_fence.h"  /* (2026-12-22: rwa_fence_wait_times reads the kernel's fence number) */
 #endif
@@ -3699,6 +3701,47 @@ rwa_texture_write_end(struct rwa_texture *texture, struct rwa_texture_upload *up
  * five times a frame (metal_stats=1: 1083 in 2 s, logs/105822), and the driver did each through
  * the processor -- read out, written back -- after a finish.
  */
+/* One tightly packed rectangle of UNORM bytes. Reject every other case
+ * before scheduling work, so the caller may use its ordinary map + wait. */
+int
+rwa_buffer_texture(struct rwa_buffer *buffer, struct rwa_texture *texture,
+                   size_t offset, size_t pitch, size_t x, size_t y, size_t w, size_t h,
+                   unsigned upload)
+{
+#ifdef GALLIUM_FREEDRENO
+   if (!buffer || !texture || buffer->device != texture->device ||
+       buffer->device->software || !buffer->xfer || !buffer->res || !texture->res ||
+       buffer->res->target != PIPE_BUFFER || texture->res->target != PIPE_TEXTURE_2D ||
+       texture->imported || texture->swizzled || texture->tile_only_samples ||
+       texture->base_level || texture->base_layer || texture->layers != 1 ||
+       texture->view_format != texture->res->format || texture->res->nr_samples > 1 ||
+       texture->res->nr_storage_samples > 1)
+      return 0;
+   const struct pipe_resource *r = texture->res;
+   unsigned bytes;
+   switch (r->format) {
+   case PIPE_FORMAT_R8_UNORM: bytes = 1; break;
+   case PIPE_FORMAT_R8G8_UNORM: bytes = 2; break;
+   case PIPE_FORMAT_R8G8B8A8_UNORM:
+   case PIPE_FORMAT_B8G8R8A8_UNORM: bytes = 4; break;
+   default: return 0;
+   }
+
+   /* Check all wide arguments, including the last row, before narrowing. */
+   if (!w || !h || r->width0 > 16383 || r->height0 > 16383 ||
+       x >= r->width0 || w > r->width0 - x ||
+       y >= r->height0 || h > r->height0 - y ||
+       (offset | pitch) & 255 || pitch != w * bytes ||
+       buffer->size > buffer->res->width0 || offset > buffer->size ||
+       h > (buffer->size - offset) / pitch)
+      return 0;
+   return fd6_hakios_buffer_texture(buffer->device->pipe, buffer->res, texture->res,
+                                    offset, pitch, x, y, w, h, upload != 0);
+#else
+   return 0;
+#endif
+}
+
 int
 rwa_texture_copy(struct rwa_texture *dst, unsigned dst_level, unsigned dst_slice,
                  const unsigned dst_origin[3], struct rwa_texture *src, unsigned src_level,

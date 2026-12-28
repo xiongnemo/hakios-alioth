@@ -1,0 +1,88 @@
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc
+@@ -1194,5 +1194,7 @@
+ template <chip CHIP>
+ static bool
+-handle_rgba_blit(struct fd_context *ctx, const struct pipe_blit_info *info)
++handle_rgba_blit(struct fd_context *ctx, const struct pipe_blit_info *info,
++                 struct fd_resource *linear_read = nullptr,
++                 struct fd_resource *linear_write = nullptr)
+    assert_dt
+ {
+@@ -1207,6 +1209,14 @@
+    struct fd_resource *dst = fd_resource(info->dst.resource);
+
+-   fd6_validate_format(ctx, src, info->src.format);
+-   fd6_validate_format(ctx, dst, info->dst.format);
++   /* A buffer's 2D description lives only for packet emission. Keep the
++    * actual buffer in the batch and never validate it as a colour image. */
++   if (linear_read)
++      src = linear_read;
++   else
++      fd6_validate_format(ctx, src, info->src.format);
++   if (linear_write)
++      dst = linear_write;
++   else
++      fd6_validate_format(ctx, dst, info->dst.format);
+
+    batch = fd_bc_alloc_batch(ctx, true);
+@@ -1216,5 +1226,5 @@
+    /* (hakios, W11 A3) HAKIOS_FD_FLUSH_WHY: a flush forced here is told with the blit's destination */
+    if (fd_hakios_fw_on())
+-      fd_hakios_fw_blit(info->dst.resource);
++      fd_hakios_fw_blit(&dst->b.b);
+    fd_batch_resource_read(batch, src);
+    fd_batch_resource_write(batch, dst);
+@@ -1479,4 +1489,52 @@
+ }
+
++/* The Metal wrapper checks dimensions and byte ranges before narrowing
++ * them. No new BO, handle, fd_resource_tracking or alias in the batch. */
++extern "C" bool
++fd6_hakios_buffer_texture(struct pipe_context *pctx, struct pipe_resource *buffer,
++                          struct pipe_resource *tex, unsigned off, unsigned pitch,
++                          unsigned x, unsigned y, unsigned w, unsigned h, bool upload)
++   assert_dt
++{
++   struct fd_context *ctx = fd_context(pctx);
++   struct fd_resource *buf = fd_resource(buffer);
++   if (!is_a6xx(ctx->screen) || ctx->blit != fd6_blit<A6XX> ||
++       buf->layout.tile_mode != TILE6_LINEAR || buf->layout.ubwc ||
++       !buf->bo || !fd_resource(tex)->bo || buf->bo == fd_resource(tex)->bo)
++      return false;
++   const uint64_t base = uint64_t(fd_resource_offset(buf, 0, 0)) + off;
++   const uint64_t end = base + uint64_t(h) * pitch;
++   if ((base & 255) || end > fd_bo_size(buf->bo) || end > UINT32_MAX)
++      return false;
++
++   struct fd_resource linear = {.dirty = 0u};
++   linear.b.b.screen = buffer->screen;
++   linear.b.b.target = PIPE_TEXTURE_2D;
++   linear.b.b.format = tex->format;
++   linear.b.b.width0 = w;
++   linear.b.b.height0 = h;
++   linear.b.b.depth0 = linear.b.b.array_size = 1;
++   linear.bo = buf->bo;
++   linear.layout.pitch0 = pitch;
++   linear.layout.slices[0].offset = base;
++
++   struct pipe_blit_info info = {};
++   auto &flat = upload ? info.src : info.dst;
++   auto &image = upload ? info.dst : info.src;
++   flat.resource = &linear.b.b;
++   image.resource = tex;
++   flat.format = image.format = tex->format;
++   u_box_2d(0, 0, w, h, &flat.box);
++   u_box_2d(x, y, w, h, &image.box);
++   info.filter = PIPE_TEX_FILTER_NEAREST;
++   info.mask = util_format_get_mask(tex->format);
++   if (!handle_rgba_blit<A6XX>(ctx, &info, upload ? buf : nullptr,
++                               upload ? nullptr : buf))
++      return false;
++   if (!upload)
++      util_range_add(buffer, &buf->valid_buffer_range, off, off + h * pitch);
++   return true;
++}
++
+ template <chip CHIP>
+ void

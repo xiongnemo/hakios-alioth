@@ -668,6 +668,7 @@ static struct {
 	/* (the K40's) a blit encoder's buffer copy and fill, by the GPU (air_metal.h rwa_buffer_copy) */
 	int (*buffer_copy)(struct rwa_buffer *, size_t, struct rwa_buffer *, size_t, size_t, char *, size_t);
 	int (*buffer_fill)(struct rwa_buffer *, size_t, size_t, unsigned char, char *, size_t);
+	int (*buffer_texture)(struct rwa_buffer *, struct rwa_texture *, size_t, size_t, size_t, size_t, size_t, size_t, unsigned);
 	int (*texture_copy)(struct rwa_texture *, unsigned, unsigned, const unsigned[3], struct rwa_texture *, unsigned,
 	    unsigned, const unsigned[3], const unsigned[3], char *, size_t);
 	int (*buffer_wait)(struct rwa_buffer *, unsigned, char *, size_t);
@@ -3117,6 +3118,7 @@ alioth_time_functions(BOOL timed_too)
 	}
 }
 
+static BOOL alioth_buffer_blit_enabled;
 static BOOL alioth_host_enabled;        /* metal_nocopy=1 or exact, comma-separated process names */
 
 /* Once, when the device is made, before making any buffers. */
@@ -3134,6 +3136,7 @@ alioth_stats_setup(void)
 		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
 			return;
 		}
+		alioth_buffer_blit_enabled = alioth_process_select(args, getprogname(), "metal_buffer_blit=");
 		alioth_host_enabled = alioth_host_select(args, getprogname());
 		alioth_fold_setup(args);        /* (2026-12-14, S2.5) metal_fnconst_fold= */
 		if (strstr(args, "metal_stats=1") == NULL) {
@@ -3383,6 +3386,8 @@ GPU_LOCKED(int, buffer_copy, (struct rwa_buffer *d, size_t do_, struct rwa_buffe
     size_t ws), (d, do_, s, so, n, w, ws))
 GPU_LOCKED(int, buffer_fill, (struct rwa_buffer *b, size_t o, size_t n, unsigned char v, char *w, size_t ws),
     (b, o, n, v, w, ws))
+GPU_LOCKED(int, buffer_texture, (struct rwa_buffer *b, struct rwa_texture *t, size_t off, size_t stride,
+    size_t x, size_t y, size_t w, size_t h, unsigned upload), (b, t, off, stride, x, y, w, h, upload))
 GPU_LOCKED(int, texture_copy, (struct rwa_texture *d, unsigned dl, unsigned ds, const unsigned dor[3],
     struct rwa_texture *s, unsigned sl, unsigned ss, const unsigned sor[3], const unsigned z[3], char *w, size_t ws),
     (d, dl, ds, dor, s, sl, ss, sor, z, w, ws))
@@ -4119,6 +4124,7 @@ mesa_available(void)
 	}
 	*(void **)&mesa.buffer_copy = dlsym(mesa.handle, "rwa_buffer_copy");
 	*(void **)&mesa.buffer_fill = dlsym(mesa.handle, "rwa_buffer_fill");
+	*(void **)&mesa.buffer_texture = dlsym(mesa.handle, "rwa_buffer_texture");
 	*(void **)&mesa.texture_copy = dlsym(mesa.handle, "rwa_texture_copy");
 	*(void **)&mesa.buffer_wait = dlsym(mesa.handle, "rwa_buffer_wait");
 	*(void **)&mesa.flush = dlsym(mesa.handle, "rwa_flush");
@@ -4199,6 +4205,7 @@ mesa_available(void)
 	GPU_LOCK_WRAP(texture_mipmaps);
 	GPU_LOCK_WRAP(buffer_copy);
 	GPU_LOCK_WRAP(buffer_fill);
+	GPU_LOCK_WRAP(buffer_texture);
 	GPU_LOCK_WRAP(texture_copy);
 	GPU_LOCK_WRAP(buffer_wait);
 	GPU_LOCK_WRAP(flush);
@@ -9251,6 +9258,23 @@ alioth_tile_depth_on(void)
 	});
 	return on;
 }
+- (BOOL)aliothPlainBlitTexture
+{
+	if (_lazy || _imported || _parent || _swizzled || _askedFormat || _shadowSurface ||
+	    _mirrorBytes || _shape.type != MTLTextureType2D || _shape.sample_count != 1)
+		return NO;
+
+	switch (_shape.pixel_format) {
+	case MTLPixelFormatR8Unorm:
+	case MTLPixelFormatRG8Unorm:
+	case MTLPixelFormatRGBA8Unorm:
+	case MTLPixelFormatBGRA8Unorm:
+		return YES;
+	default:
+		return NO;
+	}
+}
+
 - (void)aliothSetImported { _imported = YES; }
 - (BOOL)aliothImported { return _imported || (_parent != nil && [_parent aliothImported]); }
 
@@ -12262,6 +12286,33 @@ alioth_half_texels16(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t
 		}
 		RW_AGAIN("mipmaps by the GPU: %s; by the processor instead\n", why);
 		why[0] = 0;
+	}
+	/* No host imports, IOSurface shadows or mirrored aliases. A refusal
+	 * preserves the old synchronised CPU copy, even with an older library. */
+	if (alioth_buffer_blit_enabled && mesa.buffer_texture && !b->options && b->size.depth == 1 &&
+	    (b->kind == ALIOTH_BLIT_BUFFER_TO_TEXTURE || b->kind == ALIOTH_BLIT_TEXTURE_TO_BUFFER)) {
+		BOOL upload = b->kind == ALIOTH_BLIT_BUFFER_TO_TEXTURE;
+		AliothMetalBuffer *buffer = upload ? b->source : b->destination;
+		AliothMetalTexture *texture = upload ? b->destination : b->source;
+		MTLOrigin origin = upload ? b->destinationOrigin : b->sourceOrigin;
+
+		if (origin.z == 0 && (upload ? b->destinationLevel : b->sourceLevel) == 0 &&
+		    (upload ? b->destinationSlice : b->sourceSlice) == 0 &&
+		    [buffer isKindOfClass:[AliothMetalBuffer class]] && ![buffer aliothIsMirror] &&
+		    [texture isKindOfClass:[AliothMetalTexture class]] &&
+		    [texture aliothPlainBlitTexture] &&
+		    mesa.buffer_texture([buffer mesaBuffer], [texture mesaTexture],
+		        upload ? b->sourceOffset : b->destinationOffset,
+		        upload ? b->sourceBytesPerRow : b->destinationBytesPerRow,
+		        origin.x, origin.y, b->size.width, b->size.height, upload)) {
+			alioth_stat(ST_BLIT_GPU, alioth_stat_now());
+			if (upload) {
+				RW_ONCE("metal_buffer_blit: buffer to texture by GPU\n");
+			} else {
+				RW_ONCE("metal_buffer_blit: texture to buffer by GPU\n");
+			}
+			return YES;
+		}
 	}
 	alioth_stat(ST_BLIT, alioth_stat_now());
 	if (alioth_stats_on && b->kind < 8) {
