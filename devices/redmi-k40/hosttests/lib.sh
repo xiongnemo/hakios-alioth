@@ -3,7 +3,7 @@
 
 HT_ROOT=$(cd "$HERE/../../.." && pwd)
 HT_OVERLAY=devices/redmi-k40/overlays/xnu/files
-HT_TESTS="psci_sleep_test gic_v3_irq_test umi_keys_test cpufreq_sleep_test battery_time_test fb_compose_test lowbatt_test"
+HT_TESTS="psci_sleep_test gic_v3_irq_test umi_keys_test cpufreq_sleep_test battery_time_test fb_compose_test lowbatt_test app_120_test"
 # the overlay's files the tests compile (at their paths under the overlay)
 HT_SOURCES="osfmk/arm64/psci_smp.c osfmk/arm64/psci_smp.h osfmk/arm64/gic_v3_irq.c bsd/dev/umi_keys.c
 	bsd/dev/hakios.cpufreq.c iokit/Kernel/hakios.battery.cpp bsd/sys/hakios.input.h bsd/sys/hakios.board.h
@@ -32,6 +32,13 @@ ht_sources() {
 			git -C "$HT_ROOT" show "$what:$HT_OVERLAY/$f" > "$dir/src/$f" || { echo "hosttests: $f is not in $what" >&2; return 1; }
 		fi
 	done
+	# Earlier revisions can still be used for just the kernel tests.
+	local ui=devices/redmi-k40/overlays/userland/src/app_120.h
+	if [ "$what" = worktree ]; then
+		cp "$HT_ROOT/$ui" "$dir/src/app_120.h" || return 1
+	elif git -C "$HT_ROOT" cat-file -e "$what:$ui" 2>/dev/null; then
+		git -C "$HT_ROOT" show "$what:$ui" > "$dir/src/app_120.h" || return 1
+	fi
 }
 
 # ht_stubs DIR: DIR/fake/<header> for every stand-in header

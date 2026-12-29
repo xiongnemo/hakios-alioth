@@ -110,6 +110,7 @@ own event, or for N ms at most, and wakes at once when work arrives.
 
 | boot-arg | values (default: off) | what it does | measured |
 |---|---|---|---|
+| `app_120=N` | 0 (off) | 1 opts third-party app and extension processes into high refresh on 20F66 when the two QuartzCore defaults are still unset. 2 only observes | one `app-120:` line per process. Explicit frame-rate requests remain in effect |
 | `gl_wrap_once=1` | 1 (default 1 since 2026-11-26; 0: as before) | the render server adds a CGImage's surface once instead of every frame | late frames on the home screen 2.6 / 3.9 % → 1.7 / 2.0 %; the display thread about 11 % less busy |
 | `state_shaders=1` | 1 (default 1 since 2026-11-26; 0: as before) | a saved app state also keeps the app's shader cache and Metal translations (`Library/Caches/hakios-mesa`) | Flutter Check after a reboot with its state restored: the longest draw 33 → 5 ms; the state zip +183 KB |
 | `mesa_cache_files=1` | 1 (default off) | the shader caches of OpenGL ES and Metal (Mesa's, in each program's Library/Caches/hakios-mesa) as one file per entry instead of Mesa's database, whose every read and write takes a process lock and two file locks: the six shader compile threads no longer queue on it | not run on the phone yet |

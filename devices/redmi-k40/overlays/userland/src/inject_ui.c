@@ -34,6 +34,7 @@
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <mach-o/getsect.h>
 #include <math.h>
 #include <os/lock.h>
 #include <stdarg.h>
@@ -48,6 +49,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "app_120.h"
 #include "wmm2025.h"
 #include "metal_allow.h"        /* (2026-12-13: who gets Metal, shared with the Metal plug-in, src/alioth_metal_plugin.m) */
 
@@ -1495,6 +1497,93 @@ notify_register(id self, SEL c, id settings)
 	});
 }
 
+/* 20F66. CADisplayLink takes 60 as its default on old SDKs unless the first
+ * opt-in is set. Metal presents on an APT phone also consult the second. The
+ * queries use CFBundleGetInfoDictionary, not an NSBundle method. Keep both
+ * answers local to QuartzCore in this process, before the app's first link.
+ * In particular do not cast a bundle's info dictionary to a mutable one. */
+static unsigned app120_requested;
+
+static int
+app120_key(CFDictionaryRef info, CFStringRef key)
+{
+	CFTypeRef value = info ? CFDictionaryGetValue(info, key) : NULL;
+	if (!value) return -1;
+	if (CFGetTypeID(value) == CFBooleanGetTypeID()) return CFBooleanGetValue(value);
+	int number;
+	if (CFGetTypeID(value) == CFNumberGetTypeID() && CFNumberGetValue(value, kCFNumberIntType, &number)) return number != 0;
+	return -2;
+}
+
+static void
+app120_image(const struct mach_header *image, intptr_t slide)
+{
+	static bool handled;
+	const struct mach_header_64 *mh = (const struct mach_header_64 *)image;
+	if (handled || !mh || mh->magic != MH_MAGIC_64 ||
+	    (uintptr_t)mh != 0x18827b000UL + slide) return;
+	handled = true;
+	const uint8_t *uuid = NULL;
+	const uint8_t *p = (const uint8_t *)(mh + 1);
+	size_t left = mh->sizeofcmds;
+	for (uint32_t i = 0; i < mh->ncmds && left >= sizeof(struct load_command); i++) {
+		const struct load_command *lc = (const struct load_command *)p;
+		if (lc->cmdsize > left || lc->cmdsize < sizeof(*lc)) break;
+		if (lc->cmd == LC_UUID && lc->cmdsize == sizeof(struct uuid_command)) {
+			uuid = ((const struct uuid_command *)p)->uuid;
+			break;
+		}
+		p += lc->cmdsize;
+		left -= lc->cmdsize;
+	}
+	unsigned long bytes = 0;
+	const uint8_t *data = getsectiondata(mh, "__DATA", "__bss", &bytes);
+	dispatch_once_t *base = (dispatch_once_t *)(0x1dcf3fe10UL + slide);
+	dispatch_once_t *phone = (dispatch_once_t *)(0x1dcf3fe20UL + slide);
+	if (!app120_layout(uuid, (uintptr_t)data, bytes, (uintptr_t)base)) {
+		say("app-120: mode=%u skipped=layout\n", app120_requested);
+		return;
+	}
+	int before = app120_read(base), beforePhone = app120_read(phone);
+	unsigned primed = app120_apply(app120_requested, base);
+
+	/* The main thread gets here after initialization, outside dyld's callback.
+	 * Use QuartzCore's own two queries, including the SDK and APT conditions.
+	 * A screen maximum is a capability, not a count of frames delivered. */
+	dispatch_async(dispatch_get_main_queue(), ^{
+		CFBundleRef bundle = CFBundleGetMainBundle();
+		CFDictionaryRef info = bundle ? CFBundleGetInfoDictionary(bundle) : NULL;
+		bool (*disable)(void) = (bool (*)(void))(0x18831f23cUL + slide);
+		bool (*apt60)(void) = (bool (*)(void))(0x1884c31a0UL + slide);
+		int minDisabled = disable(), prefers = apt60();
+		Class screen = objc_getClass("UIScreen");
+		SEL main = sel_registerName("mainScreen"), fps = sel_registerName("maximumFramesPerSecond");
+		id display = screen && class_getClassMethod(screen, main) ?
+		    ((id (*)(Class, SEL))objc_msgSend)(screen, main) : nil;
+		long max = display && class_getInstanceMethod(object_getClass(display), fps) ?
+		    ((long (*)(id, SEL))objc_msgSend)(display, fps) : -1;
+		say("app-120: mode=%u keys=%d/%d cached=%d/%d->%d/%d primed=%u disable=%d apt60=%d max=%ld\n",
+		    app120_requested, app120_key(info, CFSTR("CADisableMinimumFrameDuration")),
+		    app120_key(info, CFSTR("CADisableMinimumFrameDurationOnPhone")), before, beforePhone,
+		    app120_read(base), app120_read(phone), primed, minDisabled, prefers, max);
+	});
+}
+
+static void
+app120_init(void)
+{
+	char args[1024] = "", path[1024];
+	size_t len = sizeof(args) - 1;
+	uint32_t size = sizeof(path);
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) return;
+	app120_requested = app120_mode(args);
+	if (!app120_requested || _NSGetExecutablePath(path, &size)) return;
+	CFBundleRef bundle = CFBundleGetMainBundle();
+	CFStringRef name = bundle ? CFBundleGetIdentifier(bundle) : NULL;
+	if (!name || !app120_target(path, CFStringHasPrefix(name, CFSTR("com.apple.")))) return;
+	_dyld_register_func_for_add_image(app120_image);
+}
+
 /*
  * Frame-rate requests (boot-arg fr_log=1: said; fr_min=N: UIKit's raised to at least N, in every application;
  * fr_min_all=1: the applications' own too). After a home-screen swipe the page settles at 30 Hz for 0.25-1.5 s (logs/040002-catriple.log:
@@ -2173,6 +2262,7 @@ __attribute__((constructor))
 static void
 hakios_compass_init(void)
 {
+	app120_init();
 	/* (called at once for every image already loaded, then for each one loaded later) */
 	_dyld_register_func_for_add_image(compass_hooks);
 }
