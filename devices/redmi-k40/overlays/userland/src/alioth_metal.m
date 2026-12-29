@@ -4126,6 +4126,21 @@ mesa_available(void)
 			setenv("MESA_LOG_FILE", "/dev/console", 0);
 			rw_print("metal_fd_sync_prog=0: no wait for idle before a draw whose program changes (as before 12-24)\n");
 		}
+		/* (2026-12-30) metal_fd_sync_prog=N, 2 to 65535: that wait only next to a program of more than N dwords; the
+		 * driver counts the waits and the programs' lengths on the console */
+		if ((at = strstr(args, "metal_fd_sync_prog=")) != NULL && (at == args || at[-1] == ' ')) {
+			unsigned long n = strtoul(at + strlen("metal_fd_sync_prog="), NULL, 10);
+
+			if (n >= 2 && n <= 65535 && getenv("HAKIOS_FD_SYNC_PROG") == NULL) {
+				char v[16];
+
+				snprintf(v, sizeof(v), "%lu", n);
+				setenv("HAKIOS_FD_SYNC_PROG", v, 0);
+				setenv("MESA_LOG_FILE", "/dev/console", 0);
+				rw_print("metal_fd_sync_prog=%lu: the wait for idle at a program change only next to a program of more "
+				    "than %lu dwords (a test road)\n", n, n);
+			}
+		}
 		/* (2026-12-24) boot-arg metal_vs_end_nops=N (off, 1-256): N nops before every vertex shader's end -- ir3's
 		 * HAKIOS_IR3_VS_END_NOPS (tools/mesa/metal/ir3-vs-nops-noei.patch, keyed in its disk cache); the Qualcomm
 		 * driver's "VS instruction count at least 64" (Mesa issue 16389); a test road */
