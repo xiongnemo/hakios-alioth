@@ -82,6 +82,8 @@ extern "C" uint32_t alioth_panel_line(void);
 extern "C" void alioth_pcc_set(const int32_t m[3][3], const int32_t c[3], int on);
 extern "C" void alioth_pcc_test(unsigned mode);
 extern "C" void hakios_gpu_to_memory(void * start, uint64_t size);
+extern "C" void hakios_gpu_guarded_flips(void);
+extern "C" void hakios_gpu_scan_fault(uint32_t front, uint32_t next);
 extern "C" void hakios_gpu_scan_guard(uint32_t sid);    /* iokit/Kernel/hakios.gpu.cpp: fb_swap_async's guard (0: none) */
 extern "C" uint64_t gPhysBase, gPhysSize;       /* (osfmk/arm: the physical memory XNU has) */
 
@@ -222,6 +224,7 @@ extern "C" processor_t thread_bind(processor_t processor);
 extern "C" processor_t cpu_to_processor(int cpu);
 extern "C" unsigned int processor_count;
 #define SWAP_QUEUE              2                       /* frames that may wait for the panel at most (fb_queue) */
+static_assert(FBW_PENDING >= SWAP_QUEUE + 1, "room for one early return");
 static TUNABLE(uint32_t, gQueue, "fb_queue", 2);
 static inline unsigned
 swapQueue(void)
@@ -365,7 +368,10 @@ public:
 	 * once / still waited for */
 	uint32_t        fPanelSid, fPanelSwap;
 	/* fb_swap_wait=2. The query and presentation share fSwapLock. Only the presenter counts turns. */
-	uint32_t        fWaitSlots, fWaitQueued, fWaitSleepers;
+	uint32_t        fWaitSlots, fWaitSleepers;
+	struct fbw_flight fWaitFlight;
+	MiniIOSurface * fWaitUncertain;         /* a late flip may still take it */
+	void waitFailure(uint32_t possible, MiniIOSurface * held);
 	bool            fWaitActive;
 	uint32_t        fWaitShown, fWaitRetire, fWaitExpired;
 	struct fbw_turns fWaitTurns;
@@ -1135,10 +1141,8 @@ IOMobileFramebuffer::waitForFlip(uint32_t id, uint32_t flags)
 	enum fbw_reply result = FBW_DONE;
 
 	IOLockLock(fSwapLock);
-	while (fWaitActive && alioth_panel_rate() == 120) {
-		uint64_t age = flags & FBW_SHOWN ? micros(mach_absolute_time() - fSwapTime) : 0;
-
-		result = fbw_answer(fPanelSwap, fWaitQueued, id, flags, age, timedOut);
+	while (fWaitActive && (fWaitFlight.failed || alioth_panel_rate() == 120)) {
+		result = fbw_answer(fPanelSwap, &fWaitFlight, id, flags, timedOut);
 		if (result != FBW_SLEEP) break;
 		if (!sleeping) {
 			clock_interval_to_deadline(FBW_MS, kMillisecondScale, &deadline);
@@ -1151,7 +1155,23 @@ IOMobileFramebuffer::waitForFlip(uint32_t id, uint32_t flags)
 	IOLockUnlock(fSwapLock);
 	__atomic_add_fetch(flags & FBW_SHOWN ? &fWaitShown : &fWaitRetire, 1, __ATOMIC_RELAXED);
 	if (result == FBW_EXPIRED) __atomic_add_fetch(&fWaitExpired, 1, __ATOMIC_RELAXED);
-	return result == FBW_BUSY;
+	return result == FBW_BUSY || result == FBW_EXPIRED;
+}
+
+/* A flush may take effect even after the poll has timed out. Preserve both
+ * references and prevent reuse of either possible scan source. Keep draining
+ * the software queue without touching the display until the trial ends. */
+void
+IOMobileFramebuffer::waitFailure(uint32_t possible, MiniIOSurface * held)
+{
+	IOLockLock(fSwapLock);
+	fWaitUncertain = held;
+	fbw_failed(&fWaitFlight, possible);
+	hakios_gpu_scan_fault(fPanelSid, fWaitUncertain ? fWaitUncertain->sid : 0);
+	if (fWaitSleepers) IOLockWakeup(fSwapLock, &fPanelSwap, false);
+	IOLockUnlock(fSwapLock);
+	IOLog("MiniIOMobileFramebuffer: fb-wait2: unconfirmed %s flip, stopped until reboot\n",
+	    possible ? "direct" : "staged");
 }
 
 bool
@@ -1344,6 +1364,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	if (gSwapWaitTruth == 2) {
 		fWaitActive = fbw_enabled(gSwapWaitTruth, gSwapAsync, fFlip && fDirect, fWaitSlots,
 		    fWidth, fHeight, alioth_panel_rate(), refreshHz(), gTENs);
+		if (fWaitActive) hakios_gpu_guarded_flips();
 		IOLog("MiniIOMobileFramebuffer: fb_swap_wait=2 active=%u slots=%u size=%ux%u rate=%u published=%u TE=%llu ns async=%u\n",
 		    fWaitActive, fWaitSlots, fWidth, fHeight, alioth_panel_rate(), refreshHz(), gTENs, gSwapAsync);
 	}
@@ -2059,10 +2080,7 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	 */
 	bool async = gSwapAsync != 0 && likelyDirect(fSwap[slot], fSwapSurfaces[slot]);
 
-	if (fWaitActive) {
-		fWaitQueued = async ? swapWord(swap, SWAP_ID) : 0;
-		if (!async && fWaitSleepers) IOLockWakeup(fSwapLock, &fPanelSwap, false);
-	}
+	if (fWaitActive) fbw_queue(&fWaitFlight, swapWord(swap, SWAP_ID), async);
 	fAsyncMarked[slot] = async;
 	if (async) {
 		MiniIOSurfaceUse(fSwapSurfaces[slot][0], 1);
@@ -2070,7 +2088,8 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	} else if (gSwapAsync != 0) {
 		fStatAsyncNot++;
 	}
-	if (gSwapAsync != 0 && fPanelSid != 0 && fPanelSid != swapWord(fSwap[slot], SWAP_SURFACE(0))) {
+	if (gSwapAsync != 0 && fPanelSid != 0 && !fWaitFlight.failed &&
+	    (fPanelSid != swapWord(fSwap[slot], SWAP_SURFACE(0)) || (fWaitActive && !async))) {
 		hakios_gpu_scan_guard(fPanelSid);
 	}
 	/* A source surface must not be handed back to CoreAnimation while the CPU
@@ -2146,6 +2165,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	MiniIOSurface * recorded = NULL;
 	bool report, stagedReleased = false;
 
+	if (fWaitFlight.failed) {
+		completeSwap();
+		return;
+	}
 	if (fFlip && fFlipPending) {
 		/* the buffer about to be drawn into is the one the last flip moved away from: once the engine has
 		 * taken that flip (at the next frame's start) it reads this one no more */
@@ -2260,6 +2283,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fStatHeldBack++;
 	}
 	if (direct != NULL) {
+		if (fWaitActive && app_layer) {
+			/* A layer can qualify for direct scan only after the full check. */
+			IOLockLock(fSwapLock);
+			fbw_queue(&fWaitFlight, swapWord(swap, SWAP_ID), true);
+			IOLockUnlock(fSwapLock);
+		}
 		/*
 		 * The engine's source geometry is the surface's own: surfaces of the display's size come with rows of
 		 * different lengths (the framebuffer's default one 4608 bytes, CoreAnimation's 4544), and a flip of the
@@ -2345,6 +2374,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fFlipMissed++;
 			fStatScanMissed++;
 		}
+		if (fWaitActive && !latched) {
+			waitFailure(swapWord(swap, SWAP_ID), held);
+			if (!early) completeSwap();
+			return;
+		}
 		if (fDirectHeld != NULL) {
 			MiniIOSurfaceUse(fDirectHeld, -1);
 			MiniIOSurfaceDrop(fDirectHeld);
@@ -2358,15 +2392,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fPanelSid = direct->sid;
 			fPanelSwap = fDirectHeldID;
 			if (fWaitActive) {
-				if (!latched) fWaitActive = false;
-				fbw_note(&fWaitTurns, latched ? direct->sid : 0);
+				fbw_remove(&fWaitFlight, fPanelSwap);
+				fbw_note(&fWaitTurns, direct->sid);
 				if (fWaitSleepers) IOLockWakeup(fSwapLock, &fPanelSwap, false);
 			}
 			hakios_gpu_scan_guard(__atomic_load_n(&gSwapMadeID, __ATOMIC_ACQUIRE) != fPanelSwap ? fPanelSid : 0);
 			IOLockUnlock(fSwapLock);
-			if (!latched && gSwapWaitTruth == 2) {
-				IOLog("MiniIOMobileFramebuffer: fb-wait2: unconfirmed flip, active=0\n");
-			}
 		}
 		/* the frames' surfaces, here too: how many CoreAnimation turns (fb_swap_wait) */
 		for (unsigned i = 0; i < 8; i++) {
@@ -2386,12 +2417,13 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	if (fWaitActive && direct == NULL) {
 		/* A likely direct swap may still take the staged road. Do not cancel a newer swap. */
 		IOLockLock(fSwapLock);
-		if (fWaitQueued == swapWord(swap, SWAP_ID)) fWaitQueued = 0;
+		fbw_remove(&fWaitFlight, swapWord(swap, SWAP_ID));
+		if (fPanelSid) hakios_gpu_scan_guard(fPanelSid);
 		fbw_note(&fWaitTurns, 0);
 		if (fWaitSleepers) IOLockWakeup(fSwapLock, &fPanelSwap, false);
 		IOLockUnlock(fSwapLock);
 	}
-	if (gSwapAsync != 0 && direct == NULL && fPanelSid != 0) {
+	if (!fWaitActive && gSwapAsync != 0 && direct == NULL && fPanelSid != 0) {
 		/* (fb_swap_async) a frame drawn here: no surface of CoreAnimation's is on the panel, none is guarded */
 		IOLockLock(fSwapLock);
 		fPanelSid = fPanelSwap = 0;
@@ -2537,8 +2569,25 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			if (fDirectOn) {
 				/* from a surface back to our own buffers: the engine's own setting again, and the surface let go once taken */
 				alioth_scan_source(fFlipPhys[back], 0, 0, 0);
-				fDirectOn = false;
-				(void) alioth_flip_wait(40000);
+				if (!fWaitActive) fDirectOn = false;
+				bool switched = alioth_flip_wait(40000);
+				if (fWaitActive) {
+					if (!switched) {
+						fFlipMissed++;
+						fStatScanMissed++;
+						IOLockUnlock(fLock);
+						waitFailure(0, NULL);
+						if (!stagedReleased) completeSwap();
+						return;
+					}
+					/* Only the confirmed switch back to fFlipPhys retires the old scan source. */
+					fDirectOn = false;
+					IOLockLock(fSwapLock);
+					fPanelSid = fPanelSwap = 0;
+					hakios_gpu_scan_guard(0);
+					if (fWaitSleepers) IOLockWakeup(fSwapLock, &fPanelSwap, false);
+					IOLockUnlock(fSwapLock);
+				}
 				fEarlyPrev[0] = fEarlyPrev[1] = fEarlyShown = 0;
 				if (fDirectHeld != NULL) {
 					MiniIOSurfaceUse(fDirectHeld, -1);

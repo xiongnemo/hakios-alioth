@@ -43,6 +43,7 @@
 #include <sys/systm.h>
 
 #include "MiniIOSurface.h"
+#include "MiniFBSwap.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 
@@ -326,6 +327,8 @@ static TUNABLE(uint32_t, gWrapAgainMs, "gpu_wrap_ms", 100);
  */
 #define SCAN_GUARD_MS           50
 static uint32_t gScanGuard;
+static bool gGuardedFlips;
+static uint64_t gScanBlocked;   /* both possible scan sources after an unconfirmed flip, fb_swap_wait=2 only */
 static IOLock * gScanGuardLock;
 
 /*
@@ -387,6 +390,20 @@ hakios_gpu_scan_guard(uint32_t sid)
 	__atomic_store_n(&gScanGuard, sid, __ATOMIC_RELEASE);
 	IOLockWakeup(gScanGuardLock, &gScanGuard, false);
 	IOLockUnlock(gScanGuardLock);
+}
+
+extern "C" void
+hakios_gpu_guarded_flips(void)
+{
+	__atomic_store_n(&gGuardedFlips, true, __ATOMIC_RELEASE);
+}
+
+extern "C" void
+hakios_gpu_scan_fault(uint32_t front, uint32_t next)
+{
+	/* Replace the timed guard with a refusal before waking any submitters. */
+	__atomic_store_n(&gScanBlocked, ((uint64_t)front << 32) | next, __ATOMIC_RELEASE);
+	hakios_gpu_scan_guard(0);
 }
 
 /* Wait for the 3D core to be done with submission `fence`; with the lock held, which is let go of while waiting. */
@@ -1706,7 +1723,27 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			gGPUStat.scan_held++;
 			gGPUStat.scan_gave_up += gaveUp;
 			gGPUStat.scan_holding += mach_absolute_time() - held;
+			if (gaveUp && __atomic_load_n(&gGuardedFlips, __ATOMIC_ACQUIRE)) {
+				IOLockUnlock(gGPULock);
+				IOLog("HakiosGPU: fb-wait2: scan guard timeout, submission refused\n");
+				ret = kIOReturnBusy;
+				goto out;
+			}
 			if (hakios_gpu_space_faulted(fSpace)) {
+				IOLockUnlock(gGPULock);
+				ret = kIOReturnNotResponding;
+				goto out;
+			}
+		}
+	}
+	/* Also check after a sleep: the flip that woke us may have timed out. */
+	if (__atomic_load_n(&gGuardedFlips, __ATOMIC_ACQUIRE)) {
+		uint64_t blocked = __atomic_load_n(&gScanBlocked, __ATOMIC_ACQUIRE);
+
+		for (uint32_t i = 0; blocked && i < request->nr_bos; i++) {
+			struct gpu_buffer * b = buffer(bos[i].handle);
+
+			if (b != NULL && b->surface != NULL && fbw_reject(blocked, b->surface->sid)) {
 				IOLockUnlock(gGPULock);
 				ret = kIOReturnNotResponding;
 				goto out;

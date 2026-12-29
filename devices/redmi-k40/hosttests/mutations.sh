@@ -233,11 +233,17 @@ m lowbatt_test $F $'\thakios_var_save_on_return();' '' \
 F=iokit/Kernel/MiniFBSwap.h
 m fb_swap_test $F 'slots >= 3' 'slots >= 2' \
 	'a third surface asked for when only two slots passed the scan test'
-m fb_swap_test $F 'if (!queued' 'if (!panel || !queued' \
+m fb_swap_test $F 'if (id == panel)' 'if (!panel) return FBW_DONE; if (id == panel)' \
 	'first direct swap called done before a single flip'
-m fb_swap_test $F '(shown || past != 0)' 'true' \
+m fb_swap_test $F 'if (id == panel)' 'if (id == panel) return FBW_DONE; if (false)' \
 	'the surface on the panel can be recycled at once'
-m fb_swap_test $F 'if (timed_out ||' 'if (false ||' \
+m fb_swap_test $F 'if (timed_out)' 'if (false)' \
 	'a blocking wait has no deadline'
 m fb_swap_test $F 't->a != t->b' 'true' \
 	'three different surfaces not required to count a three-way rotation'
+m fb_swap_test $F 'else if (!fbw_has(f, id))' 'else if (!fbw_has(f, id) && id != 101)' \
+	'a cancelled swap treated as pending'
+m fb_swap_test $F 'f->queued[0] = possible;' 'f->queued[0] = 0;' \
+	'a late flip may scan a surface already let go'
+m fb_swap_test $F 'sid == (uint32_t)(blocked >> 32)' 'false' \
+	'the front surface no longer protected after a missed flip'

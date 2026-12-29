@@ -28,52 +28,123 @@ ineligible(void)
 static void
 startup(void)
 {
-	/* The old done-id check returned success for both until the first retirement. */
-	CHECK(fbw_answer(0, 101, 101, 0x80000000u, 0, false) == FBW_BUSY, "no retirement yet");
-	CHECK(fbw_answer(0, 101, 101, 0x80000001u, 0, false) == FBW_BUSY, "no latch yet");
-	CHECK(fbw_answer(101, 101, 101, 0x80000001u, 0, false) == FBW_DONE, "first latch");
-	CHECK(fbw_answer(101, 101, 101, 0x80000000u, 0, false) == FBW_BUSY, "still scanned");
+	struct fbw_flight f = {0};
+
+	fbw_queue(&f, 101, true);
+	CHECK(fbw_answer(0, &f, 101, 0x80000000u, false) == FBW_BUSY, "no retirement yet");
+	CHECK(fbw_answer(0, &f, 101, 0x80000001u, false) == FBW_BUSY, "no latch yet");
+	fbw_remove(&f, 101);
+	CHECK(fbw_answer(101, &f, 101, 0x80000001u, false) == FBW_DONE, "first latch");
+	CHECK(fbw_answer(101, &f, 101, 0x80000000u, false) == FBW_BUSY, "still scanned");
 }
 
 static void
 retirement(void)
 {
-	/* When the next frame is queued, neither surface may be recycled yet. */
-	CHECK(fbw_answer(101, 102, 102, FBW_NOWAIT, 0, false) == FBW_BUSY, "queued");
-	CHECK(fbw_answer(101, 102, 101, FBW_NOWAIT, 0, false) == FBW_BUSY, "front");
-	CHECK(fbw_answer(101, 102, 101, FBW_NOWAIT | FBW_SHOWN, 0, false) == FBW_DONE, "front is shown");
-	CHECK(fbw_answer(101, 102, 100, FBW_NOWAIT, 0, false) == FBW_DONE, "third released");
-	CHECK(fbw_answer(102, 102, 101, FBW_NOWAIT, 0, false) == FBW_DONE, "front retired");
+	struct fbw_flight f = {0};
+
+	fbw_queue(&f, 102, true);
+	CHECK(fbw_answer(101, &f, 102, FBW_NOWAIT, false) == FBW_BUSY, "queued");
+	CHECK(fbw_answer(101, &f, 101, FBW_NOWAIT, false) == FBW_BUSY, "front");
+	CHECK(fbw_answer(101, &f, 101, FBW_NOWAIT | FBW_SHOWN, false) == FBW_DONE, "front is shown");
+	CHECK(fbw_answer(101, &f, 100, FBW_NOWAIT, false) == FBW_DONE, "third released");
+	fbw_remove(&f, 102);
+	CHECK(fbw_answer(102, &f, 101, FBW_NOWAIT, false) == FBW_DONE, "front retired");
 }
 
 static void
 blocking(void)
 {
-	CHECK(fbw_answer(40, 41, 41, 1, 0, false) == FBW_SLEEP, "wait for 41");
-	CHECK(fbw_answer(41, 41, 41, 1, 0, false) == FBW_DONE, "41 on panel");
-	CHECK(fbw_answer(41, 42, 41, 0, 0, false) == FBW_SLEEP, "wait for 42");
-	CHECK(fbw_answer(41, 42, 41, 0, 0, true) == FBW_EXPIRED, "blocking wait bounded");
-	CHECK(fbw_answer(42, 42, 41, 0, 0, true) == FBW_DONE, "latch at the deadline");
+	struct fbw_flight f = {0};
+
+	fbw_queue(&f, 41, true);
+	CHECK(fbw_answer(40, &f, 41, 1, false) == FBW_SLEEP, "wait for 41");
+	fbw_remove(&f, 41);
+	CHECK(fbw_answer(41, &f, 41, 1, false) == FBW_DONE, "41 on panel");
+	CHECK(fbw_answer(41, &f, 41, 0, false) == FBW_SLEEP, "wait for 42");
+	CHECK(fbw_answer(41, &f, 41, 0, true) == FBW_EXPIRED, "bounded wait, still not released");
+	CHECK(fbw_answer(42, &f, 41, 0, true) == FBW_DONE, "latch at the deadline");
 	CHECK(FBW_MS == 50, "50 ms total");
 }
 
 static void
 absent(void)
 {
-	CHECK(fbw_answer(98, 0, 98, FBW_NOWAIT, 0, false) == FBW_DONE, "staged");
-	CHECK(fbw_answer(98, 99, 0, FBW_NOWAIT, 0, false) == FBW_DONE, "no swap");
-	CHECK(fbw_answer(98, 99, 100, FBW_NOWAIT, 0, false) == FBW_DONE, "not submitted");
-	CHECK(fbw_answer(0, 99, 90, FBW_NOWAIT, 0, false) == FBW_DONE, "old sequence");
-	CHECK(fbw_answer(98, 99, 99, 2, 0, false) == FBW_DONE, "unknown flags");
-	CHECK(fbw_answer(98, 99, 99, FBW_NOWAIT | FBW_SHOWN, 100001, false) == FBW_EXPIRED, "late");
-	CHECK(fbw_answer(98, 99, 98, FBW_NOWAIT, 100001, false) == FBW_BUSY, "front does not age out");
+	struct fbw_flight f = {0};
+
+	fbw_queue(&f, 102, true);
+	CHECK(fbw_answer(100, &f, 0, FBW_NOWAIT, false) == FBW_DONE, "no swap");
+	CHECK(fbw_answer(100, &f, 101, FBW_NOWAIT, false) == FBW_DONE, "cancelled id in a gap");
+	CHECK(fbw_answer(100, &f, 103, FBW_NOWAIT, false) == FBW_DONE, "not submitted");
+	CHECK(fbw_answer(100, &f, 102, 2, false) == FBW_DONE, "unknown flags");
+	CHECK(fbw_answer(0, &f, 99, FBW_NOWAIT, false) == FBW_DONE, "after a staged frame");
 }
 
 static void
 wrap(void)
 {
-	CHECK(fbw_answer(0xffffffffu, 1, 1, FBW_NOWAIT | FBW_SHOWN, 0, false) == FBW_BUSY, "1 is new");
-	CHECK(fbw_answer(1, 2, 0xffffffffu, FBW_NOWAIT, 0, false) == FBW_DONE, "last retired");
+	struct fbw_flight f = {0};
+
+	fbw_queue(&f, 1, true);
+	CHECK(fbw_answer(0xffffffffu, &f, 1, FBW_NOWAIT | FBW_SHOWN, false) == FBW_BUSY, "1 is new");
+	fbw_remove(&f, 1);
+	CHECK(fbw_answer(1, &f, 0xffffffffu, FBW_NOWAIT, false) == FBW_DONE, "last retired");
+}
+
+static void
+staged(void)
+{
+	struct fbw_flight f = {0};
+	fbw_queue(&f, 102, false);
+	CHECK(fbw_answer(101, &f, 101, FBW_NOWAIT, false) == FBW_BUSY, "staging still reads the old front");
+	CHECK(fbw_answer(101, &f, 102, FBW_NOWAIT, false) == FBW_DONE, "copy itself needs no direct flip");
+	fbw_queue(&f, 103, true);
+	CHECK(fbw_answer(101, &f, 101, FBW_NOWAIT, false) == FBW_BUSY, "new request does not retire front");
+	CHECK(fbw_answer(0, &f, 101, FBW_NOWAIT, false) == FBW_DONE, "staged latch confirmed");
+	CHECK(fbw_answer(0, &f, 102, FBW_NOWAIT, false) == FBW_DONE, "staged id stays retired");
+	CHECK(fbw_answer(0, &f, 103, FBW_NOWAIT, false) == FBW_BUSY, "new direct still pending");
+}
+
+static void
+fallback(void)
+{
+	struct fbw_flight f = {0};
+	fbw_queue(&f, 90, true);
+	fbw_queue(&f, 92, true);
+	fbw_queue(&f, 93, true);
+	CHECK(fbw_has(&f, 90) && fbw_has(&f, 92) && fbw_has(&f, 93), "one early return and two queued");
+	fbw_remove(&f, 90);
+	CHECK(fbw_answer(89, &f, 89, FBW_NOWAIT, false) == FBW_BUSY, "direct fell back, old front held");
+	CHECK(fbw_answer(89, &f, 90, FBW_NOWAIT, false) == FBW_DONE, "fallback copy");
+	CHECK(fbw_has(&f, 92) && fbw_has(&f, 93), "still queued");
+}
+
+static void
+direct_missed(void)
+{
+	struct fbw_flight f = {0};
+	fbw_queue(&f, 102, true);
+	fbw_queue(&f, 103, true);
+	fbw_failed(&f, 102);
+	CHECK(fbw_answer(101, &f, 101, 0, false) == FBW_BUSY, "old frame still protected");
+	CHECK(fbw_answer(101, &f, 102, 1, false) == FBW_BUSY, "possible latch not confirmed");
+	CHECK(fbw_answer(101, &f, 102, 0, false) == FBW_BUSY, "candidate cannot be reused");
+	CHECK(fbw_answer(101, &f, 103, 0, false) == FBW_DONE, "later dropped frame");
+	fbw_queue(&f, 104, true);
+	CHECK(!fbw_has(&f, 104), "no more attempts");
+	uint64_t blocked = (7ull << 32) | 11;
+	CHECK(fbw_reject(blocked, 7) && fbw_reject(blocked, 11) && !fbw_reject(blocked, 8), "both possible sources");
+}
+
+static void
+staged_missed(void)
+{
+	struct fbw_flight f = {0};
+	fbw_queue(&f, 102, false);
+	fbw_failed(&f, 0);
+	CHECK(fbw_answer(101, &f, 101, 0, false) == FBW_BUSY, "fallback latch failed, old front held");
+	CHECK(fbw_answer(101, &f, 102, 0, false) == FBW_DONE, "staged request");
+	CHECK(fbw_reject(7ull << 32, 7) && !fbw_reject(7ull << 32, 0), "staged guard");
 }
 
 static void
@@ -95,5 +166,9 @@ static const struct fake_scenario scenarios[] = {
 	{ "absent", absent },
 	{ "wrap", wrap },
 	{ "turns", turns },
+	{ "staged", staged },
+	{ "fallback", fallback },
+	{ "direct_missed", direct_missed },
+	{ "staged_missed", staged_missed },
 };
 FAKE_MAIN(scenarios)
