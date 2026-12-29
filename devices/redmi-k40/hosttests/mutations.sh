@@ -229,3 +229,15 @@ m lowbatt_test $F 'lowbatt_force_s = value;' '' \
 	'lowbatt_force_s= ignored'
 m lowbatt_test $F $'\thakios_var_save_on_return();' '' \
 	'the way out forced without the data volume synced'
+
+F=iokit/Kernel/MiniFBSwap.h
+m fb_swap_test $F 'slots >= 3' 'slots >= 2' \
+	'a third surface asked for when only two slots passed the scan test'
+m fb_swap_test $F 'if (!queued' 'if (!panel || !queued' \
+	'first direct swap called done before a single flip'
+m fb_swap_test $F '(shown || past != 0)' 'true' \
+	'the surface on the panel can be recycled at once'
+m fb_swap_test $F 'if (timed_out ||' 'if (false ||' \
+	'a blocking wait has no deadline'
+m fb_swap_test $F 't->a != t->b' 'true' \
+	'three different surfaces not required to count a three-way rotation'

@@ -38,6 +38,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include <IOKit/IOBufferMemoryDescriptor.h>
 
 #include "MiniIOSurface.h"
+#include "MiniFBSwap.h"
 #include "MiniFBCompose.h"      /* blend(), sample_at(), pixel_over(), and fb_compose's rows (2026-12-21) */
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
@@ -363,6 +364,12 @@ public:
 	 * queued swaps' bottom surface was marked in use at SwapEnd (dropped once its flip is issued); how many were over at
 	 * once / still waited for */
 	uint32_t        fPanelSid, fPanelSwap;
+	/* fb_swap_wait=2. The query and presentation share fSwapLock. Only the presenter counts turns. */
+	uint32_t        fWaitSlots, fWaitQueued, fWaitSleepers;
+	bool            fWaitActive;
+	uint32_t        fWaitShown, fWaitRetire, fWaitExpired;
+	struct fbw_turns fWaitTurns;
+	bool waitForFlip(uint32_t id, uint32_t flags);
 	bool            fAsyncMarked[SWAP_QUEUE];
 	uint32_t        fStatAsync, fStatAsyncNot;
 	uint32_t        fStatAsyncFreed;        /* (fb_swap_async=2) guards given up as the panel had been sent the surface */
@@ -679,6 +686,7 @@ IOMobileFramebuffer::aliothFlipStart(void)
 		fFlipFront = 0;
 		fComposeBase = fFlipBase[0];
 		MiniIOSurfaceSetScanout(fWidth, fHeight, kSlotsPhys, kSlotBytes, 2);
+		fWaitSlots = 2;
 		aliothMoreSlots();
 	}
 	return true;
@@ -736,6 +744,7 @@ IOMobileFramebuffer::aliothMoreSlots(void)
 			__asm__ volatile ("dsb sy" ::: "memory");
 			MiniIOSurfaceAddScanoutSlot(phys);
 			good++;
+			fWaitSlots++;
 		}
 	}
 	hakios_tl("alioth scan: %u slots for CoreAnimation's surfaces (%u of the loader's %u)\n", 2 + good, good, more);
@@ -1110,6 +1119,41 @@ swapPending(uint32_t id)
 	       (int32_t) (made - id) >= 0;
 }
 
+/*
+ * fb_swap_wait=2, only for direct asynchronous frames on a measured fast panel.
+ * SwapWait may distinguish "shown" from "no longer scanned". Do not use
+ * gSwapDoneID here: before the first retirement it is zero and on a dropped
+ * request it can advance past a live frame. Only a confirmed flip counts.
+ * Nonblocking callers never sleep. A blocking query releases fSwapLock
+ * while it waits and uses one deadline even if several flips arrive.
+ */
+bool
+IOMobileFramebuffer::waitForFlip(uint32_t id, uint32_t flags)
+{
+	AbsoluteTime deadline = 0;
+	bool sleeping = false, timedOut = false;
+	enum fbw_reply result = FBW_DONE;
+
+	IOLockLock(fSwapLock);
+	while (fWaitActive && alioth_panel_rate() == 120) {
+		uint64_t age = flags & FBW_SHOWN ? micros(mach_absolute_time() - fSwapTime) : 0;
+
+		result = fbw_answer(fPanelSwap, fWaitQueued, id, flags, age, timedOut);
+		if (result != FBW_SLEEP) break;
+		if (!sleeping) {
+			clock_interval_to_deadline(FBW_MS, kMillisecondScale, &deadline);
+			sleeping = true;
+		}
+		fWaitSleepers++;
+		timedOut = IOLockSleepDeadline(fSwapLock, &fPanelSwap, deadline, THREAD_UNINT) == THREAD_TIMED_OUT;
+		fWaitSleepers--;
+	}
+	IOLockUnlock(fSwapLock);
+	__atomic_add_fetch(flags & FBW_SHOWN ? &fWaitShown : &fWaitRetire, 1, __ATOMIC_RELAXED);
+	if (result == FBW_EXPIRED) __atomic_add_fetch(&fWaitExpired, 1, __ATOMIC_RELAXED);
+	return result == FBW_BUSY;
+}
+
 bool
 IOMobileFramebuffer::swapEarly(uint32_t sid)
 {
@@ -1296,6 +1340,12 @@ IOMobileFramebuffer::start(IOService * provider)
 				hakios_tl("display: command-mode staging buffer: %llu bytes\n", bytes);
 			} else hakios_tl("display: no staging buffer; command-mode presentation remains unsynchronized\n");
 		}
+	}
+	if (gSwapWaitTruth == 2) {
+		fWaitActive = fbw_enabled(gSwapWaitTruth, gSwapAsync, fFlip && fDirect, fWaitSlots,
+		    fWidth, fHeight, alioth_panel_rate(), refreshHz(), gTENs);
+		IOLog("MiniIOMobileFramebuffer: fb_swap_wait=2 active=%u slots=%u size=%ux%u rate=%u published=%u TE=%llu ns async=%u\n",
+		    fWaitActive, fWaitSlots, fWidth, fHeight, alioth_panel_rate(), refreshHz(), gTENs, gSwapAsync);
 	}
 	publishModes();
 	{
@@ -2009,6 +2059,10 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	 */
 	bool async = gSwapAsync != 0 && likelyDirect(fSwap[slot], fSwapSurfaces[slot]);
 
+	if (fWaitActive) {
+		fWaitQueued = async ? swapWord(swap, SWAP_ID) : 0;
+		if (!async && fWaitSleepers) IOLockWakeup(fSwapLock, &fPanelSwap, false);
+	}
 	fAsyncMarked[slot] = async;
 	if (async) {
 		MiniIOSurfaceUse(fSwapSurfaces[slot][0], 1);
@@ -2278,7 +2332,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fStatAsyncFreed++;
 		}
 		shown = mach_absolute_time();
-		if (alioth_flip_wait(40000)) {
+		bool latched = alioth_flip_wait(40000);
+		if (latched) {
 			uint64_t taken = mach_absolute_time();
 
 			fFlipFlips++;
@@ -2302,8 +2357,16 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			IOLockLock(fSwapLock);
 			fPanelSid = direct->sid;
 			fPanelSwap = fDirectHeldID;
+			if (fWaitActive) {
+				if (!latched) fWaitActive = false;
+				fbw_note(&fWaitTurns, latched ? direct->sid : 0);
+				if (fWaitSleepers) IOLockWakeup(fSwapLock, &fPanelSwap, false);
+			}
 			hakios_gpu_scan_guard(__atomic_load_n(&gSwapMadeID, __ATOMIC_ACQUIRE) != fPanelSwap ? fPanelSid : 0);
 			IOLockUnlock(fSwapLock);
+			if (!latched && gSwapWaitTruth == 2) {
+				IOLog("MiniIOMobileFramebuffer: fb-wait2: unconfirmed flip, active=0\n");
+			}
 		}
 		/* the frames' surfaces, here too: how many CoreAnimation turns (fb_swap_wait) */
 		for (unsigned i = 0; i < 8; i++) {
@@ -2319,6 +2382,14 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fStatDirect++;
 		bzero(fJobChunks, sizeof(fJobChunks));
 		bzero(fJobStartUs, sizeof(fJobStartUs));
+	}
+	if (fWaitActive && direct == NULL) {
+		/* A likely direct swap may still take the staged road. Do not cancel a newer swap. */
+		IOLockLock(fSwapLock);
+		if (fWaitQueued == swapWord(swap, SWAP_ID)) fWaitQueued = 0;
+		fbw_note(&fWaitTurns, 0);
+		if (fWaitSleepers) IOLockWakeup(fSwapLock, &fPanelSwap, false);
+		IOLockUnlock(fSwapLock);
 	}
 	if (gSwapAsync != 0 && direct == NULL && fPanelSid != 0) {
 		/* (fb_swap_async) a frame drawn here: no surface of CoreAnimation's is on the panel, none is guarded */
@@ -2592,6 +2663,14 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			uint32_t asked = __atomic_exchange_n(&gStatSwapWaitAsked, 0, __ATOMIC_RELAXED);
 			uint32_t busy = __atomic_exchange_n(&gStatSwapWaitBusy, 0, __ATOMIC_RELAXED);
 
+			if (gSwapWaitTruth == 2) {
+				IOLog("MiniIOMobileFramebuffer: fb-wait2: active=%u shown=%u retire=%u busy=%u expired=%u "
+				    "flips=%u aba=%u abca=%u\n", fWaitActive,
+				    __atomic_exchange_n(&fWaitShown, 0, __ATOMIC_RELAXED),
+				    __atomic_exchange_n(&fWaitRetire, 0, __ATOMIC_RELAXED), busy,
+				    __atomic_exchange_n(&fWaitExpired, 0, __ATOMIC_RELAXED), fWaitTurns.frames, fWaitTurns.aba, fWaitTurns.abca);
+				fWaitTurns.frames = fWaitTurns.aba = fWaitTurns.abca = 0;
+			}
 			hakios_tl("display: %u swaps over as their flip was issued (fb_swap_early=%u); %u frames came in the surface that "
 			    "was on the panel then; SwapWait asked %u times, %u busy (fb_swap_wait=%u); surfaces %u %u %u %u %u\n",
 			    fStatEarly, gSwapEarly, fStatEarlyRisk, asked, busy, gSwapWaitTruth, fStatSurfaces[0], fStatSurfaces[1],
@@ -3330,7 +3409,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 
 	case kFBMethodSwapWait:                         /* {swap, flags, timeout}: is that swap done? (fb_swap_wait; else: yes, at once) */
 	{
-		bool busy = args->scalarInputCount > 0 && swapPending((uint32_t) in[0]);
+		bool busy = gSwapWaitTruth == 2 ?
+		    args->scalarInputCount >= 2 && fOwner->waitForFlip((uint32_t) in[0], (uint32_t) in[1]) :
+		    args->scalarInputCount > 0 && swapPending((uint32_t) in[0]);
 
 		if (gTouchLat) {
 			hakios_tl("tl: w %llu %#llx %#llx at %llu%s\n", args->scalarInputCount > 0 ? in[0] : 0,
