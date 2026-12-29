@@ -103,6 +103,7 @@
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <limits.h>
 
 #include "alioth_drawable.h"
 #include "pvrtc.h"                  /* (the K40's) PVRTC decoded for an Adreno, as the GL library does */
@@ -844,7 +845,7 @@ static uint64_t alioth_work_counts[2];
 static uint64_t alioth_work_zeroed;
 /* (2026-12-09, W10 P0.3) metal_nocopy=1's mirrors in the window: [0] buffers and [1] textures made mirrors, [2] fills of
  * a GPU copy from the caller's memory and [3] their bytes, [4] copies back and [5] their bytes */
-static uint64_t alioth_mirror_counts[6];
+static uint64_t alioth_mirror_counts[8];
 /* (2026-12-09, W10 P0.3) what the library bound (rwa_device_bind_counts; looked up, not required), its RWA_BC_* as
  * air_metal.h has them */
 static unsigned (*alioth_bind_counts)(struct rwa_device *, uint64_t *, unsigned);
@@ -887,7 +888,7 @@ alioth_ca_count(unsigned which, uint64_t n)
 	}
 }
 
-/* (2026-12-09, W10 P0.3) a mirror's copy counted: `which` 2 a fill from the caller's memory, 4 a copy back */
+/* (2026-12-09, W10 P0.3) a mirror's copy counted: `which` 2 a fill from the caller's memory, 4 a copy back, 6 an upload saved */
 static int alioth_work_lazy(void);      /* (W10 P2a, with the work pool) */
 
 static void
@@ -1432,15 +1433,19 @@ alioth_stats_commit(void)
 		    alioth_work_lazy() == 1 ? ", up to their counts at recycle: metal_work_lazy=1" :
 		    alioth_work_lazy() == 2 ? ", at recycle and whole when checked: metal_work_lazy=2" : "");
 	}
-	uint64_t mc[6];
+	uint64_t mc[8];
 
-	for (unsigned i = 0; i < 6; i++) {
+	for (unsigned i = 0; i < 8; i++) {
 		mc[i] = __atomic_exchange_n(&alioth_mirror_counts[i], 0, __ATOMIC_RELAXED);
 	}
 	if (mc[0] + mc[1] + mc[2] + mc[4] != 0) {
 		rw_print("stats: nocopy: %llu buffers and %llu textures made mirrors; %llu fills from the caller's memory "
 		    "(%.1f KB), %llu copies back (%.1f KB)\n", (unsigned long long)mc[0], (unsigned long long)mc[1],
 		    (unsigned long long)mc[2], mc[3] / 1024.0, (unsigned long long)mc[4], mc[5] / 1024.0);
+	}
+	if (mc[6] != 0) {
+		rw_print("stats: nocopy overwrite: %llu uploads saved (%llu bytes)\n",
+		    (unsigned long long)mc[6], (unsigned long long)mc[7]);
 	}
 	uint64_t bc[BC_N] = { 0 };
 
@@ -5751,6 +5756,7 @@ alioth_keep_release(struct alioth_keep *k)
 	void *_caller;
 	void (^_callerFree)(void *, NSUInteger);
 	BOOL _managed;
+	BOOL _mirrorSkippedUpload;
 	NSUInteger _dirtyFrom, _dirtyTo;
 	uint64_t _mirrorSerial[2];
 	CFMutableSetRef _mirrorTextures;
@@ -5768,6 +5774,7 @@ alioth_keep_release(struct alioth_keep *k)
 - (void *)aliothGPUContents;    /* the memory the GPU reads: _contents, a mirror's GPU copy too */
 - (void)aliothMirrorAdd:(id)texture;
 - (void)aliothMirrorRemove:(id)texture;
+- (BOOL)aliothOverwriteMirror:(AliothMetalBlit *)blit;
 - (void)aliothMirrorSettleTextures;     /* under alioth_mirror_lock: the textures over it copied back if they must be */
 /* (W10 P7.1, metal_honest_caps=1) made from this heap: -heap answers it, and its bytes go back to it at -dealloc */
 - (void)aliothSetHeap:(id)heap bytes:(uint64_t)bytes;
@@ -5930,6 +5937,23 @@ alioth_try_retain(id m)
 	return [m _tryRetain];
 }
 
+static BOOL alioth_blit_overwrite;
+
+static BOOL
+alioth_overwrite_option(const char *args)
+{
+	const char name[] = "metal_blit_overwrite=";
+	const size_t n = sizeof(name) - 1;
+
+	for (const char *at = args; *at; at += strcspn(at, " ")) {
+		at += strspn(at, " ");
+		if (!strncmp(at, name, n)) {
+			return at[n] == '1' && (at[n + 1] == ' ' || !at[n + 1]);
+		}
+	}
+	return NO;
+}
+
 static BOOL
 alioth_nocopy_on(void)
 {
@@ -5946,6 +5970,10 @@ alioth_nocopy_on(void)
 			args[0] = '\0';
 		(void)at;
 		if (!bootarg_off(args, "metal_nocopy")) {
+			alioth_blit_overwrite = alioth_overwrite_option(args);
+			if (alioth_blit_overwrite) {
+				rw_print("metal_blit_overwrite=1: checking single full buffer blits\n");
+			}
 			on = YES;
 			rw_print("metal_nocopy=1: -newBufferWithBytesNoCopy: and textures over its buffers or over "
 			         "-newTextureWithBytesNoCopy:'s pages are served as mirrors (the GPU's copy filled before each "
@@ -8727,10 +8755,50 @@ alioth_rwa_buffer(id b)
 
 - (uint64_t *)aliothMirrorSerials { return _mirrorSerial; }
 
+/*
+ * A single fill or copy, replacing a shared mirror in full. Enqueue it under the mirror lock, after
+ * settling old writers and before publishing the new serial. Otherwise another queue could copy
+ * back an uninitialised allocation in that gap. A declined blit has queued nothing (rwa_buffer_fill
+ * and rwa_buffer_copy check their ranges first): fall back to the usual upload and runBlit path.
+ */
+- (BOOL)aliothOverwriteMirror:(AliothMetalBlit *)b
+{
+	char why[256] = { 0 };
+
+	if (b->destination != self || b->destinationOffset || !_length || b->length != _length ||
+	    _length > INT_MAX || !_caller || !_contents || _caller == _contents || _managed || !_mesa || !mesa.buffer_wait ||
+	    !_mirrorTextures || CFSetGetCount(_mirrorTextures) != 0) {
+		return NO;
+	}
+	if (b->kind == ALIOTH_BLIT_FILL && !b->source && mesa.buffer_fill) {
+		if (mesa.buffer_fill(_mesa, 0, _length, b->value, why, sizeof(why)) != 0) {
+			return NO;
+		}
+	} else if (b->kind == ALIOTH_BLIT_BUFFER_TO_BUFFER && mesa.buffer_copy &&
+	    object_getClass(b->source) == [AliothMetalBuffer class]) {
+		AliothMetalBuffer *src = b->source;
+		if (src == self || src->_caller || src->_contents == _caller || !src->_mesa || src->_mesa == _mesa ||
+		    src->_owner != _owner || b->sourceOffset > INT_MAX - _length ||
+		    b->sourceOffset > src->_length || _length > src->_length - b->sourceOffset ||
+		    mesa.buffer_copy(_mesa, 0, src->_mesa, b->sourceOffset, _length, why, sizeof(why)) != 0) {
+			return NO;
+		}
+	} else {
+		return NO;
+	}
+	_mirrorSkippedUpload = YES;
+	alioth_stat(ST_BLIT_GPU, alioth_stat_now());
+	alioth_mirror_count(6, _length);
+	RW_ONCE("metal_blit_overwrite: full %s accepted, %lu bytes of upload saved\n",
+	    b->kind == ALIOTH_BLIT_FILL ? "fill" : "copy", (unsigned long)_length);
+	return YES;
+}
+
 /* (under alioth_mirror_lock) the caller's bytes into the GPU's copy: all of them (shared storage: the processor may have
  * written any), or a managed buffer's named range */
 - (void)aliothMirrorUpload
 {
+	_mirrorSkippedUpload = NO;
 	if (_caller == NULL) {
 		return;
 	}
@@ -8757,6 +8825,10 @@ alioth_rwa_buffer(id b)
 		return;
 	}
 	if (wait && mesa.buffer_wait != NULL && mesa.buffer_wait(_mesa, 0, why, sizeof(why)) != 0) {
+		if (_mirrorSkippedUpload) {
+			RW_AGAIN("metal_blit_overwrite: wait failed, leaving caller bytes alone\n");
+			return;
+		}
 		RW_AGAIN("metal_nocopy: a no-copy buffer's GPU writes could not be waited for (%s); copied back as they are\n",
 			 why);
 	}
@@ -12007,6 +12079,7 @@ static int alioth_ca_metal_drill_fired;
 	int *_mirrorFamily;
 	unsigned char *_mirrorState;
 	BOOL _mirrorSync, _mirrorStepping;
+	BOOL _mirrorBlitDone;
 }
 
 - (unsigned)aliothNextPass
@@ -13294,8 +13367,16 @@ enum { ALIOTH_MS_DIRTY = 1, ALIOTH_MS_STALE = 2, ALIOTH_MS_GIVEN = 4, ALIOTH_MS_
 	for (unsigned i = 0; i < _mirrorCount; i++) {
 		alioth_mirror_settle(_mirrorUses[i]);
 	}
+	if (alioth_blit_overwrite && _mirrorCount == 1 && _mirrorWrites[0] && !_mirrorSync &&
+	    [_work count] == 1 && object_getClass(_mirrorUses[0]) == [AliothMetalBuffer class]) {
+		id item = [_work objectAtIndex:0];
+
+		if (object_getClass(item) == [AliothMetalBlit class]) {
+			_mirrorBlitDone = [(AliothMetalBuffer *)_mirrorUses[0] aliothOverwriteMirror:item];
+		}
+	}
 	/* (buffers before the textures over them: where both cover the same bytes, the texture's are filled last) */
-	for (unsigned pass = 0; pass < 2; pass++) {
+	for (unsigned pass = 0; !_mirrorBlitDone && pass < 2; pass++) {
 		for (unsigned i = 0; i < _mirrorCount; i++) {
 			if ([_mirrorUses[i] isKindOfClass:[AliothMetalBuffer class]] == (pass == 0)) {
 				[_mirrorUses[i] aliothMirrorUpload];
@@ -13516,7 +13597,7 @@ alioth_strict(void)
 			continue;
 		}
 		if ([item isKindOfClass:[AliothMetalBlit class]]) {
-			if (![self runBlit:item why:why size:sizeof(why)]) {
+			if (!_mirrorBlitDone && ![self runBlit:item why:why size:sizeof(why)]) {
 				rw_print("the blit failed: %s\n", why);
 				if ([self aliothSkipRefused:item why:why]) {
 					continue;
