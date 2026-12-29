@@ -144,6 +144,19 @@ int main(void) {
     DENY(s._owner, 2); DENY(b.source, &d); DENY(b.source, NULL);
     DENY(s._mesa, gpu); DENY(s._mesa, NULL); DENY(s._caller, caller);
     DENY(s._contents, caller); DENY(d._mesa, NULL);
+    /* The caller spans [96,160). A 96-byte source may abut either end. */
+    unsigned char mappings[256] = {0};
+    d._caller = mappings + 96;
+    DENY(s._contents, mappings + 1);       /* source ends one byte inside */
+    DENY(s._contents, mappings + 159);     /* source starts one byte inside */
+    DENY(s._contents, NULL);
+    s._contents = mappings;
+    DENY(s._length, SIZE_MAX);
+    CHECK(TRY); checked++;
+    s._contents = mappings + 160;
+    CHECK(TRY); checked++;
+    s._contents = from;
+    d._caller = caller;
     DENY(views, 1); DENY(d._mirrorTextures, NULL);
     DENY(b.destination, &s); DENY(b.destinationOffset, 1);
     DENY(b.sourceOffset, 33); DENY(b.sourceOffset, SIZE_MAX);

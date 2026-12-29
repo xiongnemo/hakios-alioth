@@ -8777,7 +8777,12 @@ alioth_rwa_buffer(id b)
 	} else if (b->kind == ALIOTH_BLIT_BUFFER_TO_BUFFER && mesa.buffer_copy &&
 	    object_getClass(b->source) == [AliothMetalBuffer class]) {
 		AliothMetalBuffer *src = b->source;
-		if (src == self || src->_caller || src->_contents == _caller || !src->_mesa || src->_mesa == _mesa ||
+		const uintptr_t from = (uintptr_t)src->_contents, caller = (uintptr_t)_caller;
+
+		/* The caller can point inside the source. Check both whole mappings by distance
+		 * so adjacent ranges pass and neither end address can wrap. */
+		if (src == self || src->_caller || !from || !src->_mesa || src->_mesa == _mesa ||
+		    (from < caller ? caller - from < src->_length : from - caller < _length) ||
 		    src->_owner != _owner || b->sourceOffset > INT_MAX - _length ||
 		    b->sourceOffset > src->_length || _length > src->_length - b->sourceOffset ||
 		    mesa.buffer_copy(_mesa, 0, src->_mesa, b->sourceOffset, _length, why, sizeof(why)) != 0) {
