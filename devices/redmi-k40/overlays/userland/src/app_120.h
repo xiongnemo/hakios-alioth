@@ -23,14 +23,15 @@ app120_mode(const char *args)
 	return mode;
 }
 
-/* A bundle's own executable, including a nested .appex. Avoid helpers inside it,
- * the system image and Apple's applications installed in a container. */
+/* Match the UI library's .app/.appex directory suffixes in the image and
+ * installed bundles, including nested UI. Exclude Apple identifiers in either. */
 static bool
 app120_target(const char *path, bool apple)
 {
 	if (apple || !path) return false;
 	if (!strncmp(path, "/private/", 9)) path += 8;
-	if (strncmp(path, "/var/containers/Bundle/Application/", 35) &&
+	if (strncmp(path, "/Applications/", 14) &&
+	    strncmp(path, "/var/containers/Bundle/Application/", 35) &&
 	    strncmp(path, "/var/mobile/Containers/Bundle/Application/", 42)) return false;
 	const char *end = strrchr(path, '/');
 	return end && end[1] && (!memcmp(end - 4, ".app", 4) || !memcmp(end - 6, ".appex", 6));
@@ -58,6 +59,30 @@ static int
 app120_read(dispatch_once_t *once)
 {
 	return __atomic_load_n(once, __ATOMIC_ACQUIRE) == -1L ? ((uint8_t *)once)[8] : -1;
+}
+
+/* Observe published data only. The APT flag and its once token are not
+ * adjacent. Never call into an image by treating an address as an IMP. */
+static int
+app120_flag(uintptr_t start, size_t n, uintptr_t token, uintptr_t value)
+{
+	if (!start || token < start || value < start || n < sizeof(dispatch_once_t) ||
+	    token - start > n - sizeof(dispatch_once_t) || value - start >= n ||
+	    token % _Alignof(dispatch_once_t)) return -1;
+	if (__atomic_load_n((dispatch_once_t *)token, __ATOMIC_ACQUIRE) != -1L) return -1;
+	return *(const uint8_t *)value != 0;
+}
+
+static int
+app120_prefers(int apt, int phone)
+{
+	return apt == 1 ? phone : apt;
+}
+
+static int
+app120_disable(uint32_t sdk, int cached)
+{
+	return sdk >= 0xb0000 || cached == 1 ? 1 : sdk ? cached : -1;
 }
 
 static unsigned

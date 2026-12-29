@@ -1515,6 +1515,28 @@ app120_key(CFDictionaryRef info, CFStringRef key)
 	return -2;
 }
 
+static uint32_t
+app120_sdk(void)
+{
+	const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(0);
+	if (!mh || mh->magic != MH_MAGIC_64 || mh->filetype != MH_EXECUTE) return 0;
+	const uint8_t *p = (const uint8_t *)(mh + 1);
+	size_t left = mh->sizeofcmds;
+	for (uint32_t i = 0; i < mh->ncmds && left >= sizeof(struct load_command); i++) {
+		const struct load_command *lc = (const struct load_command *)p;
+		if (lc->cmdsize > left || lc->cmdsize < sizeof(*lc)) break;
+		if (lc->cmd == LC_BUILD_VERSION && lc->cmdsize >= sizeof(struct build_version_command)) {
+			const struct build_version_command *v = (const struct build_version_command *)p;
+			if (v->platform == PLATFORM_IOS) return v->sdk;
+		}
+		if (lc->cmd == LC_VERSION_MIN_IPHONEOS && lc->cmdsize >= sizeof(struct version_min_command))
+			return ((const struct version_min_command *)p)->sdk;
+		p += lc->cmdsize;
+		left -= lc->cmdsize;
+	}
+	return 0;
+}
+
 static void
 app120_image(const struct mach_header *image, intptr_t slide)
 {
@@ -1548,24 +1570,28 @@ app120_image(const struct mach_header *image, intptr_t slide)
 	unsigned primed = app120_apply(app120_requested, base);
 
 	/* The main thread gets here after initialization, outside dyld's callback.
-	 * Use QuartzCore's own two queries, including the SDK and APT conditions.
-	 * A screen maximum is a capability, not a count of frames delivered. */
+	 * Read the SDK and already-published flags without running the private
+	 * functions, whose addresses would also be unsigned pointers on arm64e. */
 	dispatch_async(dispatch_get_main_queue(), ^{
 		CFBundleRef bundle = CFBundleGetMainBundle();
 		CFDictionaryRef info = bundle ? CFBundleGetInfoDictionary(bundle) : NULL;
-		bool (*disable)(void) = (bool (*)(void))(0x18831f23cUL + slide);
-		bool (*apt60)(void) = (bool (*)(void))(0x1884c31a0UL + slide);
-		int minDisabled = disable(), prefers = apt60();
 		Class screen = objc_getClass("UIScreen");
 		SEL main = sel_registerName("mainScreen"), fps = sel_registerName("maximumFramesPerSecond");
 		id display = screen && class_getClassMethod(screen, main) ?
 		    ((id (*)(Class, SEL))objc_msgSend)(screen, main) : nil;
 		long max = display && class_getInstanceMethod(object_getClass(display), fps) ?
 		    ((long (*)(id, SEL))objc_msgSend)(display, fps) : -1;
-		say("app-120: mode=%u keys=%d/%d cached=%d/%d->%d/%d primed=%u disable=%d apt60=%d max=%ld\n",
+		uint32_t sdk = app120_sdk();
+		unsigned long dirtyLen = 0, dataLen = 0;
+		uintptr_t dirty = (uintptr_t)getsectiondata(mh, "__DATA_DIRTY", "__bss", &dirtyLen);
+		uintptr_t regular = (uintptr_t)getsectiondata(mh, "__DATA", "__data", &dataLen);
+		int apt = app120_flag(dirty, dirtyLen, 0x1e1f6afc0UL + slide, 0x1e1f6a1a8UL + slide);
+		int isPhone = app120_flag(regular, dataLen, 0x1dcf3c550UL + slide, 0x1dcf3c558UL + slide);
+		int after = app120_read(base), afterPhone = app120_read(phone);
+		say("app-120: mode=%u keys=%d/%d cached=%d/%d->%d/%d primed=%u sdk=%#x disable=%d apt60=%d max=%ld\n",
 		    app120_requested, app120_key(info, CFSTR("CADisableMinimumFrameDuration")),
 		    app120_key(info, CFSTR("CADisableMinimumFrameDurationOnPhone")), before, beforePhone,
-		    app120_read(base), app120_read(phone), primed, minDisabled, prefers, max);
+		    after, afterPhone, primed, sdk, app120_disable(sdk, after), app120_prefers(apt, isPhone), max);
 	});
 }
 
@@ -1577,10 +1603,11 @@ app120_init(void)
 	uint32_t size = sizeof(path);
 	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) return;
 	app120_requested = app120_mode(args);
-	if (!app120_requested || _NSGetExecutablePath(path, &size)) return;
+	if (!app120_requested || _NSGetExecutablePath(path, &size) || !app120_target(path, false)) return;
 	CFBundleRef bundle = CFBundleGetMainBundle();
 	CFStringRef name = bundle ? CFBundleGetIdentifier(bundle) : NULL;
-	if (!name || !app120_target(path, CFStringHasPrefix(name, CFSTR("com.apple.")))) return;
+	if (!name || CFGetTypeID(name) != CFStringGetTypeID() || !CFStringGetLength(name) ||
+	    !app120_target(path, CFStringHasPrefix(name, CFSTR("com.apple.")))) return;
 	_dyld_register_func_for_add_image(app120_image);
 }
 
