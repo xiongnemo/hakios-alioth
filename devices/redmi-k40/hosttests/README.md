@@ -65,3 +65,17 @@ and see it fail. A scenario that no break of its code makes fail checks nothing.
 - The low-battery shutdown past its own file: `hakios.battery.c` handing its readings over, the kernel's
   `reboot_kernel()` (processes, sync, unmount) and `loader_return()`'s power off (`loader_return_power_off()`): only
   read. What the firmware does with SYSTEM_OFF on this phone (a power off, or a restart) only the phone can say.
+
+## K40 Metal fragment wave size
+
+With a Mesa 25.0.7 host build that includes Freedreno and its original archive, run
+
+    python3 -IB devices/redmi-k40/hosttests/metal_fs_wave_test.py BUILD_DIR mesa-25.0.7.tar.xz
+
+The test applies the Metal patches to temporary copies of the affected units and builds
+the actual fd6 SP and HLSQ writers with and without fd6-wave.patch. BO identities and
+private storage are fixed and the test supplies no immediate data. It checks the boot
+parser and subgroup exclusions, then compares every emitted word including preloads,
+private-memory registers, vertex and compute state. Only SP_FS_CTRL_REG0 bit 20 and
+HLSQ_FS_CNTL_0 bit 0 may differ, together and only for selected A650 fragment programs.
+This is a separate host test because it needs Mesa's generated headers and libraries.

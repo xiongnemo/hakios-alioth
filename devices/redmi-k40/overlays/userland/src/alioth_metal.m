@@ -3543,6 +3543,33 @@ alioth_fd_trace_line(const char *line)
 	rw_print("fd: %s\n", line);
 }
 
+/* Same selection as metal_fs_wave on 27. Ambiguous or malformed
+ * settings keep the compiler's choice. */
+static unsigned
+alioth_fs_wave_arg(const char *args)
+{
+	const char key[] = "metal_fd_fs_wave";
+	const char *space = " \t\r\n";
+	bool seen = false;
+	unsigned value = 0;
+	for (const char *p = args; p && *p;) {
+		p += strspn(p, space);
+		size_t n = strcspn(p, space), k = sizeof(key) - 1;
+		if (n >= k && !memcmp(p, key, k) && (n == k || p[k] == '=')) {
+			if (seen || n <= k + 1 || n > k + 6 || (n > k + 2 && p[k+1] == '0'))
+				return 0;
+			seen = true;
+			for (size_t i = k + 1; i < n; i++) {
+				if (p[i] < '0' || p[i] > '9')
+					return 0;
+				value = value * 10 + (unsigned)(p[i] - '0');
+			}
+		}
+		p += n;
+	}
+	return value;
+}
+
 /* metal_fd_sync_prog=0 disables the default wait. Accept only a whole decimal
  * token, so a malformed threshold cannot silently weaken the default. */
 static void
@@ -4154,6 +4181,15 @@ mesa_available(void)
 		 * minutes without a hang, where it hung 1-5 times in 30 minutes, at the same frame rate. metal_fd_sync_prog=0
 		 * (HAKIOS_FD_SYNC_PROG=0): no wait, as before */
 		alioth_sync_prog_arg(args);
+		const unsigned fsWave = alioth_fs_wave_arg(args);
+		if (fsWave && !getenv("HAKIOS_FD_FS_WAVE")) {
+			char value[8];
+			snprintf(value, sizeof(value), "%u", fsWave);
+			if (!setenv("HAKIOS_FD_FS_WAVE", value, 0)) {
+				setenv("MESA_LOG_FILE", "/dev/console", 0);
+				rw_print("metal_fd_fs_wave=%u: request A650 fragment waves of 64\n", fsWave);
+			}
+		}
 		/* (2026-12-24) boot-arg metal_vs_end_nops=N (off, 1-256): N nops before every vertex shader's end -- ir3's
 		 * HAKIOS_IR3_VS_END_NOPS (tools/mesa/metal/ir3-vs-nops-noei.patch, keyed in its disk cache); the Qualcomm
 		 * driver's "VS instruction count at least 64" (Mesa issue 16389); a test road */

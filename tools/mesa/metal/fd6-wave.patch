@@ -1,0 +1,198 @@
+K40 Metal, A650 only. HAKIOS_FD_FS_WAVE selects 64 lanes for
+eligible fragment programs at state creation. Both registers share
+one decision. No environment setting retains the compiled wave size.
+
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -641,6 +641,7 @@
+     * which is pointed to by so->binning:
+     */
+    bool binning_pass;
++   bool hakios_fs_wave_safe;  /* not serialized, zero is conservative */
+    //	union {
+    struct ir3_shader_variant *binning;
+    struct ir3_shader_variant *nonbinning;
+@@ -989,6 +990,7 @@
+    struct ir3_shader_options options;
+
+    bool nir_finalized;
++   bool hakios_fs_wave_safe;  /* not serialized, zero is conservative */
+    struct nir_shader *nir;
+    struct ir3_stream_output_info stream_output;
+
+--- a/src/freedreno/ir3/ir3_shader.c
++++ b/src/freedreno/ir3/ir3_shader.c
+@@ -292,6 +292,7 @@
+    v->id = ++shader->variant_count;
+    v->shader_id = shader->id;
+    v->binning_pass = !!nonbinning;
++   v->hakios_fs_wave_safe = shader->hakios_fs_wave_safe;
+    v->nonbinning = nonbinning;
+    v->key = *key;
+    v->type = shader->type;
+@@ -683,6 +684,83 @@
+    return trimmed;
+ }
+
++/* Check before ir3_nir_post_finalize lowers subgroup operations. AIR
++ * does not always run nir_shader_gather_info. Keep the proof on the
++ * shader for later variants and copy it before any disk cache lookup.
++ * No change to IR, compilation options, register allocation or cache key.
++ */
++static bool
++hakios_fs_wave_safe(nir_shader *nir)
++{
++   if (nir->info.stage != MESA_SHADER_FRAGMENT ||
++       nir->info.subgroup_size != SUBGROUP_SIZE_VARYING ||
++       nir->info.uses_wide_subgroup_intrinsics ||
++       !nir_shader_get_entrypoint(nir))
++      return false;
++
++   for (unsigned i = SYSTEM_VALUE_SUBGROUP_SIZE; i <= SYSTEM_VALUE_SUBGROUP_ID; i++)
++      if (BITSET_TEST(nir->info.system_values_read, i))
++         return false;
++
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++            switch (in->intrinsic) {
++            case nir_intrinsic_load_subgroup_size:
++            case nir_intrinsic_load_subgroup_invocation:
++            case nir_intrinsic_load_subgroup_id:
++            case nir_intrinsic_load_num_subgroups:
++            case nir_intrinsic_load_subgroup_eq_mask:
++            case nir_intrinsic_load_subgroup_ge_mask:
++            case nir_intrinsic_load_subgroup_gt_mask:
++            case nir_intrinsic_load_subgroup_le_mask:
++            case nir_intrinsic_load_subgroup_lt_mask:
++            case nir_intrinsic_vote_all:
++            case nir_intrinsic_vote_any:
++            case nir_intrinsic_vote_feq:
++            case nir_intrinsic_vote_ieq:
++            case nir_intrinsic_elect:
++            case nir_intrinsic_first_invocation:
++            case nir_intrinsic_last_invocation:
++            case nir_intrinsic_read_first_invocation:
++            case nir_intrinsic_read_invocation:
++            case nir_intrinsic_ballot:
++            case nir_intrinsic_ballot_relaxed:
++            case nir_intrinsic_inverse_ballot:
++            case nir_intrinsic_ballot_bit_count_exclusive:
++            case nir_intrinsic_ballot_bit_count_inclusive:
++            case nir_intrinsic_ballot_bit_count_reduce:
++            case nir_intrinsic_ballot_bitfield_extract:
++            case nir_intrinsic_ballot_find_lsb:
++            case nir_intrinsic_ballot_find_msb:
++            case nir_intrinsic_reduce:
++            case nir_intrinsic_exclusive_scan:
++            case nir_intrinsic_inclusive_scan:
++            case nir_intrinsic_rotate:
++            case nir_intrinsic_shuffle:
++            case nir_intrinsic_shuffle_down:
++            case nir_intrinsic_shuffle_up:
++            case nir_intrinsic_shuffle_xor:
++            case nir_intrinsic_quad_broadcast:
++            case nir_intrinsic_quad_swap_diagonal:
++            case nir_intrinsic_quad_swap_horizontal:
++            case nir_intrinsic_quad_swap_vertical:
++            case nir_intrinsic_quad_vote_all:
++            case nir_intrinsic_quad_vote_any:
++            case nir_intrinsic_barrier:
++               return false;
++            default:
++               break;
++            }
++         }
++      }
++   }
++   return true;
++}
++
+ struct ir3_shader *
+ ir3_shader_from_nir(struct ir3_compiler *compiler, nir_shader *nir,
+                     const struct ir3_shader_options *options,
+@@ -699,6 +777,9 @@
+              sizeof(shader->stream_output));
+    shader->options = *options;
+    shader->nir = nir;
++   shader->hakios_fs_wave_safe =
++      shader->type == MESA_SHADER_FRAGMENT && getenv("HAKIOS_FD_FS_WAVE") &&
++      hakios_fs_wave_safe(nir);
+
+    ir3_disk_cache_init_shader_key(compiler, shader);
+
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_program.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_program.cc
+@@ -97,6 +97,52 @@
+    },
+ };
+
++/* The SP and HLSQ words must agree even on a disk-cache hit. Never
++ * narrow a subgroup user or modify the compiled variant. Private
++ * storage keeps the compiler's original reservation. */
++template <chip CHIP>
++static enum a6xx_threadsize
++hakios_fs_threadsize(const struct fd_context *ctx, const struct ir3_shader_variant *fs)
++{
++   if (!fs->info.double_threadsize)
++      return THREAD64;
++   if (CHIP != A6XX || !fs->hakios_fs_wave_safe || fs->type != MESA_SHADER_FRAGMENT ||
++       fs->shader_options.real_wavesize != IR3_SINGLE_OR_DOUBLE ||
++       fs->shader_options.api_wavesize != IR3_SINGLE_OR_DOUBLE ||
++       !ctx->screen->dev_id || fd_dev_gpu_id(ctx->screen->dev_id) != 650)
++      return THREAD128;
++
++   static const unsigned policy = []() -> unsigned {
++      const char *s = getenv("HAKIOS_FD_FS_WAVE");
++      if (!s || !*s || *s == '0' || strlen(s) > 5)
++         return 0;
++      unsigned n = 0;
++      for (; *s; s++) {
++         if (*s < '0' || *s > '9')
++            return 0;
++         n = n * 10 + (*s - '0');
++      }
++      return n;
++   }();
++   if (!policy)
++      return THREAD128;
++
++   /* As on 27 use the padded binary including constant data. The
++    * 16-bit sizedwords is measured earlier and may have wrapped. */
++   const unsigned words = fs->info.size / 4;
++   const bool fetch = fs->fb_read || fs->fs.uses_fbfetch_output;
++   const bool narrow = policy > 3 ?
++      fs->instrlen && fs->instrlen <= words / 32 && !(fs->info.size & 3) && words <= policy :
++      (policy & (fetch ? 1u : 2u)) != 0;
++
++   static unsigned seen;
++   const unsigned bit = 1u << ((unsigned)fetch + 2u * (unsigned)narrow);
++   if (!(__atomic_fetch_or(&seen, bit, __ATOMIC_RELAXED) & bit))
++      mesa_logi("fd-fs-wave: A650 policy=%u fetch=%u words=%u width=%u",
++                policy, (unsigned)fetch, words, narrow ? 64u : 128u);
++   return narrow ? THREAD64 : THREAD128;
++}
++
+ template <chip CHIP>
+ void
+ fd6_emit_shader(struct fd_context *ctx, struct fd_ringbuffer *ring,
+@@ -156,6 +202,7 @@
+       ));
+       break;
+    case MESA_SHADER_FRAGMENT:
++      thrsz = hakios_fs_threadsize<CHIP>(ctx, so);
+       OUT_REG(ring, A6XX_SP_FS_CTRL_REG0(
+                .halfregfootprint = so->info.max_half_reg + 1,
+                .fullregfootprint = so->info.max_reg + 1,
+@@ -1045,7 +1092,7 @@
+       );
+    }
+
+-   enum a6xx_threadsize thrsz = fs->info.double_threadsize ? THREAD128 : THREAD64;
++   enum a6xx_threadsize thrsz = hakios_fs_threadsize<CHIP>(b->ctx, fs);
+    OUT_REG(ring,
+            HLSQ_FS_CNTL_0(
+                  CHIP,
