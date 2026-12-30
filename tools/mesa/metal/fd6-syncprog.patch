@@ -8,84 +8,159 @@ mode-switch sync) while the VPC is full. This narrower road waits for idle only 
 changes (FD6_GROUP_PROG dirty), so two draws with different programs are never in flight together. With it the game
 played 30 minutes without a hang too (2026-12-24 19:2x), at the same frame rate and GPU time: on by default since.
 
-HAKIOS_FD_SYNC_PROG=N (metal_fd_sync_prog=N, 2 to 65535; 2026-12-30, not yet played on the phone) keeps the wait only next to
-a program of more than N dwords, and says every 65536 program changes how many waited and how long the programs were.
+HAKIOS_FD_SYNC_PROG=N (metal_fd_sync_prog=N, 2 to 65535, experimental): wait at the first program in each batch
+and when the previous or current program exceeds N dwords. Report recorded changes per process every two seconds
+of activity. A wait in a draw IB can replay in every tile. The threshold has not been tested on the phone.
 
+--- a/src/gallium/drivers/freedreno/freedreno_batch.h
++++ b/src/gallium/drivers/freedreno/freedreno_batch.h
+@@ -139,6 +139,9 @@
+    /* The last draw emitted read the framebuffer (see fd6_draw.cc): */
+    bool prev_draw_read_fb;
+
++   /* K40 Metal: zero until the first program change recorded in this batch. */
++   unsigned hakios_prev_prog_words;
++
+    /* A calculated "draw cost" value for the batch, which tries to
+     * estimate the bandwidth-per-sample of all the draws according
+     * to:
 --- a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
 +++ b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
-@@ -129,6 +129,64 @@ hakios_syncdraw(void)
+@@ -26,6 +26,9 @@
+ #include "fd6_emit.h"
+ #include "fd6_program.h"
+
++#include <pthread.h>
++#include <unistd.h>
++#include "util/os_time.h"
+ #include "util/log.h"
+ #include "fd6_vsc.h"
+ #include "fd6_zsa.h"
+@@ -129,6 +132,116 @@
     return on;
  }
- 
-+/*
-+ * (hakios, the K40's Metal, 2026-12-24 -- tools/mesa/metal/fd6-syncprog.patch) HAKIOS_FD_SYNC_PROG (on; =0 off): a
-+ * CP_WAIT_FOR_IDLE before every draw whose program state changes -- HAKIOS_FD_SYNCDRAW's narrower twin, the fix for
-+ * Yamanote Rush's GPU hang (two draws with different programs never in flight together). =N, 2 to 65535 (2026-12-30):
-+ * only where one of the two draws has a program of more than N dwords. In tiles the wait is replayed in every tile, and
-+ * after one the A650's fragment stage runs one wave at a time until the tile ends (measured on iOS 27, a third of the
-+ * speed), so short programs that change at every draw pay for a hang only long ones were seen in.
+
++/* HAKIOS_FD_SYNC_PROG (K40 Metal, 2026-12-24): wait at every program change by
++ * default to keep draws with different programs apart (Yamanote Rush on A650).
++ * The threshold experiment keeps the first wait in each batch, too.
 + */
-+static inline unsigned
-+hakios_sync_prog(void)
++static unsigned
++hakios_sync_prog_limit(void)
 +{
-+   static int on = -1;
++   const char *value = getenv("HAKIOS_FD_SYNC_PROG");
++   if (!value || *value < '0' || *value > '9')
++      return 1;
 +
-+   if (on < 0) {
-+      const char *e = getenv("HAKIOS_FD_SYNC_PROG");
-+      const long n = e == NULL || e[0] != '0' ? (e != NULL ? strtol(e, NULL, 10) : 1) : 0;
-+
-+      on = e != NULL && e[0] == '0' ? 0 : n < 1 || n > 65535 ? 1 : (int)n;
-+      if (!on)
-+         mesa_logi("HAKIOS_FD_SYNC_PROG=0: no wait for idle before a draw whose program changes (as before 12-24)");
-+      else if (on > 1)
-+         mesa_logi("HAKIOS_FD_SYNC_PROG=%d: a wait for idle at a program change only next to a program of more than %d dwords", on, on);
-+   }
-+   return on;
++   char *end;
++   unsigned long n = strtoul(value, &end, 10);
++   if (*end || n > 65535 || (!n && value[1]))
++      return 1;
++   if (!n)
++      mesa_logi("HAKIOS_FD_SYNC_PROG=0: no wait for idle before a draw whose program changes");
++   else if (n > 1)
++      mesa_logi("HAKIOS_FD_SYNC_PROG=%lu: wait on first program or either side over %lu dwords", n, n);
++   return (unsigned)n;
 +}
 +
-+/* Whether the draw about to be written, whose program has changed, waits for the ones before it. */
-+static bool
-+hakios_sync_prog_waits(const struct fd_batch *batch, const struct fd6_emit *emit)
++/* A650: 16 instructions of two dwords per group. ir3_collect_info adds
++ * up to four trailing NOPs. sizedwords is only 16 bits, so saturate before
++ * trusting it. Unknown lengths also exceed every supported threshold.
++ */
++static unsigned
++hakios_sync_prog_words(const struct fd6_program_state *prog)
 +{
-+   static __thread struct { const struct fd_batch *batch; unsigned words; } last;
-+   static unsigned waits, skips, longest, sizes[4];
-+   const unsigned limit = hakios_sync_prog();
-+   const struct ir3_shader_variant *stages[] = { emit->vs, emit->hs, emit->ds, emit->gs, emit->fs };
-+   unsigned words = 0, n;
++   const unsigned over = 65536;
++   if (!prog || !prog->vs || !prog->fs)
++      return over;
 +
++   const struct ir3_shader_variant *stages[] = {
++      prog->bs, prog->vs, prog->hs, prog->ds, prog->gs, prog->fs
++   };
++   unsigned words = 0;
++   for (const auto *stage : stages) {
++      if (!stage)
++         continue;
++      if (!stage->instrlen || stage->instrlen >= 2048)
++         return over;
++      const unsigned base = stage->instrlen * 32;
++      const unsigned size = stage->info.sizedwords;
++      if (size < base || size > base + 8 || (size & 1))
++         return over;
++      words = MAX2(words, size);
++   }
++   return words;
++}
++
++/* One window per process. Serialize the clock read with updates and the
++ * snapshot. Leave logging outside the lock. These count recorded program
++ * groups, before any replay in the binning pass or in individual tiles.
++ */
++static void
++hakios_sync_prog_note(unsigned limit, unsigned before, unsigned words, bool wait)
++{
++   static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++   static int64_t start = -1;
++   static struct {
++      unsigned waits, skips, first, long_prev, long_next, sizes[4], longest;
++   } counts;
++
++   pthread_mutex_lock(&lock);
++   const int64_t now = os_time_get_nano();
++   if (start < 0)
++      start = now;
++   counts.waits += wait;
++   counts.skips += !wait;
++   counts.first += !before;
++   counts.long_prev += before > limit;
++   counts.long_next += words > limit;
++   counts.sizes[words <= 256 ? 0 : words <= 1024 ? 1 : words <= 4096 ? 2 : 3]++;
++   counts.longest = MAX2(counts.longest, words);
++   const int64_t elapsed = now - start;
++   if (elapsed < 2000000000) {
++      pthread_mutex_unlock(&lock);
++      return;
++   }
++   const auto report = counts;
++   counts = {};
++   start = now;
++   pthread_mutex_unlock(&lock);
++
++   mesa_logi("HAKIOS_FD_SYNC_PROG=%u pid=%d dt_ms=%lld waits=%u skips=%u first=%u long_prev=%u long_next=%u "
++             "dwords<=256=%u <=1024=%u <=4096=%u longer=%u max=%u",
++             limit, (int)getpid(), (long long)(elapsed / 1000000), report.waits, report.skips,
++             report.first, report.long_prev, report.long_next, report.sizes[0], report.sizes[1],
++             report.sizes[2], report.sizes[3], report.longest);
++}
++
++static bool
++hakios_sync_prog_waits(struct fd_batch *batch, const struct fd6_emit *emit)
++{
++   static const unsigned limit = hakios_sync_prog_limit();
 +   if (limit <= 1)
 +      return limit != 0;
-+   for (unsigned i = 0; i < ARRAY_SIZE(stages); i++) {
-+      if (stages[i])
-+         words = MAX2(words, stages[i]->info.sizedwords);
-+   }
-+   /* (another batch, or a draw recorded on another thread: what came before is not known, so it waits) */
-+   const unsigned before = last.batch == batch ? last.words : ~0u;
-+   const bool wait = MAX2(words, before) > limit;
 +
-+   last.batch = batch;
-+   last.words = words;
-+   p_atomic_inc(&sizes[words <= 256 ? 0 : words <= 1024 ? 1 : words <= 4096 ? 2 : 3]);
-+   if (words > longest)
-+      longest = words;
-+   n = wait ? p_atomic_inc_return(&waits) + p_atomic_read(&skips) : p_atomic_inc_return(&skips) + p_atomic_read(&waits);
-+   if (n % 65536 == 0)
-+      mesa_logi("HAKIOS_FD_SYNC_PROG=%u: %u program changes, %u waited; programs up to 256 dwords %u, 1024 %u, 4096 %u, longer %u, "
-+                "the longest %u", limit, n, p_atomic_read(&waits), sizes[0], sizes[1], sizes[2], sizes[3], longest);
++   /* Only the program object initializes the optional stages on all pipelines.
++    * The ordered draws of this batch can move between threads.
++    */
++   const unsigned words = hakios_sync_prog_words(emit->prog);
++   const unsigned before = batch->hakios_prev_prog_words;
++   const bool wait = !before || before > limit || words > limit;
++   batch->hakios_prev_prog_words = words;
++   hakios_sync_prog_note(limit, before, words, wait);
 +   return wait;
 +}
 +
  static void
  draw_emit_xfb(struct fd_ringbuffer *ring, struct CP_DRAW_INDX_OFFSET_0 *draw0,
                const struct pipe_draw_info *info,
-@@ -508,6 +566,10 @@ draw_vbos(struct fd_context *ctx, const struct pipe_draw_info *info,
+@@ -508,6 +621,10 @@
        }
     }
- 
-+   /* (hakios 12-24, fd6-syncprog.patch) HAKIOS_FD_SYNC_PROG (on): the draws before a program switch done first */
-+   if (unlikely(hakios_sync_prog()) && (emit.dirty_groups & BIT(FD6_GROUP_PROG)) && hakios_sync_prog_waits(ctx->batch, &emit))
+
++   /* (K40 Metal, fd6-syncprog.patch) Finish preceding draws before switching programs. */
++   if ((emit.dirty_groups & BIT(FD6_GROUP_PROG)) && hakios_sync_prog_waits(ctx->batch, &emit))
 +      OUT_WFI5(ring);
 +
     if (emit.dirty_groups)
        fd6_emit_3d_state<CHIP, PIPELINE>(ring, &emit);
- 
+

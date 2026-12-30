@@ -3543,6 +3543,38 @@ alioth_fd_trace_line(const char *line)
 	rw_print("fd: %s\n", line);
 }
 
+/* metal_fd_sync_prog=0 disables the default wait. Accept only a whole decimal
+ * token, so a malformed threshold cannot silently weaken the default. */
+static void
+alioth_sync_prog_arg(const char *args)
+{
+	const char key[] = "metal_fd_sync_prog=";
+
+	if (getenv("HAKIOS_FD_SYNC_PROG") != NULL)
+		return;
+	for (const char *at = strstr(args, key); at != NULL; at = strstr(at + 1, key)) {
+		if (at != args && at[-1] != ' ' && at[-1] != '\t')
+			continue;
+		const char *value = at + sizeof(key) - 1;
+		if (*value < '0' || *value > '9')
+			return;
+		char *end;
+		unsigned long n = strtoul(value, &end, 10);
+		if ((*end && *end != ' ' && *end != '\t') || n > 65535 || (!n && end != value + 1) || n == 1)
+			return;
+
+		char v[16];
+		snprintf(v, sizeof(v), "%lu", n);
+		setenv("HAKIOS_FD_SYNC_PROG", v, 0);
+		setenv("MESA_LOG_FILE", "/dev/console", 0);
+		if (!n)
+			rw_print("metal_fd_sync_prog=0: no wait for idle before a draw whose program changes (as before 12-24)\n");
+		else
+			rw_print("metal_fd_sync_prog=%lu: wait on first program or either side over %lu dwords (a test)\n", n, n);
+		return;
+	}
+}
+
 /* Loaded once, and its absence is an answer rather than a crash: without the GPU there is
  * no library worth loading, and the device object still has to exist. */
 static bool
@@ -4121,26 +4153,7 @@ mesa_available(void)
 		 * together. Yamanote Rush's GPU hang (a vertex <-> fragment deadlock) needs that: with it the game played 30
 		 * minutes without a hang, where it hung 1-5 times in 30 minutes, at the same frame rate. metal_fd_sync_prog=0
 		 * (HAKIOS_FD_SYNC_PROG=0): no wait, as before */
-		if (bootarg_off(args, "metal_fd_sync_prog") && getenv("HAKIOS_FD_SYNC_PROG") == NULL) {
-			setenv("HAKIOS_FD_SYNC_PROG", "0", 0);
-			setenv("MESA_LOG_FILE", "/dev/console", 0);
-			rw_print("metal_fd_sync_prog=0: no wait for idle before a draw whose program changes (as before 12-24)\n");
-		}
-		/* (2026-12-30) metal_fd_sync_prog=N, 2 to 65535: that wait only next to a program of more than N dwords; the
-		 * driver counts the waits and the programs' lengths on the console */
-		if ((at = strstr(args, "metal_fd_sync_prog=")) != NULL && (at == args || at[-1] == ' ')) {
-			unsigned long n = strtoul(at + strlen("metal_fd_sync_prog="), NULL, 10);
-
-			if (n >= 2 && n <= 65535 && getenv("HAKIOS_FD_SYNC_PROG") == NULL) {
-				char v[16];
-
-				snprintf(v, sizeof(v), "%lu", n);
-				setenv("HAKIOS_FD_SYNC_PROG", v, 0);
-				setenv("MESA_LOG_FILE", "/dev/console", 0);
-				rw_print("metal_fd_sync_prog=%lu: the wait for idle at a program change only next to a program of more "
-				    "than %lu dwords (a test road)\n", n, n);
-			}
-		}
+		alioth_sync_prog_arg(args);
 		/* (2026-12-24) boot-arg metal_vs_end_nops=N (off, 1-256): N nops before every vertex shader's end -- ir3's
 		 * HAKIOS_IR3_VS_END_NOPS (tools/mesa/metal/ir3-vs-nops-noei.patch, keyed in its disk cache); the Qualcomm
 		 * driver's "VS instruction count at least 64" (Mesa issue 16389); a test road */
