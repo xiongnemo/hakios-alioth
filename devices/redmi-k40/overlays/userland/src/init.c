@@ -1627,6 +1627,80 @@ test_time(void)
 }
 
 /*
+ * On 20F66 the window server and the local screen source in mediaserverd take
+ * wirelessdisplay_max_count once, before replayd requests its first frame.
+ * With zero slots scr_plugProcessor succeeds without setting the framebuffer
+ * and scr_start returns -12070. Use one native port, not a second panel.
+ *
+ * Run after restoring /var, before launchd. Only switch between the two exact
+ * image templates. In particular never overwrite a user's version, a binary
+ * plist, a link, or even an unmarked copy with a 1 in it. The marked template
+ * on a kept volume is reversible on the next boot of this init.
+ */
+#define REPLAY_PREF "/private/var/mobile/Library/Preferences/com.apple.coremedia.plist"
+#define REPLAY_LIB "/lib/libhakios.replay.dylib"
+
+static int
+replay_display(const char *arg, const char *path, int room)
+{
+	char stock[1024], marked[1024], current[1024];
+	struct stat st;
+	const char *temp, *text;
+	int want = arg && strcmp(arg, "1") == 0;
+	int old, fd, ok;
+	ssize_t n, off, on;
+
+	if (want && (!room || lstat(in_image(REPLAY_LIB), &st) || (st.st_mode & S_IFMT) != S_IFREG)) {
+		printf("replay: disabled, missing rate adapter or no room in inject list\n");
+		want = 0;
+	}
+	if (lstat(path, &st) || (st.st_mode & S_IFMT) != S_IFREG || st.st_nlink != 1 ||
+	    st.st_uid != 501 || st.st_gid != 501 || st.st_size <= 0 || st.st_size >= (off_t)sizeof(current)) {
+		goto other;
+	}
+	off = read_whole(in_image("/etc/replay.off"), stock, sizeof(stock));
+	on = read_whole(in_image("/etc/replay.on"), marked, sizeof(marked));
+	n = read_whole(path, current, sizeof(current));
+	if (off <= 0 || on <= off || n != st.st_size) {
+		goto other;
+	}
+	if (n == off && !memcmp(current, stock, (size_t)n)) {
+		old = 0;
+	} else if (n == on && !memcmp(current, marked, (size_t)n)) {
+		old = 1;
+	} else {
+		goto other;
+	}
+	if (want != old) {
+		temp = want ? "/private/var/.replay-on.tmp" : "/private/var/.replay-off.tmp";
+		text = want ? marked : stock;
+		n = want ? on : off;
+		fd = open(temp, O_WRONLY | O_CREAT | O_EXCL, 0600);
+		if (fd < 0) {
+			goto failed;
+		}
+		ok = write(fd, text, (size_t)n) == n && chmod(temp, st.st_mode & 0777) == 0 &&
+		    chown(temp, 501, 501) == 0 && (!var_kept || fsync(fd) == 0);
+		if (close(fd) || !ok || rename(temp, path)) {
+			(void)unlink(temp);
+			goto failed;
+		}
+	}
+	if (want || old) {
+		printf("replay: wireless slots=%d changed=%d (native virtual display)\n", want, want != old);
+	}
+	return want;
+other:
+	if (want) {
+		printf("replay: preferences not the image template, left alone\n");
+	}
+	return 0;
+failed:
+	printf("replay: preference switch failed, previous slots=%d\n", old);
+	return 0;
+}
+
+/*
  * etc/inject.conf is one line, "LIBRARY NAME NAME ...": the kernel starts the programs with
  * these file names with the library inserted (sysctl kern.exec_inject, see libhakios).
  */
@@ -1642,13 +1716,14 @@ configure_inject(void)
 	 */
 	char conf[4096];
 	long n = (long)read_whole(in_image("/etc/inject.conf"), conf, sizeof(conf));
+	static const char replay[] = ";/redwood" REPLAY_LIB " replayd";
+	int record;
 
-	if (n < 0) {
-		return;
-	}
 	while (n > 0 && (conf[n - 1] == '\n' || conf[n - 1] == ' ')) {
 		n--;
 	}
+	record = replay_display(boot_arg("replay_display"), REPLAY_PREF,
+	    n > 0 && (size_t)n <= sizeof(conf) - sizeof(replay));
 	if (n <= 0) {
 		return;
 	}
@@ -1659,10 +1734,17 @@ configure_inject(void)
 			conf[i] = ';';
 		}
 	}
+	if (record) {
+		memcpy(conf + n, replay, sizeof(replay));
+		n += sizeof(replay) - 1;
+	}
 	if (sysctlbyname("kern.exec_inject", NULL, NULL, conf, (size_t)n + 1) == 0) {
 		printf("init: library insertion: %s\n", conf);
 	} else {
 		printf("init: kern.exec_inject: error %d\n", errno);
+		if (record) {
+			(void)replay_display(NULL, REPLAY_PREF, 0);
+		}
 	}
 }
 

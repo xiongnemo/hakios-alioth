@@ -386,6 +386,9 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		# ... and inside an application, to say what killed it (src/inject_app.c)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.app.dylib -lobjc \
 			-o obj/libhakios.app.dylib src/inject_app.c
+		# Only init's replay_display=1 path adds this to replayd.
+		$DYN -dynamiclib -install_name /redwood/lib/libhakios.replay.dylib -lobjc \
+			-o obj/libhakios.replay.dylib src/inject_replay.c
 		# ... and inside every application and app extension, to keep CoreImage off an OpenGL ES that does
 		# not work there (src/inject_ui.c)
 		# (CoreFoundation since 2026-12-22: OpenGLES's bundle lookups watched, #16)
@@ -598,6 +601,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	[ -f obj/libhakios.store.dylib ] && cp obj/libhakios.store.dylib root/lib/
 	[ -f obj/libhakios.fairplay.dylib ] && cp obj/libhakios.fairplay.dylib root/lib/
 	[ -f obj/libhakios.app.dylib ] && cp obj/libhakios.app.dylib root/lib/
+	[ -f obj/libhakios.replay.dylib ] && cp obj/libhakios.replay.dylib root/lib/
 	[ -f obj/libhakios.ui.dylib ] && cp obj/libhakios.ui.dylib root/lib/
 	[ -f obj/libhakios.commcenter.dylib ] && cp obj/libhakios.commcenter.dylib root/lib/
 	[ -f obj/libhakios.at.dylib ] && cp obj/libhakios.at.dylib root/lib/
@@ -672,6 +676,11 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	rm -f root/etc/var.skel.bak
 	# ... and the files of ours it puts there (var/): those under mobile/ belong to the user mobile
 	cp -r var root/var
+	# init only switches our own exact template, including on a kept volume.
+	cp var/mobile/Library/Preferences/com.apple.coremedia.plist root/etc/replay.off
+	sed '/<key>wirelessdisplay_max_count<\/key>/{n;s|<integer>0</integer>|<integer>1</integer><!-- hakios: replay_display -->|;}' \
+	    root/etc/replay.off > root/etc/replay.on
+	grep -q '<integer>1</integer><!-- hakios: replay_display -->' root/etc/replay.on
 	# (and the directories they are in that iOS's template has not: init copies a file only into a directory that is
 	# there, and makes a directory only once -- one made twice stops the list -- so only those missing are added:
 	# var/preferences/SystemConfiguration, for configd's preferences.plist with the device's name, which
