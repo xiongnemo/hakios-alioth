@@ -9127,7 +9127,8 @@ xlat_disk_open(void)
    const char *e = getenv("HAKIOS_AIR_DISK"), *base = getenv("MESA_SHADER_CACHE_DIR");
    /* Keep rollback runs from reading or populating the default translation cache. */
    const char *srgb = getenv("HAKIOS_AIR_PACK_SRGB");
-   if (srgb && srgb[0] == '0')
+   const char *sub = getenv("HAKIOS_AIR_ATOMIC_SUB");
+   if ((srgb && srgb[0] == '0') || (sub && sub[0] == '0'))
       return;
    const char *off = getenv("MESA_SHADER_CACHE_DISABLE");
    uint32_t t = 0;

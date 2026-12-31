@@ -1301,8 +1301,9 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
       return v && air_store_ptr(c, p, v, 0);
    }
 
+   const bool subtract = !strcmp(op, "sub");
    nir_atomic_op aop;
-   if (!strcmp(op, "add")) aop = nir_atomic_op_iadd;
+   if (!strcmp(op, "add") || subtract) aop = nir_atomic_op_iadd;
    else if (!strcmp(op, "min")) aop = is_signed ? nir_atomic_op_imin : nir_atomic_op_umin;
    else if (!strcmp(op, "max")) aop = is_signed ? nir_atomic_op_imax : nir_atomic_op_umax;
    else if (!strcmp(op, "and")) aop = nir_atomic_op_iand;
@@ -1314,6 +1315,17 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
    nir_def *v = air_get_ssa(c, in->operands[2]);
    if (!v)
       return false;
+   if (subtract) {
+      const char *e = getenv("HAKIOS_AIR_ATOMIC_SUB");
+      if (e && e[0] == '0')
+         return air_error(c, "intrinsic: atomic sub");
+      if (v->bit_size != 32 || v->num_components != 1 ||
+          in->operands[2]->type->kind != AIR_TYPE_INT)
+         return air_error(c, "intrinsic: atomic sub requires a 32-bit integer");
+      /* Negate the operand modulo 2^32, preserving the single RMW and
+       * its returned pre-update value even for INT_MIN. */
+      v = nir_ineg(&c->b, v);
+   }
    nir_def *r;
    if (shared) {
       r = nir_shared_atomic(&c->b, v->bit_size, off, v, .atomic_op = aop);

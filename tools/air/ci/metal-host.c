@@ -245,11 +245,67 @@ pack_curves(bool srgb)
    return checked != 2048 || bad;
 }
 
+static int
+atomic_sub(void)
+{
+   static const uint32_t inputs[] = { 0, 1, 7, 0x80000000u, 0xffffffffu };
+   struct air_ctx c = { 0 };
+   start_kernel(&c);
+   struct air_value ptr = { 0 }, value = { .type = &i32 };
+   struct air_constant order = { .base = { .kind = AIR_VALUE_CONSTANT, .type = &i32 },
+                                 .ckind = AIR_CONST_INT };
+   struct air_value *ops[] = { NULL, &ptr, &value, &order.base };
+   struct air_inst call = { .base.type = &i32, .operands = ops, .num_operands = ARRAY_SIZE(ops) };
+   unsigned bad = 0, checked = 0;
+   for (unsigned local = 0; local <= 1; ++local) {
+      struct air_ptr p = { .class = local ? AIR_PTR_SHARED : AIR_PTR_SSBO, .binding = 2,
+                           .offset = nir_imm_int(&c.b, 4) };
+      air_set(&c, &ptr, air_val_ptr(&c, p));
+      for (unsigned add = 0; add <= 1; ++add) {
+         const char *name = local ? (add ? "air.atomic.local.add.u.i32" : "air.atomic.local.sub.u.i32")
+                                  : (add ? "air.atomic.global.add.s.i32" : "air.atomic.global.sub.s.i32");
+         for (unsigned k = 0; k < ARRAY_SIZE(inputs); k++) {
+            air_set(&c, &value, air_val_ssa(&c, nir_imm_int(&c.b, inputs[k])));
+            if (!air_translate_call(&c, &call, name)) {
+               printf("atomic: %s\n", c.error);
+               ralloc_free(c.nir);
+               return 1;
+            }
+            /* A fetch returns the old value directly from the atomic. */
+            nir_def *old = air_get_ssa(&c, &call.base);
+            if (!old || old->parent_instr->type != nir_instr_type_intrinsic) {
+               bad++;
+               continue;
+            }
+            nir_intrinsic_instr *atom = nir_instr_as_intrinsic(old->parent_instr);
+            if (atom->intrinsic != (local ? nir_intrinsic_shared_atomic : nir_intrinsic_ssbo_atomic) ||
+                nir_intrinsic_atomic_op(atom) != nir_atomic_op_iadd) {
+               bad++;
+               continue;
+            }
+            nir_opt_constant_folding(c.nir);
+            nir_src arg = atom->src[local ? 1 : 2];
+            uint32_t want = add ? inputs[k] : 0u - inputs[k];
+            bad += !nir_src_is_const(arg) || nir_src_as_uint(arg) != want ||
+                   nir_src_as_uint(atom->src[local ? 0 : 1]) != 4 ||
+                   (!local && nir_src_as_uint(atom->src[0]) != 2);
+            checked++;
+         }
+      }
+   }
+   order.u = 1;
+   bad += air_translate_call(&c, &call, "air.atomic.local.sub.u.i32") ||
+          !strstr(c.error, "only relaxed");
+   printf("atomic: %u add/sub translations and stronger order check, %u errors\n", checked, bad);
+   ralloc_free(c.nir);
+   return checked != 20 || bad;
+}
+
 int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
-   int rc = ssbo_offsets() | slots() | flat_vertex() | pack_curves(true) | pack_curves(false);
+   int rc = ssbo_offsets() | slots() | flat_vertex() | pack_curves(true) | pack_curves(false) | atomic_sub();
    glsl_type_singleton_decref();
    return rc;
 }

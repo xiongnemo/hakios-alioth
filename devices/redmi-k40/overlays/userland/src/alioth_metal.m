@@ -3656,6 +3656,9 @@ mesa_available(void)
 			setenv("HAKIOS_AIR_FP_CONTRACT", "1", 0);
 			rw_print("metal_fp_contract=1: fast-math float operators may be fused and reassociated\n");
 		}
+		if (bootarg_off(args, "metal_atomic_sub")) {
+			setenv("HAKIOS_AIR_ATOMIC_SUB", "0", 0);
+		}
 		if (bootarg_off(args, "metal_pack_srgb")) {
 			setenv("HAKIOS_AIR_PACK_SRGB", "0", 0);
 		}
