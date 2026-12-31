@@ -5448,6 +5448,7 @@ alioth_linked_functions(id device, SEL call, id descriptor)
 
 /* (the K40's) MTLParallelRenderCommandEncoder (its comment is at its implementation) */
 @interface AliothMetalParallelRenderEncoder : NSObject {
+	BOOL _lateResolve;      /* a resolve asked for after the sub-encoders were made */
 	AliothMetalCommandBuffer *_commandBuffer;   /* not retained: it owns the encoder */
 	MTLRenderPassDescriptor *_descriptor;
 	AliothMetalSplitZS *_splitZS;
@@ -15075,6 +15076,9 @@ alioth_bind_slot(id *slot, id object)
 	AliothMetalRenderPipeline *_pipeline;
 	id _color[8];
 	id _resolve[8];         /* (the K40's) each colour attachment's resolveTexture, resolved at -endEncoding */
+	/* (2027-01-01) the resolve textures of attachments whose store action the descriptor leaves open
+	 * (MTLStoreActionUnknown): taken for _resolve and _depthResolve when the action given later is a resolve */
+	id _resolveLate[8], _depthResolveLate;
 	/* (the K40's, 11-16) attachments resolved in the tiles: _color[i] is then the resolve texture, _msaa[i] the
 	 * multisample one the pass named (used only if the pass draws nothing: -endEncoding) */
 	id _msaa[8];
@@ -15462,6 +15466,9 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 				         "(storeAction %lu) with no resolveTexture; the attachment is "
 				         "stored and nothing is resolved\n", i, (unsigned long)store);
 			}
+		} else if (store == MTLStoreActionUnknown && [attachment resolveTexture] != nil) {
+			_resolveLate[i] = alioth_attachment_texture([attachment resolveTexture],
+			    [attachment resolveLevel], [attachment resolveSlice], [attachment resolveDepthPlane]);
 		}
 		/* (2026-12-22, metal_tile_unresolve=1) this pass draws into the samples and LOADS them, and their
 		 * newest picture is the resolve texture's: copied back into every sample first (Gallium's blit of
@@ -15522,9 +15529,16 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 			/* A combined or depth-only resolve still uses the existing path. */
 			if (ztex != nil && [za resolveTexture] != nil &&
 			    ([za storeAction] == MTLStoreActionMultisampleResolve ||
-			     [za storeAction] == MTLStoreActionStoreAndMultisampleResolve)) {
-				_depthResolve = alioth_attachment_texture([za resolveTexture], [za resolveLevel],
+			     [za storeAction] == MTLStoreActionStoreAndMultisampleResolve ||
+			     [za storeAction] == MTLStoreActionUnknown)) {
+				id to = alioth_attachment_texture([za resolveTexture], [za resolveLevel],
 				    [za resolveSlice], [za resolveDepthPlane]);
+
+				if ([za storeAction] == MTLStoreActionUnknown) {
+					_depthResolveLate = to;
+				} else {
+					_depthResolve = to;
+				}
 				if ([ztex respondsToSelector:@selector(aliothNoTileOnly)]) {
 					[ztex aliothNoTileOnly];
 				}
@@ -16506,6 +16520,15 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 		rw_print("a late colour store action %lu for attachment %lu (%s)\n", (unsigned long)action,
 		    (unsigned long)index, (_tileMask & (1u << index)) != 0 ? "resolved in the tiles" : "stored");
 	}
+	/* (2027-01-01) a resolve asked for now is recorded at -endEncoding like one the descriptor asked for. Until then
+	 * it was said above and never done */
+	if (index < 8 && (action == MTLStoreActionMultisampleResolve || action == MTLStoreActionStoreAndMultisampleResolve) &&
+	    (_tileMask & (1u << index)) == 0 && _resolve[index] == nil) {
+		_resolve[index] = _resolveLate[index];
+		if (_resolve[index] == nil) {
+			RW_ONCE("a late colour store action asks for a resolve with no resolveTexture; nothing is resolved\n");
+		}
+	}
 	/* (2026-12-23, metal_draw_trace=N) and every one, while a frame is said */
 	if (__builtin_expect(alioth_trace_live, 0) && index < 8) {
 		alioth_trace_say(NO, "pass %u: colour %lu given store action %lu late (%s)", _tracePass,
@@ -16514,7 +16537,14 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 	}
 }
 /* (the K40's, 11-16) a store action given late (MTLStoreActionUnknown at the start) counts for -endEncoding's discard */
-- (void)setDepthStoreAction:(NSUInteger)action                 { _depthStore = action; }
+- (void)setDepthStoreAction:(NSUInteger)action
+{
+	_depthStore = action;
+	if ((action == MTLStoreActionMultisampleResolve || action == MTLStoreActionStoreAndMultisampleResolve) &&
+	    _depthResolve == nil) {
+		_depthResolve = _depthResolveLate;     /* (2027-01-01: as for a colour attachment, above) */
+	}
+}
 - (void)setStencilStoreAction:(NSUInteger)action               { _stencilStore = action; }
 - (void)setColorStoreActionOptions:(NSUInteger)options atIndex:(NSUInteger)index
 {
@@ -17410,12 +17440,23 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 - (void)pushDebugGroup:(NSString *)group      { (void)group; }
 - (void)popDebugGroup                         { }
 - (void)insertDebugSignpost:(NSString *)name  { (void)name; }
-/* a store action the descriptor left MTLStoreActionUnknown, given now: the sub-encoders made after it take it */
+/* a store action the descriptor left MTLStoreActionUnknown, given now: the sub-encoders made after it take it. (2027-01-01)
+ * A resolve asked for once there are sub-encoders is done by one more of them, empty, at -endEncoding. */
+- (void)aliothLate:(MTLRenderPassAttachmentDescriptor *)attachment action:(MTLStoreAction)action
+{
+	attachment.storeAction = action;
+	if ((action == MTLStoreActionMultisampleResolve || action == MTLStoreActionStoreAndMultisampleResolve) &&
+	    attachment.resolveTexture != nil && _recorders.count != 0) {
+		_lateResolve = YES;
+	}
+}
 - (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index
 {
-	_descriptor.colorAttachments[index].storeAction = action;
+	if (index < 8) {
+		[self aliothLate:_descriptor.colorAttachments[index] action:action];
+	}
 }
-- (void)setDepthStoreAction:(MTLStoreAction)action    { _descriptor.depthAttachment.storeAction = action; }
+- (void)setDepthStoreAction:(MTLStoreAction)action    { [self aliothLate:_descriptor.depthAttachment action:action]; }
 - (void)setStencilStoreAction:(MTLStoreAction)action  { _descriptor.stencilAttachment.storeAction = action; }
 - (void)setColorStoreActionOptions:(MTLStoreActionOptions)options atIndex:(NSUInteger)index
 {
@@ -17463,7 +17504,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		return;
 	}
 	/* A parallel pass still has load actions when no sub-encoder was requested. */
-	if (_splitZS != nil && _recorders.count == 0) {
+	if (_lateResolve || (_splitZS != nil && _recorders.count == 0)) {
 		[[self renderCommandEncoder] endEncoding];
 	}
 	_ended = YES;
