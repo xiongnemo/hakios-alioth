@@ -1121,6 +1121,7 @@ static struct { BOOL nodefer, submit_now, wait_batch, few_hops, gpu_times; } ali
 /* (2026-12-10, W11 A2) metal_draw_lean=1 (mesa_available, with the library's HAKIOS_METAL_DRAW_LEAN): -runDraw: reads
  * the rwa_* pointers out of our own objects' ivars (alioth_rwa_*), a message only for any other class */
 static BOOL alioth_draw_lean;
+static BOOL alioth_visibility_pass = YES;
 
 /* (2026-12-12, S2.1) metal_mixed_sizes=1 (mesa_available, with the library's HAKIOS_METAL_MIXED_SIZES and freedreno's
  * HAKIOS_FDM_MIXED_SYSMEM): a render pass whose attachments differ in size is drawn over the smallest of them, and the
@@ -3952,6 +3953,7 @@ mesa_available(void)
 			rw_print("metal_msaa_ubwc=1: multisample textures are made with UBWC compression, as before "
 			    "2026-12-23\n");
 		}
+		alioth_visibility_pass = !bootarg_off(args, "metal_visibility_pass");
 		if (bootarg_off(args, "metal_flat_first")) {
 			setenv("HAKIOS_METAL_FLAT_FIRST", "0", 0);
 		}
@@ -5290,8 +5292,8 @@ enum {
  * (the K40's, 11-16) VISIBILITY RESULTS. -setVisibilityResultMode:offset: did nothing, and the visibilityResultBuffer
  * was never written: an engine culling with occlusion queries read whatever was there (zero: "hidden"). Now each mode
  * change is a step in the command buffer's order; at -commit a step ends the occlusion query of the step before it in
- * the pass and begins its own (rwa_query_*: Gallium's occlusion counter, or its predicate for Boolean), and once the
- * GPU has finished the buffer (-aliothQueriesBack) each pass's samples at each offset are summed and written there
+ * the pass and begins its own (rwa_query_*: Gallium's occlusion counter, or its predicate for Boolean). Before
+ * the next encoder runs, -aliothQueriesBack sums the pass's samples at each offset and writes them there
  * as one 64-bit value (Boolean: 1 or 0) -- a later pass's value for an offset over an earlier one's, an offset never
  * enabled left alone. Draws another thread makes meanwhile count too (one context); a parallel pass's sub-encoders
  * count as passes of their own.
@@ -5300,6 +5302,7 @@ enum {
 @public
 	NSUInteger mode, offset;        /* MTLVisibilityResultMode: 0 off, 1 Boolean, 2 Counting */
 	id buffer;                      /* retained: the pass's visibilityResultBuffer */
+	BOOL endPass;                   /* the last step, including a pass already disabled */
 	unsigned pass;                  /* which render pass of the command buffer (-aliothNextPass) */
 	struct rwa_query *query;        /* begun at -commit for this step, until the next step of the pass */
 }
@@ -12039,6 +12042,13 @@ static int alioth_ca_metal_drill_fired;
 		}
 		_activeQuery = nil;
 	}
+	/* A later encoder can read this result or reuse this buffer. Waiting
+	 * for command-buffer completion gives an intervening blit stale bytes.
+	 * query_result(wait=1) flushes the query writer. Keep the asynchronous
+	 * completion path when no work follows this pass. */
+	if (step && step->endPass && alioth_visibility_pass && step != [_work lastObject]) {
+		[self aliothQueriesBack:YES];
+	}
 	if (step == nil || step->mode == 0 || step->buffer == nil) {
 		return;
 	}
@@ -12056,8 +12066,7 @@ static int alioth_ca_metal_drill_fired;
 }
 
 /*
- * (the K40's, 11-16) The visibility results, once the GPU has finished the buffer (`write` NO: a failed buffer's, let
- * go of unwritten): each pass's queries at each offset summed and written there, the passes in order.
+ * Publish finished queries in pass order. A failed buffer discards its remaining queries.
  */
 - (void)aliothQueriesBack:(BOOL)write
 {
@@ -12071,6 +12080,7 @@ static int alioth_ca_metal_drill_fired;
 	if (!_queriesBegun) {
 		return;
 	}
+	_queriesBegun = NO;
 	for (id item in _work) {
 		if (![item isKindOfClass:[AliothMetalQuery class]] || ((AliothMetalQuery *)item)->query == NULL) {
 			continue;
@@ -12104,7 +12114,8 @@ static int alioth_ca_metal_drill_fired;
 	for (unsigned i = 0; i < count; i++) {
 		char *base = [got[i].buffer respondsToSelector:@selector(contents)] ? (char *)[got[i].buffer contents] : NULL;
 
-		if (base == NULL || got[i].offset % 8 != 0 || got[i].offset + 8 > [got[i].buffer length]) {
+		NSUInteger length = base ? [got[i].buffer length] : 0;
+		if (base == NULL || got[i].offset % 8 != 0 || got[i].offset > length || length - got[i].offset < 8) {
 			RW_ONCE("a visibility result at offset %lu does not fit its buffer (or the buffer has no contents here)\n",
 			    (unsigned long)got[i].offset);
 			continue;
@@ -14818,9 +14829,11 @@ alioth_draw_skip_any(void)
 				[self aliothShadowsBack];
 				[self aliothMirrorsBack:YES];   /* (12-09, metal_nocopy=1: before anyone hears it is done) */
 				[self aliothPeekBack];
-				_status = RW_CB_COMPLETED;
 			}
 			[self aliothQueriesBack:waited == 0];
+			if (waited == 0) {
+				_status = RW_CB_COMPLETED;
+			}
 			[self aliothDeliverAll:completed];
 			[completed release];
 			dispatch_group_leave(done);
@@ -15015,6 +15028,7 @@ alioth_bind_slot(id *slot, id object)
 	/* (the K40's, 11-16) the pass's visibilityResultBuffer, the mode and offset set last, the pass's number */
 	id _visibility;
 	NSUInteger _visMode, _visOffset;
+	BOOL _visUsed;
 	unsigned _pass;
 	unsigned _colorCount;
 	float _clearColor[4];
@@ -16398,6 +16412,7 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 	q->pass = _pass;
 	[_recorder recordBlit:q];
 	[q release];
+	_visUsed = YES;
 	_visMode = mode;
 	_visOffset = offset;
 }
@@ -17162,8 +17177,13 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		_tileMask = _proxyMask = 0;
 	}
 	/* (the K40's, 11-16) a visibility query still on ends with the pass */
-	if (!_ended && _visMode != 0) {
-		[self setVisibilityResultMode:0 offset:0];
+	if (!_ended && _visUsed) {
+		/* Explicit disable inside a pass must not split its accumulated count. */
+		AliothMetalQuery *q = [[AliothMetalQuery alloc] init];
+		q->endPass = YES;
+		[_recorder recordBlit:q];
+		[q release];
+		_visMode = 0;
 	}
 	if (!_ended && !_drew && (_clears || _clearsDepth || _clearsStencil) &&
 	    (_colorCount != 0 || _depth != nil || _splitZS != nil)) {
