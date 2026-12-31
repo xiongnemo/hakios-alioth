@@ -228,6 +228,7 @@ struct rwa_device {
     * See device_switches for the FD650 descriptor's element offset. */
    unsigned ubo_offset_align, ssbo_offset_align;
    unsigned compute_views;
+   bool flat_first;
 
    /* Every buffer that holds an argument-buffer encoding, so that destroying a texture,
     * a sampler or a buffer can scrub it out of the records that name it. Short by
@@ -1784,6 +1785,8 @@ device_switches(struct rwa_device *device)
        device->screen->get_shader_param(device->screen, PIPE_SHADER_COMPUTE,
                                          PIPE_SHADER_CAP_MAX_SAMPLER_VIEWS) >= RWA_COMPUTE_VIEWS)
       device->compute_views = RWA_COMPUTE_VIEWS;
+   e = getenv("HAKIOS_METAL_FLAT_FIRST");
+   device->flat_first = !(e && e[0] == '0');
    e = getenv("HAKIOS_METAL_UBO_RANGE");
    device->ubo_range = e && e[0] == '1';
    e = getenv("HAKIOS_METAL_BIND_FILTER");   /* (W10 P2c: rwa_device.bind_filter) */
@@ -9550,6 +9553,20 @@ module_seen(uint64_t *seen, unsigned *count, const void *bitcode, size_t size, c
       seen[(*count)++] = h;
 }
 
+static struct pipe_rasterizer_state
+metal_rasterizer(const struct rwa_device *device, bool has_zs, unsigned samples,
+                 unsigned clip_planes)
+{
+   return (struct pipe_rasterizer_state){
+         .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
+         /* [[flat]] takes the first vertex. Leave smooth varyings alone. */
+         .flatshade_first = device->flat_first,
+         .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = has_zs,
+         .multisample = samples > 1, .clip_plane_enable = BITFIELD_MASK(clip_planes),
+         .point_size_per_vertex = 1, .point_size = 1.0f, .point_quad_rasterization = 1,
+         .sprite_coord_mode = PIPE_SPRITE_COORD_UPPER_LEFT, .line_width = 1.0f };
+}
+
 static struct rwa_render *
 render_create(struct rwa_device *device,
               const void *vertex_bitcode, size_t vertex_size,
@@ -10064,12 +10081,7 @@ render_create(struct rwa_device *device,
     * the interior not (render_path's Lines branch, pipelines ..._TcmaA2LlnXhf) -- and its circle was never drawn
     * (ca_metal_probe, 12-12) while the OpenGL ES arm, through st/mesa's line_width of GL's 1, drew it. Line mode,
     * last pixel and the rest stay GL's: the two arms' lines are the same picture then. */
-   render->rast_templ = (struct pipe_rasterizer_state){
-         .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
-         .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = zs_format != 0,
-         .multisample = samples > 1, .clip_plane_enable = BITFIELD_MASK(clip_planes),
-         .point_size_per_vertex = 1, .point_size = 1.0f, .point_quad_rasterization = 1,
-         .sprite_coord_mode = PIPE_SPRITE_COORD_UPPER_LEFT, .line_width = 1.0f };
+   render->rast_templ = metal_rasterizer(device, zs_format != 0, samples, clip_planes);
    render->rast = device->pipe->create_rasterizer_state(device->pipe, &render->rast_templ);
    if (!render->blend || !render->dsa || !render->rast) {
       say(why, why_size, "%s would not make the fixed render state", rwa_device_name(device));

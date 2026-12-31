@@ -145,8 +145,28 @@ slots(void)
    return constants != 30 || outputs != 1 || read_views != 31 || reset_views != 31 || invalid;
 }
 
+static int
+flat_vertex(void)
+{
+   struct pipe_screen s = { .get_name = fd650_name };
+   struct rwa_device d = { .screen = &s };
+   device_switches(&d);
+   for (unsigned ms = 1; ms <= 4; ms *= 4) {
+      struct pipe_rasterizer_state rs = metal_rasterizer(&d, true, ms, 1);
+      /* fd6_rasterizer.cc writes !flatshade_first to PROVOKING_VTX_LAST. */
+      if (!rs.flatshade_first || rs.flatshade || rs.multisample != (ms > 1) ||
+          !rs.clip_halfz || rs.clip_plane_enable != 1) {
+         printf("flat: provoking vertex %u at %ux MSAA, expected first\n",
+                rs.flatshade_first ? 0 : 2, ms);
+         return 1;
+      }
+   }
+   puts("flat: first vertex at 1x and 4x, interpolation mode unchanged");
+   return 0;
+}
+
 int
 main(void)
 {
-   return ssbo_offsets() | slots();
+   return ssbo_offsets() | slots() | flat_vertex();
 }
