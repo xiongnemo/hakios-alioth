@@ -21,7 +21,7 @@ The last column distinguishes hands-on checks and screenshots from logs and test
 | Touch, buttons, vibration | Works | Owner tried taps, drags and pinches on the stock panel. Replacement panels vary ([#18](https://github.com/xiongnemo/hakios-alioth/issues/18)). |
 | Graphics and Metal | Partial | System Check build 74, Metal 134 passed, 0 failed, 4 skipped. Heavy 3D games can be slow. |
 | Wi-Fi and Bluetooth | Works | Phone screenshots and tests, network selection, pairing, audio, LE keyboard and pointer. |
-| Speakers and microphone | Works | Earlier phone tests, CS35L41 playback and Voice Memos. The kit 1.16 file change still needs a 16.5 retest. |
+| Speakers and microphone | Works | Phone tests: CS35L41 playback and Voice Memos. With kit 1.16's calibration tables read from a file, both amplifiers start and play (2027-01-01). |
 | Cameras and torch | Partial | Phone tests, main and front preview and photos, one rear camera per boot, torch in Control Center. |
 | Motion, compass and location | Works | Sensor Check and GPS logs, GNSS fixes and Wi-Fi positioning. |
 | NFC and IR | Partial | Real cards read on the phone. An IR flash was seen through another camera. No payments or TV test. |
