@@ -386,8 +386,8 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		# ... and inside an application, to say what killed it (src/inject_app.c)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.app.dylib -lobjc \
 			-o obj/libhakios.app.dylib src/inject_app.c
-		# Only init's replay_display=1 path adds this to replayd.
-		$DYN -dynamiclib -install_name /redwood/lib/libhakios.replay.dylib -lobjc \
+		# Only replay_display=1 adds this to replayd and the two virtual port hosts.
+		$DYN -dynamiclib -install_name /redwood/lib/libhakios.replay.dylib -lobjc -framework CoreFoundation -framework CoreVideo -framework CoreMedia \
 			-o obj/libhakios.replay.dylib src/inject_replay.c
 		# ... and inside every application and app extension, to keep CoreImage off an OpenGL ES that does
 		# not work there (src/inject_ui.c)

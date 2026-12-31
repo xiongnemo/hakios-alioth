@@ -1716,7 +1716,7 @@ configure_inject(void)
 	 */
 	char conf[4096];
 	long n = (long)read_whole(in_image("/etc/inject.conf"), conf, sizeof(conf));
-	static const char replay[] = ";/redwood" REPLAY_LIB " replayd";
+	static const char replay[] = ";/redwood" REPLAY_LIB " replayd backboardd mediaserverd";
 	int record;
 
 	while (n > 0 && (conf[n - 1] == '\n' || conf[n - 1] == ' ')) {

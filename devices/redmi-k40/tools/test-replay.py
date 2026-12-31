@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the K40 init switch with real temporary files and the replayd rate/size policy."""
+"""Test the K40 init switch, replayd rate/size policy and native callback observers on the host."""
 import os
 from pathlib import Path
 import plistlib
@@ -77,7 +77,8 @@ int main(int argc, char **argv) {
     fail = atoi(argv[2]);
     var_kept = atoi(argv[3]);
     configure_inject();
-    assert(!!strstr(conf_sent, ";/redwood/lib/libhakios.replay.dylib replayd") == atoi(argv[4]));
+    assert(!!strstr(conf_sent, ";/redwood/lib/libhakios.replay.dylib replayd backboardd mediaserverd") == atoi(argv[4]));
+    if (!atoi(argv[4])) assert(!strstr(conf_sent, "libhakios.replay.dylib"));
     assert(!strncmp(conf_sent, "base", 4));
     CGSize a = replay_size((CGSize){1080, 2400}), b = replay_size((CGSize){2400, 1080});
     assert(a.width == 720 && a.height == 1600 && b.width == 1600 && b.height == 720);
@@ -116,8 +117,11 @@ with tempfile.TemporaryDirectory() as tmp:
     dest = root / 'data/mobile/Library/Preferences' / stock.name
     conf = root / 'etc/inject.conf'
     (root / 'test.c').write_text(harness)
-    subprocess.run([os.environ.get('CC', 'cc'), '-Wall', '-Wextra', '-Werror', 'test.c', '-o', 'test'],
-                   cwd=root, check=True)
+    cc = [os.environ.get('CC', 'cc'), '-Wall', '-Wextra', '-Werror']
+    subprocess.run([*cc, 'test.c', '-o', 'test'], cwd=root, check=True)
+    trace = device / 'tools/test-replay-trace.c'
+    subprocess.run([*cc, '-std=c11', '-pthread', trace, '-o', 'trace'], cwd=root, check=True)
+    subprocess.run(['./trace'], cwd=root, check=True)
     count = 0
 
     def run(arg, expected, injected=False, fail=False, kept=True):
@@ -162,4 +166,4 @@ with tempfile.TemporaryDirectory() as tmp:
     os.link(base, dest)
     run('1', before)
     assert dest.stat().st_ino == base.stat().st_ino
-    print(f'replay: {count} init scenarios and size/interval checks passed')
+    print(f'replay: {count} init scenarios, size/interval and native observer checks passed')

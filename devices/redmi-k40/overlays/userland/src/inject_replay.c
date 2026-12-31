@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "replay_observe.h"
 
 static CGSize
 replay_size(CGSize s)
@@ -49,6 +50,9 @@ static replay_factory original;
 static id
 replay_controller(id self, SEL sel, CGSize size, CMTime interval)
 {
+	static dispatch_once_t once;
+	dispatch_once_f(&once, NULL, trace_manager);
+	bump(counts.starts);
 	CGSize out = replay_size(size);
 	CMTime period = replay_interval(interval);
 	id result = original(self, sel, out, period);
@@ -90,9 +94,13 @@ replay_init(void)
 {
 	const char *name = getprogname();
 	if (name && !strcmp(name, "replayd")) {
+		begin_observation(1, 0);
 		replay_install(NULL, 0);
 		if (!original) {
 			_dyld_register_func_for_add_image(replay_install);
 		}
+	}
+	if (name && (!strcmp(name, "mediaserverd") || !strcmp(name, "backboardd"))) {
+		begin_observation(0, !strcmp(name, "mediaserverd"));
 	}
 }
