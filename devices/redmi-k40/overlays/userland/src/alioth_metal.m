@@ -8105,14 +8105,14 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(void *)s plane:(NSUInteger)p
 {
 	uint64_t began = mach_absolute_time();
-	id made = [self aliothTextureFor:d iosurface:s plane:p];
+	id made = [self aliothTextureFor:d iosurface:s plane:p allowShadow:YES];
 
 	alioth_frame_count(FC_SURFACES, 1);
 	alioth_frame_count(FC_SURFACE_T, mach_absolute_time() - began);
 	return made;
 }
 
-- (id)aliothTextureFor:(MTLTextureDescriptor *)d iosurface:(void *)s plane:(NSUInteger)p
+- (id)aliothTextureFor:(MTLTextureDescriptor *)d iosurface:(void *)s plane:(NSUInteger)p allowShadow:(BOOL)allow
 {
 	char why[512] = { 0 };
 	struct rwd_surface took;
@@ -8182,7 +8182,7 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 		 * which answer that is). An ordinary texture stands in for it: filled from it now, written back into it after
 		 * each command buffer that draws or computes into it (a SHADOW, -aliothShadowSurface:plane:).
 		 */
-		if (strstr(why, "wraps memory of the process's own") != NULL) {
+		if (allow && strstr(why, "wraps memory of the process's own") != NULL) {
 			MTLTextureDescriptor *own = [[d copy] autorelease];
 			AliothMetalTexture *shadow;
 
@@ -14580,6 +14580,12 @@ alioth_draw_skip_any(void)
  * frames with GPUStartTime / GPUEndTime (dynamic resolution, frame pacing). The GPU's own timestamps are not read: the
  * start is when the work was flushed or the queue's buffer before was seen done, whichever came later, the end when
  * this one was -- within the fence wait's wake-up of the GPU's own. */
+/* Only the hardware interval, never the host fallback of GPUStartTime. */
+- (uint64_t)aliothReplayGPUUs
+{
+	return _gpuOwnStart && _gpuOwnEnd > _gpuOwnStart ?
+	    (uint64_t)(alioth_host_seconds(_gpuOwnEnd - _gpuOwnStart) * 1e6 + 0.5) : 0;
+}
 - (CFTimeInterval)kernelStartTime { return alioth_host_seconds(_kernelStart); }
 - (CFTimeInterval)kernelEndTime   { return alioth_host_seconds(_kernelEnd); }
 - (CFTimeInterval)GPUStartTime    { return alioth_host_seconds(_gpuStart); }
@@ -19335,3 +19341,5 @@ alioth_ca_metal_backboardd(void)
 		         "its first flush that waits, waits for a buffer never committed", CA_METAL_STRIKE_LIMIT);
 	}
 }
+
+#include "replay_metal.h"

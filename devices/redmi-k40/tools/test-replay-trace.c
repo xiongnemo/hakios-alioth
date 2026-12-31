@@ -44,6 +44,15 @@ mock_acquire(void *obj, Word opt, Word t, Word flag, uint32_t *sid, void **surfa
 	return aq.status;
 }
 
+static unsigned observed_acquires;
+
+static void
+observe_writeback(void *pixel)
+{
+	assert(local_port && pixel == &image_id);
+	observed_acquires++;
+}
+
 static void
 acquires(void)
 {
@@ -58,6 +67,7 @@ acquires(void)
     aq.sid, aq.surface, aq.width, aq.height)
 	/* The original receives the caller's outputs directly. An error
 	 * must not count a stale but nonempty pair as an acquisition. */
+	local_port = 1;
 	sid = 42;
 	surface = &image_id;
 	aq.status = -87;
@@ -69,6 +79,7 @@ acquires(void)
 	surface = NULL;
 	assert(REQUEST() == 0 && sid == 42 && surface == &image_id);
 	assert(ep.width == 720 && ep.height == 1558 && ep.acquired == 1);
+	assert(observed_acquires == 1);
 	sid = 0;
 	assert(REQUEST() == 0 && ep.empty == 1);
 	sid = 42;
@@ -84,7 +95,65 @@ acquires(void)
 	assert(REQUEST() == 0 && !ep.width && !ep.height);
 	assert(ep.asks == 6 && aq.calls == 6 && ep.acquired == 2 && ep.empty == 1 && ep.unavailable == 1);
 	assert(!dimension(NAN) && !dimension(INFINITY) && !dimension(0) && dimension(65536) == 65536);
+	assert(observed_acquires == 1);
+	/* Successful remote reply with a non-zero opaque refcon. It is not
+	 * a local CVPixelBuffer and must never go to observe_writeback. */
+	local_port = 0;
+	aq.surface = &surface;
+	surface = &extra_id;
+	assert(REQUEST() == 0 && ep.acquired == 3 && surface == &extra_id);
+	assert(observed_acquires == 1);
 #undef REQUEST
+}
+
+static Word release_status;
+static unsigned releases;
+
+static Status
+mock_relinquish(void *obj, Word sid, Word cookie, Word status)
+{
+	assert(obj == &endpoint_id && sid == (WIDE | 42) && cookie == timestamp);
+	assert(status == release_status);
+	releases++;
+	return releases == 3 ? -12070 : 0;
+}
+
+static void
+returns(void)
+{
+	Word methods[19] = { [3] = (Word)trace_submit, [14] = (Word)trace_acquire,
+	    [15] = (Word)mock_relinquish };
+	/* Never attach to the remote slot or to a different implementation.
+	 * The original acquire and submit observers must remain usable. */
+	local_port = 0;
+	watch_relinquish(methods, (Word)mock_relinquish);
+	assert(!ep.relinquish && methods[15] == (Word)mock_relinquish);
+	local_port = 1;
+	watch_relinquish(methods, (Word)mock_relinquish + 1);
+	assert(!ep.relinquish && methods[15] == (Word)mock_relinquish);
+	assert(methods[3] == (Word)trace_submit && methods[14] == (Word)trace_acquire);
+	watch_relinquish(methods, (Word)mock_relinquish);
+	assert(ep.relinquish == mock_relinquish && methods[15] == (Word)trace_relinquish);
+	Relinquish release = (Relinquish)methods[15];
+#define RELEASE() release(&endpoint_id, WIDE | 42, timestamp, release_status)
+	release_status = WIDE;
+	assert(RELEASE() == 0 && !ep.status2bc && !ep.other);
+	release_status = WIDE | 0xe00002bcu;
+	assert(RELEASE() == 0 && ep.status2bc == 1 && ep.rel_status == 0xe00002bcu);
+	release_status = WIDE | 0xe00002d8u;
+	assert(RELEASE() == -12070 && ep.other == 1 && ep.rel_status == 0xe00002d8u);
+	assert(releases == 3 && ep.rel == 3 && ep.rel_failed == 1 && !ep.calls);
+#undef RELEASE
+}
+
+static void
+rates(void)
+{
+	assert(submit_rate(1, 0) == 0);
+	assert(submit_rate(0, 1000000000) == 0);
+	assert(submit_rate(30, 1000000000) == 30);
+	assert(submit_rate(45, 1500000000) == 30);
+	assert(submit_rate(121, 1002000000) == 121);
 }
 
 enum route { Silent, Forward, OtherThread };
@@ -297,6 +366,8 @@ main(void)
 {
 	tables();
 	acquires();
+	returns();
+	rates();
 	submissions();
 	sinks();
 	return 0;

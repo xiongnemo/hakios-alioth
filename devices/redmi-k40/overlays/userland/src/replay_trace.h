@@ -12,6 +12,7 @@ typedef int32_t Status;
 #define RECT_ARGS double a, double b, double c, double d, double e, double f, double g, double h
 #define RECTS a, b, c, d, e, f, g, h
 typedef Status (*Acquire)(void *, Word, Word, Word, uint32_t *, void **, double, double);
+typedef Status (*Relinquish)(void *, Word, Word, Word);
 typedef Status (*Submit)(void *, Word, Word, Word, uint64_t, Word, RECT_ARGS);
 typedef Status (*Process)(void *, void *, uint64_t, Word, void *, RECT_ARGS);
 typedef Status (*Push)(void *, void *, Word, RECT_ARGS);
@@ -20,6 +21,9 @@ typedef int (*Veto)(void *);
 struct endpoint {
 	Acquire acquire;
 	Submit submit;
+	Relinquish relinquish;
+	atomic_uint rel, status2bc, other, rel_status, rel_failed;
+	atomic_uint actual_w, actual_h, actual_fmt, valid;
 	atomic_uint asks, acquired, unavailable, empty, width, height;
 	atomic_uint calls, picture, clear, failed, reserved, zero_ts, back_ts;
 	atomic_int aq_err, error;
@@ -46,6 +50,46 @@ dimension(double v)
 	return v > 0 && v <= 65536 ? (unsigned)v : 0;
 }
 
+static int local_port;
+static void observe_writeback(void *);
+
+/* Count callbacks even when a delayed dispatch timer covers more than
+ * one second. The running submit count remains independent of this rate. */
+static unsigned
+submit_rate(unsigned calls, uint64_t ns)
+{
+	return ns ? (unsigned)((calls * UINT64_C(1000000000) + ns / 2) / ns) : 0;
+}
+
+/* 20F66 srel carries the sender's status in w3. SwapCancel and a failed
+ * surface lookup in SwapEnd both send 0xe00002bc. Do not call it a count
+ * of cancellations, or confuse it with the result of returning the loan. */
+static Status
+trace_relinquish(void *obj, Word sid, Word cookie, Word status)
+{
+	bump(ep.rel);
+	ep.rel_status = (uint32_t)status;
+	if ((uint32_t)status == 0xe00002bcu) {
+		bump(ep.status2bc);
+	} else if ((uint32_t)status) {
+		bump(ep.other);
+	}
+	Status r = ep.relinquish(obj, sid, cookie, status);
+	if (r) {
+		bump(ep.rel_failed);
+	}
+	return r;
+}
+
+static void
+watch_relinquish(Word *methods, Word expected)
+{
+	if (local_port && expected && methods[15] == expected) {
+		ep.relinquish = (Relinquish)expected;
+		methods[15] = (Word)trace_relinquish;
+	}
+}
+
 static Status
 trace_acquire(void *obj, Word opt, Word t, Word flag, uint32_t *sid, void **surface, double w, double h)
 {
@@ -57,9 +101,13 @@ trace_acquire(void *obj, Word opt, Word t, Word flag, uint32_t *sid, void **surf
 		bump(ep.unavailable);
 		ep.aq_err = r;
 	} else if (sid && surface) {
-		/* x5 carries a refcon that can be zero even with a valid ID. */
+		/* 20F66: only the checked local acquire returns a retained
+		 * CVPixelBuffer through x5. Remote x5 is an opaque refcon. */
 		if (*sid) {
 			bump(ep.acquired);
+			if (local_port && *surface) {
+				observe_writeback(*surface);
+			}
 		} else {
 			bump(ep.empty);
 		}
@@ -70,7 +118,6 @@ trace_acquire(void *obj, Word opt, Word t, Word flag, uint32_t *sid, void **surf
 static void observe_processor(void *, void *, uint64_t);
 static void observe_sink(void *, void *);
 static unsigned local_state(void *, int *);
-static int local_port;
 static _Thread_local unsigned forwarded;
 
 static Status

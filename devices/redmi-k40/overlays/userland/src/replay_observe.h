@@ -11,6 +11,7 @@
 #include <dispatch/dispatch.h>
 #include <mach-o/loader.h>
 #include <mach/mach_time.h>
+#include <time.h>
 
 extern const void *_dyld_get_shared_cache_range(size_t *);
 static uintptr_t bias;
@@ -72,6 +73,8 @@ prepare_callbacks(void)
 	if (!local_port) {
 		return 1;
 	}
+	/* A different optional release slot must not disarm [3] or [14]. */
+	watch_relinquish(port.methods, bias + 0x195457304);
 	if (!copy_methods(&processor, 0x1d6a1fa80, 0x1d6a1fbe8, 12) ||
 	    processor.methods[10] != bias + 0x1953501b4 ||
 	    !copy_methods(&conduit, 0x1d6a25d68, 0x1d6a25dd8, 11) ||
@@ -149,6 +152,19 @@ local_state(void *obj, int *linked)
 	current_state = state;
 	processor_ready = *linked;
 	return state;
+}
+
+/* Borrow the typed local result before returning to the XPC sender.
+ * No retention, base address access, or mapping. */
+static void
+observe_writeback(void *pixel)
+{
+	if (CFGetTypeID(pixel) == CVPixelBufferGetTypeID()) {
+		ep.actual_w = (unsigned)CVPixelBufferGetWidth(pixel);
+		ep.actual_h = (unsigned)CVPixelBufferGetHeight(pixel);
+		ep.actual_fmt = CVPixelBufferGetPixelFormatType(pixel);
+		bump(ep.valid);
+	}
 }
 
 static void
@@ -231,6 +247,7 @@ static void
 trace_deliver(id self, SEL sel, id ctl, void *sample, Word flags)
 {
 	if (sample) {
+		rp_cancel(ctl, 0);
 		bump(counts.samples);
 	} else {
 		bump(counts.empty_sample);
@@ -241,6 +258,7 @@ trace_deliver(id self, SEL sel, id ctl, void *sample, Word flags)
 static void
 trace_clear(id self, SEL sel, id ctl)
 {
+	rp_cancel(ctl, 0);
 	bump(counts.cleared);
 	clear_screen(self, sel, ctl);
 }
@@ -248,6 +266,7 @@ trace_clear(id self, SEL sel, id ctl)
 static void
 trace_failure(id self, SEL sel, id ctl, int status)
 {
+	rp_cancel(ctl, 0);
 	bump(counts.errors);
 	counts.delegate_err = status;
 	failure(self, sel, ctl, status);
@@ -328,9 +347,15 @@ find_port(void)
 static void
 report(void)
 {
-	static unsigned last, ticks;
+	static unsigned last, ticks, prior_calls;
+	static uint64_t prior_ns;
+	uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	unsigned calls = ep.calls;
+	unsigned rate = submit_rate(calls - prior_calls, prior_ns && ns > prior_ns ? ns - prior_ns : 0);
+	prior_calls = calls;
+	prior_ns = ns;
 	unsigned now = consumer ? counts.starts + counts.samples + counts.empty_sample + counts.cleared + counts.errors :
-	    ep.asks + ep.calls + counts.proc + counts.sink_push + counts.sink_asked;
+	    ep.asks + calls + ep.rel + counts.proc + counts.sink_push + counts.sink_asked;
 	if (now != last) {
 		ticks = consumer ? 13 : 2;
 	}
@@ -347,12 +372,15 @@ report(void)
 		    counts.cleared, counts.errors, counts.delegate_err);
 		return;
 	}
-	fprintf(stderr, "replay: %s ask=%u size=%ux%u got=%u empty=%u denied=%u aqerr=%d submit=%u pic=%u clear=%u reserved=%u zeroTs=%u staleTs=%u fail=%u last=%d\n",
+	fprintf(stderr, "replay: %s ask=%u size=%ux%u got=%u empty=%u denied=%u aqerr=%d submit=%u pic=%u clear=%u reserved=%u zeroTs=%u staleTs=%u fail=%u last=%d submit_s=%u\n",
 	    local_port ? "local" : "remote", ep.asks, ep.width, ep.height, ep.acquired, ep.empty,
-	    ep.unavailable, ep.aq_err, ep.calls, ep.picture, ep.clear, ep.reserved, ep.zero_ts, ep.back_ts, ep.failed, ep.error);
+	    ep.unavailable, ep.aq_err, calls, ep.picture, ep.clear, ep.reserved, ep.zero_ts, ep.back_ts, ep.failed, ep.error, rate);
 	if (!local_port) {
 		return;
 	}
+	fprintf(stderr, "replay: writeback actual=%ux%u fmt=%08x valid=%u rel_armed=%d rel=%u status2bc=%u other=%u last=%08x failed=%u\n",
+	    ep.actual_w, ep.actual_h, ep.actual_fmt, ep.valid, !!ep.relinquish,
+	    ep.rel, ep.status2bc, ep.other, ep.rel_status, ep.rel_failed);
 	fprintf(stderr, "replay: route state=%u proc=%d silent=%u unknown=%u inactive=%u unplugged=%u paused=%u arg=%u unknownID=%u in=%u blank=%u queued=%u rejected=%u tag=%u stopped=%u last=%d\n",
 	    current_state, processor_ready, counts.silent, counts.unobserved, counts.inactive, counts.unplugged, counts.paused,
 	    counts.bad_arg, counts.unknown_surface, counts.proc, counts.no_image, counts.accepted,
@@ -391,6 +419,15 @@ replay_tick(void *unused)
 	}
 	if (!consumer) {
 		void *obj = find_port();
+		/* "observer ready" validates the image, not a remote instance.
+		 * Don't walk the array or force creation while once is pending. */
+		if (!local_port && !obj && !port_ready) {
+			static unsigned polls;
+			polls++;
+			if (polls == 1 || polls == 5 || polls % 30 == 0) {
+				fprintf(stderr, "replay: remote waiting for port publication polls=%u\n", polls);
+			}
+		}
 		if (obj && port_ready == 0) {
 			port_ready = attach(&port, instance(obj)) ? 1 : -1;
 			fprintf(stderr, "replay: %s armed=%d\n", local_port ? "local" : "remote", port_ready);

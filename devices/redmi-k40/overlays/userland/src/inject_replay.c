@@ -11,7 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+static int rp_cancel(id controller, uint64_t serial);
 #include "replay_observe.h"
+#include "replay_watch.h"
 
 static CGSize
 replay_size(CGSize s)
@@ -83,6 +85,7 @@ replay_install(const struct mach_header *mh, intptr_t slide)
 	}
 	original = (replay_factory)method_getImplementation(m);
 	if (original) {
+		fprintf(stderr, "replay: first sample watchdog armed=%d\n", rp_watch_install(cls));
 		method_setImplementation(m, (IMP)replay_controller);
 		fprintf(stderr, "replay: size limit 720x1600 at most 30 fps\n");
 	}

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import plistlib
 import shutil
+import sys
 import subprocess
 import tempfile
 
@@ -122,6 +123,9 @@ with tempfile.TemporaryDirectory() as tmp:
     trace = device / 'tools/test-replay-trace.c'
     subprocess.run([*cc, '-std=c11', '-pthread', trace, '-o', 'trace'], cwd=root, check=True)
     subprocess.run(['./trace'], cwd=root, check=True)
+    copy = device / 'tools/test-replay-copy.c'
+    subprocess.run([*cc, '-std=c11', '-pthread', copy, *([] if sys.platform == 'darwin' else ['-ldl']), '-o', 'copy'], cwd=root, check=True)
+    subprocess.run(['./copy'], cwd=root, check=True)
     count = 0
 
     def run(arg, expected, injected=False, fail=False, kept=True):
