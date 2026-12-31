@@ -28,7 +28,7 @@ The last column distinguishes hands-on checks and screenshots from logs and test
 | Cellular | Partial | Community owners report LTE, SMS, calls with audio and dual SIM with 5G. Off by default. No SIM on the development phone. |
 | USB | Partial | Phone tests, AFC, keyboard, mouse and read-only disks in Filza. Files cannot list disk contents. |
 | Charging and sleep | Partial | Logs show charging and panel sleep. Screen-off drain remains high. |
-| Keeping data and booting without a PC | Partial | Phone tests with DSU and a development image. The kit's dual-boot image has had a dry run only. |
+| Keeping data and booting without a PC | Partial | Phone tests. iOS keeps its data on DSU. A dual-boot image made with kit 1.15 was installed with iOS Boot on our phone on 2026-12-26. It started iOS and returned to Android. No other phone has been reported. |
 | Screen recording | No | Phone logs, capture gets no video frames ([#15](https://github.com/xiongnemo/hakios-alioth/issues/15)). |
 
 ## Screenshots

@@ -77,8 +77,8 @@ command, and the default reset it 10 minutes after the last one (Android answeri
 <a id="dual-boot-from-boot_a-designed-and-host-tested-not-tried-on-the-phone"></a>
 ## Dual boot from boot_a
 
-The developer tried this with a development image on one phone on 2026-12-23. The kit's image preparation
-has only had a dry run. See the [kit guide](kit/README-kit.md#starting-without-a-computer-optional).
+Tried on one phone: with a development image on 2026-12-23 and with an image made by kit 1.15 on
+2026-12-26. See the [kit guide](kit/README-kit.md#starting-without-a-computer-optional).
 
 Android's own boot image in `boot_a` with a small selector at 0x40 of its kernel, the UEFI and the loader appended:
 every ordinary start is Android as before, and `su -c 'svc power reboot rtc'` starts iOS once, with no computer.

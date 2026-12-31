@@ -109,7 +109,8 @@ iOS 运行时用 `fetch-phone-log.bat`（`取手机日志.bat`）或 `./fetch-ph
 换包后先 `dsu.bat update`，再 `dualboot.bat make`，然后重新安装。Magisk 重新修改 `boot_a` 可能留下尾部却丢掉 iOS 载荷。
 免电脑启动时引导程序不留日志，排错请用电脑运行 `start-keep-data.bat`。
 
-2026-12-23 在一台开发机上实测的是用相同工具从开发者自己的构建生成的镜像。套件的 `dualboot.py` 仅预演过，未用应用安装其生成的镜像。
+2026-12-26 在开发机上装过 kit 1.15 的 `dualboot.py make` 做出的镜像：用 iOS Boot 写入并读回核对，iOS 能启动，数据还在，拔掉线关机后回到 Android。
+Wi-Fi 没有自动重连，要在设置里点一下。应用里的 **Restore boot_a** 也试过。
 
 ### 不用发布版，直接从仓库启动
 
@@ -254,8 +255,9 @@ phone's own original backup. After a package change run `dsu.bat update`, `dualb
 A Magisk update that repatches `boot_a` can leave the tail while dropping the iOS bundle. The loader keeps no
 untethered log. For diagnosis run `start-keep-data.bat` from the computer.
 
-On 2026-12-23 one phone booted an image made by these tools from the developer's build. The kit's `dualboot.py`
-has only had a dry run. Its image has not been installed with the app here.
+On our phone, 2026-12-26: the image `dualboot.py make` made from kit 1.15 was installed with iOS Boot and read back.
+iOS started with its kept data, and shutting it down with the cable out returned to Android. Wi-Fi did not rejoin
+by itself, it had to be tapped in Settings. **Restore boot_a** in the app was tried too.
 
 ### From the repository, without a release
 

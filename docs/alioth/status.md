@@ -110,7 +110,7 @@ app (0.4) writes the image built on a PC, starts iOS, and writes the backup back
 | Files and USB disks | The drive appears but its contents do not. Filza can browse the disk. Writes with `usbmsc_write=1` have not been tested. |
 | Data after reboot | `start.bat` boots from RAM. Without a kept volume, settings, photos and installed apps are lost at restart. The kit reinstalls its bundled apps. `保存应用状态.bat` saves app data to the PC for the next boot. |
 | AirDrop | Unsupported. The QCA6390 firmware lacks the Wi-Fi features needed for AWDL. |
-| Booting without a PC | The development image booted from `boot_a` on 2026-12-23. The kit's image builder has been tested only in a dry run. |
+| Booting without a PC | A development image booted from `boot_a` on 2026-12-23, an image made by kit 1.15 on 2026-12-26. |
 
 ## Test history and fixes
 
@@ -202,7 +202,7 @@ DSU installation from a rooted Android session leaves the existing partition lay
 
 On 2026-12-23 iOS Boot 0.4 wrote the development image built with `tools/mkdualboot.py` from this phone's own `boot_a`. It contains Apple files and is kept private. A normal restart still brought up Android with Magisk. `svc power reboot rtc` started iOS once with its system image from DSU. On the charger, shutting down iOS returned to Android. Power off from Android for a full shutdown.
 
-The kit's dual-boot image has been built and checked in a dry run only. There is no PC log in a standalone session. A Magisk update can leave the tail but remove the iOS bundle. The app then reports a return to Android.
+On 2026-12-26 the image made by kit 1.15's `dualboot.py` was installed the same way. iOS started with its kept data, Wi-Fi had to be joined by hand, and a shutdown with the cable out returned to Android. There is no PC log in a standalone session. A Magisk update can leave the tail but remove the iOS bundle. The app then reports a return to Android.
 
 ### Camera
 

@@ -28,7 +28,7 @@
 | 蜂窝网络 | 部分 | 社区机主试过 LTE、短信、语音通话和双卡 5G。默认关，开发机没有 SIM 卡。 |
 | USB | 部分 | 实机试过 AFC、键鼠和在 Filza 里只读访问硬盘。「文件」还列不出盘里的内容。 |
 | 充电和休眠 | 部分 | 日志记录了充电和面板休眠，熄屏耗电仍高。 |
-| 保留数据和免电脑启动 | 部分 | 开发机用过 DSU 和开发版双启动镜像。kit 生成双启动镜像只做过演练。 |
+| 保留数据和免电脑启动 | 部分 | iOS 的数据可以留在 DSU 里。2026-12-26 在开发机上用 iOS Boot 装过 kit 1.15 做出的双启动镜像，能进 iOS，关机后回到 Android。别的手机还没有反馈。 |
 | 录屏 | 不能 | 实机日志显示录制端收不到视频帧（[#15](https://github.com/xiongnemo/hakios-alioth/issues/15)）。 |
 
 ## 截图
@@ -106,7 +106,7 @@ kit 组装和另一台手机上的振动：[@quanliew28](https://github.com/quan
 
 计算 DSP 的 FastRPC 调用端（`cdsp=1`，2026-12-13 实机六项检查都通过）参考了 HakiOS 上游内核的 `drivers/board/fastrpc.c` 和 `scm.h`（vcvkk，APSL-2.0），包括文件服务、apps_mem 映射和 TrustZone 忙时重试。
 
-Metal 分离深度和模板附件补丁来自 [@ShouChenICU](https://github.com/ShouChenICU) ([#19](https://github.com/xiongnemo/hakios-alioth/issues/19)).
+Metal 分离深度和模板附件补丁来自 [@ShouChenICU](https://github.com/ShouChenICU)（[#19](https://github.com/xiongnemo/hakios-alioth/issues/19)）。
 
 ## 许可
 
