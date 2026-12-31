@@ -228,13 +228,8 @@ struct rwa_device {
     */
    bool software;
 
-   /* What this screen requires of a buffer offset, per binding, read once. Only an
-    * argument buffer's member has an offset at all here (rwa_argbuf_encode_buffer), and
-    * these are what it is checked against: a6xx wants 64 bytes for a UBO and 64 for an
-    * SSBO, softpipe 16 and 4. Metal's own rule is looser than either, so an offset it
-    * allows has to be refused by name rather than rounded -- Gallium's drivers program
-    * the register with what they are given.
-    */
+   /* Direct bindings and argument-buffer members use the same checks.
+    * See device_switches for the FD650 descriptor's element offset. */
    unsigned ubo_offset_align, ssbo_offset_align;
 
    /* Every buffer that holds an argument-buffer encoding, so that destroying a texture,
@@ -1742,7 +1737,7 @@ sw_bind_constant_data(struct rwa_device *device, enum pipe_shader_type stage, co
 
 /*
  * (2026-12-09, W10 P2b) The device's switches, from the environment (the K40's driver sets them from boot-args,
- * alioth_metal.m); none is on unless asked for.
+ * alioth_metal.m).
  *
  * HAKIOS_METAL_UBO_ALIGN=16 (or 32): a constant buffer at an offset of that multiple is bound where it is instead of
  * being copied (bind_stage). freedreno's 64 (freedreno_screen.c: constant_buffer_offset_alignment = 64, with no
@@ -1774,6 +1769,15 @@ device_switches(struct rwa_device *device)
       if ((want == 16 || want == 32) && want < device->ubo_offset_align)
          device->ubo_offset_align = want;
    }
+   /* The FD650 Gallium cap is the base alignment. fd6_ssbo_descriptor
+    * uses fdl6_buffer_view_init(R32_UINT), which puts the low six bits
+    * into STARTOFFSETTEXELS in dwords. The binding keeps its exact offset
+    * and remaining size. Never round a writable offset or stage a copy. */
+   e = getenv("HAKIOS_METAL_SSBO_DWORD");
+   if (!device->software && device->ssbo_offset_align == 64 &&
+       strcmp(device->screen->get_name(device->screen), "FD650") == 0 &&
+       !(e && e[0] == '0'))
+      device->ssbo_offset_align = 4;
    e = getenv("HAKIOS_METAL_UBO_RANGE");
    device->ubo_range = e && e[0] == '1';
    e = getenv("HAKIOS_METAL_BIND_FILTER");   /* (W10 P2c: rwa_device.bind_filter) */
@@ -1927,13 +1931,7 @@ rwa_device_open(char *why, size_t why_size)
    device->thread_execution_width =
       compute_cap(device->screen, PIPE_COMPUTE_CAP_SUBGROUP_SIZES, &v) ? v : 1;
 
-   /* And what a bound buffer's offset has to be a multiple of, which an argument
-    * buffer's member is the only thing here to have one. Taken from the screen and not
-    * from a table of this library's: it is the driver underneath that programs the
-    * register, and freedreno answers 64 for both on a6xx where softpipe answers 16 and 4.
-    * A zero would mean "no constraint", so it is read as one byte rather than used as a
-    * divisor.
-    */
+   /* Start with the screen's alignment. Zero means no constraint. */
    device->ubo_offset_align = MAX2(device->screen->caps.constant_buffer_offset_alignment, 1);
    device->ssbo_offset_align = MAX2(device->screen->caps.shader_buffer_offset_alignment, 1);
    device_switches(device);   /* (2026-12-09, W10) */

@@ -3949,6 +3949,10 @@ mesa_available(void)
 			rw_print("metal_msaa_ubwc=1: multisample textures are made with UBWC compression, as before "
 			    "2026-12-23\n");
 		}
+		/* Restore the former 64-byte check on FD650 device buffer offsets. */
+		if (bootarg_off(args, "metal_ssbo_dword")) {
+			setenv("HAKIOS_METAL_SSBO_DWORD", "0", 0);
+		}
 		/* (2026-12-23, Yamanote Rush's title screen) a render pipeline's vertex outputs linked to its fragment
 		 * inputs by the name both stages give them, as Metal links them (air_metal.c link_varyings_by_name):
 		 * a fragment stage that skips one of the vertex outputs read the next one in its place -- Unity's UI
