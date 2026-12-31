@@ -3,9 +3,10 @@
 
 HT_ROOT=$(cd "$HERE/../../.." && pwd)
 HT_OVERLAY=devices/redmi-k40/overlays/xnu/files
-HT_TESTS="psci_sleep_test gic_v3_irq_test umi_keys_test cpufreq_sleep_test battery_time_test fb_compose_test lowbatt_test"
+HT_TESTS="rtc_test psci_sleep_test gic_v3_irq_test umi_keys_test cpufreq_sleep_test battery_time_test fb_compose_test lowbatt_test"
 # the overlay's files the tests compile (at their paths under the overlay)
-HT_SOURCES="osfmk/arm64/psci_smp.c osfmk/arm64/psci_smp.h osfmk/arm64/gic_v3_irq.c bsd/dev/umi_keys.c
+HT_SOURCES="bsd/dev/alioth_rtc.h bsd/dev/hakios.battery.c
+	osfmk/arm64/psci_smp.c osfmk/arm64/psci_smp.h osfmk/arm64/gic_v3_irq.c bsd/dev/umi_keys.c
 	bsd/dev/hakios.cpufreq.c iokit/Kernel/hakios.battery.cpp bsd/sys/hakios.input.h bsd/sys/hakios.board.h
 	iokit/Kernel/MiniFBCompose.h bsd/dev/hakios.lowbatt.c"
 # the kernel's headers they include, each a stand-in that includes the fake kernel

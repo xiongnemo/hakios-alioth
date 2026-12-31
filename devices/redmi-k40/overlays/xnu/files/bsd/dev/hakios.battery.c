@@ -13,6 +13,8 @@
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/hakios.input.h>
+#include <sys/hakios.board.h>
+#include <sys/errno.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 
@@ -216,6 +218,8 @@ batt_channel(uint16_t id, uint16_t *channel)
 	return false;
 }
 
+#include "alioth_rtc.h"
+
 /* The vendor kernel's conversion: 255 is 100 per cent, 0 is 0, the rest is (raw - 1) * 98 / 253 + 1. */
 static int
 batt_percent(uint8_t raw)
@@ -312,8 +316,9 @@ battery_gauge_poll(bool say)
 static void
 battery_gauge_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	batt_core = ml_io_map(BATT_ARB_CORE_PHYS, BATT_ARB_CORE_SIZE);
-	batt_observer = ml_io_map(BATT_ARB_OBSERVER_PHYS, BATT_ARB_OBSERVER_SIZE);
+	/* The boot-time clock may already have mapped these two blocks. */
+	if (!batt_core) batt_core = ml_io_map(BATT_ARB_CORE_PHYS, BATT_ARB_CORE_SIZE);
+	if (!batt_observer) batt_observer = ml_io_map(BATT_ARB_OBSERVER_PHYS, BATT_ARB_OBSERVER_SIZE);
 	if (batt_core == 0 || batt_observer == 0) {
 		printf("battery: the PMIC arbiter could not be mapped (%#lx, %#lx): no battery\n", (unsigned long)batt_core,
 		    (unsigned long)batt_observer);
@@ -349,6 +354,7 @@ hakios_battery_init(void)
 	uint32_t enabled = 0;
 	thread_t thread;
 
+	alioth_rtc_init();       /* synchronous, before process 1, even with battery=0 */
 	/* This phone's gauge is read here, over SPMI: on unless battery=0 says otherwise. */
 	if (PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) && !enabled) return;
 	if (kernel_thread_start(battery_gauge_thread, NULL, &thread) == KERN_SUCCESS) { thread_set_thread_name(thread, "battery:battery_gauge_thread"); thread_deallocate(thread); }
