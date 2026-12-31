@@ -2702,6 +2702,12 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       return air_error(c, "intrinsic: air.%s from a cube texture bound for sampling (a cube is read as a read-only "
                           "image only: a texturecube<T, access::read> argument)", n->part[0]);
 
+   /* a level query names no layer: every one has the same levels */
+   if (!strcmp(t.op, "lod")) {
+      ncoord -= t.is_array;
+      t.is_array = false;
+   }
+
    /* sample, gather, read: a texture instruction, or an image load */
    nir_def *coord = tex_coord_and_layer(c, in, &t, n, &arg, ncoord);
    if (!coord)
@@ -2883,6 +2889,13 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
          srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_offset,
                                        .src = nir_src_for_ssa(nir_u2u32(&c->b, offset)) };
       op = nir_texop_tg4;
+   } else if (!strcmp(t.op, "lod")) {
+      /* calculate_clamped_lod and calculate_unclamped_lod: the two components
+       * of NIR's query, picked below (2027-01-01: they were read as a fetch
+       * and answered 0) */
+      op = nir_texop_lod;
+      dest_type = nir_type_float32;
+      dest_bits = 32;
    } else {
       /* read: a fetch by integer coordinate, with a level or a sample. Neither
        * has to be a constant -- read_texture_2d_ms is called with a computed
@@ -2945,6 +2958,12 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    nir_builder_instr_insert(&c->b, &tex_instr->instr);
 
    nir_def *res = &tex_instr->def;
+   if (op == nir_texop_lod) {
+      res = nir_channel(&c->b, res, strstr(n->part[0], "unclamped") != NULL);
+      if (value_type->kind == AIR_TYPE_HALF)
+         res = nir_f2f16(&c->b, res);
+      nir_comps = 1;
+   }
    unsigned want = air_nir_components(value_type);
    if (want < nir_comps)
       res = nir_trim_vector(&c->b, res, want);
