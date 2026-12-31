@@ -1,0 +1,30 @@
+freedreno: u_blitter's saved sampler views given back at the end of every piece of its work (hakios, the Metal tree).
+
+fd_blitter_pipe_begin saves the fragment stage's sampler views, one reference each. A blit gives them back
+(util_blitter_restore_textures); a clear of one surface does not, since it binds no texture, and the references stay in
+the blitter until the next save counts them down. With reference counts kept by everybody that is only a view that lives
+a little longer. Ours were destroyed outright by the Metal library when their texture went (air_metal.c, until 2027-01-01),
+and the late count then landed in freed memory. The library goes by reference now; this lets go of the views, and of
+the textures under them, at once. A new multisampled texture set to zero (rwa_texture_zero) is such a clear.
+
+--- a/src/gallium/drivers/freedreno/freedreno_blitter.c
++++ b/src/gallium/drivers/freedreno/freedreno_blitter.c
+@@ -100,6 +100,18 @@
+ fd_blitter_pipe_end(struct fd_context *ctx) assert_dt
+ {
+    util_blitter_restore_constant_buffer_state(ctx->blitter);
++
++   /* (hakios, 2027-01-01) the fragment stage's sampler views saved by fd_blitter_pipe_begin and not given back: the
++    * clears of one surface (util_blitter_clear_render_target, _clear_depth_stencil) leave the textures alone and so
++    * restore none, and the references stayed in the blitter until its next save. The views stay bound where they
++    * are; only the references are let go.
++    */
++   struct blitter_context *blitter = ctx->blitter;
++   if (blitter->saved_num_sampler_views != ~0u) {
++      for (unsigned i = 0; i < blitter->saved_num_sampler_views; i++)
++         pipe_sampler_view_reference(&blitter->saved_sampler_views[i], NULL);
++      blitter->saved_num_sampler_views = ~0u;
++   }
+ }
+ 
+ static void

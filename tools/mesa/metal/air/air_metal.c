@@ -3314,6 +3314,33 @@ rwa_texture_from_surface(struct rwa_device *device, const struct rwa_texture_sha
    return texture_of_shape(device, shape, &import, why, why_size);
 }
 
+/*
+ * (2027-01-01) A texture's view let go: by reference, and never sampler_view_destroy itself, which frees the view
+ * whoever else still holds it. u_blitter does: it saves the fragment stage's views (one reference each) before every
+ * piece of its own work, and a clear of one surface -- how a new multisampled texture is set to zero, rwa_texture_zero
+ * -- gives none of them back before the next piece of work. A view destroyed in between was then counted down after
+ * free(): the first word of a 192-byte block of somebody else's, one less than it was. Yamanote Rush 4.6.0 died of it
+ * at the start of a run, 14 s in ("Heap corruption detected, free list is damaged", the guard its own value less one).
+ * tools/mesa/metal/fd-blitter-saved-views.patch gives them back at once, so that this is the last reference as a rule;
+ * how often it was not is counted (views_still_held, said the first four times).
+ */
+static unsigned views_still_held;
+extern void (*hakios_fd_trace)(const char *line);   /* (rwa_set_trace, below) */
+
+static void
+view_let_go(struct rwa_texture *texture)
+{
+   if (p_atomic_read(&texture->view->reference.count) > 1) {
+      unsigned n = __atomic_add_fetch(&views_still_held, 1, __ATOMIC_RELAXED);
+      if (n <= 4 && hakios_fd_trace) {
+         char line[96];
+         snprintf(line, sizeof(line), "a texture's view is still held as it goes (%u so far)", n);
+         hakios_fd_trace(line);
+      }
+   }
+   pipe_sampler_view_reference(&texture->view, NULL);
+}
+
 void
 rwa_texture_destroy(struct rwa_texture *texture)
 {
@@ -3334,7 +3361,7 @@ rwa_texture_destroy(struct rwa_texture *texture)
     * below is about.
     */
    if (texture->view)
-      texture->device->pipe->sampler_view_destroy(texture->device->pipe, texture->view);
+      view_let_go(texture);
    /* (the K40's) the kept surface by reference: a framebuffer still bound holds one of its
     * own, and the surface and its resource go when that is let go too
     */
@@ -12622,8 +12649,7 @@ rwa_texture_swizzle(struct rwa_texture *texture, const unsigned char swizzle[4],
    if (texture->view) {
       if (kept_holds(texture->device, texture->view, NULL))
          kept_drop(texture->device);   /* (the K40's, 11-16: rwa_device.kept) */
-      texture->device->pipe->sampler_view_destroy(texture->device->pipe, texture->view);
-      texture->view = NULL;
+      view_let_go(texture);
    }
    return 0;
 }
