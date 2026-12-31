@@ -41,6 +41,8 @@ jobs:
           sudo tar -xJf /tmp/7z.tar.xz -C /usr/local/bin 7zz
           sudo ln -sf /usr/local/bin/7zz /usr/local/bin/7z
           7z | head -2
+      - name: Every prompt of the package in English too
+        run: python3 tools/kit-lang-test.py
       - name: Wi-Fi Settings control-path regressions
         run: CC=clang python3 devices/redmi-k40/tools/test-wifi-settings.py
       # ldid (ProcursusTeam's, pinned; as dev.yml): userland/build.sh signs the programs that need an entitlement with it.

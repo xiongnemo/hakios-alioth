@@ -10,10 +10,17 @@
 # 日志里有你的 Wi-Fi 名字之类的信息：发给别人之前先看一眼。
 #
 # 用法：fetch-phone-log.bat [-Boots N] [-Phone IP]  （N：最近几次启动的，默认 2：这次和上一次；-Phone：手机的地址，不在网段里找）
-param([int]$Boots = 2, [string]$Phone = "")
+param([int]$Boots = 2, [string]$Phone = "", [ValidateSet("", "zh", "en")][string]$Lang = "")
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $AppsPort = 48620
+
+# 提示的语言：-Lang zh|en；不写就跟着 Windows 的显示语言（和 dsu.ps1 一样）
+$UseZh = if ($Lang) { $Lang -eq "zh" } else { [Globalization.CultureInfo]::CurrentUICulture.Name -like "zh*" }
+function L([string]$Cn, [string]$En) {
+    if ($UseZh) { return $Cn }
+    return $En
+}
 
 function Send-Line($stream, [string]$text) {
     $b = [Text.Encoding]::UTF8.GetBytes($text + "`n")
@@ -33,7 +40,7 @@ function Read-RawLine($stream) {
 
 $tokenFile = Join-Path $Root "boot\session-token.txt"
 if (-not (Test-Path -LiteralPath $tokenFile)) {
-    Write-Host "没有 boot\session-token.txt：先用 启动.bat / 启动-保留数据.bat 启动 iOS（这个包的新版 start.ps1 才会写它）。" -ForegroundColor Yellow
+    Write-Host (L "没有 boot\session-token.txt：先用 启动.bat / 启动-保留数据.bat 启动 iOS（这个包的新版 start.ps1 才会写它）。" "There is no boot\session-token.txt: start iOS with start.bat or start-keep-data.bat first (this package's start.ps1 writes it).") -ForegroundColor Yellow
     exit 1
 }
 $token = (Get-Content -LiteralPath $tokenFile -TotalCount 1).Trim()
@@ -47,12 +54,12 @@ $addr = if ($route) {
 }
 if ($Phone) {
     $hosts = @($Phone)
-    Write-Host "连手机：$Phone"
+    Write-Host (L "连手机：$Phone" "The phone: $Phone")
 } else {
-    if (-not $addr) { Write-Host "找不到这台电脑的局域网地址（-Phone IP 可以直接给手机的地址）。" -ForegroundColor Yellow; exit 1 }
+    if (-not $addr) { Write-Host (L "找不到这台电脑的局域网地址（-Phone IP 可以直接给手机的地址）。" "This computer's address in the local network was not found (-Phone IP gives the phone's address).") -ForegroundColor Yellow; exit 1 }
     $o = $addr.IPAddress.Split('.')
     $hosts = @(1..254 | ForEach-Object { "$($o[0]).$($o[1]).$($o[2]).$_" } | Where-Object { $_ -ne $addr.IPAddress })
-    Write-Host "在 $($o[0]).$($o[1]).$($o[2]).0/24 里找手机…"
+    Write-Host (L "在 $($o[0]).$($o[1]).$($o[2]).0/24 里找手机…" "Looking for the phone in $($o[0]).$($o[1]).$($o[2]).0/24...")
 }
 $tries = foreach ($h in $hosts) {
     $c = New-Object System.Net.Sockets.TcpClient
@@ -65,20 +72,20 @@ foreach ($t in $tries) {
         try {
             $t.Client.ReceiveTimeout = 3000
             $s = $t.Client.GetStream()
-            if ((Read-RawLine $s) -eq "hakios-apps 1") { $client = $t.Client; $stream = $s; Write-Host "手机：$($t.Host)"; continue }
+            if ((Read-RawLine $s) -eq "hakios-apps 1") { $client = $t.Client; $stream = $s; Write-Host (L "手机：$($t.Host)" "The phone: $($t.Host)"); continue }
         } catch { }
     }
     $t.Client.Close()
 }
 if (-not $client) {
-    Write-Host "网络里没找到手机：iOS 还开着吗？连上 Wi-Fi 了吗？和这台电脑在同一个网络吗？" -ForegroundColor Yellow
+    Write-Host (L "网络里没找到手机：iOS 还开着吗？连上 Wi-Fi 了吗？和这台电脑在同一个网络吗？" "The phone was not found in the network: is iOS still running, on the Wi-Fi, in the same network as this computer?") -ForegroundColor Yellow
     exit 1
 }
 $code = 1
 try {
     $client.ReceiveTimeout = 600000
     Send-Line $stream "TOKEN $token"
-    if ((Read-RawLine $stream) -ne "OK") { throw "手机不认口令：手机重启过了？用 启动.bat 再启动一次，再取" }
+    if ((Read-RawLine $stream) -ne "OK") { throw (L "手机不认口令：手机重启过了？用 启动.bat 再启动一次，再取" "the phone does not accept the token: was it restarted? Start it again with start.bat, then fetch the log") }
     Send-Line $stream "LOGS $Boots"
     $size = -1
     while (($line = Read-RawLine $stream) -ne $null) {
@@ -86,7 +93,7 @@ try {
         if ($line -like "DONE *") { break }
         Write-Host "  $($line.TrimStart('|', ' '))" -ForegroundColor DarkGray
     }
-    if ($size -lt 0) { throw "手机上没有可取的日志（原因见上面）" }
+    if ($size -lt 0) { throw (L "手机上没有可取的日志（原因见上面）" "there is no log on the phone to fetch (the reason is above)") }
     $dir = Join-Path $Root "logs"
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $target = Join-Path $dir ("phone-console-{0}.zip" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
@@ -96,16 +103,16 @@ try {
         $left = $size
         while ($left -gt 0) {
             $n = $stream.Read($buf, 0, [int][Math]::Min([long]$buf.Length, $left))
-            if ($n -le 0) { throw "传到一半连接断了" }
+            if ($n -le 0) { throw (L "传到一半连接断了" "the connection broke half way") }
             $out.Write($buf, 0, $n)
             $left -= $n
         }
     } finally { $out.Dispose() }
     Move-Item -LiteralPath "$target.part" -Destination $target -Force
     Send-Line $stream "END"
-    Write-Host ("取好了：logs\{0}（{1:N1} MB）。里面可能有你的 Wi-Fi 名字等信息，发给别人之前先看一眼。" -f (Split-Path -Leaf $target), ($size / 1MB)) -ForegroundColor Green
+    Write-Host ((L "取好了：logs\{0}（{1:N1} MB）。里面可能有你的 Wi-Fi 名字等信息，发给别人之前先看一眼。" "Done: logs\{0} ({1:N1} MB). It may hold the name of your Wi-Fi and the like: look at it before you pass it on.") -f (Split-Path -Leaf $target), ($size / 1MB)) -ForegroundColor Green
     $code = 0
 } catch {
-    Write-Host "没取到：$($_.Exception.Message)" -ForegroundColor Yellow
+    Write-Host (L "没取到：$($_.Exception.Message)" "Not fetched: $($_.Exception.Message)") -ForegroundColor Yellow
 } finally { $client.Close() }
 exit $code

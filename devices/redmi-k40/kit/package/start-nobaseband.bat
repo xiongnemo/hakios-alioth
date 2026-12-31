@@ -1,5 +1,5 @@
 @echo off
 cd /d "%~dp0"
-echo Modo sem baseband: o iOS sobe sem o driver do modem (isola uma falha de boot).
+echo Without the baseband: iOS starts without the modem's driver (to tell whether a failed start comes from there).
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1" -NoBaseband %*
 if errorlevel 1 pause

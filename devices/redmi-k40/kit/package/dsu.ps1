@@ -623,7 +623,8 @@ try {
         "update" {
             # (12-06) the loader does it (oem dsu write): start.ps1 -UpdateDsu checks the DSU in Android, boots the loader,
             # writes the package's system.apfs into system_gsi, reads it back, checks the CRC-32 and returns to Android
-            $startArgs = @("-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $Root "start.ps1"), "-UpdateDsu")
+            $startArgs = @("-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $Root "start.ps1"), "-UpdateDsu",
+                "-Lang", $(if ($UseZh) { "zh" } else { "en" }))
             if ($Serial) { $startArgs += @("-Serial", $Serial) }
             if ($DryRun) { $startArgs += "-DryRun" }
             & powershell.exe @startArgs

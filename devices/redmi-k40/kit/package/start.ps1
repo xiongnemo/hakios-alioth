@@ -10,7 +10,7 @@
 #   DSU（loader 的 oem dsu write：只写 system_gsi 自己的范围，写完读回比对），再核对 CRC-32，然后回到 Android，不启动 iOS。
 #   iOS 的数据区不动（重装 DSU 才会清空它）。需要的 loader：12-06 以后的。
 param([string]$Serial = "", [ValidateSet("wide", "ultra", "macro")][string]$Back = "wide", [switch]$TouchExit, [switch]$NoBaseband,
-    [switch]$Persist, [switch]$KeepLogs, [switch]$DryRun, [switch]$UpdateDsu)
+    [switch]$Persist, [switch]$KeepLogs, [switch]$DryRun, [switch]$UpdateDsu, [ValidateSet("", "zh", "en")][string]$Lang = "")
 if ($UpdateDsu) { $Persist = $true }   # (the same checks in Android: installed, disabled, the image files there)
 $Image = "alioth-boot.img"
 $Payload = "run-payload.bin"
@@ -25,6 +25,13 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 $Stamp = Get-Date -Format "HHmmss"
 $Tag = "run$Stamp"
+
+# 提示的语言：-Lang zh|en；不写就跟着 Windows 的显示语言（和 dsu.ps1 一样）
+$UseZh = if ($Lang) { $Lang -eq "zh" } else { [Globalization.CultureInfo]::CurrentUICulture.Name -like "zh*" }
+function L([string]$Cn, [string]$En) {
+    if ($UseZh) { return $Cn }
+    return $En
+}
 
 function Say([string]$Text) {
     Write-Host ""
@@ -46,12 +53,12 @@ function Read-BootSettings {
         $text = ($raw -replace '#.*$', '').Trim()
         foreach ($w in ($text -split '\s+' | Where-Object { $_ })) {
             if ($w -notmatch '^[A-Za-z0-9_.]+=[\x21-\x7e]*$') {
-                Write-Host "boot\settings.txt：「$w」不是 KEY=VALUE（只能是英文字母、数字和符号，不能有空格），没用上" -ForegroundColor Yellow
+                Write-Host (L "boot\settings.txt：「$w」不是 KEY=VALUE（只能是英文字母、数字和符号，不能有空格），没用上" "boot\settings.txt: '$w' is not KEY=VALUE (letters, digits and signs only, no spaces): not used") -ForegroundColor Yellow
                 continue
             }
             $key = ($w -split '=', 2)[0]
             if (@('epoch', 'apps_url', 'apps_token') -contains $key) {
-                Write-Host "boot\settings.txt：$key 由启动脚本自己设，没用上" -ForegroundColor Yellow
+                Write-Host (L "boot\settings.txt：$key 由启动脚本自己设，没用上" "boot\settings.txt: $key is set by this script itself: not used") -ForegroundColor Yellow
                 continue
             }
             # (the same key twice in the file: the last one counts)
@@ -65,7 +72,7 @@ function Read-BootSettings {
 function Find-Tool([string]$Name) {
     $local = Join-Path $Root ("bin\" + $Name + ".exe")
     if ((Test-Path -LiteralPath $local) -or $DryRun) { return $local }
-    throw "缺少启动工具：$local"
+    throw (L "缺少启动工具：$local" "a tool is missing: $local")
 }
 
 # -DryRun：手机（adb、bootloader、loader）的回答是编的 —— 一台一切就绪的手机，好把整个流程走一遍。
@@ -78,7 +85,7 @@ function Get-DryRunAnswer([string]$Exe, [string[]]$Arguments) {
         if ($line -match 'getprop ro\.product\.device') { return "alioth`n" }
         if ($line -match 'getprop sys\.boot_completed') { return "1`n" }
         if ($line -match "su -c 'id -u'") {
-            if ($fail -eq "root") { throw "命令失败 (exit 127): adb $($line):`n/system/bin/sh: su: inaccessible or not found" }
+            if ($fail -eq "root") { throw (L "命令失败 (exit 127): adb $($line):`n/system/bin/sh: su: inaccessible or not found" "the command failed (exit 127): adb $($line):`n/system/bin/sh: su: inaccessible or not found") }
             return "0`n"
         }
         if ($line -match 'gsi_tool disable') { $script:DryRunDisabled = $true; return "" }
@@ -99,9 +106,9 @@ function Get-DryRunAnswer([string]$Exe, [string[]]$Arguments) {
         return ""
     }
     if ($line -match 'getvar product') { return "product: xnuloader`n" }
-    if ($line -match 'oem dsu$' -and $fail -eq "dsu") { throw "命令失败 (exit 1): fastboot $($line):`nFAILED (remote: 'no DSU image (see oem log)')" }
+    if ($line -match 'oem dsu$' -and $fail -eq "dsu") { throw (L "命令失败 (exit 1): fastboot $($line):`nFAILED (remote: 'no DSU image (see oem log)')" "the command failed (exit 1): fastboot $($line):`nFAILED (remote: 'no DSU image (see oem log)')") }
     if ($line -match 'oem verify') {
-        if ($fail -eq "oldloader") { throw "命令失败 (exit 1): fastboot $($line):`nFAILED (remote: 'no download yet')" }
+        if ($fail -eq "oldloader") { throw (L "命令失败 (exit 1): fastboot $($line):`nFAILED (remote: 'no download yet')" "the command failed (exit 1): fastboot $($line):`nFAILED (remote: 'no download yet')") }
         $crc = $script:ExpectedCrc
         if ($fail -eq "verify") { $crc = 0xdeadbeef }
         return ("(bootloader) crc32 {0:x}, {1} bytes at 1c0000000, 0 ms`nOKAY [  0.000s]`n" -f $crc, $script:SystemLength)
@@ -135,17 +142,17 @@ function Invoke-Tool {
     $psi.RedirectStandardError = $true
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
-    if (-not $proc.Start()) { throw "无法启动：$Exe" }
+    if (-not $proc.Start()) { throw (L "无法启动：$Exe" "cannot start: $Exe") }
     # 异步读走两个流，避免 WaitForExit(ms) 时管道写满导致死锁。
     $outTask = $proc.StandardOutput.ReadToEndAsync()
     $errTask = $proc.StandardError.ReadToEndAsync()
     if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
         try { $proc.Kill() } catch { }
-        throw "命令超时 ($TimeoutSec s): $(Split-Path -Leaf $Exe) $($Arguments -join ' ')"
+        throw (L "命令超时 ($TimeoutSec s): $(Split-Path -Leaf $Exe) $($Arguments -join ' ')" "the command took too long ($TimeoutSec s): $(Split-Path -Leaf $Exe) $($Arguments -join ' ')")
     }
     $text = "$($outTask.Result)$($errTask.Result)"
     if ($proc.ExitCode -ne 0) {
-        throw "命令失败 (exit $($proc.ExitCode)): $(Split-Path -Leaf $Exe) $($Arguments -join ' '):`n$($text.Trim())"
+        throw (L "命令失败 (exit $($proc.ExitCode)): $(Split-Path -Leaf $Exe) $($Arguments -join ' '):`n$($text.Trim())" "the command failed (exit $($proc.ExitCode)): $(Split-Path -Leaf $Exe) $($Arguments -join ' '):`n$($text.Trim())")
     }
     return $text
 }
@@ -170,7 +177,7 @@ function New-AppsPush {
             Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' } | Select-Object -First 1
     }
     if (-not $addr) {
-        if ($ipas.Count -gt 0) { Write-Host "apps\ 里有 IPA，但找不到这台电脑的局域网地址，这次不装。" -ForegroundColor Yellow }
+        if ($ipas.Count -gt 0) { Write-Host (L "apps\ 里有 IPA，但找不到这台电脑的局域网地址，这次不装。" "There are IPA files in apps\, but this computer's address in the local network was not found: they are not installed this time.") -ForegroundColor Yellow }
         return $null
     }
     # 要找的地址：本机所在的 /24（网段更大时也只找这一段，免得太慢）
@@ -181,7 +188,7 @@ function New-AppsPush {
     [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
     $token = -join ($bytes | ForEach-Object { $_.ToString("x2") })
     if ($ipas.Count -gt 0) {
-        Write-Host "apps\ 里的 $($ipas.Count) 个 IPA：$(($ipas | ForEach-Object Name) -join ', ')（iOS 启动后从 $($addr.IPAddress) 推到手机上）"
+        Write-Host (L "apps\ 里的 $($ipas.Count) 个 IPA：$(($ipas | ForEach-Object Name) -join ', ')（iOS 启动后从 $($addr.IPAddress) 推到手机上）" "$($ipas.Count) IPA file(s) in apps\: $(($ipas | ForEach-Object Name) -join ', ') (sent to the phone from $($addr.IPAddress) once iOS is up)")
     }
     return @{ Files = $ipas; Token = $token; Hosts = $hosts }
 }
@@ -215,23 +222,23 @@ function Send-Line($stream, [string]$text) {
 function Send-Apps($push, [int]$TimeoutSec = 600) {
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     $phone = $null
-    Write-Host "等手机启动、连上 Wi-Fi…"
+    Write-Host (L "等手机启动、连上 Wi-Fi…" "Waiting for the phone to start and join the Wi-Fi...")
     while (-not $phone -and (Get-Date) -lt $deadline) {
         $phone = Find-Phone $push
         if (-not $phone) { Start-Sleep -Seconds 10 }
     }
     if (-not $phone) {
-        Write-Host "等了 $([int]($TimeoutSec / 60)) 分钟没在网络里找到手机（手机连上 Wi-Fi 了吗？和电脑在同一个网络吗？），apps\ 这次没装。" -ForegroundColor Yellow
-        Write-Host "也可以在手机上用「IPA 安装」App 装。"
+        Write-Host (L "等了 $([int]($TimeoutSec / 60)) 分钟没在网络里找到手机（手机连上 Wi-Fi 了吗？和电脑在同一个网络吗？），apps\ 这次没装。" "The phone was not found in the network within $([int]($TimeoutSec / 60)) minutes (is it on the Wi-Fi, in the same network as this computer?): apps\ was not installed this time.") -ForegroundColor Yellow
+        Write-Host (L "也可以在手机上用「IPA 安装」App 装。" "You can also install them on the phone, with the IPA installer app.")
         return
     }
-    Write-Host "找到手机：$($phone.Host)"
+    Write-Host (L "找到手机：$($phone.Host)" "The phone: $($phone.Host)")
     $installed = 0
     try {
         $phone.Client.ReceiveTimeout = 300000
         $stream = $phone.Client.GetStream()
         Send-Line $stream "TOKEN $($push.Token)"
-        if ($phone.Reader.ReadLine() -ne "OK") { throw "手机不认这次的口令" }
+        if ($phone.Reader.ReadLine() -ne "OK") { throw (L "手机不认这次的口令" "the phone does not accept this start's token") }
         foreach ($f in $push.Files) {
             Write-Host ("  {0}（{1:N1} MB）…" -f $f.Name, ($f.Length / 1MB))
             Send-Line $stream "FILE $($f.Length) $($f.Name)"
@@ -242,14 +249,14 @@ function Send-Apps($push, [int]$TimeoutSec = 600) {
                 if ($line -like "DONE *") { break }
                 Write-Host "    $($line.TrimStart('|', ' '))" -ForegroundColor DarkGray
             }
-            if ($line -eq "DONE 1") { $installed++; Write-Host "    装好了" -ForegroundColor Green }
-            else { Write-Host "    没装上（见上面手机说的原因）" -ForegroundColor Yellow }
+            if ($line -eq "DONE 1") { $installed++; Write-Host (L "    装好了" "    installed") -ForegroundColor Green }
+            else { Write-Host (L "    没装上（见上面手机说的原因）" "    not installed (the phone's reason is above)") -ForegroundColor Yellow }
         }
         Send-Line $stream "END"
     } catch {
-        Write-Host "和手机的连接出错：$($_.Exception.Message)" -ForegroundColor Yellow
+        Write-Host (L "和手机的连接出错：$($_.Exception.Message)" "The connection to the phone failed: $($_.Exception.Message)") -ForegroundColor Yellow
     } finally { $phone.Client.Close() }
-    Write-Host "apps\ 里 $($push.Files.Count) 个 IPA 装上了 $installed 个（在主屏幕最后一页）。" -ForegroundColor Green
+    Write-Host (L "apps\ 里 $($push.Files.Count) 个 IPA 装上了 $installed 个（在主屏幕最后一页）。" "$installed of the $($push.Files.Count) IPA file(s) in apps\ installed (on the last page of the home screen).") -ForegroundColor Green
 }
 
 # -Persist ----------------------------------------------------------------------------------------------------------
@@ -273,28 +280,28 @@ function Invoke-Su([string]$Command, [int]$TimeoutSec = 30) {
 # 返回 @{ Ok; Why; Data; DataBytes }：Data = 数据区 >= 12 GiB（再小 loader 不用它）
 function Test-DsuForPersist {
     try { $id = Invoke-Su "id -u" } catch { $id = "" }
-    if ($id -ne "0") { return @{ Ok = $false; Why = "Android 里没有 root（su）；Magisk 弹窗时请允许「Shell」" } }
-    try { $status = Invoke-Su "gsi_tool status" 60 } catch { return @{ Ok = $false; Why = "gsi_tool status 出错（这个 Android 有 DSU 吗？运行「DSU状态.bat」看看）" } }
+    if ($id -ne "0") { return @{ Ok = $false; Why = (L "Android 里没有 root（su）；Magisk 弹窗时请允许「Shell」" "no root (su) in Android; allow 'Shell' when Magisk asks") } }
+    try { $status = Invoke-Su "gsi_tool status" 60 } catch { return @{ Ok = $false; Why = (L "gsi_tool status 出错（这个 Android 有 DSU 吗？运行「DSU状态.bat」看看）" "gsi_tool status failed (does this Android have DSU? dsu.bat status says more)") } }
     $lines = @($status -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    if ($lines -contains "running") { return @{ Ok = $false; Why = "Android 正运行着一个 DSU" } }
-    if ($lines -notcontains "installed") { return @{ Ok = $false; Why = "手机上没有装好的 DSU（先运行「安装DSU.bat」）" } }
+    if ($lines -contains "running") { return @{ Ok = $false; Why = (L "Android 正运行着一个 DSU" "Android is running a DSU now") } }
+    if ($lines -notcontains "installed") { return @{ Ok = $false; Why = (L "手机上没有装好的 DSU（先运行「安装DSU.bat」）" "no DSU is installed on the phone (run 'dsu.bat install' first)") } }
     if ($lines -contains "enabled") {
-        Write-Host "DSU 被设成了「Android 下次开机时启动它」：先关掉（gsi_tool disable），不然 Android 下次开机会去启动它" -ForegroundColor Yellow
+        Write-Host (L "DSU 被设成了「Android 下次开机时启动它」：先关掉（gsi_tool disable），不然 Android 下次开机会去启动它" "The DSU is set to be started by Android at its next boot: this is switched off now (gsi_tool disable)") -ForegroundColor Yellow
         try {
             $null = Invoke-Su "gsi_tool disable" 60
             $lines = @((Invoke-Su "gsi_tool status" 60) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
         } catch { }
     }
-    if ($lines -notcontains "disabled") { return @{ Ok = $false; Why = "gsi_tool status 不是 installed + disabled（$($lines -join ', ')）" } }
+    if ($lines -notcontains "disabled") { return @{ Ok = $false; Why = (L "gsi_tool status 不是 installed + disabled（$($lines -join ', ')）" "gsi_tool status is not installed + disabled ($($lines -join ', '))") } }
     try { $files = Invoke-Su 'find /data/gsi/dsu -name "*_gsi.img*" -type f -exec stat -c "%s %n" {} + 2>/dev/null; true' 60 } catch { $files = "" }
     $sizes = @{}
     foreach ($l in ($files -split "`r?`n")) {
         if ($l.Trim() -match '^(\d+)\s+\S*/(system_gsi|userdata_gsi)\.img(\.\d+)?$') { $sizes[$Matches[2]] = [long]$sizes[$Matches[2]] + [long]$Matches[1] }
     }
     if (-not $sizes["system_gsi"] -or -not $sizes["userdata_gsi"]) {
-        return @{ Ok = $false; Why = "gsid 记着一个 DSU，可是 /data/gsi/dsu 里找不到 system_gsi / userdata_gsi 的镜像文件（清过 Android 的数据？）：运行「删除DSU.bat」再重装" }
+        return @{ Ok = $false; Why = (L "gsid 记着一个 DSU，可是 /data/gsi/dsu 里找不到 system_gsi / userdata_gsi 的镜像文件（清过 Android 的数据？）：运行「删除DSU.bat」再重装" "gsid remembers a DSU, but the image files of system_gsi / userdata_gsi are not in /data/gsi/dsu (was Android's data erased?): run 'dsu.bat remove', then install it again") }
     }
-    if ($sizes["system_gsi"] -lt $SystemLength) { return @{ Ok = $false; Why = "DSU 里的系统镜像比这个包的 system.apfs 小：不是用这个包装的" } }
+    if ($sizes["system_gsi"] -lt $SystemLength) { return @{ Ok = $false; Why = (L "DSU 里的系统镜像比这个包的 system.apfs 小：不是用这个包装的" "the system image in the DSU is smaller than this package's system.apfs: it was not installed from this package") } }
     return @{ Ok = $true; Why = ""; Data = ($sizes["userdata_gsi"] -ge 12GB); DataBytes = $sizes["userdata_gsi"] }
 }
 
@@ -305,31 +312,31 @@ $ImagePath = Resolve-Input $Image
 $PayloadPath = Resolve-Input $Payload
 $SystemPath = Resolve-Input $SystemImage
 
-Say "检查启动文件"
-if (-not (Test-Path -LiteralPath $ImagePath)) { throw "缺少 loader 镜像：$ImagePath" }
-if (-not (Test-Path -LiteralPath $PayloadPath)) { throw "缺少载荷：$PayloadPath" }
+Say (L "检查启动文件" "The files")
+if (-not (Test-Path -LiteralPath $ImagePath)) { throw (L "缺少 loader 镜像：$ImagePath" "the loader image is missing: $ImagePath") }
+if (-not (Test-Path -LiteralPath $PayloadPath)) { throw (L "缺少载荷：$PayloadPath" "the payload is missing: $PayloadPath") }
 $UseSystem = $true
 if ($UseSystem -and -not (Test-Path -LiteralPath $SystemPath)) {
-    throw "缺少系统镜像，无法启动完整 iOS：$SystemPath"
+    throw (L "缺少系统镜像，无法启动完整 iOS：$SystemPath" "the system image is missing, iOS cannot start without it: $SystemPath")
 
 }
 if ($UseSystem) {
-    Write-Host "镜像：$([IO.Path]::GetFileName($ImagePath)), $([IO.Path]::GetFileName($PayloadPath)), $([IO.Path]::GetFileName($SystemPath)) —— 无需下载任何固件"
+    Write-Host (L "镜像：$([IO.Path]::GetFileName($ImagePath)), $([IO.Path]::GetFileName($PayloadPath)), $([IO.Path]::GetFileName($SystemPath)) —— 无需下载任何固件" "Images: $([IO.Path]::GetFileName($ImagePath)), $([IO.Path]::GetFileName($PayloadPath)), $([IO.Path]::GetFileName($SystemPath)) -- nothing has to be downloaded")
 } else {
-    Write-Host "镜像：$([IO.Path]::GetFileName($ImagePath)), $([IO.Path]::GetFileName($PayloadPath)) —— 仅内核（不 stage 系统卷）"
+    Write-Host (L "镜像：$([IO.Path]::GetFileName($ImagePath)), $([IO.Path]::GetFileName($PayloadPath)) —— 仅内核（不 stage 系统卷）" "Images: $([IO.Path]::GetFileName($ImagePath)), $([IO.Path]::GetFileName($PayloadPath)) -- the kernel only (no system volume is sent)")
 }
 $PersistWhy = ""
 if ($Persist) {
     $SystemLength = (Get-Item -LiteralPath $SystemPath).Length
     $ExpectedCrc = Read-SystemCrc ($SystemPath + ".crc32") $SystemLength
     if ($null -eq $ExpectedCrc) {
-        $PersistWhy = "缺少 boot\system.apfs.crc32（或者它不是这个 system.apfs 的；用新的 assemble 重新组装）：没法核对 DSU 里的系统镜像"
+        $PersistWhy = (L "缺少 boot\system.apfs.crc32（或者它不是这个 system.apfs 的；用新的 assemble 重新组装）：没法核对 DSU 里的系统镜像" "boot\system.apfs.crc32 is missing (or belongs to another system.apfs; assemble the package again): the system image in the DSU cannot be checked")
     } else {
-        Write-Host ("保留数据：系统镜像从手机上的 DSU 读入，核对 CRC-32 {0:x8}" -f $ExpectedCrc)
+        Write-Host ((L "保留数据：系统镜像从手机上的 DSU 读入，核对 CRC-32 {0:x8}" "Kept data: the system image is read from the DSU on the phone and checked, CRC-32 {0:x8}") -f $ExpectedCrc)
     }
 }
 
-Say "检查手机连接"
+Say (L "检查手机连接" "The phone")
 $devicesOut = Invoke-Tool -Exe $Adb -Arguments @("devices") -TimeoutSec 30
 Write-Host $devicesOut.Trim()
 if (-not $Serial) {
@@ -342,7 +349,7 @@ if (-not $Serial) {
         try { (Invoke-Tool -Exe $Adb -Arguments @("-s", $_, "shell", "getprop", "ro.product.device") -TimeoutSec 10).Trim() -match '^alioth(in)?$' } catch { $false }
     })
     if ($aliothSerials.Count -ne 1) {
-        throw "期望恰好一台 alioth（K40 / POCO F3 / Mi 11X），实际 $($aliothSerials.Count) 台（全部 adb 设备：$($serials -join ', ')）；可用 -Serial 指定。"
+        throw (L "期望恰好一台 alioth（K40 / POCO F3 / Mi 11X），实际 $($aliothSerials.Count) 台（全部 adb 设备：$($serials -join ', ')）；可用 -Serial 指定。" "exactly one alioth (K40 / POCO F3 / Mi 11X) is wanted, there are $($aliothSerials.Count) (all adb devices: $($serials -join ', ')); -Serial chooses one.")
     }
     $Serial = $aliothSerials[0]
 }
@@ -354,46 +361,46 @@ for ($i = 0; $i -lt 90; $i++) {
     if ($bootState -eq "1") { $AndroidReady = $true; break }
     Start-Sleep -Seconds 1
 }
-if (-not $AndroidReady) { throw "Android 尚未完成启动，请进入 Android 桌面后重新运行。" }
+if (-not $AndroidReady) { throw (L "Android 尚未完成启动，请进入 Android 桌面后重新运行。" "Android has not finished starting: wait for its home screen, then run this again.") }
 
 $device = (Invoke-Tool -Exe $Adb -Arguments ($devTag + @("shell", "getprop", "ro.product.device"))).Trim()
 # alioth, or aliothin (Xiaomi Mi 11X, the same phone)
-if ($device -notmatch '^alioth(in)?$') { throw "此启动包只支持 alioth，当前设备：$device" }
+if ($device -notmatch '^alioth(in)?$') { throw (L "此启动包只支持 alioth，当前设备：$device" "this package is for alioth only, this phone is: $device") }
 $UseDsu = $false
 $DsuData = $false
 if ($Persist) {
-    Say "检查手机上的 DSU（保留数据）"
+    Say (L "检查手机上的 DSU（保留数据）" "The DSU on the phone (kept data)")
     if ($PersistWhy) {
-        Write-Host "$PersistWhy；这次照常从内存启动，iOS 的数据不保存。" -ForegroundColor Yellow
+        Write-Host (L "$PersistWhy；这次照常从内存启动，iOS 的数据不保存。" "$PersistWhy; this start is from memory as usual, iOS's data is not kept.") -ForegroundColor Yellow
     } else {
         $dsuCheck = Test-DsuForPersist
         if ($dsuCheck.Ok) {
             $UseDsu = $true
             $DsuData = $dsuCheck.Data
             if ($DsuData) {
-                Write-Host ("DSU 已安装、已关闭（Android 不会去启动它），数据区 {0:N1} GiB" -f ($dsuCheck.DataBytes / 1GB))
+                Write-Host ((L "DSU 已安装、已关闭（Android 不会去启动它），数据区 {0:N1} GiB" "The DSU is installed and disabled (Android will not start it), its data area has {0:N1} GiB") -f ($dsuCheck.DataBytes / 1GB))
             } else {
-                Write-Host "DSU 已安装、已关闭；它的数据区小于 12 GiB（只装了系统镜像）：系统镜像从 DSU 读，iOS 的数据仍在内存里"
+                Write-Host (L "DSU 已安装、已关闭；它的数据区小于 12 GiB（只装了系统镜像）：系统镜像从 DSU 读，iOS 的数据仍在内存里" "The DSU is installed and disabled; its data area is smaller than 12 GiB (only the system image was installed): the system image is read from the DSU, iOS's data stays in memory")
             }
         } else {
-            Write-Host "$($dsuCheck.Why)；这次照常从内存启动，iOS 的数据不保存。" -ForegroundColor Yellow
+            Write-Host (L "$($dsuCheck.Why)；这次照常从内存启动，iOS 的数据不保存。" "$($dsuCheck.Why); this start is from memory as usual, iOS's data is not kept.") -ForegroundColor Yellow
         }
     }
 }
-if ((Invoke-Tool -Exe $Fastboot -Arguments @("devices")).Trim()) { throw "请断开其他 fastboot 设备后重新运行。" }
-Say "进入临时启动模式"
+if ((Invoke-Tool -Exe $Fastboot -Arguments @("devices")).Trim()) { throw (L "请断开其他 fastboot 设备后重新运行。" "disconnect the other fastboot devices, then run this again.") }
+Say (L "进入临时启动模式" "Into the bootloader, for a start from memory")
 try { Invoke-Tool -Exe $Adb -Arguments ($devTag + @("reboot", "bootloader")) -TimeoutSec 30 | Out-Null } catch { }
 $fbDev = $false
 for ($i = 0; $i -lt 30; $i++) {
     try { $text = Invoke-Tool -Exe $Fastboot -Arguments @("devices") -TimeoutSec 10 } catch { $text = "" }
     $connected = @($text -split "`r?`n" | Where-Object { $_ -match '\s+fastboot\s*$' } | ForEach-Object { ($_ -split '\s+')[0] })
-    if ($connected.Count -gt 1) { throw "连接了多台 fastboot 设备。" }
+    if ($connected.Count -gt 1) { throw (L "连接了多台 fastboot 设备。" "more than one fastboot device is connected.") }
     if ($connected.Count -eq 1) { $script:FastbootSerial = $connected[0]; $fbDev = $true; break }
     Start-Sleep -Seconds 1
 }
-if (-not $fbDev) { throw "$Serial 没有进入 bootloader（还停在 Android）；不继续等待。" }
+if (-not $fbDev) { throw (L "$Serial 没有进入 bootloader（还停在 Android）；不继续等待。" "$Serial did not enter its bootloader (it is still in Android): not waited for any longer.") }
 
-Say "加载启动程序（仅内存启动）"
+Say (L "加载启动程序（仅内存启动）" "The loader (memory only)")
 $null = Invoke-Tool -Exe $Fastboot -Arguments @("boot", $ImagePath) -TimeoutSec 60
 # 这个 loader 的 USB 序列号就是手机自己的（旧版 loader 叫 "xnuloader"）；两个都认，只要它报 product: xnuloader。
 $BootloaderSerial = $script:FastbootSerial
@@ -406,27 +413,27 @@ for ($i = 0; $i -lt 40 -and -not $loaderUp; $i++) {
     }
     if (-not $loaderUp) { Start-Sleep -Seconds 1 }
 }
-if (-not $loaderUp) { throw "loader 没有起来（现在还是 bootloader 吗？）" }
-Write-Host "内存启动程序已就绪"
+if (-not $loaderUp) { throw (L "loader 没有起来（现在还是 bootloader 吗？）" "the loader did not come up (is the phone still in its bootloader?)") }
+Write-Host (L "内存启动程序已就绪" "The loader is ready")
 
 if ($UpdateDsu) {
     # （2026-12-06）新包的 system.apfs → 内存 → loader 写进 DSU 的 system_gsi（读回比对）→ 再从 DSU 读一遍核对 CRC-32 → 回 Android
-    if (-not $UseDsu) { throw "手机上没有可以更新的 DSU（见上面的原因）：什么都没写。先「安装DSU.bat」。" }
-    Say "把这个包的系统镜像写进手机上的 DSU（iOS 的数据区不动）"
+    if (-not $UseDsu) { throw (L "手机上没有可以更新的 DSU（见上面的原因）：什么都没写。先「安装DSU.bat」。" "there is no DSU on the phone that could be updated (the reason is above): nothing was written. Run 'dsu.bat install' first.") }
+    Say (L "把这个包的系统镜像写进手机上的 DSU（iOS 的数据区不动）" "This package's system image into the DSU on the phone (iOS's data area is left alone)")
     $null = Invoke-Tool -Exe $Fastboot -Arguments @("oem", "ramdisk") -TimeoutSec 30
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $null = Invoke-Tool -Exe $Fastboot -Arguments @("stage", $SystemPath) -TimeoutSec 1800
-    Write-Host ("系统镜像已传进手机内存（{0:N1} s）" -f $sw.Elapsed.TotalSeconds)
+    Write-Host ((L "系统镜像已传进手机内存（{0:N1} s）" "The system image is in the phone's memory ({0:N1} s)") -f $sw.Elapsed.TotalSeconds)
     try {
         $null = Invoke-Tool -Exe $Fastboot -Arguments @("oem", "dsu", "write") -TimeoutSec 900
     } catch {
-        throw "写进 DSU 失败：$($_.Exception.Message)`n（loader 太旧时没有 oem dsu write；写到一半失败的话，DSU 里的系统镜像不完整：再运行一次「更新DSU.bat」。iOS 的数据区没有动。）"
+        throw (L "写进 DSU 失败：$($_.Exception.Message)`n（loader 太旧时没有 oem dsu write；写到一半失败的话，DSU 里的系统镜像不完整：再运行一次「更新DSU.bat」。iOS 的数据区没有动。）" "writing into the DSU failed: $($_.Exception.Message)`n(an older loader has no oem dsu write; if it failed half way, the system image in the DSU is not complete: run 'dsu.bat update' again. iOS's data area was not touched.)")
     }
     $null = Invoke-Tool -Exe $Fastboot -Arguments @("oem", "dsu", "load", ('{0:x}' -f $SystemLength)) -TimeoutSec 120
     $verify = Invoke-Tool -Exe $Fastboot -Arguments @("oem", "verify") -TimeoutSec 300
     if ($verify -notmatch 'crc32\s+([0-9a-fA-F]{1,8}),\s*(\d+)\s+bytes' -or [Convert]::ToUInt32($Matches[1], 16) -ne $ExpectedCrc -or
         [long]$Matches[2] -ne $SystemLength) {
-        throw "写完以后从 DSU 读回来核对不上（$($verify.Trim())）：再运行一次「更新DSU.bat」。"
+        throw (L "写完以后从 DSU 读回来核对不上（$($verify.Trim())）：再运行一次「更新DSU.bat」。" "what was read back from the DSU is not what was written ($($verify.Trim())): run 'dsu.bat update' again.")
     }
     # （2026-12-13，issue #8，@jiesenx）boot\dsu.json 原来只在「安装DSU.bat」时写，更新以后还写着装的时候的镜像。现在和
     # start.sh --update-dsu 一样：这个包的 CRC-32 和长度、SHA-256 未知（null）、更新的时间。启动时仍以 loader 的 oem verify 为准。
@@ -443,9 +450,9 @@ if ($UpdateDsu) {
         $rec["updated"] = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
         [IO.File]::WriteAllText($dsuJson, ($rec | ConvertTo-Json) + "`n", (New-Object Text.UTF8Encoding($false)))
     } catch {
-        Write-Host "boot\dsu.json 没有更新：$($_.Exception.Message)（不影响启动：启动时以 loader 的 oem verify 为准）" -ForegroundColor Yellow
+        Write-Host (L "boot\dsu.json 没有更新：$($_.Exception.Message)（不影响启动：启动时以 loader 的 oem verify 为准）" "boot\dsu.json was not updated: $($_.Exception.Message) (starting still works: it goes by the loader's oem verify)") -ForegroundColor Yellow
     }
-    Write-Host ("DSU 里的系统镜像已更新并核对过（CRC-32 {0:x8}，{1:N1} s）。手机回到 Android；以后用「启动-保留数据.bat」。" -f $ExpectedCrc, $sw.Elapsed.TotalSeconds) -ForegroundColor Green
+    Write-Host ((L "DSU 里的系统镜像已更新并核对过（CRC-32 {0:x8}，{1:N1} s）。手机回到 Android；以后用「启动-保留数据.bat」。" "The system image in the DSU is updated and checked (CRC-32 {0:x8}, {1:N1} s). The phone goes back to Android; from now on use start-keep-data.bat.") -f $ExpectedCrc, $sw.Elapsed.TotalSeconds) -ForegroundColor Green
     try { $null = Invoke-Tool -Exe $Fastboot -Arguments @("reboot") -TimeoutSec 30 } catch { }
     exit 0
 }
@@ -453,30 +460,30 @@ if ($UpdateDsu) {
 if ($UseDsu) {
     # loader 从 DSU 的 system_gsi 读入 system.apfs 的长度（oem dsu load，十六进制），再 oem verify 算它的 CRC-32，
     # 和这个包的 system.apfs.crc32 比。哪一步不对都回到下面照常的内存启动（不带任何数据卷参数）。
-    Say "从 DSU 读入系统镜像（不经过 USB）"
+    Say (L "从 DSU 读入系统镜像（不经过 USB）" "The system image from the DSU (not over USB)")
     try {
         $null = Invoke-Tool -Exe $Fastboot -Arguments @("oem", "dsu") -TimeoutSec 60
         $sw = [Diagnostics.Stopwatch]::StartNew()
         $null = Invoke-Tool -Exe $Fastboot -Arguments @("oem", "dsu", "load", ('{0:x}' -f $SystemLength)) -TimeoutSec 120
         $verify = Invoke-Tool -Exe $Fastboot -Arguments @("oem", "verify") -TimeoutSec 300
         $sw.Stop()
-        if ($verify -notmatch 'crc32\s+([0-9a-fA-F]{1,8}),\s*(\d+)\s+bytes') { throw "oem verify 没给出 CRC-32：$($verify.Trim())" }
+        if ($verify -notmatch 'crc32\s+([0-9a-fA-F]{1,8}),\s*(\d+)\s+bytes') { throw (L "oem verify 没给出 CRC-32：$($verify.Trim())" "oem verify gave no CRC-32: $($verify.Trim())") }
         $gotCrc = [Convert]::ToUInt32($Matches[1], 16)
         $gotLength = [long]$Matches[2]
         if ($gotLength -ne $SystemLength -or $gotCrc -ne $ExpectedCrc) {
-            throw ("DSU 里的系统镜像和这个包的 boot\system.apfs 不一样（CRC-32 {0:x8}，应为 {1:x8}；{2} 字节，应为 {3}）。换过新版本的包？运行「更新DSU.bat」（iOS 的数据保留）" -f $gotCrc, $ExpectedCrc, $gotLength, $SystemLength)
+            throw ((L "DSU 里的系统镜像和这个包的 boot\system.apfs 不一样（CRC-32 {0:x8}，应为 {1:x8}；{2} 字节，应为 {3}）。换过新版本的包？运行「更新DSU.bat」（iOS 的数据保留）" "the system image in the DSU differs from this package's boot\system.apfs (CRC-32 {0:x8}, wanted {1:x8}; {2} bytes, wanted {3}). A newer package? Run 'dsu.bat update' (iOS's data is kept)") -f $gotCrc, $ExpectedCrc, $gotLength, $SystemLength)
         }
-        Write-Host ("系统镜像从 DSU 读入并核对过（CRC-32 {0:x8}），{1:N1} s" -f $gotCrc, $sw.Elapsed.TotalSeconds)
+        Write-Host ((L "系统镜像从 DSU 读入并核对过（CRC-32 {0:x8}），{1:N1} s" "The system image was read from the DSU and checked (CRC-32 {0:x8}), {1:N1} s") -f $gotCrc, $sw.Elapsed.TotalSeconds)
     } catch {
-        Write-Host "DSU 没用上：$($_.Exception.Message)" -ForegroundColor Yellow
-        Write-Host "改为照常从内存启动（通过 USB 传系统镜像）；这次 iOS 的数据不保存，手机上 DSU 里的数据不受影响。" -ForegroundColor Yellow
+        Write-Host (L "DSU 没用上：$($_.Exception.Message)" "The DSU is not used: $($_.Exception.Message)") -ForegroundColor Yellow
+        Write-Host (L "改为照常从内存启动（通过 USB 传系统镜像）；这次 iOS 的数据不保存，手机上 DSU 里的数据不受影响。" "This start is from memory instead (the system image goes over USB); iOS's data is not kept this time, what is in the phone's DSU is not touched.") -ForegroundColor Yellow
         $UseDsu = $false
         $DsuData = $false
     }
 }
 
 if ($UseSystem -and -not $UseDsu) {
-    Say "传输系统，请保持 USB 连接"
+    Say (L "传输系统，请保持 USB 连接" "The system image: leave the USB cable in")
     $null = Invoke-Tool -Exe $Fastboot -Arguments @("oem", "ramdisk") -TimeoutSec 30
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $null = Invoke-Tool -Exe $Fastboot -Arguments @("stage", $SystemPath) -TimeoutSec 1800
@@ -487,7 +494,7 @@ if ($UseSystem -and -not $UseDsu) {
     $null = Invoke-Tool -Exe $Fastboot -Arguments @("oem", "ramdisk", "none") -TimeoutSec 30
 }
 
-Say "传输内核"
+Say (L "传输内核" "The kernel")
 $StagePayloadPath = $PayloadPath
 if ($true) {
     # XNUP entries: name[16], uint32 length/reserved, data padded to 16 bytes.
@@ -572,7 +579,7 @@ function Update-XnuPayloadTime {
                 $replacement = [Text.Encoding]::UTF8.GetBytes($line + [char]0)
                 # (the loader's /chosen line takes 1023 bytes, our programs read 1022 of it)
                 if ($replacement.Length - 1 -gt 1022) {
-                    throw "内核参数一共 $($replacement.Length - 1) 字节，超过 1022：删掉 boot\settings.txt 里的一些设置"
+                    throw (L "内核参数一共 $($replacement.Length - 1) 字节，超过 1022：删掉 boot\settings.txt 里的一些设置" "the kernel's arguments are $($replacement.Length - 1) bytes, more than 1022: take some settings out of boot\settings.txt")
                 }
                 $writer.Write($data, [int]$offset, 16)
                 $writer.Write([uint32]$replacement.Length)
@@ -607,37 +614,37 @@ function Update-XnuPayloadTime {
     if ($UseDsu -and $DsuData) { $Volume = "data" }
     $BootSettings = Read-BootSettings
     $KernelLine = Update-XnuPayloadTime -InputPath $PayloadPath -OutputPath $StagePayloadPath -Epoch $BootEpoch -CamBack $Back -AppsToken $AppsToken -TouchExit:$TouchExit -NoBaseband:$NoBaseband -Volume $Volume -LogSaveOff:($Volume -eq "data" -and -not $KeepLogs) -Settings $BootSettings
-    Write-Host "时间已与电脑同步"
-    if ($BootSettings.Count -gt 0) { Write-Host "设置（boot\settings.txt）：$($BootSettings -join ' ')" }
-    if ($Back -ne "wide") { Write-Host "相机 App 的后置摄像头：$(@{ ultra = '超广角（IMX355）'; macro = '微距（S5K5E9）' }[$Back])" }
+    Write-Host (L "时间已与电脑同步" "The time is this computer's")
+    if ($BootSettings.Count -gt 0) { Write-Host (L "设置（boot\settings.txt）：$($BootSettings -join ' ')" "Settings (boot\settings.txt): $($BootSettings -join ' ')") }
+    if ($Back -ne "wide") { Write-Host (L "相机 App 的后置摄像头：$(@{ ultra = '超广角（IMX355）'; macro = '微距（S5K5E9）' }[$Back])" "The Camera app's rear camera: $(@{ ultra = 'ultra-wide (IMX355)'; macro = 'macro (S5K5E9)' }[$Back])") }
     if ($Volume -eq "data") {
-        Write-Host "保留数据：内核参数加上 ufs=2 ufs_write=1 dsu_newfs=1（/private/var 在 DSU 的数据区上；数据区是新的时 iOS 先在上面建一个空卷）"
-        if ($KeepLogs) { Write-Host "-KeepLogs：控制台日志照常保存在数据区里（/private/var/log/hakios，未加密）" }
-        else { Write-Host "logsave=0：控制台日志不写进数据区（要保留就加 -KeepLogs）" }
+        Write-Host (L "保留数据：内核参数加上 ufs=2 ufs_write=1 dsu_newfs=1（/private/var 在 DSU 的数据区上；数据区是新的时 iOS 先在上面建一个空卷）" "Kept data: ufs=2 ufs_write=1 dsu_newfs=1 added to the kernel's arguments (/private/var on the DSU's data area; iOS makes an empty volume there first when it is new)")
+        if ($KeepLogs) { Write-Host (L "-KeepLogs：控制台日志照常保存在数据区里（/private/var/log/hakios，未加密）" "-KeepLogs: the console log is kept in the data area as usual (/private/var/log/hakios, not encrypted)") }
+        else { Write-Host (L "logsave=0：控制台日志不写进数据区（要保留就加 -KeepLogs）" "logsave=0: the console log is not written into the data area (-KeepLogs keeps it)") }
     }
     if ($DryRun) {
-        Write-Host "  [dry run] 内核参数：$(($KernelLine -replace 'wifi_mac=\S+', 'wifi_mac=<this phone>') -replace 'apps_token=\S+', 'apps_token=<token>')" -ForegroundColor DarkGray
+        Write-Host (L "  [dry run] 内核参数：$(($KernelLine -replace 'wifi_mac=\S+', 'wifi_mac=<this phone>') -replace 'apps_token=\S+', 'apps_token=<token>')" "  [dry run] the kernel's arguments: $(($KernelLine -replace 'wifi_mac=\S+', 'wifi_mac=<this phone>') -replace 'apps_token=\S+', 'apps_token=<token>')") -ForegroundColor DarkGray
     }
 }
 $null = Invoke-Tool -Exe $Fastboot -Arguments @("stage", $StagePayloadPath) -TimeoutSec 300
 if ($StagePayloadPath -ne $PayloadPath) { Remove-Item -LiteralPath $StagePayloadPath -Force }
 
-Say "启动 iOS"
+Say (L "启动 iOS" "Starting iOS")
 $null = Invoke-Tool -Exe $Fastboot -Arguments @("oem", "run") -TimeoutSec 30
 
-Write-Host "启动命令已发送，请等待桌面出现。重启手机即可返回 Android。" -ForegroundColor Green
+Write-Host (L "启动命令已发送，请等待桌面出现。重启手机即可返回 Android。" "The start command is sent: wait for the home screen. Restarting the phone brings Android back.") -ForegroundColor Green
 if ($Persist) {
-    if ($Volume -eq "data") { Write-Host "这次 iOS 的数据保存在手机上 DSU 的数据区里（闪存上，未加密）。" -ForegroundColor Green }
-    elseif ($UseDsu) { Write-Host "这次系统镜像来自 DSU；iOS 的数据在内存里，重启后不保留。" -ForegroundColor Yellow }
-    else { Write-Host "这次是照常的内存启动：iOS 的数据重启后不保留。" -ForegroundColor Yellow }
+    if ($Volume -eq "data") { Write-Host (L "这次 iOS 的数据保存在手机上 DSU 的数据区里（闪存上，未加密）。" "This time iOS's data is kept in the data area of the phone's DSU (on its storage, not encrypted).") -ForegroundColor Green }
+    elseif ($UseDsu) { Write-Host (L "这次系统镜像来自 DSU；iOS 的数据在内存里，重启后不保留。" "This time the system image came from the DSU; iOS's data is in memory and gone after a restart.") -ForegroundColor Yellow }
+    else { Write-Host (L "这次是照常的内存启动：iOS 的数据重启后不保留。" "This was a normal start from memory: iOS's data is gone after a restart.") -ForegroundColor Yellow }
 }
 if (Test-Path -LiteralPath $OutDir) { Remove-Item -LiteralPath $OutDir -Force }
 if ($AppsToken -and -not $DryRun) {
     # (2026-12-07) this boot's token, for fetch-phone-log.ps1 (the console logs the phone kept); the next start replaces it
     Set-Content -LiteralPath (Join-Path $BootDir "session-token.txt") -Value $AppsToken -Encoding ascii
 }
-if ($AppsPush -and $AppsPush.Files.Count -gt 0 -and $DryRun) { Write-Host "  [dry run] apps\ 的 $($AppsPush.Files.Count) 个 IPA 不推送" -ForegroundColor DarkGray }
+if ($AppsPush -and $AppsPush.Files.Count -gt 0 -and $DryRun) { Write-Host (L "  [dry run] apps\ 的 $($AppsPush.Files.Count) 个 IPA 不推送" "  [dry run] the $($AppsPush.Files.Count) IPA file(s) in apps\ are not sent") -ForegroundColor DarkGray }
 elseif ($AppsPush -and $AppsPush.Files.Count -gt 0) {
-    Say "安装 apps\ 里的应用（窗口先别关）"
+    Say (L "安装 apps\ 里的应用（窗口先别关）" "Installing the apps in apps\ (leave this window open)")
     Send-Apps $AppsPush
 }
