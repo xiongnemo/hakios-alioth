@@ -20,7 +20,7 @@ minimal image did not include the iOS var.skel. Both returned to the loader.
 Logs: `logs/145420-run.log` and `logs/145553-run.log`.
 
 This verifies UEFI, USB and XNU handoff. iOS 16.5 has subsequently reached the SpringBoard home screen; see
-[the iOS boot record](../../docs/UMI-BOOT.md#verified-ios-result-2026-10-22).
+[the Mi 10 validation notes](../../xiaomi-mi-10/README.md#validation).
 Logs and screen captures are under `logs/umi-uefi-first/` and the timestamped
 `logs/144308-run-cp1.log`, `logs/144348-run.log` (local, untracked).
 

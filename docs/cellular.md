@@ -1,5 +1,7 @@
 # Cellular
 
+For the Redmi K40 and POCO F3, see the [alioth community port](alioth/cellular.md) and its [dual-SIM notes](alioth/dualsim.md).
+
 Where the modem stands (October 2026). The detailed, step-by-step diary in Russian is
 `docs/ru/cellular.md`.
 

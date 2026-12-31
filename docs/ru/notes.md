@@ -2248,6 +2248,8 @@ record ... MobileActivation.ErrorDomain Code=-1 "IPC Error"» из каждог�
 `com.apple.purplebuddy.plist` с `SetupDone = True` мы и так кладём, а MobileGestalt и так отвечает
 `RegionInfo = LL/A`.
 
+<a id="telephony"></a>
+
 **Телефония (`CommCenter`) — пробовали, не вышло.** Следующей по числу обращений была она: `com.apple.commcenter.xpc`
 SpringBoard спрашивает десять тысяч раз за все сеансы. iOS держит два задания с одним и тем же именем и выбирает
 по дереву устройств, и узла `baseband` у нас нет, так что launchd сам берёт `com.apple.CommCenter-noncellular` —
@@ -2262,7 +2264,7 @@ SpringBoard спрашивает десять тысяч раз за все се
 каждые 15 секунд, того не стоит. Заглушить первый драйвер — работа того же рода, что `HakiosBattery`; второй —
 это модем Apple на PCIe, а модем этого телефона сидит на самом кристалле и говорит по QMI с подсистемой
 Qualcomm, так что за драйвером нет и того, к чему он ведёт.
-Текущий план подключения MPSS и проверка аппаратных ресурсов: [docs/cellular.md](docs/cellular.md).
+Текущий план подключения MPSS и проверка аппаратных ресурсов: [docs/cellular.md](../cellular.md).
 
 **Остальные из того же списка «никогда не пробовали».** `cloudd` и `mobileassetd` не падают, и 42 ненайденных
 обращения за сеанс с ними исчезают (`com.apple.cloudd` — 26, `com.apple.mobileassetd.v2` — 16). И всё-таки

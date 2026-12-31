@@ -1,8 +1,10 @@
 # Redmi K40 / POCO F3 / Mi 11X (alioth, Snapdragon 870)
 
 The device package for the Redmi K40 / POCO F3 / Xiaomi Mi 11X (the Mi 11X, codename `aliothin`: not tried here).
-What runs, with screenshots: the [top README](../../README.md). How each part works and what was measured:
-[docs/alioth/status.md](../../docs/alioth/status.md).
+For the release or development kit, follow the [assembly guide](kit/README-kit.md#making-the-package)
+([中文](kit/README-kit.md#组装启动包)). This page covers building and running individual components.
+
+See the [project overview](../../README.md) for screenshots and [status](../../docs/alioth/status.md) for measurements.
 
 ## Layout
 
@@ -13,7 +15,7 @@ What runs, with screenshots: the [top README](../../README.md). How each part wo
 | `overlays/wifi/` | The Wi-Fi driver's layer for this phone. |
 | `loader/` | The boot loader (an EFI application): fastboot over USB, the system image and the payload into RAM, the kernel started on the other cores. |
 | `prebuilt/` | The UEFI stage (Project Silicium), its boot shim, the device tree. |
-| `dualboot/`, `tools/mkdualboot.py` | Dual boot from `boot_a` (not tried on the phone yet): [docs/alioth/dualboot.md](../../docs/alioth/dualboot.md). |
+| `dualboot/`, `tools/mkdualboot.py` | [Dual boot from `boot_a`](../../docs/alioth/dualboot.md). |
 | `boot.args` | The kernel arguments verified together on the phone. |
 | `system-apps-removed.txt` | Stock apps left out of the system image, with why. |
 | `prepare.py`, `upstream-templates.sha256` | Keep upstream's shared sources unchanged: everything of this phone is an overlay (`prepare.py verify`). |
@@ -23,7 +25,10 @@ What runs, with screenshots: the [top README](../../README.md). How each part wo
 You need theos with `sdks/iPhoneOS16.5.sdk` (`THEOS`), XNU's dependencies (`xnu-deps/setup.sh`), clang and lld,
 Python 3; your own iOS 16.5 files in `sysimage/` (`sysimage/fetch.sh` downloads the IPSW from Apple's servers); and
 this phone's firmware, pulled from its own Android, in the ignored `fw-*/` directories (GPU, audio, Wi-Fi, Bluetooth,
-cameras, sensors). `fw-wifi/network` names the network iOS joins (its name on the first line, the passphrase on the
+cameras, sensors). Build the matching root disk when changing kernels. From kit 1.16 the speaker driver reads
+`fw/cs35l41/trims.bin` generated at build time by `tools/cs35l41-trims.py`. Older images lack this file.
+
+`fw-wifi/network` names the network iOS joins (its name on the first line, the passphrase on the
 second) -- or up to four, a name and a passphrase line for each, in the order they are tried: when one does not join
 (it is not where you are), the next one a moment later; `fw-usb/serial` may give your phone's serial, which the
 loader then shows over USB.
@@ -69,7 +74,11 @@ the minutes start again at a run's end, so its logs can still be fetched). `fast
 minutes for this start (1 to 240; 0: never). On our phone (2026-12-25): `oem idle-reset 1` reset it 63 s after the
 command, and the default reset it 10 minutes after the last one (Android answering adb 616 s after it).
 
-## Dual boot from boot_a (designed and host-tested, not tried on the phone)
+<a id="dual-boot-from-boot_a-designed-and-host-tested-not-tried-on-the-phone"></a>
+## Dual boot from boot_a
+
+The developer tried this with a development image on one phone on 2026-12-23. The kit's image preparation
+has only had a dry run. See the [kit guide](kit/README-kit.md#starting-without-a-computer-optional).
 
 Android's own boot image in `boot_a` with a small selector at 0x40 of its kernel, the UEFI and the loader appended:
 every ordinary start is Android as before, and `su -c 'svc power reboot rtc'` starts iOS once, with no computer.
@@ -121,9 +130,9 @@ own tuning.
 
 Brightness: `AppleARMBacklight` in `MiniIOMobileFramebuffer.cpp` takes CoreBrightness's level (0..2047) to
 the panel's DBV by DCS 0x51 (`alioth_dsi.c`), squared (`panel_bl_curve=1`: linear), starting at 600 of
-iOS's scale (DBV 175, about 43 nits; `panel_bl_init=N`) since the data volume is new at every boot -- low, because
-it is an OLED that a test run leaves showing the same screens; the way back to the loader sets DBV 175 too, and the
-loader clears its text to one dim line after two minutes without a command.
+iOS's scale (DBV 175, about 43 nits; `panel_bl_init=N`) on a fresh RAM boot. The level starts low because
+the OLED may show the same screen for a long test run. Returning to the loader sets DBV 175 again. The loader
+dims its text to a single line after two minutes without a command.
 Verified: Control Center's slider changes the panel's brightness. Automatic brightness: the ambient light sensor on the sensor DSP (`slpi=1`) feeds CoreBrightness.
 
 ## Infrared (IR blaster)
@@ -162,8 +171,7 @@ audio DSP with speakers and microphone, the GPU with 120 Hz pacing (`fb_vsync=2`
 flashlight. The eight-core mode (`bootcpu=0 cpus=8`) froze this phone twice, with and without USB, and is
 not used.
 
-Optional boot-args added since (all off by default, each with what it does and what was measured):
-[docs/alioth/boot-args.md](../../docs/alioth/boot-args.md). Append them to `boot.args` to try them.
+See [boot arguments](../../docs/alioth/boot-args.md) for current defaults and measurements. Append options to `boot.args` to try them.
 
 Wi-Fi: an access point of the network on 5 GHz is preferred by 15 dB (`lx_80211.c` `preference()`), and
 one that turns the station away is skipped for the next: a home network's 2.4 GHz access point refused

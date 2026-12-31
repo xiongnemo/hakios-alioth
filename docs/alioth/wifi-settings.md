@@ -1,4 +1,87 @@
+# Wi-Fi in Settings on Redmi K40, POCO F3 and Mi 11X
+
+English · [中文](#zh)
+
+In iOS 16.5, **Settings → Wi-Fi** can scan for networks, take a password and switch networks.
+The port uses iOS's own wifid, MobileWiFi, Keychain and DHCP client. There is no separate settings page
+or service that stores passwords in plain text.
+
+## What changed
+
+- A scan runs in a separate buffer. Readers see the complete list only after the scan succeeds.
+  A new scan leaves the reader's position alone, and a failed scan leaves the old list in place.
+- A successful manual join replaces the preconfigured list for the rest of this boot. If the link drops,
+  or you turn Wi-Fi off and back on, the driver tries that network again.
+- A switch reports the loss of the old link before announcing the new one. A successful fallback in the
+  background no longer hides a wrong-password error.
+- A new selection, a disconnect or a shutdown invalidates the result of a pending join. The radio may
+  still need to time out before it can act on the new request.
+- An explicit disconnect clears the kernel's reconnect target and fallback credentials. The driver waits
+  for another request before connecting again.
+- Open networks report open authentication in `AUTH_TYPE`. A WPA2 request without a password is no longer
+  treated as a request to join an open network.
+- The driver checks the scan length, interface name and null user buffers.
+
+The initial test scope was open and WPA2-Personal networks (password or PMK) on 2.4 and 5 GHz.
+The existing 802.1X path remains untested in this change. This work did not add WPA3, WEP or persistence across boots.
+
+## Choosing a network
+
+See the [kit guide](../../devices/redmi-k40/kit/README-kit.md) for assembly and network selection.
+The merge on 2026-12-02 restored the kit's earlier default, `WIFI_SETUP=preconfigured`. The phone joins
+the built-in network at boot (`wifi_file=1`). With `WIFI_SETUP=settings` the boot line includes `wifi_file=0`
+and the image contains no Wi-Fi password. An existing `fw-wifi/network` stays on the computer.
+
+For a source build, prepare the dependencies, system files, firmware and loader in the
+[device guide](../../devices/redmi-k40/README.md) first.
+
+```sh
+python3 devices/redmi-k40/prepare.py verify
+python3 devices/redmi-k40/tools/test-wifi-settings.py
+bash devices/redmi-k40/build-kernel.sh -j8
+INCLUDE_WIFI_NETWORK=0 bash devices/redmi-k40/build-userland.sh
+XL_CMDLINE="$(cat devices/redmi-k40/boot.args) wifi_file=0" bash devices/redmi-k40/run.sh
+```
+
+Rebuild the kernel to pick up these changes. Changing boot arguments alone cannot add them to an older build.
+Keep wifid enabled. `INCLUDE_WIFI_NETWORK=0` omits the credentials from the image, while `wifi_file=0`
+turns off automatic joining at boot.
+
+## Evidence and retest checklist
+
+The host test compiles the device overlay's `hakios.sta.c` and `hakios.apple80211.c` with deterministic
+models of the kernel synchronization primitives and radio, under AddressSanitizer and UndefinedBehaviorSanitizer.
+It covers scan results, open/WPA2/PMK requests, switching and reconnecting, wrong-password fallback,
+concurrent selections, shutdown, disconnect and packaging options. It cannot test wifid, the actual radio,
+DHCP or the Settings interface.
+
+The local build covered the ARM64 XNU kernel, ath11k compilation and linking, the loader and the APFS image.
+The test image used the official kit-v1.5 userland binaries, the local device overlay and the modified kernel.
+The graphics libraries were not rebuilt. The image included wifid and omitted `fw/network`.
+
+On 2026-12-01 a user reported a successful Wi-Fi test on a Redmi K40. After the execute permissions of
+the prebuilt programs were corrected in the local package, the boot log showed all 36 init checks passing
+and SpringBoard, backboardd and wifid running. The report did not record every case below separately.
+
+1. Boot without `fw-wifi/network` and check that Settings lists nearby networks on both bands.
+2. Join a WPA2 network with the right password. Look for the checkmark and open an HTTPS page.
+3. Switch to a network on another subnet. Check the address, DNS and internet access and confirm that
+   the old checkmark disappears.
+4. Try a wrong password. Look for the system error, then rejoin the working network and check access.
+5. Add a hidden WPA2 network under **Other…**. Check directed scanning, authentication and internet access.
+6. Toggle Wi-Fi and check that it rejoins the last successful selection. Select two networks in quick
+   succession and check that the last selection wins.
+7. Forget a network and check that it stays disconnected. Join an open network and verify its label.
+
+Keep only apple80211 request types, station driver return codes, link state and DHCP status in shared logs.
+Omit passwords, network names, hardware and network addresses, and firmware. Passwords go through Keychain.
+When booting with a RAM data volume, its contents disappear on restart.
+
+<a id="zh"></a>
+
 # 在系统设置中管理 Wi-Fi（Redmi K40 / POCO F3 / 小米 Mi 11X）
+
+[English](#wi-fi-in-settings-on-redmi-k40-poco-f3-and-mi-11x) · 中文
 
 目标是在 iOS 16.5 的「设置 → Wi-Fi」中扫描、输入密码添加网络、切换网络。
 沿用系统的 wifid、MobileWiFi、钥匙串和 DHCP，不另做 Wi-Fi 页面或保存明文密码的服务。
@@ -20,15 +103,8 @@
 
 ## 构建与运行
 
-kit 的 assemble.sh 默认仍是 `WIFI_SETUP=preconfigured`：第 3 步询问网络，写进包里，每次开机自动连接（`wifi_file=1`）。
-想在手机上的「设置 → Wi-Fi」里自己选网络：在询问网络名时直接按回车，或者
-
-```sh
-WIFI_SETUP=settings bash assemble.sh
-```
-
-这样生成的启动参数包含 `wifi_file=0`，包里不放网络密码；电脑上已有的 fw-wifi/network 文件留着，但不复制进镜像。
-（2026-12-02 合入 hakios-alioth 时，默认值改回 preconfigured，与之前的 kit 一致；上面的 settings 模式不变。）
+kit 的组装步骤和选网方法见 [kit 指南](../../devices/redmi-k40/kit/README-kit.md)。2026-12-02 并入 hakios-alioth 时恢复了旧版 kit 的默认选项 `WIFI_SETUP=preconfigured`，开机时自动连接预置网络（`wifi_file=1`）。
+选 `WIFI_SETUP=settings` 时，启动行里写的是 `wifi_file=0`，镜像里没有网络密码。电脑上原有的 `fw-wifi/network` 会保留，但不复制进镜像。
 
 直接从源码构建时：
 
@@ -40,7 +116,7 @@ INCLUDE_WIFI_NETWORK=0 bash devices/redmi-k40/build-userland.sh
 XL_CMDLINE="$(cat devices/redmi-k40/boot.args) wifi_file=0" bash devices/redmi-k40/run.sh
 ```
 
-以上构建和启动命令要求设备 README 中的完整依赖、系统文件、固件和 loader 已准备好。
+以上构建和启动命令要求[设备说明](../../devices/redmi-k40/README.md)中的完整依赖、系统文件、固件和 loader 已准备好。
 已有镜像只改启动参数不会带入本次内核修复；必须使用重编译后的内核。
 不要设置 `WIFID=0`。`INCLUDE_WIFI_NETWORK=0` 只控制镜像中的预置密码文件，`wifi_file=0` 控制开机自动连接。
 
@@ -69,4 +145,4 @@ XL_CMDLINE="$(cat devices/redmi-k40/boot.args) wifi_file=0" bash devices/redmi-k
 7. 忽略网络后不再自行回连；开放网络能连上并被正确显示。
 
 只保留必要日志：apple80211 请求类型、station driver 返回码、链路和 DHCP 状态。
-不要分享密码、完整 SSID、MAC、IP 地址或整份固件。密码仍通过系统钥匙串处理；当前 RAM 数据卷重启会丢失。
+不要分享密码、完整 SSID、MAC、IP 地址或整份固件。密码仍通过系统钥匙串处理；用内存盘启动时，数据在重启后丢失。
