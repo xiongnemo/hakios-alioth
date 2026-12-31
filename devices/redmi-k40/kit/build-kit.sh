@@ -44,7 +44,7 @@ if [ ! -d sysimage/rootfs/usr/lib ]; then
 fi
 COMPILE_ONLY=1 bash devices/redmi-k40/build-userland.sh > "$OUT.userland.log" 2>&1 || { tail -30 "$OUT.userland.log"; die "the user space did not build"; }
 U=out/redmi-k40/userland-build/userland/obj
-for f in stage0 init child hello usbmux libhakios.gl.dylib libOSMesa.8.dylib libhakios.ui.dylib ipainstall IPAInstaller; do
+for f in stage0 init child hello usbmux gnss_feed libhakios.gl.dylib libOSMesa.8.dylib libhakios.ui.dylib ipainstall IPAInstaller; do
 	[ -f "$U/$f" ] || die "the user space build has no $f"
 done
 

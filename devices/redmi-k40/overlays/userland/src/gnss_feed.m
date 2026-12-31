@@ -33,6 +33,10 @@
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/mount.h>
+#include "rtc_offset.h"
 
 #define FIX_TIMEOUT     15      /* seconds without a fix before locationd is let go */
 #define WAIT_SESSION    180     /* seconds to wait at boot for the kernel to begin the session */
@@ -446,7 +450,7 @@ seed_stop(void)
  * +-3 s.)
  */
 static bool
-sntp_once(const char *host, struct hk_gnss_time *out)
+sntp_once(const char *host, struct hk_gnss_time *out, bool verify_clock)
 {
 	struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_DGRAM }, *ai = NULL;
 	uint8_t packet[48] = { 0x23 };          /* (LI 0, version 4, client) */
@@ -460,17 +464,35 @@ sntp_once(const char *host, struct hk_gnss_time *out)
 	s = socket(ai->ai_family, ai->ai_socktype, 0);
 	if (s >= 0) {
 		setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-		gettimeofday(&t1, NULL);
-		if (sendto(s, packet, sizeof(packet), 0, ai->ai_addr, ai->ai_addrlen) == sizeof(packet) &&
-		    recv(s, packet, sizeof(packet), 0) == sizeof(packet)) {
+		uint8_t tag[8];
+		uint64_t start = 0;
+		ssize_t sent;
+		if (verify_clock) {
+			/* Check source and query/response pairing. This is a corroboration
+			 * of an already synchronized calendar, not authenticated time. */
+			arc4random_buf(tag, sizeof(tag));
+			memcpy(packet + 40, tag, sizeof(tag));
+			start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+			sent = connect(s, ai->ai_addr, ai->ai_addrlen) ? -1 : send(s, packet, sizeof(packet), 0);
+		} else {
+			gettimeofday(&t1, NULL);
+			sent = sendto(s, packet, sizeof(packet), 0, ai->ai_addr, ai->ai_addrlen);
+		}
+		if (sent == sizeof(packet) && recv(s, packet, sizeof(packet), 0) == sizeof(packet) &&
+		    (!verify_clock || rtc_reply(packet, sizeof(packet), tag))) {
 			uint32_t secs = (uint32_t)packet[40] << 24 | (uint32_t)packet[41] << 16 | (uint32_t)packet[42] << 8 | packet[43];
 			uint32_t frac = (uint32_t)packet[44] << 24 | (uint32_t)packet[45] << 16 | (uint32_t)packet[46] << 8 | packet[47];
 			uint64_t rtt_ms;
 
-			gettimeofday(&t4, NULL);
-			rtt_ms = (uint64_t)((t4.tv_sec - t1.tv_sec) * 1000 + (t4.tv_usec - t1.tv_usec) / 1000);
-			if (secs > 2208988800u && rtt_ms < 3000) {
-				out->utc_ms = (uint64_t)(secs - 2208988800u) * 1000 + ((uint64_t)frac * 1000 >> 32) + rtt_ms / 2;
+			if (verify_clock) {
+				rtt_ms = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start) / 1000000;
+			} else {
+				gettimeofday(&t4, NULL);
+				rtt_ms = (uint64_t)((t4.tv_sec - t1.tv_sec) * 1000 + (t4.tv_usec - t1.tv_usec) / 1000);
+			}
+			if ((verify_clock || secs > 2208988800u) && rtt_ms < 3000) {
+				/* The clock check accepts 2024..2099 only, including NTP era 1. */
+				out->utc_ms = (uint64_t)(uint32_t)(secs - 2208988800u) * 1000 + ((uint64_t)frac * 1000 >> 32) + rtt_ms / 2;
 				out->uncertainty_ms = (uint32_t)(rtt_ms / 2 + 20);
 				ok = true;
 			}
@@ -481,6 +503,37 @@ sntp_once(const char *host, struct hk_gnss_time *out)
 	return ok;
 }
 
+/* Keep the independent clock check available without a GNSS request. It
+ * neither enables positioning nor sets the current clock. Give iOS time to
+ * synchronize over Wi-Fi after boot, then compare to the server directly. */
+static dispatch_group_t
+rtc_check_after_sync(void)
+{
+	struct statfs fs;
+	uint32_t first;
+	if (boot_arg_number("rtc_offset", 0) != 1 || !rtc_count_now(&first) ||
+	    statfs("/private/var", &fs) || strcmp(fs.f_mntonname, "/private/var") ||
+	    strcmp(fs.f_fstypename, "hfs") || !rtc_safe_dir()) return nil;
+	dispatch_group_t group = dispatch_group_create();
+	dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		for (int attempt = 0; attempt < 40; ++attempt) {
+			sleep(15);
+			struct hk_gnss_time t = { 0 };
+			uint32_t count;
+			if (!rtc_sane(time(NULL)) || !sntp_once("time.apple.com", &t, true)) continue;
+			uint64_t utc = t.utc_ms / 1000;
+			if (!rtc_count_now(&count)) continue;
+			int result = rtc_confirm(utc, time(NULL), count);
+			if (result == RTC_REJECT) continue;
+			say("rtc-offset: network %s\n", result == RTC_CONFIRMED ? "confirms saved time" :
+			    (result == RTC_NETWORK ? "saved" : "save failed"));
+			return;
+		}
+		say("rtc-offset: no network confirmation, calibration unchanged\n");
+	});
+	return group;
+}
+
 static void
 time_fetch(void)
 {
@@ -488,7 +541,7 @@ time_fetch(void)
 		for (int attempt = 0; attempt < 200; attempt++) {
 			struct hk_gnss_time t = { 0 };
 
-			if (sntp_once("time.apple.com", &t)) {
+			if (sntp_once("time.apple.com", &t, false)) {
 				if (sysctlbyname("kern.hakios.gnss_time", NULL, NULL, &t, sizeof(t)) == 0) {
 					say("gnss_feed: time: from time.apple.com, +-%u ms, given to the modem (try %d)\n", t.uncertainty_ms,
 					    attempt + 1);
@@ -548,7 +601,9 @@ main(int argc, char **argv)
 				return 64;
 			}
 		}
+		dispatch_group_t clock_check = rtc_check_after_sync();
 		if (!read_gnss(&g)) {
+			if (clock_check) dispatch_group_wait(clock_check, DISPATCH_TIME_FOREVER);
 			say("gnss_feed: no kern.hakios.gnss here (a kernel without the modem's GNSS): nothing to do\n");
 			return 0;
 		}
@@ -557,15 +612,18 @@ main(int argc, char **argv)
 			sleep(5);
 			waited += 5;
 			if (!read_gnss(&g)) {
+				if (clock_check) dispatch_group_wait(clock_check, DISPATCH_TIME_FOREVER);
 				return 0;
 			}
 		}
 		if (g.state == 0) {
+			if (clock_check) dispatch_group_wait(clock_check, DISPATCH_TIME_FOREVER);
 			say("gnss_feed: no GNSS session asked of the modem (boot-arg mdm_loc=1): nothing to do\n");
 			return 0;
 		}
 		cls = NSClassFromString(@"CLSimulationManager");
 		if (cls == Nil) {
+			if (clock_check) dispatch_group_wait(clock_check, DISPATCH_TIME_FOREVER);
 			say("gnss_feed: CoreLocation has no CLSimulationManager here\n");
 			return 1;
 		}

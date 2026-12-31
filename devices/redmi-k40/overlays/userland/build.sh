@@ -350,9 +350,10 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 			  echo "build.sh: no ldid: loc_enable is unsigned, and locationd will not take the switch from it"; }
 		# the SDX55 modem's GNSS fixes (kern.hakios.gnss) into location services through CoreLocation's location
 		# simulation (src/gnss_feed.m, the job com.hakios.gnss); locationd takes them only with its entitlement
-		$DYN -fobjc-arc -framework Foundation -framework CoreLocation -o obj/gnss_feed src/gnss_feed.m &&
-			{ ${LDID:-ldid} -Ssrc/gnss_feed.entitlements obj/gnss_feed 2>/dev/null ||
-			  echo "build.sh: no ldid: gnss_feed is unsigned, and locationd will not take its locations"; }
+		# Stop even when an earlier build left obj/gnss_feed for the kit's file check.
+		$DYN -fobjc-arc -framework Foundation -framework CoreLocation -o obj/gnss_feed src/gnss_feed.m || exit 1
+		${LDID:-ldid} -Ssrc/gnss_feed.entitlements obj/gnss_feed 2>/dev/null ||
+			echo "build.sh: no ldid: gnss_feed is unsigned, and locationd will not take its locations"
 		# where a process's time goes, from the outside (src/psample.c: processor time per process and per thread,
 		# stacks sampled through the task port): lldb-19 dies attaching to an application with ~900 libraries
 		$DYN -Wall -o obj/psample src/psample.c &&
