@@ -1,6 +1,7 @@
 Expose 31 FD650 compute views only with a texture cache that can key them.
 fd6_texture_state indexes all three arrays by the live Gallium slot. The
-view count and the API sampler count are separate.
+view count and the API sampler count are separate. The GPU is told by its chip
+id: the kernel answers 0 for its three-digit number (screen->gpu_id).
 
 --- a/src/gallium/drivers/freedreno/a6xx/fd6_texture.h
 +++ b/src/gallium/drivers/freedreno/a6xx/fd6_texture.h
@@ -28,7 +29,7 @@ view count and the API sampler count are separate.
 -   case PIPE_SHADER_CAP_MAX_SAMPLER_VIEWS:
        return 16;
 +   case PIPE_SHADER_CAP_MAX_SAMPLER_VIEWS:
-+      return shader == PIPE_SHADER_COMPUTE && screen->gpu_id == 650 ? 31 : 16;
++      return shader == PIPE_SHADER_COMPUTE && fd_dev_gpu_id(screen->dev_id) == 650 ? 31 : 16;
     case PIPE_SHADER_CAP_SUPPORTED_IRS:
        return (1 << PIPE_SHADER_IR_NIR) |
               /* tgsi_to_nir doesn't support all stages: */
