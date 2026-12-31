@@ -12,8 +12,7 @@ view count and the API sampler count are separate.
 +   uint16_t samp_seqno[PIPE_MAX_SAMPLERS];
     uint8_t type;
  };
-@@ -105,6 +105,6 @@
-     * we know what to invalidate when a rsc is rebound when the
+@@ -106,5 +106,5 @@
      * underlying bo changes.  (For example, demotion from UBWC.)
      */
 -   uint16_t view_rsc_seqno[16];
