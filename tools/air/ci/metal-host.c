@@ -43,8 +43,110 @@ ssbo_offsets(void)
    return refused || invalid || descriptors;
 }
 
+static int
+compute_caps(struct pipe_screen *screen, enum pipe_shader_type stage, enum pipe_shader_cap cap)
+{
+   return stage == PIPE_SHADER_COMPUTE && cap == PIPE_SHADER_CAP_MAX_SAMPLER_VIEWS ? 31 : 16;
+}
+
+static struct pipe_resource storage[31];
+static struct pipe_sampler_view views[31];
+static unsigned constants, outputs, read_views, reset_views, invalid;
+
+static void
+set_cb(struct pipe_context *pipe, enum pipe_shader_type stage, unsigned i, bool take,
+       const struct pipe_constant_buffer *cb)
+{
+   unsigned off = (i % 4) * 256;
+   invalid += i >= 30 || cb->buffer != &storage[i] || cb->buffer_offset != off ||
+              cb->buffer_size != 1024 - off;
+   constants++;
+}
+
+static void
+set_sb(struct pipe_context *pipe, enum pipe_shader_type stage, unsigned start, unsigned n,
+       const struct pipe_shader_buffer *sb, unsigned writable)
+{
+   invalid += start || n != 31 || sb[30].buffer != &storage[30] || writable != (1u << 30);
+   outputs++;
+}
+
+static void
+set_views(struct pipe_context *pipe, enum pipe_shader_type stage, unsigned start,
+          unsigned n, unsigned reset, bool take, struct pipe_sampler_view **v)
+{
+   invalid += start || stage != PIPE_SHADER_COMPUTE;
+   for (unsigned i = 0; i < n; i++)
+      invalid += i >= 31 || v[i] != &views[i];
+   read_views += n;
+   reset_views += reset;
+}
+
+static void
+set_samplers(struct pipe_context *pipe, enum pipe_shader_type stage,
+             unsigned start, unsigned n, void **samplers)
+{
+   invalid += start || n != 16;
+}
+
+static int
+slots(void)
+{
+   struct pipe_screen s = { .get_name = fd650_name, .get_shader_param = compute_caps };
+   struct pipe_context p = { .set_constant_buffer = set_cb, .set_shader_buffers = set_sb,
+                             .set_sampler_views = set_views, .bind_sampler_states = set_samplers };
+   struct rwa_device d = { .screen = &s, .pipe = &p, .default_sampler = &s,
+                           .ubo_offset_align = 64, .ssbo_offset_align = 64 };
+   struct air_resource resources[62] = { 0 };
+   struct air_shader_info info = { .stage = MESA_SHADER_COMPUTE, .resources = resources,
+                                   .num_resources = ARRAY_SIZE(resources) };
+   struct rwa_buffer bufs[31], *buffers[31];
+   struct rwa_buffer_bind table[31];
+   struct rwa_texture tex[31], *textures[31];
+   struct rwa_bindings binds = { .buffers = buffers, .buffer_count = 31,
+                                 .textures = textures, .texture_count = 31 };
+   struct rwa_compute cs = { 0 };
+   struct rwa_bound bound = { 0 };
+   char why[256];
+
+   device_switches(&d);
+   for (unsigned i = 0; i < 31; i++) {
+      bufs[i] = (struct rwa_buffer){ .device = &d, .size = 1024, .res = &storage[i] };
+      buffers[i] = &bufs[i];
+      table[i] = (struct rwa_buffer_bind){ .buffer = &bufs[i], .offset = i == 30 ? 0 : (i % 4) * 256 };
+      tex[i] = (struct rwa_texture){ .device = &d, .shader_read = true, .view = &views[i] };
+      textures[i] = &tex[i];
+      resources[i] = (struct air_resource){ .argbuf_set = ~0u, .index = i, .write = i == 30,
+         .kind = i == 30 ? AIR_RESOURCE_DEVICE_BUFFER : AIR_RESOURCE_CONSTANT_BUFFER };
+      resources[31+i] = (struct air_resource){ .argbuf_set = ~0u, .index = i, .read = true,
+                                              .kind = AIR_RESOURCE_TEXTURE };
+   }
+   if (check_bindings(&d, &info, cs.slots, &binds, table, 31, "slots", why, sizeof(why)) ||
+       bind_stage(&d, PIPE_SHADER_COMPUTE, &info, cs.own_sampler, cs.compare_sampler, NULL,
+                  &binds, table, 31, "slots", &bound, false, why, sizeof(why))) {
+      printf("slots: %s\n", why);
+      return 1;
+   }
+   unbind_stage(&d, PIPE_SHADER_COMPUTE, &bound);
+   textures[30] = NULL;
+   invalid += !check_bindings(&d, &info, cs.slots, &binds, table, 31, "slots", why, sizeof(why));
+   textures[30] = &tex[30];
+   resources[61].kind = AIR_RESOURCE_IMAGE;
+   invalid += !check_bindings(&d, &info, cs.slots, &binds, table, 31, "slots", why, sizeof(why));
+   resources[61].kind = AIR_RESOURCE_TEXTURE;
+   info.stage = MESA_SHADER_FRAGMENT;
+   invalid += !check_bindings(&d, &info, cs.slots, &binds, table, 31, "slots", why, sizeof(why));
+   info.stage = MESA_SHADER_COMPUTE;
+   s.get_shader_param = NULL;
+   device_switches(&d);
+   invalid += !check_bindings(&d, &info, cs.slots, &binds, table, 31, "slots", why, sizeof(why));
+   printf("slots: %u constants, %u output, %u views, %u unbound, %u errors\n",
+          constants, outputs, read_views, reset_views, invalid);
+   return constants != 30 || outputs != 1 || read_views != 31 || reset_views != 31 || invalid;
+}
+
 int
 main(void)
 {
-   return ssbo_offsets();
+   return ssbo_offsets() | slots();
 }

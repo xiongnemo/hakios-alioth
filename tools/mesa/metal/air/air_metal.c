@@ -89,14 +89,10 @@ struct ir3_shader *ir3_get_shader(struct ir3_shader_state *hwcso);
  */
 #define RWA_FENCE_TIMEOUT_NS 2000000000ull
 
-/* How many texture slots a dispatch fills, and the bound is not Gallium's 32: sixteen
- * is where air_run stops, by name, and that refusal is what keeps freedreno's own
- * view_seqno[16] out of reach of its textures[32] -- a fragility a peer session found
- * in fd6_texture_state and which this path must not become the one to reach
- * (docs/air.md section 5). No kernel of the corpus binds a tenth texture, let alone a
- * seventeenth.
- */
+/* FD650 compute may use 31 sampler views. Sampler states, image
+ * bindings and graphics stages retain the existing 16-slot limit. */
 #define RWA_MAX_TEXTURES 16
+#define RWA_COMPUTE_VIEWS 31
 
 struct rwa_device {
    struct pipe_screen *screen;
@@ -231,6 +227,7 @@ struct rwa_device {
    /* Direct bindings and argument-buffer members use the same checks.
     * See device_switches for the FD650 descriptor's element offset. */
    unsigned ubo_offset_align, ssbo_offset_align;
+   unsigned compute_views;
 
    /* Every buffer that holds an argument-buffer encoding, so that destroying a texture,
     * a sampler or a buffer can scrub it out of the records that name it. Short by
@@ -564,7 +561,7 @@ struct rwa_compute {
     * does not count them), so this library creates them, once, and keeps them with the
     * pipeline whose shader asked for them.
     */
-   struct rwa_slot slots[RWA_MAX_TEXTURES];
+   struct rwa_slot slots[RWA_COMPUTE_VIEWS];
    void *own_sampler[RWA_MAX_TEXTURES];
 
    /* and which sampler slots a shadow instruction reads, so a stage binds the
@@ -1778,6 +1775,15 @@ device_switches(struct rwa_device *device)
        strcmp(device->screen->get_name(device->screen), "FD650") == 0 &&
        !(e && e[0] == '0'))
       device->ssbo_offset_align = 4;
+   /* fd6-compute-views.patch advertises this only with the enlarged
+    * texture cache. Older backends have 16-element sequence arrays. */
+   device->compute_views = RWA_MAX_TEXTURES;
+   e = getenv("HAKIOS_METAL_COMPUTE_VIEWS");
+   if (!device->software && !(e && e[0] == '0') &&
+       device->screen->get_shader_param &&
+       device->screen->get_shader_param(device->screen, PIPE_SHADER_COMPUTE,
+                                         PIPE_SHADER_CAP_MAX_SAMPLER_VIEWS) >= RWA_COMPUTE_VIEWS)
+      device->compute_views = RWA_COMPUTE_VIEWS;
    e = getenv("HAKIOS_METAL_UBO_RANGE");
    device->ubo_range = e && e[0] == '1';
    e = getenv("HAKIOS_METAL_BIND_FILTER");   /* (W10 P2c: rwa_device.bind_filter) */
@@ -4814,7 +4820,7 @@ declare_slot_element(const char *type_name, struct rwa_slot *slot)
  * carrying compare_func::less is still a plain sampler to every sample() that reads it.
  */
 static void
-slot_shapes(nir_shader *cs, struct rwa_slot slots[RWA_MAX_TEXTURES],
+slot_shapes(nir_shader *cs, struct rwa_slot *slots, unsigned nslots,
             bool compare_sampler[RWA_MAX_TEXTURES])
 {
    nir_foreach_function_impl(impl, cs) {
@@ -4836,7 +4842,7 @@ slot_shapes(nir_shader *cs, struct rwa_slot slots[RWA_MAX_TEXTURES],
                if (compare_sampler && t->is_shadow &&
                    t->sampler_index < RWA_MAX_TEXTURES)
                   compare_sampler[t->sampler_index] = true;
-               if (t->is_shadow && binding < RWA_MAX_TEXTURES)
+               if (t->is_shadow && binding < nslots)
                   slots[binding].shadow = true;
             } else if (instr->type == nir_instr_type_intrinsic) {
                nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
@@ -4858,7 +4864,7 @@ slot_shapes(nir_shader *cs, struct rwa_slot slots[RWA_MAX_TEXTURES],
                continue;
             }
 
-            if (binding >= RWA_MAX_TEXTURES)
+            if (binding >= nslots)
                continue;   /* an index past the slots is refused by name in rwa_dispatch */
             if (!slots[binding].shape_known) {
                slots[binding].shape_known = true;
@@ -5171,7 +5177,7 @@ compute_create(struct rwa_device *device, const void *bitcode, size_t size,
           * written one the same [[texture(n)]] index space, and a driver told only
           * "textures: 2" cannot tell which of the two it has.
           */
-         if (r->index < RWA_MAX_TEXTURES) {
+         if (r->index < ARRAY_SIZE(compute->slots)) {
             compute->slots[r->index].sampled = true;
             compute->slots[r->index].read |= r->read;
             compute->slots[r->index].write |= r->write;
@@ -5204,7 +5210,7 @@ compute_create(struct rwa_device *device, const void *bitcode, size_t size,
       }
    }
 
-   slot_shapes(compute->nir, compute->slots, compute->compare_sampler);
+   slot_shapes(compute->nir, compute->slots, ARRAY_SIZE(compute->slots), compute->compare_sampler);
 
    compute->caps.static_shared_bytes = compute->info.threadgroup_bytes;
    compute->caps.max_threads_per_group = device->max_threads_per_group;
@@ -5787,6 +5793,14 @@ check_direct_buffer(const struct air_resource *r, const struct rwa_bindings *bin
    return buffer_size_ok(r, b, moffset, name, why, why_size);
 }
 
+static unsigned
+texture_limit(const struct rwa_device *device, const struct air_shader_info *info,
+              const struct air_resource *r)
+{
+   return info->stage == MESA_SHADER_COMPUTE && r->kind == AIR_RESOURCE_TEXTURE ?
+          device->compute_views : RWA_MAX_TEXTURES;
+}
+
 /*
  * Everything a stage declares has to be bound, of the right kind and big enough -- and
  * the refusals are the same sentences whether the stage is a dispatch's kernel or a
@@ -5802,7 +5816,8 @@ check_direct_buffer(const struct air_resource *r, const struct rwa_bindings *bin
  * fault but another shader's memory.
  */
 static int
-check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
+check_bindings(const struct rwa_device *device, const struct air_shader_info *info,
+               const struct rwa_slot *slots,
                const struct rwa_bindings *bindings,
                const struct rwa_buffer_bind *table, unsigned table_count,
                const char *name, char *why, size_t why_size)
@@ -5862,9 +5877,10 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
          /* (11-18) an image the shader writes; a read-only one (a texturecube<T, access::read>, air_to_nir.c) is
           * bound as an image and asks only for ShaderRead -- round b104's metal.cube.read was refused here */
          bool stored = r->kind == AIR_RESOURCE_IMAGE && r->write;
-         if (r->index >= RWA_MAX_TEXTURES) {
+         unsigned limit = texture_limit(device, info, r);
+         if (r->index >= limit) {
             say(why, why_size, "%s binds a texture at index %u, past the %u slots this "
-                               "library fills", name, r->index, RWA_MAX_TEXTURES);
+                               "library fills", name, r->index, limit);
             return -1;
          }
          if (!member && (r->index >= bindings->texture_count ||
@@ -6000,7 +6016,7 @@ check_bindings_lean(struct rwa_device *device, unsigned k, const struct air_shad
       return 0;
    }
    c->gen = 0;
-   if (check_bindings(info, slots, bindings, table, table_count, name, why, why_size) != 0)
+   if (check_bindings(device, info, slots, bindings, table, table_count, name, why, why_size) != 0)
       return -1;
    if (keyed) {
       c->info = info;
@@ -6070,7 +6086,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
     * an image view (air_to_nir.c, air_run.c's texture_shapes). BlitKernel_Unorm has
     * one of each, and binding only the image left its fetch reading nothing.
     */
-   struct pipe_sampler_view *views[RWA_MAX_TEXTURES] = { 0 };
+   struct pipe_sampler_view *views[RWA_COMPUTE_VIEWS] = { 0 };
    struct pipe_image_view images[RWA_MAX_TEXTURES] = { 0 };
    void *samplers[RWA_MAX_TEXTURES] = { 0 };
    unsigned num_views = 0, num_images = 0, num_samplers = 0;
@@ -6363,12 +6379,12 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       }
    }
 
-   /* A sampler in every slot a sampler view went into, whether a sampler was declared
-    * for it or not: see default_sampler() -- softpipe dereferences the state of every
-    * unit the shader touches, so a slot left empty is a crash rather than a default.
-    */
-   for (unsigned i = 0; i < num_views; i++) {
-      if (!views[i] || samplers[i])
+   /* Softpipe dereferences the sampler state for each view it uses.
+    * On FD650 a txf uses sampler zero, even for a view above slot 15.
+    * Keep the existing sampler limit and fill zero for a sparse high view. */
+   for (unsigned i = 0; i < MIN2(num_views, ARRAY_SIZE(samplers)); i++) {
+      bool high_fetch = i == 0 && num_views > ARRAY_SIZE(samplers);
+      if ((!views[i] && !high_fetch) || samplers[i])
          continue;
       samplers[i] = default_sampler(device);
       if (!samplers[i]) {
@@ -6652,7 +6668,7 @@ dispatch_from(struct rwa_compute *compute, const struct rwa_bindings *bindings,
    /* Everything the kernel declares has to be bound, of the right kind and big enough.
     * The same check, in the same words, guards a draw's stages -- check_bindings.
     */
-   if (check_bindings(&compute->info, compute->slots, bindings, table, table_count,
+   if (check_bindings(device, &compute->info, compute->slots, bindings, table, table_count,
                       name, why, why_size) != 0)
       return -1;
 
@@ -7052,7 +7068,7 @@ index_range(const uint8_t *indices, unsigned count, unsigned index_size, unsigne
  * bound texture against.
  */
 static void
-count_resources(const struct air_shader_info *info, struct rwa_slot slots[RWA_MAX_TEXTURES],
+count_resources(const struct air_shader_info *info, struct rwa_slot *slots, unsigned nslots,
                 unsigned *buffers, unsigned *textures, unsigned *samplers)
 {
    for (unsigned i = 0; i < info->num_resources; i++) {
@@ -7066,7 +7082,7 @@ count_resources(const struct air_shader_info *info, struct rwa_slot slots[RWA_MA
          break;
       case AIR_RESOURCE_TEXTURE:
          *textures = MAX2(*textures, r->index + 1);
-         if (r->index < RWA_MAX_TEXTURES) {
+         if (r->index < nslots) {
             slots[r->index].sampled = true;
             slots[r->index].read |= r->read;
             slots[r->index].write |= r->write;
@@ -7161,28 +7177,28 @@ rwa_module_textures(struct rwa_device *device, const void *bitcode, size_t size,
    }
    const char *name = info.entry_point ? info.entry_point : "the function";
 
-   /* A slot past the sixteen is refused here and by name, on check_bindings' grounds: a
+   /* Mirror the stage limits in check_bindings: a
     * caller told "three textures" that cannot be told WHICH three would bind the wrong
     * ones and dispatch over them.
     */
    for (unsigned i = 0; i < info.num_resources; i++) {
       const struct air_resource *r = &info.resources[i];
       if ((r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE) &&
-          r->index >= RWA_MAX_TEXTURES) {
+          r->index >= texture_limit(device, &info, r)) {
          say(why, why_size, "%s binds a texture at index %u, past the %u slots this "
-                            "library fills", name, r->index, RWA_MAX_TEXTURES);
+                            "library fills", name, r->index, texture_limit(device, &info, r));
          ralloc_free(mem_ctx);
          return -1;
       }
    }
 
-   struct rwa_slot slots[RWA_MAX_TEXTURES] = { 0 };
+   struct rwa_slot slots[RWA_COMPUTE_VIEWS] = { 0 };
    unsigned buffers = 0, textures = 0, samplers = 0;
-   count_resources(&info, slots, &buffers, &textures, &samplers);
-   slot_shapes(nir, slots, NULL);
+   count_resources(&info, slots, ARRAY_SIZE(slots), &buffers, &textures, &samplers);
+   slot_shapes(nir, slots, ARRAY_SIZE(slots), NULL);
 
    unsigned n = 0;
-   for (unsigned i = 0; i < RWA_MAX_TEXTURES; i++) {
+   for (unsigned i = 0; i < ARRAY_SIZE(slots); i++) {
       if (!slots[i].sampled && !slots[i].stored)
          continue;
       if (n >= max) {
@@ -9762,8 +9778,8 @@ render_create(struct rwa_device *device,
              ? _mesa_shader_stage_to_string(render->finfo.stage) : "non-fragment");
       goto fail;
    }
-   slot_shapes(fs, render->frag_slots, render->frag_compare_sampler);
-   count_resources(&render->finfo, render->frag_slots, &out.fragment_buffers,
+   slot_shapes(fs, render->frag_slots, ARRAY_SIZE(render->frag_slots), render->frag_compare_sampler);
+   count_resources(&render->finfo, render->frag_slots, ARRAY_SIZE(render->frag_slots), &out.fragment_buffers,
                    &out.fragment_textures, &out.fragment_samplers);
    out.fragment_writes_depth = fragment_writes_depth(fs) ? 1 : 0;
 
@@ -9881,9 +9897,9 @@ render_create(struct rwa_device *device,
        * Metal ignores it: the module's interface decides what is fetched, and an
        * attribute nothing reads has no fetch to configure.
        */
-      slot_shapes(vs, render->vert_slots, render->vert_compare_sampler);
+      slot_shapes(vs, render->vert_slots, ARRAY_SIZE(render->vert_slots), render->vert_compare_sampler);
       unsigned vtex = 0, vsamp = 0;
-      count_resources(&render->vinfo, render->vert_slots, &out.vertex_buffers, &vtex, &vsamp);
+      count_resources(&render->vinfo, render->vert_slots, ARRAY_SIZE(render->vert_slots), &out.vertex_buffers, &vtex, &vsamp);
       render->generated_vertex = false;
       out.generated_vertex_stage = 0;
    } else {
@@ -10830,7 +10846,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
            ? check_bindings_lean(device, 0, &render->finfo, render->frag_slots, &draw->fragment,
                                  draw->fragment_buffer_table, draw->fragment_buffer_table_count, fname,
                                  why, why_size)
-           : check_bindings(&render->finfo, render->frag_slots, &draw->fragment,
+           : check_bindings(device, &render->finfo, render->frag_slots, &draw->fragment,
                             draw->fragment_buffer_table, draw->fragment_buffer_table_count, fname, why,
                             why_size)) != 0)
       return -1;
@@ -10841,7 +10857,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
               ? check_bindings_lean(device, 1, &render->vinfo, render->vert_slots, &draw->vertex,
                                     draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname,
                                     why, why_size)
-              : check_bindings(&render->vinfo, render->vert_slots, &draw->vertex,
+              : check_bindings(device, &render->vinfo, render->vert_slots, &draw->vertex,
                                draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname, why,
                                why_size)) != 0)
          return -1;

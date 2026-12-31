@@ -1,0 +1,35 @@
+Expose 31 FD650 compute views only with a texture cache that can key them.
+fd6_texture_state indexes all three arrays by the live Gallium slot. The
+view count and the API sampler count are separate.
+
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_texture.h
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_texture.h
+@@ -94,5 +94,5 @@
+ struct fd6_texture_key {
+-   uint16_t view_seqno[16];
+-   uint16_t samp_seqno[16];
++   uint16_t view_seqno[PIPE_MAX_SAMPLERS];
++   uint16_t samp_seqno[PIPE_MAX_SAMPLERS];
+    uint8_t type;
+ };
+@@ -105,6 +105,6 @@
+     * we know what to invalidate when a rsc is rebound when the
+     * underlying bo changes.  (For example, demotion from UBWC.)
+     */
+-   uint16_t view_rsc_seqno[16];
++   uint16_t view_rsc_seqno[PIPE_MAX_SAMPLERS];
+    bool invalidate;
+ };
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -286,8 +286,9 @@
+          (shader == PIPE_SHADER_COMPUTE || shader == PIPE_SHADER_FRAGMENT) &&
+          !FD_DBG(NOFP16));
+    case PIPE_SHADER_CAP_MAX_TEXTURE_SAMPLERS:
+-   case PIPE_SHADER_CAP_MAX_SAMPLER_VIEWS:
+       return 16;
++   case PIPE_SHADER_CAP_MAX_SAMPLER_VIEWS:
++      return shader == PIPE_SHADER_COMPUTE && screen->gpu_id == 650 ? 31 : 16;
+    case PIPE_SHADER_CAP_SUPPORTED_IRS:
+       return (1 << PIPE_SHADER_IR_NIR) |
+              /* tgsi_to_nir doesn't support all stages: */

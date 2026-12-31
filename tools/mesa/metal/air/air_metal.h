@@ -288,7 +288,7 @@ struct rwa_texture_decl {
 /*
  * Fills `out` with one entry per texture slot the module declares, in slot order, and
  * writes how many into *count. Returns 0, or -1 with a sentence -- including when there
- * are more than `max` or when a slot is past the sixteen this library binds, because a
+ * are more than `max` or when a slot exceeds the stage limit, because a
  * caller that quietly bound the first few would be dispatching a shader with a slot
  * nothing was bound to, which is the one outcome worse than an error.
  *

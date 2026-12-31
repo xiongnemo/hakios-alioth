@@ -25,6 +25,8 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([cmd[0], '-I' + str(air), *flags, '-O1', '-ffunction-sections',
                     '-fdata-sections', '-Wl,--gc-sections', '-o', exe, here / 'metal-host.c',
                     '-Wl,--start-group', 'src/freedreno/fdl/libfreedreno_layout.a',
-                    'src/util/libmesa_util.a', '-Wl,--end-group', '-lm', '-lz', '-lstdc++'],
+                    'src/gallium/auxiliary/libgallium.a', 'src/compiler/nir/libnir.a',
+                    'src/compiler/libcompiler.a',
+                    'src/util/libmesa_util.a', 'src/c11/impl/libmesa_util_c11.a', '-Wl,--end-group', '-lm', '-lz', '-lstdc++'],
                    cwd=build, check=True)
     sys.exit(subprocess.run([exe, *sys.argv[2:]], timeout=30).returncode)

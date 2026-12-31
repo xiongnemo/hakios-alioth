@@ -3949,6 +3949,9 @@ mesa_available(void)
 			rw_print("metal_msaa_ubwc=1: multisample textures are made with UBWC compression, as before "
 			    "2026-12-23\n");
 		}
+		if (bootarg_off(args, "metal_compute_views")) {
+			setenv("HAKIOS_METAL_COMPUTE_VIEWS", "0", 0);
+		}
 		/* Restore the former 64-byte check on FD650 device buffer offsets. */
 		if (bootarg_off(args, "metal_ssbo_dword")) {
 			setenv("HAKIOS_METAL_SSBO_DWORD", "0", 0);
