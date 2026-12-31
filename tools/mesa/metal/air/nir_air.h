@@ -549,6 +549,11 @@ bool air_split_locals_enabled(void);
  * once a process; part of the translation cache's key (air_metal.c translate_disk). */
 bool air_fp_contract_enabled(void);
 
+/* On by default. Independent boot switches for the scalar clip plane and
+ * Metal integer bit operations. Both participate in the disk cache key. */
+bool air_scalar_clip_enabled(void);
+bool air_integer_bits_enabled(void);
+
 #ifdef __cplusplus
 }
 #endif

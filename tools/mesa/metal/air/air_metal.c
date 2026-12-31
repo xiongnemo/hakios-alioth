@@ -9189,6 +9189,10 @@ translate_disk(struct rwa_device *device, void *mem_ctx, const void *bitcode, si
       _mesa_sha1_update(&sha, bitcode, size);
       _mesa_sha1_update(&sha, e, strlen(e) + 1);
       _mesa_sha1_update(&sha, flags, sizeof(flags));
+      if (air_scalar_clip_enabled())
+         _mesa_sha1_update(&sha, "scalar-clip", 11);
+      if (air_integer_bits_enabled())
+         _mesa_sha1_update(&sha, "integer-bits", 12);
       if (air_pointer_slots_enabled())   /* (11-27: only then, so every other key stays what it was) */
          _mesa_sha1_update(&sha, "ptr-slots", 9);
       if (air_fc_locations_enabled())    /* (12-06, metal_fc_locations=1: the same) */

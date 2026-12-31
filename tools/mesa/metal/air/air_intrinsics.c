@@ -400,6 +400,27 @@ air_fmod(nir_builder *b, nir_def *x, nir_def *y)
    return nir_bcsel(b, nir_feq_imm(b, r, 0.0), sx, r);
 }
 
+/* NIR's bitfield instructions take 32-bit sources. A wider field may
+ * straddle the two words. Use ordinary shifts which nir_lower_int64 can
+ * split, keeping every shift in range even for [64,64) and [0,64). */
+static nir_def *
+air_field64(nir_builder *b, nir_def *x, nir_def *insert, nir_def *off, nir_def *bits, bool sign)
+{
+   nir_def *n = nir_u2u32(b, bits);
+   nir_def *start = nir_iand_imm(b, nir_u2u32(b, off), 63);
+   nir_def *pad = nir_iand_imm(b, nir_isub_imm(b, 64, n), 63);
+   nir_def *empty = nir_ieq_imm(b, n, 0);
+   if (insert) {
+      nir_def *mask = nir_ishl(b, nir_ushr(b, nir_imm_int64(b, -1), pad), start);
+      nir_def *lo = nir_iand(b, x, nir_inot(b, mask));
+      nir_def *hi = nir_iand(b, nir_ishl(b, insert, start), mask);
+      return nir_bcsel(b, empty, x, nir_ior(b, lo, hi));
+   }
+   nir_def *aligned = nir_ishl(b, nir_ushr(b, x, start), pad);
+   nir_def *result = sign ? nir_ishr(b, aligned, pad) : nir_ushr(b, aligned, pad);
+   return nir_bcsel(b, empty, nir_imm_int64(b, 0), result);
+}
+
 /* -- the families ------------------------------------------------------- */
 
 static bool
@@ -842,9 +863,14 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "abs")) {
       r = is_float ? nir_fabs(&c->b, a[0]) : nir_iabs(&c->b, a[0]);
    } else if (!strcmp(op, "abs_diff")) {
-      r = is_signed ? nir_iabs(&c->b, nir_isub(&c->b, a[0], a[1]))
-                    : nir_isub(&c->b, nir_umax(&c->b, a[0], a[1]),
-                               nir_umin(&c->b, a[0], a[1]));
+      /* The distance is unsigned. Taking abs after a signed subtraction
+       * loses the high bit if the two values straddle the signed limits. */
+      if (is_signed && air_integer_bits_enabled())
+         r = nir_isub(&c->b, nir_imax(&c->b, a[0], a[1]), nir_imin(&c->b, a[0], a[1]));
+      else
+         r = is_signed ? nir_iabs(&c->b, nir_isub(&c->b, a[0], a[1]))
+                       : nir_isub(&c->b, nir_umax(&c->b, a[0], a[1]),
+                                  nir_umin(&c->b, a[0], a[1]));
    } else if (!strcmp(op, "add_sat")) {
       r = is_signed ? nir_iadd_sat(&c->b, a[0], a[1]) : nir_uadd_sat(&c->b, a[0], a[1]);
    } else if (!strcmp(op, "sub_sat")) {
@@ -879,9 +905,24 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       if (bits != 32)
          r = nir_u2uN(&c->b, r, bits);
    } else if (!strcmp(op, "reverse_bits")) {
-      r = nir_bitfield_reverse(&c->b, a[0]);
+      unsigned bits = a[0]->bit_size;
+      if (bits == 32 || !air_integer_bits_enabled()) {
+         r = nir_bitfield_reverse(&c->b, a[0]);
+      } else if (bits == 64) {
+         nir_def *lo = nir_unpack_64_2x32_split_x(&c->b, a[0]);
+         nir_def *hi = nir_unpack_64_2x32_split_y(&c->b, a[0]);
+         r = nir_pack_64_2x32_split(&c->b, nir_bitfield_reverse(&c->b, hi),
+                                    nir_bitfield_reverse(&c->b, lo));
+      } else {
+         nir_def *rev = nir_bitfield_reverse(&c->b, nir_u2u32(&c->b, a[0]));
+         r = nir_u2uN(&c->b, nir_ushr_imm(&c->b, rev, 32 - bits), bits);
+      }
    } else if (!strcmp(op, "rotate")) {
       r = nir_urol(&c->b, a[0], nir_u2u32(&c->b, a[1]));
+   } else if (!strcmp(op, "extract_bits") && a[0]->bit_size == 64 && air_integer_bits_enabled()) {
+      r = air_field64(&c->b, a[0], NULL, a[1], a[2], is_signed);
+   } else if (!strcmp(op, "insert_bits") && a[0]->bit_size == 64 && air_integer_bits_enabled()) {
+      r = air_field64(&c->b, a[0], a[1], a[2], a[3], false);
    } else if (!strcmp(op, "extract_bits")) {
       r = is_signed ? nir_ibitfield_extract(&c->b, a[0], nir_u2u32(&c->b, a[1]),
                                             nir_u2u32(&c->b, a[2]))

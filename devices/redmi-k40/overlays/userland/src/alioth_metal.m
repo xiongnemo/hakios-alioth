@@ -3687,6 +3687,11 @@ mesa_available(void)
 			setenv("HAKIOS_AIR_FP_CONTRACT", "1", 0);
 			rw_print("metal_fp_contract=1: fast-math float operators may be fused and reassociated\n");
 		}
+		/* SC85: leave the old translation available for isolated comparisons. */
+		if (bootarg_off(args, "metal_scalar_clip"))
+			setenv("HAKIOS_AIR_SCALAR_CLIP", "0", 0);
+		if (bootarg_off(args, "metal_integer_bits"))
+			setenv("HAKIOS_AIR_INTEGER_BITS", "0", 0);
 		/* (11-18) metal_air_disk=0: no translation cache on disk (air_metal.c translate_disk, HAKIOS_AIR_DISK) --
 		 * every launch translates its pipelines' AIR again, as before */
 		if (strstr(args, "metal_air_disk=0") != NULL && getenv("HAKIOS_AIR_DISK") == NULL) {
