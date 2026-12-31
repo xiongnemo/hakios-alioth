@@ -3694,9 +3694,13 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
     * outputs_written before it would add planes of its own; the library enables the
     * planes in the rasterizer (clip_plane_enable), without which fd6 ignores them.
     */
-   if (location == VARYING_SLOT_CLIP_DIST0 && t->kind == AIR_TYPE_ARRAY && t->elem &&
-       t->elem->kind == AIR_TYPE_FLOAT && t->count >= 1 && t->count <= 8) {
-      unsigned n = (unsigned)t->count;
+   /* A single plane may be a bare float in AIR. Keep NIR's compact
+    * float[1] representation in both cases: emit_return already stores the
+    * SSA scalar into element zero, and the rasterizer needs the count. */
+   if (location == VARYING_SLOT_CLIP_DIST0 &&
+       ((t->kind == AIR_TYPE_FLOAT && air_scalar_clip_enabled()) ||
+        (t->kind == AIR_TYPE_ARRAY && t->elem && t->elem->kind == AIR_TYPE_FLOAT && t->count >= 1 && t->count <= 8))) {
+      unsigned n = t->kind == AIR_TYPE_FLOAT ? 1 : (unsigned)t->count;
       nir_variable *var = nir_variable_create(c->nir, nir_var_shader_out,
                                               glsl_array_type(glsl_float_type(), n, 0),
                                               name ? name : "clip_distance");
@@ -3843,6 +3847,20 @@ translate_gep(struct air_ctx *c, const struct air_inst *in)
 }
 
 static const char *air_value_kind_name(const struct air_value *v);
+
+bool
+air_scalar_clip_enabled(void)
+{
+   const char *e = getenv("HAKIOS_AIR_SCALAR_CLIP");
+   return !e || strcmp(e, "0");
+}
+
+bool
+air_integer_bits_enabled(void)
+{
+   const char *e = getenv("HAKIOS_AIR_INTEGER_BITS");
+   return !e || strcmp(e, "0");
+}
 
 /*
  * (2026-12-22; HAKIOS_AIR_FP_CONTRACT=1, boot-arg metal_fp_contract=1, off by default) A FLOAT ADD, SUBTRACT, MULTIPLY
