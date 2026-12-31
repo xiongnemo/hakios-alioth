@@ -72,6 +72,29 @@ rtc_load(struct rtc_record *r)
 	    rtc_sane(r->utc) && r->check == rtc_check(r);
 }
 
+/* The directory entry has already changed. Warn when its persistence
+ * cannot be confirmed, including on volumes without directory fsync. */
+static inline void
+rtc_sync_dir(void)
+{
+	int fd = open(RTC_DB, O_RDONLY | O_DIRECTORY | RTC_FLAGS, 0);
+	if (fd < 0 || fsync(fd) != 0)
+		printf("rtc-offset: warning: directory sync failed (errno %d)\n", errno);
+	if (fd >= 0) close(fd);
+}
+
+/* PID 1 only, after rtc_load has checked the directory and private file.
+ * Do not let an obsolete pair become valid again as the count catches up. */
+static inline void
+rtc_discard_reset(void)
+{
+	if (unlink(RTC_FILE) != 0) {
+		printf("rtc-offset: counter reset, unlink failed (errno %d)\n", errno);
+		return;
+	}
+	rtc_sync_dir();
+}
+
 static inline int
 rtc_save(uint32_t count, uint64_t utc)
 {
@@ -88,11 +111,7 @@ rtc_save(uint32_t count, uint64_t utc)
 		unlink(RTC_TEMP);
 		return 0;
 	}
-	fd = open(RTC_DB, O_RDONLY | O_DIRECTORY | RTC_FLAGS, 0);
-	if (fd >= 0) {
-		(void)fsync(fd);
-		close(fd);
-	}
+	rtc_sync_dir();
 	return 1;
 }
 
@@ -134,19 +153,23 @@ rtc_boot(int kept, const char *enabled, const char *epoch, int (*set_clock)(uint
 	errno = 0;
 	if (!rtc_count_now(&count)) {
 		if (errno != RTC_RESET_ERROR) return RTC_NO_COUNT;
-		if (rtc_load(&r)) unlink(RTC_FILE);
+		if (rtc_load(&r)) rtc_discard_reset();
 		return RTC_BACKWARDS;
 	}
-	if (gettimeofday(&now, NULL)) return RTC_NO_COUNT;
 	if (!rtc_safe_dir()) return RTC_BAD_DIR;
 	if (!lstat(RTC_TEMP, &st) && rtc_private(&st)) unlink(RTC_TEMP);
 	int valid = rtc_load(&r);
 	int reset = valid && count < r.count;
-	if (reset) unlink(RTC_FILE); /* Must not become valid again as the new count catches up. */
-	if (epoch) {
-		if (!rtc_host_sample(epoch, now.tv_sec)) return RTC_BAD_HOST;
-		return rtc_save(count, now.tv_sec) ? RTC_SAVED : RTC_WRITE_ERROR;
+	if (gettimeofday(&now, NULL)) {
+		if (reset) rtc_discard_reset();
+		return RTC_NO_COUNT;
 	}
+	/* Replace even a stale record by rename, without unlinking it first.
+	 * If replacement fails, a reset still invalidates the previous pair. */
+	int host = rtc_host_sample(epoch, now.tv_sec);
+	if (host && rtc_save(count, now.tv_sec)) return RTC_SAVED;
+	if (reset) rtc_discard_reset();
+	if (epoch) return host ? RTC_WRITE_ERROR : RTC_BAD_HOST;
 	if (reset) return RTC_BACKWARDS;
 	if (!valid) return RTC_NO_FILE;
 	uint64_t guess = rtc_predict(&r, count);
