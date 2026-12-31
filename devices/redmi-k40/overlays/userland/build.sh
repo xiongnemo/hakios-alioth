@@ -892,6 +892,8 @@ umi_firmware() {
 			[ -f "$f" ] || continue
 			install -m 0644 "$f" "$destination/cs35l41/"
 		done
+		# (where the amplifiers' fuses go: Linux's tables, as a file and not in the kernel -- umi_cs35l41_trims.h)
+		python3 ../tools/cs35l41-trims.py "$destination/cs35l41/trims.bin"
 	fi
 	# Hastings Bluetooth uses its own firmware partition, separate from Wi-Fi.
 	# (11-19, issue #1: without ../fw-bluetooth the build went on quietly and the driver found /fw/qca6390-bt/ empty,

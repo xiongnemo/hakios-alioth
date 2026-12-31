@@ -14,6 +14,7 @@ This supersedes the summary in `NOTICE`, which stays as the short, canonical lis
 | libdeflate | `xnu/files/bsd/miscfs/apfs/libdeflate/` | Eric Biggers | MIT | see its `COPYING` |
 | libzbitmap | `xnu/files/bsd/miscfs/apfs/libzbitmap/`, `xnu-deps/build/lzbitmap/` | Corellium LLC (port of eafer/libzbitmap) | GPL-2.0+ OR MIT | used under MIT |
 | LinuxKPI / Linux headers | `wifi/lx/include/linux/`, `wifi/lx/include/net/` | Linux / FreeBSD LinuxKPI | GPL-2.0 (Linux) / BSD-2-Clause (FreeBSD) | small compatibility headers; see each file's notice |
+| CS35L41 fuse tables | `devices/redmi-k40/overlays/xnu/files/bsd/dev/umi_cs35l41_otp.h` (the Mi 10's tree has the same file) | Cirrus Logic, Inc. (Linux, cs35l41-tables.c) | GPL-2.0-only | on the Redmi K40 not compiled into the kernel: `tools/cs35l41-trims.py` makes a file of them where the image is assembled |
 | Linux DRM shim | `tools/mesa/hakios-drm/`, `xf86drm.h` | Linux / X.Org | MIT | build-time shim for Mesa |
 | AIR / Metal-library tooling | `tools/mesa/air/` | HakiOS (Darwin on redwood contributors) | MIT | our own; LLVM bitcode layout is a published format |
 | mkbootimg.py | `devices/poco-x5-pro/prebuilt/mkbootimg.py` | Android Open Source Project | Apache-2.0 | |

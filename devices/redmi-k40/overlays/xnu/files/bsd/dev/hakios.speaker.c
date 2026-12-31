@@ -1675,7 +1675,7 @@ umi_cs35l41_update(uint8_t a, uint32_t reg, uint32_t mask, uint32_t value)
 	return ok;
 }
 
-#include "umi_cs35l41_otp.h"
+#include "umi_cs35l41_trims.h"
 #include "umi_cs35l41_audio.h"
 
 static bool umi_unit_calibrated[2];
@@ -1685,16 +1685,13 @@ umi_cs35l41_trims(uint8_t a)
 {
 	uint32_t id, words[32];
 	if (!umi_cs35l41_read(a, 0x10, &id)) return false;
-	const struct umi_cs_otp_entry *map;
-	unsigned count;
-	if (id == 1 || id == 8) {
-		map = umi_otp_map_1;
-		count = sizeof(umi_otp_map_1) / sizeof(umi_otp_map_1[0]);
-	} else if (id == 2 || id == 6) {
-		map = umi_otp_map_2;
-		count = sizeof(umi_otp_map_2) / sizeof(umi_otp_map_2[0]);
-	} else {
-		say("umi-audio: amp %#x unsupported OTP trim map %#x\n", a, id);
+	uint64_t trims_size = 0;
+	const uint8_t *map = NULL;
+	const uint8_t *trims = hakios_image_file("fw/cs35l41", "trims.bin", &trims_size, NULL);
+	unsigned count = umi_cs35l41_trim_fields(trims, trims_size, id, &map);
+	if (count == 0) {
+		say("umi-audio: amp %#x: no trims for its OTP map %#x: fw/cs35l41/trims.bin of the image is %s (tools/cs35l41-trims.py)\n",
+		    a, id, trims ? "not what it should be, or has no such map" : "not there");
 		return false;
 	}
 	for (unsigned i = 0; i < 32; i++) {
@@ -1704,14 +1701,15 @@ umi_cs35l41_trims(uint8_t a)
 	bool ok = true;
 	unsigned bit = 80; /* Maps 1/2/6/8 start at OTP word 2, bit 16. */
 	for (unsigned i = 0; i < count; i++) {
-		unsigned size = map[i].size, shift = map[i].shift;
+		const uint32_t reg = umi_le32(map + 8 * i);
+		unsigned size = map[8 * i + 5], shift = map[8 * i + 4];
 		if (!size || size > 32 || shift + size > 32 || bit + size > 1024) { ok = false; break; }
 		uint64_t pair = words[bit / 32];
 		if (bit % 32 + size > 32) pair |= (uint64_t)words[bit / 32 + 1] << 32;
 		uint32_t mask = (uint32_t)((1ull << size) - 1);
 		uint32_t value = (uint32_t)(pair >> (bit % 32)) & mask;
 		bit += size;
-		if (map[i].reg && !umi_cs35l41_update(a, map[i].reg, mask << shift, value << shift)) {
+		if (reg && !umi_cs35l41_update(a, reg, mask << shift, value << shift)) {
 			ok = false;
 			break;
 		}

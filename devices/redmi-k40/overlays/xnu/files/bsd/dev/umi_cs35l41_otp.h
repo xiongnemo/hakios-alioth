@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * CS35L41 OTP trim tables, derived from Cirrus Logic's cs35l41-tables.c.
  * Copyright 2018 Cirrus Logic, Inc.
+ *
+ * NOT compiled into the kernel (its licence is another one): tools/cs35l41-trims.py makes the file of them that the driver
+ * reads, on the computer that assembles the image.
  */
 struct umi_cs_otp_entry { uint32_t reg; uint8_t shift, size; };
 static const struct umi_cs_otp_entry umi_otp_map_1[] = {
