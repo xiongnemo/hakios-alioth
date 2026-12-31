@@ -2,6 +2,8 @@
  * command, status and data registers. Check every locked transfer, including
  * the APID selected in the presence of unrelated PMIC peripherals. */
 #include "fakekernel.h"
+static uint64_t asleep_ns;
+uint64_t ml_get_hwclock(void) { return mach_absolute_time() + asleep_ns; }
 #include "bsd/dev/hakios.battery.c"
 
 static bool on_alioth = true;
@@ -67,7 +69,7 @@ expect(uint32_t want, unsigned n)
 	uint32_t output = 0;
 	struct sysctl_req req = { .oldptr = &output, .oldlen = sizeof(output) };
 	int rc = sysctl_alioth_rtc_seconds(NULL, NULL, 0, &req);
-	CHECK(rc == (want ? 0 : ENXIO), "sysctl returned %d", rc);
+	CHECK(rc == (want ? 0 : step == 4 && data[2] == 0 ? ERANGE : ENXIO), "sysctl returned %d", rc);
 	CHECK(output == want && req.oldidx == (want ? 4 : 0), "expected %u, got %u", want, output);
 	CHECK(!held && step == n, "lock %d requests %u, expected %u", held, step, n);
 }
@@ -97,6 +99,16 @@ normal(void)
 	expect(0, 4);
 }
 
+static void
+wake(void)
+{
+	setup();
+	boot(4, 0x12345678);
+	fake_now_ns += 2 * NSEC_PER_SEC;
+	asleep_ns = 300 * NSEC_PER_SEC; /* no progress on mach_absolute_time while asleep */
+	expect(0x12345678 + 302, 4);
+}
+
 static void last_channel(void) { channel = 511; setup(); boot_args = "rtc_offset=1"; boot(4, 0x12345678); CHECK(fake_nstarted == 1, "gauge"); }
 static void default_off(void) { setup(); boot_args = ""; boot(0, 0); CHECK(!batt_core && !batt_observer && fake_nstarted == 1, "no RTC maps, gauge unchanged"); }
 static void bad_option(void) { setup(); boot_args = "rtc_offset=2 battery=0"; boot(0, 0); CHECK(!batt_core && !batt_observer, "no RTC maps"); }
@@ -122,7 +134,7 @@ static void wraps(void) { setup(); data[2] = 0xffffff01; boot(4, 0xffffff01); fa
 
 #define CASE(f) { #f, f }
 static const struct fake_scenario scenarios[] = {
-	CASE(normal), CASE(last_channel), CASE(default_off), CASE(bad_option), CASE(disabled), CASE(other_board), CASE(unmapped),
+	CASE(normal), CASE(wake), CASE(last_channel), CASE(default_off), CASE(bad_option), CASE(disabled), CASE(other_board), CASE(unmapped),
 	CASE(bad_version), CASE(bad_channels), CASE(absent), CASE(ambiguous), CASE(wrong_type),
 	CASE(alarm), CASE(stopped), CASE(carry), CASE(second_carry), CASE(denied), CASE(failed),
 	CASE(dropped), CASE(timeout), CASE(reread_fails), CASE(zero), CASE(wraps)

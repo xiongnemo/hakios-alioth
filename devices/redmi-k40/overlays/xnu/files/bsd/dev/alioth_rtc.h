@@ -10,6 +10,11 @@
 #define ALIOTH_RTC_PPID 0x060u  /* slave 0, registers 0x6000..0x60ff */
 #define ALIOTH_RTC_DATA 0x48
 
+/* Same always-running counter as the K40 platform clock in syssleep.
+ * mach_absolute_time stops in system sleep. Wall time can also be set by hand. */
+extern uint64_t ml_get_hwclock(void);
+
+static bool rtc_zero_seen;
 static uint32_t rtc_boot_count;
 static uint64_t rtc_boot_tick;
 
@@ -48,6 +53,7 @@ alioth_rtc_read(uint16_t channel, uint32_t *seconds)
 		    !batt_spmi_once(channel, ALIOTH_RTC_DATA, &low, 1)) return false;
 		if (low < b[0]) continue;
 		*seconds = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+		rtc_zero_seen = *seconds == 0;
 		return *seconds != 0 && *seconds != UINT32_MAX;
 	}
 	return false;
@@ -72,7 +78,7 @@ alioth_rtc_init(void)
 		printf("rtc: PM8150 channel %u, no running count\n", channel);
 		return;
 	}
-	rtc_boot_tick = mach_absolute_time();
+	rtc_boot_tick = ml_get_hwclock();
 	rtc_boot_count = seconds;
 	printf("rtc: PM8150 channel %u, %u seconds (kern.hakios.rtc_seconds)\n", channel, seconds);
 }
@@ -84,8 +90,9 @@ sysctl_alioth_rtc_seconds SYSCTL_HANDLER_ARGS
 	uint64_t now, ns;
 	uint32_t seconds;
 
+	if (rtc_zero_seen) return ERANGE; /* invalidate a saved calibration even on this boot */
 	if (!rtc_boot_count) return ENXIO;
-	now = mach_absolute_time();
+	now = ml_get_hwclock();
 	if (now < rtc_boot_tick) return ENXIO;
 	absolutetime_to_nanoseconds(now - rtc_boot_tick, &ns);
 	if (ns / NSEC_PER_SEC >= UINT32_MAX - rtc_boot_count) return ENXIO;
