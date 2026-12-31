@@ -20,10 +20,12 @@ cmd = shlex.split(next(e['command'] for e in commands if e['file'].endswith('/ai
 flags = cmd[1:cmd.index('-MD')]
 flags += [i + '/freedreno' for i in flags if i.startswith('-I') and i.endswith('src')]
 flags += ['-fdiagnostics-color=never']
+frontend = [air / name for name in ('air_bitcode.c', 'air_finalize.c', 'air_layout.c',
+                                    'air_module.c', 'air_to_nir.c', 'air_intrinsics.c')]
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / 'metal-host'
-    subprocess.run([cmd[0], '-I' + str(air), *flags, '-O1', '-ffunction-sections',
-                    '-fdata-sections', '-Wl,--gc-sections', '-o', exe, here / 'metal-host.c',
+    subprocess.run([cmd[0], '-I' + str(air), *flags, '-O0', '-Wno-override-init', '-ffunction-sections',
+                    '-fdata-sections', '-Wl,--gc-sections', '-o', exe, here / 'metal-host.c', *frontend,
                     '-Wl,--start-group', 'src/freedreno/fdl/libfreedreno_layout.a',
                     'src/gallium/auxiliary/libgallium.a', 'src/compiler/nir/libnir.a',
                     'src/compiler/libcompiler.a',

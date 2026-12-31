@@ -21,9 +21,11 @@
 
 #include "air_private.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "nir_builtin_builder.h"
+#include "nir_format_convert.h"
 #include "util/u_math.h"
 
 /* the dot-separated parts of an air.* name, after "air." */
@@ -39,6 +41,24 @@ struct air_name {
    unsigned num;
    char part[AIR_MAX_PARTS][48];
 };
+
+/* Metal's sRGB unorm4x8 forms apply the curve to RGB only. The same
+ * intrinsics without the srgb qualifier keep all four channels linear. */
+static nir_def *
+unorm4x8_curve(nir_builder *b, const struct air_name *n, nir_def *v, bool pack)
+{
+   if (n->num < 3 || strcmp(n->part[2], "srgb"))
+      return v;
+   const char *e = getenv("HAKIOS_AIR_PACK_SRGB");
+   if (e && e[0] == '0')
+      return v;
+
+   nir_def *rgb = nir_trim_vector(b, v, 3);
+   rgb = pack ? nir_format_linear_to_srgb(b, nir_fsat(b, rgb))
+              : nir_format_srgb_to_linear(b, rgb);
+   return nir_vec4(b, nir_channel(b, rgb, 0), nir_channel(b, rgb, 1),
+                   nir_channel(b, rgb, 2), nir_channel(b, v, 3));
+}
 
 static bool
 split_name(const char *name, struct air_name *out)
@@ -821,7 +841,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       else if (!strcmp(n->part[1], "snorm2x16"))
          r = nir_pack_snorm_2x16(&c->b, v);
       else if (!strcmp(n->part[1], "unorm4x8"))
-         r = nir_pack_unorm_4x8(&c->b, v);
+         r = nir_pack_unorm_4x8(&c->b, unorm4x8_curve(&c->b, n, v, true));
       else if (!strcmp(n->part[1], "snorm4x8"))
          r = nir_pack_snorm_4x8(&c->b, v);
       else {
@@ -1027,6 +1047,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
        * into four extract_u8 and a divide.
        */
       r = nir_unpack_unorm_4x8(&c->b, a[0]);
+      r = unorm4x8_curve(&c->b, n, r, false);
       if (air_nir_bit_size(c, in->base.type) == 16)
          r = nir_f2f16(&c->b, r);
    } else if (!strcmp(op, "unpack") && n->num >= 2 &&

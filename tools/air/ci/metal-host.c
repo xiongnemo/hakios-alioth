@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /* Compile the same static validation and binding paths as the driver. */
 #include "air_metal.c"
+#include "air_private.h"
+#include <math.h>
 #include "freedreno/fdl/freedreno_layout.h"
 
 static const char *
@@ -165,8 +167,89 @@ flat_vertex(void)
    return 0;
 }
 
+static const struct air_type i32 = { .kind = AIR_TYPE_INT, .bits = 32 };
+static const struct air_type f32 = { .kind = AIR_TYPE_FLOAT };
+static const struct air_type f4 = { .kind = AIR_TYPE_VECTOR, .count = 4, .elem = &f32 };
+
+static void
+start_kernel(struct air_ctx *c)
+{
+   static const nir_shader_compiler_options options = { 0 };
+   c->b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "metal-host");
+   c->nir = c->b.shader;
+   c->mem_ctx = c->nir;
+   c->values = _mesa_pointer_hash_table_create(c->mem_ctx);
+}
+
+static int
+pack_curves(bool srgb)
+{
+   struct air_ctx c = { 0 };
+   start_kernel(&c);
+   struct air_value value = { 0 };
+   struct air_value *ops[] = { NULL, &value };
+   struct air_inst call = { .operands = ops, .num_operands = ARRAY_SIZE(ops) };
+
+   /* Preserve the translated value through NIR folding with one store per call. */
+   for (unsigned i = 0; i < 256; ++i) {
+      float x = i / 255.f;
+      uint32_t bits = i | (255 - i) << 8 | (i / 2) << 16 | i << 24;
+      for (unsigned u = 0; u < 2; ++u) {
+         const char *name = u ? (srgb ? "air.unpack.unorm4x8.srgb.v4f32" : "air.unpack.unorm4x8.v4f32")
+                              : (srgb ? "air.pack.unorm4x8.srgb.v4f32" : "air.pack.unorm4x8.v4f32");
+         call.base.type = u ? &f4 : &i32;
+         value.type = u ? &i32 : &f4;
+         nir_def *arg = u ? nir_imm_int(&c.b, bits) : nir_imm_vec4(&c.b, x, 1 - x, x * .5f, x);
+         air_set(&c, &value, air_val_ssa(&c, arg));
+         if (!air_translate_call(&c, &call, name)) {
+            printf("pack: %s\n", c.error);
+            ralloc_free(c.nir);
+            return 1;
+         }
+         nir_store_ssbo(&c.b, air_get_ssa(&c, &call.base), nir_imm_int(&c.b, u),
+                        nir_imm_int(&c.b, i * 16), .write_mask = u ? 15 : 1, .align_mul = 4);
+      }
+   }
+   while (nir_opt_constant_folding(c.nir)) {}
+   unsigned checked = 0, bad = 0;
+   nir_foreach_block(block, c.b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic) continue;
+         nir_intrinsic_instr *st = nir_instr_as_intrinsic(instr);
+         if (st->intrinsic != nir_intrinsic_store_ssbo || !nir_src_is_const(st->src[0])) continue;
+         unsigned i = nir_src_as_uint(st->src[2]) / 16;
+         bool decode = nir_src_as_uint(st->src[1]);
+         double x = i / 255.;
+         double v[] = { x, 1 - x, decode ? (i / 2) / 255. : x * .5, x };
+         for (unsigned k = 0; k < 4; k++) {
+            double y = v[k];
+            if (srgb && k != 3) {
+               if (decode)
+                  y = y <= .04045 ? y / 12.92 : pow((y + .055) / 1.055, 2.4);
+               else
+                  y = y <= .0031308 ? 12.92 * y : 1.055 * pow(y, 1 / 2.4) - .055;
+            }
+            if (decode) {
+               double got = nir_src_comp_as_float(st->src[0], k);
+               bad += !isfinite(got) || fabs(got - y) > .002;
+            } else {
+               unsigned got = (nir_src_as_uint(st->src[0]) >> (8 * k)) & 255;
+               bad += k == 3 ? got != i : fabs(got - y * 255.) > 1.01;
+            }
+            checked++;
+         }
+      }
+   }
+   ralloc_free(c.nir);
+   printf("pack: %s %u components, %u wrong\n", srgb ? "sRGB" : "linear", checked, bad);
+   return checked != 2048 || bad;
+}
+
 int
 main(void)
 {
-   return ssbo_offsets() | slots() | flat_vertex();
+   glsl_type_singleton_init_or_ref();
+   int rc = ssbo_offsets() | slots() | flat_vertex() | pack_curves(true) | pack_curves(false);
+   glsl_type_singleton_decref();
+   return rc;
 }
