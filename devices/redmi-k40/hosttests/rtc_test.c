@@ -4,6 +4,14 @@
 #include "fakekernel.h"
 static uint64_t asleep_ns;
 uint64_t ml_get_hwclock(void) { return mach_absolute_time() + asleep_ns; }
+/* The fake kernel normally combines printf and the retained loader log.
+ * Simulate a long run whose kernel message buffer has rolled over. */
+#undef printf
+#define printf(...) ((void)0)
+/* Retain the registration's actual storage pointer in this test. */
+#undef SYSCTL_INT
+#define SYSCTL_INT(parent, nbr, name, access, ptr, val, descr) \
+	static int *const node_##name __attribute__((unused)) = (ptr)
 #include "bsd/dev/hakios.battery.c"
 
 static bool on_alioth = true;
@@ -75,13 +83,34 @@ expect(uint32_t want, unsigned n)
 }
 
 static void
+check_state(int want)
+{
+	int value = -1;
+	struct sysctl_req req = { .oldptr = &value, .oldlen = sizeof(value) };
+	CHECK(sysctl_handle_int(NULL, node_rtc_state, 0, &req) == 0 && req.oldidx == sizeof(value) &&
+	    value == want, "RTC state expected %d, got %d", want, value);
+}
+
+static void
 boot(unsigned n, uint32_t want)
 {
 	uint32_t old[sizeof(core) / 4];
 	memcpy(old, core, sizeof(core));
+	check_state(0);
 	hakios_battery_init();
 	CHECK(memcmp(core, old, sizeof(core)) == 0, "no arbiter configuration writes");
 	fake_read_step_ns = 0;
+	bool requested = strstr(boot_args, "rtc_offset=1") != NULL;
+	int state = !requested || !on_alioth ? 0 : want ? 3 : n ? 2 : 1;
+	check_state(state);
+	CHECK(log_count("rtc: ") == (unsigned)requested, "one retained RTC result per opt-in");
+	if (requested) {
+		const char *why = !on_alioth ? "board" : want ? "seconds" :
+		    n ? "no running count" : "no unambiguous";
+		const char *labels[] = { "state=0", "state=1", "state=2", "state=3" };
+		CHECK(logged(labels[state]), "log disagrees with sysctl");
+		CHECK(logged(why), "missing retained RTC reason: %s", why);
+	}
 	expect(want, n);
 }
 
@@ -97,6 +126,7 @@ normal(void)
 	expect(0x1234567b, 4);
 	fake_now_ns = 0;
 	expect(0, 4);
+	check_state(3); /* boot result retained even after loss of live ticks */
 }
 
 static void

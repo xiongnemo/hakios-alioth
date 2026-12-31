@@ -14,6 +14,14 @@
  * mach_absolute_time stops in system sleep. Wall time can also be set by hand. */
 extern uint64_t ml_get_hwclock(void);
 
+/* The gauge thread and process 1 start after this one synchronous probe.
+ * Keep its outcome even when late wall-clock or tick validation fails.
+ * printf alone loses these early messages on a long boot. */
+extern void hakios_tl(const char *, ...) __printflike(1, 2);
+static int rtc_state;
+SYSCTL_INT(_kern_hakios, OID_AUTO, rtc_state, CTLFLAG_RD | CTLFLAG_LOCKED, &rtc_state, 0,
+    "boot RTC sample: 0 skipped, 1 no unique channel, 2 no count, 3 sampled");
+
 static bool rtc_zero_seen;
 static uint32_t rtc_boot_count;
 static uint64_t rtc_boot_tick;
@@ -66,21 +74,28 @@ alioth_rtc_init(void)
 	uint16_t channel = 0;
 
 	/* rtc_offset=1 opts in. By default, do not even map the clock at boot. */
-	if (!PE_parse_boot_argn("rtc_offset", &enabled, sizeof(enabled)) ||
-	    enabled != 1 || !hakios_board_is_alioth()) return;
+	if (!PE_parse_boot_argn("rtc_offset", &enabled, sizeof(enabled)) || enabled != 1) return;
+	if (!hakios_board_is_alioth()) {
+		hakios_tl("rtc: board not alioth, skipped state=0\n");
+		return;
+	}
 	batt_core = ml_io_map(BATT_ARB_CORE_PHYS, BATT_ARB_CORE_SIZE);
 	if (!batt_core || !alioth_rtc_channel(&channel)) {
-		printf("rtc: no unambiguous PM8150 channel\n");
+		rtc_state = 1;
+		hakios_tl("rtc: no unambiguous PM8150 channel state=%d\n", rtc_state);
 		return;
 	}
 	batt_observer = ml_io_map(BATT_ARB_OBSERVER_PHYS, BATT_ARB_OBSERVER_SIZE);
 	if (!batt_observer || !alioth_rtc_read(channel, &seconds)) {
-		printf("rtc: PM8150 channel %u, no running count\n", channel);
+		rtc_state = 2;
+		hakios_tl("rtc: PM8150 channel %u, no running count state=%d\n", channel, rtc_state);
 		return;
 	}
 	rtc_boot_tick = ml_get_hwclock();
 	rtc_boot_count = seconds;
-	printf("rtc: PM8150 channel %u, %u seconds (kern.hakios.rtc_seconds)\n", channel, seconds);
+	rtc_state = 3;
+	hakios_tl("rtc: PM8150 channel %u, %u seconds (kern.hakios.rtc_seconds) state=%d\n",
+	    channel, seconds, rtc_state);
 }
 
 static int
