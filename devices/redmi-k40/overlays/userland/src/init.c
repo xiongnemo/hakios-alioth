@@ -14,6 +14,7 @@
  * commands.
  */
 #include "mini.h"
+#include "rtc_offset.h"
 #include "kacl.h"               /* (devices/redmi-k40) extended ACLs through the kernel's calls: var_fix */
 
 #define PATTERN_SIZE    300000
@@ -2354,6 +2355,28 @@ system_language(void)
 	printf("  lang=%s: iOS starts in %s (locale %s)%s\n", lang, tag, locale, ok ? "" : " -- FAILED to write, nothing kept");
 }
 
+static int
+rtc_set_clock(uint64_t utc)
+{
+	struct timeval tv = { (long)utc, 0 };
+	return (int)mini_syscall(122 /* settimeofday */, (long)&tv, 0, 0, 0, 0, 0);
+}
+
+static void
+restore_clock(void)
+{
+	const char *on = boot_arg("rtc_offset");
+	if (!var_kept || !on || strcmp(on, "1")) return;
+	/* boot_arg() reuses its buffer. */
+	int status = rtc_boot(var_kept, "1", boot_arg("epoch"), rtc_set_clock);
+	static const char *const why[] = {
+		"off", "counter unavailable", "unsafe db", "no calibration", "counter reset",
+		"invalid prediction", "calendar not behind", "saved host time", "ignored host time",
+		"save failed", "restored", "settimeofday failed"
+	};
+	printf("rtc-offset: %s\n", why[status]);
+}
+
 int
 main(int argc, char **argv, char **envp)
 {
@@ -2392,6 +2415,7 @@ main(int argc, char **argv, char **envp)
 	restore_var();
 	var_fix_clean();
 	var_fix();
+	restore_clock();
 	fresh_gestalt_cache();
 	system_language();
 	system_airplane();

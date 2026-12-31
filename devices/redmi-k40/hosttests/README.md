@@ -65,3 +65,15 @@ and see it fail. A scenario that no break of its code makes fail checks nothing.
 - The low-battery shutdown past its own file: `hakios.battery.c` handing its readings over, the kernel's
   `reboot_kernel()` (processes, sync, unmount) and `loader_return()`'s power off (`loader_return_power_off()`): only
   read. What the firmware does with SYSTEM_OFF on this phone (a power off, or a restart) only the phone can say.
+
+### Retained clock (K40, opt-in)
+
+Run `bash devices/redmi-k40/hosttests/run.sh rtc_test battery_time_test` for the kernel counter and the gauge. The counter test includes an interval asleep and checks the number of observer operations.
+
+The separate calibration test uses the real file logic from PID 1 in an empty temporary directory and fake network replies. From the repository root run
+
+```sh
+cc -std=gnu11 -Wall -Wextra -Werror devices/redmi-k40/hosttests/rtc_offset_test.c -o /tmp/hakios-clock-test && /tmp/hakios-clock-test
+```
+
+It never sets the host clock. Cases include a year boundary, counter restart, a manual edit, an interrupted write, changed permissions, stale links, a bad checksum and a reply from a different exchange.
