@@ -1735,17 +1735,17 @@ translate_vertex_attribute(struct air_ctx *c, const struct air_md *node, unsigne
       return air_error(c, "interface: a vertex input (%s) spanning %u attribute indices",
                        name ? name : "unnamed", (unsigned)span);
 
-   /* Metal has 31 attribute slots; NIR's gl_vert_attrib has 16 generic ones,
-    * and VERT_ATTRIB_GENERIC0 + 16 is VERT_ATTRIB_EDGEFLAG. Unchecked, index
-    * 16 translated onto the edge flag and index 30 past the end of the enum --
-    * both compiled through ir3 without a word, which is the failure this
-    * refusal exists to replace.
+   /* Metal has 31 attribute slots, and NIR's gl_vert_attrib names 16 generic
+    * ones: index 16 has the number of VERT_ATTRIB_EDGEFLAG and those above it
+    * lie past the end of the enum. The number is all that matters here (until
+    * 2027-01-01 they were refused): inputs_read has 64 bits, ir3 has 34
+    * inputs, the vertex fetch 32, and the one pass that gives the edge flag a
+    * meaning (nir_lower_passthrough_edgeflags) is the OpenGL state tracker's.
     */
-   if (index >= MAX_VERTEX_GENERIC_ATTRIBS)
-      return air_error(c, "interface: vertex attribute %u (%s), and NIR has %u generic "
-                          "vertex attributes",
+   if (index >= AIR_MAX_VERTEX_ATTRIBUTES)
+      return air_error(c, "interface: vertex attribute %u (%s), and Metal has %u",
                        (unsigned)index, name ? name : "unnamed",
-                       MAX_VERTEX_GENERIC_ATTRIBS);
+                       AIR_MAX_VERTEX_ATTRIBUTES);
 
    /* Two members at one index would make two NIR inputs at one location, two
     * VFD fetches into the same register, and a pipeline whose element array is

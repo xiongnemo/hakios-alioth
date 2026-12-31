@@ -243,6 +243,9 @@ enum air_attribute_base_type {
    AIR_ATTRIB_UINT,    /* `uchar`, `ushort`, `uint` */
 };
 
+/* MTLVertexDescriptor's attributes[0..30] */
+#define AIR_MAX_VERTEX_ATTRIBUTES 31
+
 /* One member of a vertex function's `[[stage_in]]` struct: Metal's
  * `[[attribute(n)]]`.
  *

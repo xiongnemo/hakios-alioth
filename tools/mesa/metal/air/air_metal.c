@@ -8411,7 +8411,7 @@ vertex_reads_attributes(nir_shader *vs)
 {
    nir_foreach_variable_with_modes(var, vs, nir_var_shader_in)
       if (var->data.location >= VERT_ATTRIB_GENERIC0 &&
-          var->data.location < VERT_ATTRIB_MAX)
+          var->data.location < VERT_ATTRIB_GENERIC0 + RWA_MAX_VERTEX_ATTRIBUTES)
          return true;
    return false;
 }
