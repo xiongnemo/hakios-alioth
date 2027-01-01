@@ -119,13 +119,33 @@ bootcpu=7 cpus=7 adsp=1 adsp_umi=1 sound=4 gpu=1 fb_threads=4 fb_filter=0 cpufre
 
 ## 侧边传感器诊断
 
-默认关闭，仅限 alioth。`fpc_diag=read` 只记录一次 GPIO23 和 GPIO24 的配置、输入电平及输出锁存值。
-先看读数，再决定是否单独用 `fpc_diag=pulse` 启动一次内存版内核。
+默认关闭，仅限 alioth。每个参数单独用一次内存启动，按下面的顺序来。
+
+`fpc_diag=read` 只记录一次 GPIO23 和 GPIO24 的配置、输入电平及输出锁存值。
+
+`fpc_diag=vote` 不碰引脚，也不投任何供电票。它只问 RPMh：应用处理器自己对 L13A 的请求现在是什么
+（不是这一路的实际电压，也不含其他处理器的请求）。之后，这次启动里 Wi-Fi、蓝牙和相机驱动本来就要投的票，
+最多回读十四次。启动时带上 `wifi=1 umi_bt=1 cam=5`，并打开再关闭一次“相机”，这样才有关断的票可读。
+
+| 日志 | 含义 |
+|---|---|
+| `fpc: vote: ldoa13 enable=0 voltage=0: what the pulse starts from` | L13A 空闲，开机以来这边没有请求过它（`voltage=0xce8` 表示留有一个 3304 mV 的请求） |
+| `... ALREADY VOTED ON`、`... ANOTHER VOLTAGE` | 已经有人在请求它：不做脉冲 |
+| `... BITS BEYOND THE FIELDS`、`fpc: control ... DIFFERENT` | 读回的值与写下的票不一样。旁边带编号的行给出整个字、有定义的位，以及应答寄存器在请求之前（`was`）和清理之后（`late`）的值。弄清比较方法之前不做脉冲 |
+| `fpc: control ... SAME` | 写什么就读到什么，开和关都算 |
+| `fpc: vote stopped at 步骤: 原因`、`fpc: control ... NO READING` | 在哪一步停下，以及期望值和实际值 |
+| `fpc: vote ended: error=0 slot=returned` | 前两次读取结束。`QUARANTINED` 表示这次启动不再使用该命令槽 |
+
+只有当 `vote` 那次启动显示 `ldoa13 enable=0 voltage=0`，而且所有 control 行（其中至少一行是 `enable=0`）
+都是 `SAME`，才考虑 `fpc_diag=pulse`。
 
 脉冲测试要求两个脚都空闲，应用处理器对 L13A 的使能请求为关。内核请求 3304 mV 并读回核对，
 在 GPIO24 拉低复位和释放复位后各读一次 GPIO23。`rise=1` 表示两次分别读到 0、1。
-最后拉低复位，恢复并检查供电请求和引脚。若显示 `RESTORE UNCONFIRMED`，停止测试，
-此时供电请求或命令槽可能还未归还。只在主机模型上验证过。全程不向传感器发送命令。
+最后拉低复位，恢复并检查供电请求和引脚。`fpc: pulse stopped at ...` 和 `fpc: pins stopped at ...`
+指出去程停在哪一步，`fpc: undo stopped at ...` 指出哪一步没能还原，`the reset was worked` 或 `left low` 说明有没有动过复位脚。
+若显示 `RESTORE UNCONFIRMED`，停止测试，此时供电请求或命令槽可能还未归还，直到手机重启。
+手机上只跑过一次（2027-01-01），结果是 `RESTORE UNCONFIRMED`，而那个版本没有说停在哪里。
+`vote` 和上述日志只在主机模型上验证过。全程不向传感器发送命令。
 
 ## 声音
 

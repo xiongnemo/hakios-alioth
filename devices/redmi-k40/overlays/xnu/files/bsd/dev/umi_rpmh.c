@@ -264,20 +264,33 @@ rh_free(unsigned t)
 	    !(rh_read(rh_tcs, RH_IRQ_STATUS) & (1u << t));
 }
 
-/* Only the one-command FPC transactions use TCS1 exclusively. The non-NULL
- * reply selects a read (Linux rpmh-rsc.c, pre-v3 register layout). */
+/* Only the one-command FPC transactions use TCS1 exclusively. `read' makes it
+ * a read (Linux rpmh-rsc.c, pre-v3 register layout). The rest is what the
+ * request saw, for the log: a way out that said nothing cost a phone round. */
 struct rh_probe {
-	uint32_t *reply;
+	bool read;
+	uint32_t reply;                 /* of a read, as it came */
+	uint32_t was, late;             /* the reply register before the request, and after the clean-up */
+	uint32_t status, irq, idle;     /* at the last look */
+	unsigned us;
+	const char *stop;               /* where it ended; NULL: answered and cleaned up */
 };
+
+static int
+rh_stop(struct rh_probe *probe, const char *why, int error)
+{
+	if (probe) probe->stop = why;
+	return error;
+}
 
 /* One ACTIVE request of up to three commands to one resource. */
 static int
 rh_send_cmds_locked(uint32_t address, const uint32_t *offsets, const uint32_t *values, unsigned commands,
-    const struct rh_probe *probe)
+    struct rh_probe *probe)
 {
 	bool *quarantine = probe ? &rh_slot1_quarantined : &rh_poisoned;
-	bool reading = probe && probe->reply;
-	if (probe && (commands != 1 || *quarantine)) return EIO;
+	bool reading = probe && probe->read;
+	if (probe && (commands != 1 || *quarantine)) return rh_stop(probe, "not sent, TCS1 is quarantined", EIO);
 	int chosen = -1;
 	for (unsigned t = 0; t < RH_ACTIVE_N; ++t) {
 		uint32_t b = t * RH_TCS_STRIDE;
@@ -286,13 +299,13 @@ rh_send_cmds_locked(uint32_t address, const uint32_t *offsets, const uint32_t *v
 		    t, rh_read(rh_tcs, b + RH_STATUS), rh_read(rh_tcs, b + RH_CONTROL),
 		    enabled, rh_read(rh_tcs, b + RH_WAIT));
 		if (enabled & ~((1u << rh_ncpt) - 1u)) {
-			return EIO;
+			return rh_stop(probe, "not sent, a command beyond a set's size", EIO);
 		}
 		for (unsigned c = 0; c < rh_ncpt; ++c) {
 			if ((enabled & (1u << c)) &&
 			    (rh_read(rh_tcs, b + RH_ADDR + c * RH_CMD_STRIDE) & ~15u) == address) {
 				printf("UMI RPMH: conflicting inherited VRM request in TCS%u\n", t);
-				return EBUSY;
+				return rh_stop(probe, "not sent, the rail's request waits in a set", EBUSY);
 			}
 		}
 		if (chosen < 0 && (!probe || t == 1) && rh_free(t)) {
@@ -301,27 +314,27 @@ rh_send_cmds_locked(uint32_t address, const uint32_t *offsets, const uint32_t *v
 	}
 	if (chosen < 0) {
 		printf("UMI RPMH: no empty idle ACTIVE TCS; leaving inherited state intact\n");
-		return EBUSY;
+		return rh_stop(probe, "not sent, TCS1 is not free", EBUSY);
 	}
 	unsigned t = (unsigned)chosen;
 	uint32_t b = t * RH_TCS_STRIDE, bit = 1u << t;
 	uint32_t irq_en = rh_read(rh_tcs, RH_IRQ_EN);
 	uint32_t inherited_control = rh_read(rh_tcs, b + RH_CONTROL);
 	if (irq_en == 0xffffffffu || !rh_free(t)) {
-		return EBUSY;
+		return rh_stop(probe, "not sent, TCS1 was taken", EBUSY);
 	}
 	rh_uncertain_irq = bit;
 	/* Only this TCS's source is masked. Other sources/CPU IRQs remain intact. */
 	if (!rh_sync(RH_IRQ_EN, irq_en & ~bit)) {
 		*quarantine = true;
-		return EIO;
+		return rh_stop(probe, "not sent, its interrupt cannot be masked", EIO);
 	}
 	if (!rh_free(t)) {
 		/* No payload was touched. Do not acknowledge somebody else's IRQ. */
 		if (!rh_sync(RH_IRQ_EN, (rh_read(rh_tcs, RH_IRQ_EN) & ~bit) | (irq_en & bit))) {
 			*quarantine = true;
 		}
-		return EBUSY;
+		return rh_stop(probe, "not sent, TCS1 was taken late", EBUSY);
 	}
 	/* From here an uncertain write/timeout quarantines our slot for this boot. */
 	*quarantine = true;
@@ -333,12 +346,12 @@ rh_send_cmds_locked(uint32_t address, const uint32_t *offsets, const uint32_t *v
 		if (!rh_sync(cmd + RH_MSGID, reading ? RH_READ_ACK : RH_WRITE_ACK) ||
 		    !rh_sync(cmd + RH_ADDR, address + offsets[c]) ||
 		    (!reading && !rh_sync(cmd + RH_DATA, values[c]))) {
-			return EIO;
+			return rh_stop(probe, "not sent, the command does not stay", EIO);
 		}
 	}
 	if (!rh_sync(b + RH_WAIT, command_mask) || !rh_sync(b + RH_ENABLE, command_mask) ||
 	    !rh_sync(b + RH_CONTROL, 0) || !rh_sync(b + RH_CONTROL, RH_AMC_EN)) {
-		return EIO;
+		return rh_stop(probe, "not sent, TCS1 cannot be armed", EIO);
 	}
 	/* The live DT's DRV2 interrupt is SPI5 (GIC INTID37), level high.
 	 * Latch a completion IRQ only while that line is masked at the GIC and
@@ -348,11 +361,15 @@ rh_send_cmds_locked(uint32_t address, const uint32_t *offsets, const uint32_t *v
 	 */
 	bool latch_irq = rh_gic && (rh_read(rh_gic, 0x84) & (1u << 5)) &&
 	    !(rh_read(rh_gic, 0x104) & (1u << 5)) && !(rh_read(rh_gic, 0xc08) & (2u << 10));
-	if (latch_irq && !rh_sync(RH_IRQ_EN, rh_read(rh_tcs, RH_IRQ_EN) | bit)) return EIO;
+	if (latch_irq && !rh_sync(RH_IRQ_EN, rh_read(rh_tcs, RH_IRQ_EN) | bit)) {
+		return rh_stop(probe, "not sent, its interrupt cannot be latched", EIO);
+	}
+	if (probe) probe->was = rh_read(rh_tcs, b + RH_REPLY);
 	rh_write(rh_tcs, b + RH_CONTROL, RH_AMC_EN | RH_TRIGGER);
 	uint32_t irq = 0, idle = 0, status[3] = {0, 0, 0};
 	bool done = false, progress = false;
-	for (unsigned us = 0; us < RH_TIMEOUT_US; ++us) {
+	unsigned us = 0;
+	for (; us < RH_TIMEOUT_US; ++us) {
 		irq = rh_read(rh_tcs, RH_IRQ_STATUS);
 		idle = rh_read(rh_tcs, b + RH_STATUS);
 		bool complete = true;
@@ -370,24 +387,35 @@ rh_send_cmds_locked(uint32_t address, const uint32_t *offsets, const uint32_t *v
 		}
 		delay(1);
 	}
+	if (probe) {
+		probe->status = status[0];
+		probe->irq = irq;
+		probe->idle = idle;
+		probe->us = us;
+	}
 	if (!probe || !done) printf("UMI RPMH: TCS%u done=%d latch=%d irq=%#x idle=%#x control=%#x cmd-status=%#x/%#x/%#x\n",
 	    t, done, latch_irq, irq, idle, rh_read(rh_tcs, b + RH_CONTROL), status[0], status[1], status[2]);
 	if (!done) {
 		printf("UMI RPMH: timeout; TCS quarantined, IRQ remains masked; no reset/retry\n");
-		return ETIMEDOUT;
+		return rh_stop(probe, "no completion", ETIMEDOUT);
 	}
-	if (reading) *probe->reply = rh_read(rh_tcs, b + RH_REPLY);
+	if (reading) probe->reply = rh_read(rh_tcs, b + RH_REPLY);
 	/* Proven completion: clear trigger before mode, then free only our commands. */
 	if (!rh_sync(RH_IRQ_EN, rh_read(rh_tcs, RH_IRQ_EN) & ~bit) ||
 	    !rh_sync(b + RH_CONTROL, RH_AMC_EN) || !rh_sync(b + RH_CONTROL, inherited_control) ||
 	    !rh_sync(b + RH_ENABLE, 0) || !rh_sync(b + RH_WAIT, 0)) {
-		return EIO;
+		return rh_stop(probe, "answered, but TCS1 cannot be cleaned", EIO);
 	}
 	rh_write(rh_tcs, RH_IRQ_CLEAR, bit); /* W1C: never clear other TCS bits */
-	if ((rh_read(rh_tcs, RH_IRQ_STATUS) & bit) ||
-	    !rh_sync(RH_IRQ_EN, (rh_read(rh_tcs, RH_IRQ_EN) & ~bit) | (irq_en & bit))) {
-		return EIO;
+	uint32_t left = rh_read(rh_tcs, RH_IRQ_STATUS);
+	if (left & bit) {
+		if (probe) probe->irq = left;
+		return rh_stop(probe, "answered, but its interrupt stays pending", EIO);
 	}
+	if (!rh_sync(RH_IRQ_EN, (rh_read(rh_tcs, RH_IRQ_EN) & ~bit) | (irq_en & bit))) {
+		return rh_stop(probe, "answered, but the interrupt mask does not return", EIO);
+	}
+	if (probe) probe->late = rh_read(rh_tcs, b + RH_REPLY);
 	*quarantine = false;
 	if (!probe) printf("UMI RPMH: ACTIVE vote complete (rail voltage requires hardware verification)\n");
 	return 0;
@@ -411,6 +439,8 @@ rh_send_cmds(uint32_t address, const uint32_t *offsets, const uint32_t *values, 
 	return error;
 }
 
+static void rh_fpc_control(uint32_t address, unsigned mv, bool enable);
+
 static int
 rh_send_state(uint32_t address, unsigned mv, bool set_ldo_mode, bool enable)
 {
@@ -418,7 +448,9 @@ rh_send_state(uint32_t address, unsigned mv, bool set_ldo_mode, bool enable)
 	 * their inherited mode; a PMIC5 LDO mode must not be applied to an SMPS. */
 	const uint32_t offsets[3] = {0, set_ldo_mode ? 8u : 4u, 4};
 	const uint32_t values[3] = {mv, set_ldo_mode ? 7u : (uint32_t)enable, (uint32_t)enable};
-	return rh_send_cmds(address, offsets, values, set_ldo_mode ? 3 : 2);
+	int error = rh_send_cmds(address, offsets, values, set_ldo_mode ? 3 : 2);
+	if (!error) rh_fpc_control(address, mv, enable);        /* (fpc_diag=vote only; no say in the result) */
+	return error;
 }
 
 static int
@@ -693,111 +725,350 @@ out:
  * A read returns the application processors' own DRV2 vote, not the
  * aggregate of all voters. No SLEEP, WAKE, mode or direct PMIC writes.
  * Keep both locks across the pulse. The caller must leave reset asserted.
+ *
+ * What a read may hold (Linux qcom-rpmh-regulator.c): bit 0 of the enable
+ * register, bits 12:0 of the voltage, in mV. Nothing says what the other
+ * bits are. The probe compares the whole word, so the log prints the whole
+ * word: a bit beyond the field must be seen, not masked into a success.
  */
 #define FPC_MV 3304u
 #define FPC_VOLTAGE 0u
 #define FPC_ENABLE 4u
+#define FPC_ENABLE_FIELD 1u
+#define FPC_VOLTAGE_FIELD 0x1fffu
 #define FPC_SLOT RH_TCS_STRIDE
 
+int umi_rpmh_fpc_vote(bool *restored);
 int umi_rpmh_fpc_cycle(bool (*prepare)(void *), void (*pulse)(void *), void *arg, bool *restored);
 
+/* What ended a probe: the first reason only, with the value wanted and the one found. */
+struct rh_fpc_end {
+	const char *phase, *why;
+	uint32_t want, got;
+};
+
+/* One pass, no retries: at most two first reads, two write and read pairs,
+ * one check and two pairs on the way back. Said once both locks are free. */
+struct rh_fpc_step {
+	const char *phase;
+	uint32_t offset, value;
+	int error;
+	struct rh_probe probe;
+};
+struct rh_fpc_trace {
+	uint32_t base, msg, addr, data;
+	unsigned count;
+	struct rh_fpc_step steps[11];
+	struct rh_fpc_end first, back;  /* on the way in, and giving back */
+};
+
 static int
-rh_fpc_command(uint32_t base, uint32_t offset, uint32_t value, uint32_t *reply)
+rh_fpc_stop(struct rh_fpc_end *end, const char *phase, const char *why, uint32_t want, uint32_t got, int error)
 {
-	struct rh_probe probe = { .reply = reply };
-	int error = rh_send_cmds_locked(base, &offset, &value, 1, &probe);
+	if (!end->phase) *end = (struct rh_fpc_end){ .phase = phase, .why = why, .want = want, .got = got };
+	return error;
+}
+
+static int
+rh_fpc_command(struct rh_fpc_trace *trace, struct rh_fpc_end *end, const char *phase,
+    uint32_t offset, uint32_t value, uint32_t *reply)
+{
+	if (trace->count >= sizeof(trace->steps) / sizeof(trace->steps[0])) {
+		return rh_fpc_stop(end, phase, "too many requests", 0, trace->count, EIO);
+	}
+	struct rh_fpc_step *step = &trace->steps[trace->count++];
+	step->phase = phase;
+	step->offset = offset;
+	step->value = value;
+	step->probe.read = reply != NULL;
+	step->probe.reply = ~0u;
+	int error = rh_send_cmds_locked(trace->base, &offset, &value, 1, &step->probe);
+	step->error = error;
 	if (rh_slot1_quarantined && rh_uncertain_irq) {
 		uint32_t irq_en = rh_read(rh_tcs, RH_IRQ_EN);
 		if (irq_en != ~0u) (void)rh_sync(RH_IRQ_EN, irq_en & ~rh_uncertain_irq);
 	}
 	rh_uncertain_irq = 0;
-	return error;
+	if (error) return rh_fpc_stop(end, phase, step->probe.stop, value, step->probe.reply, error);
+	if (reply) *reply = step->probe.reply;
+	return 0;
 }
 
 static int
-rh_fpc_set(uint32_t base, uint32_t offset, uint32_t value)
+rh_fpc_set(struct rh_fpc_trace *trace, struct rh_fpc_end *end, const char *phase, uint32_t offset, uint32_t value)
 {
 	uint32_t readback = ~0u;
-	int error = rh_fpc_command(base, offset, value, NULL);
-	if (!error) error = rh_fpc_command(base, offset, 0, &readback);
+	int error = rh_fpc_command(trace, end, phase, offset, value, NULL);
+	if (!error) error = rh_fpc_command(trace, end, phase, offset, 0, &readback);
 	if (error) return error;
-	return readback == value ? 0 : EIO;
+	return readback == value ? 0 : rh_fpc_stop(end, phase, "the vote reads back different", value, readback, EIO);
+}
+
+/* Why TCS1 is not free: the register that says so, in the order rh_free() asks. */
+static int
+rh_fpc_busy(struct rh_fpc_end *end, const char *phase)
+{
+	uint32_t idle = rh_read(rh_tcs, FPC_SLOT + RH_STATUS), control = rh_read(rh_tcs, FPC_SLOT + RH_CONTROL);
+	uint32_t enabled = rh_read(rh_tcs, FPC_SLOT + RH_ENABLE), wait = rh_read(rh_tcs, FPC_SLOT + RH_WAIT);
+	uint32_t irq = rh_read(rh_tcs, RH_IRQ_STATUS);
+	if (rh_slot1_quarantined) return rh_fpc_stop(end, phase, "quarantined before", 0, 1, false);
+	if (!idle || idle == ~0u) return rh_fpc_stop(end, phase, "not idle (status)", 1, idle, false);
+	if (control & ~RH_AMC_EN) return rh_fpc_stop(end, phase, "in use (control)", RH_AMC_EN, control, false);
+	if (enabled) return rh_fpc_stop(end, phase, "in use (commands)", 0, enabled, false);
+	if (wait) return rh_fpc_stop(end, phase, "in use (wait mask)", 0, wait, false);
+	if (irq & 2u) return rh_fpc_stop(end, phase, "its interrupt is pending", 0, irq, false);
+	return rh_fpc_stop(end, phase, "in use a moment ago", 0, 0, false);
 }
 
 static bool
-rh_fpc_available(uint32_t base)
+rh_fpc_available(struct rh_fpc_trace *trace)
 {
 	/* Only this board's known geometry. Reject a pending vote in any of
 	 * the eight ordinary command sets, including SLEEP and WAKE. */
-	if (rh_read(rh_rsc, 0) != 0x20000 || rh_read(rh_rsc, 0x0c) != 0x800c8104 ||
-	    !rh_free(1)) return false;
+	static const char phase[] = "TCS1";
+	struct rh_fpc_end *end = &trace->first;
+	uint32_t id = rh_read(rh_rsc, 0), config = rh_read(rh_rsc, 0x0c);
+	if (id != 0x20000) return rh_fpc_stop(end, phase, "another sequencer", 0x20000, id, false);
+	if (config != 0x800c8104) return rh_fpc_stop(end, phase, "another geometry", 0x800c8104, config, false);
+	if (!rh_free(1)) return rh_fpc_busy(end, phase);
 	for (unsigned t = 0; t < RH_NORMAL_N; t++) {
 		uint32_t b = t * RH_TCS_STRIDE;
 		uint32_t enabled = rh_read(rh_tcs, b + RH_ENABLE);
-		if (enabled >> rh_ncpt) return false;
+		if (enabled >> rh_ncpt) return rh_fpc_stop(end, phase, "a command beyond a set's size", 0, enabled, false);
 		for (unsigned c = 0; c < rh_ncpt; c++) {
 			if (!(enabled & (1u << c))) continue;
 			uint32_t addr = rh_read(rh_tcs, b + RH_ADDR + c * RH_CMD_STRIDE);
-			if (addr == ~0u || (addr & ~15u) == base) return false;
+			if (addr == ~0u || (addr & ~15u) == trace->base) {
+				return rh_fpc_stop(end, phase, "a vote for the rail waits in a set", t, addr, false);
+			}
 		}
 	}
 	return true;
 }
 
+/* hakios_rsc_lock and TCS1, or neither. rh_lock is the caller's. */
+static bool
+rh_fpc_borrow(struct rh_fpc_trace *trace)
+{
+	if (!lck_mtx_try_lock(&hakios_rsc_lock)) {
+		return rh_fpc_stop(&trace->first, "TCS1", "the sequencer's lock is taken", 0, 1, false);
+	}
+	if (!rh_fpc_available(trace)) {
+		lck_mtx_unlock(&hakios_rsc_lock);
+		return false;
+	}
+	trace->msg = rh_read(rh_tcs, FPC_SLOT + RH_MSGID);
+	trace->addr = rh_read(rh_tcs, FPC_SLOT + RH_ADDR);
+	trace->data = rh_read(rh_tcs, FPC_SLOT + RH_DATA);
+	return true;
+}
+
+/* TCS1 as it was found, then the lock. `restored': whether every vote is known to be back. */
+static bool
+rh_fpc_give_back(struct rh_fpc_trace *trace, bool restored)
+{
+	static const char phase[] = "giving TCS1 back";
+	struct rh_fpc_end *end = &trace->back;
+	if (rh_slot1_quarantined) {
+		restored = rh_fpc_stop(end, phase, "a request left it uncertain", 0, 1, false);
+	} else if (!rh_free(1)) {
+		restored = rh_fpc_busy(end, phase);
+	} else if (!rh_sync(FPC_SLOT + RH_MSGID, trace->msg) || !rh_sync(FPC_SLOT + RH_ADDR, trace->addr) ||
+	    !rh_sync(FPC_SLOT + RH_DATA, trace->data)) {
+		restored = rh_fpc_stop(end, phase, "its old command does not stay", trace->addr,
+		    rh_read(rh_tcs, FPC_SLOT + RH_ADDR), false);
+	}
+	if (!restored) rh_slot1_quarantined = true;
+	lck_mtx_unlock(&hakios_rsc_lock);
+	return restored;
+}
+
+/* Map, find L13A and borrow TCS1. Nothing is sent. */
+static int
+rh_fpc_open(struct rh_fpc_trace *trace, const char *mode)
+{
+	uint32_t aux = 0, len = 0, kind = 0;
+	struct rh_fpc_end *end = &trace->first;
+	if (rh_poisoned) return rh_fpc_stop(end, "start", "TCS0 is poisoned", 0, 1, EIO);
+	if (rh_slot1_quarantined) return rh_fpc_stop(end, "start", "TCS1 is quarantined", 0, 1, EIO);
+	int error = rh_map();
+	if (error) return rh_fpc_stop(end, "start", "no sequencer or command database", 0, 0, error);
+	error = rh_lookup_slave("ldoa13", RH_VRM, &trace->base, &aux, &len);
+	if (error) return rh_fpc_stop(end, "start", "no ldoa13 in the command database", 0, 0, error);
+	/* A rail the firmware gave an enable-only slot ("XOB", type 2 in the low four bits) has no voltage
+	 * register, and a request to it is never answered (Linux abbc1c46276c). 1 is a regulator's slot. */
+	if (len >= 4) kind = rh_db16(aux) | (uint32_t)rh_db16(aux + 2) << 16;
+	printf("fpc: %s: ldoa13 at %#x, slot kind %#x (%u bytes)\n", mode, trace->base, kind, len);
+	if (len >= 4 && (kind & 15u) == 2) return rh_fpc_stop(end, "start", "ldoa13 has no voltage register", 1, kind, ENODEV);
+	return rh_fpc_borrow(trace) ? 0 : EBUSY;
+}
+
+/* The two reads and nothing else. Both values are kept as they came. */
+static int
+rh_fpc_look(struct rh_fpc_trace *trace, uint32_t *en, uint32_t *mv)
+{
+	int error = rh_fpc_command(trace, &trace->first, "enable", FPC_ENABLE, 0, en);
+	if (!error) error = rh_fpc_command(trace, &trace->first, "voltage", FPC_VOLTAGE, 0, mv);
+	return error;
+}
+
+static void
+rh_fpc_say_steps(const struct rh_fpc_trace *trace)
+{
+	/* (hakios_tl cuts a line at 191 characters.) `was' and `late' are the reply register before the
+	 * request and after the slot was cleaned: a reply that comes after its completion shows there. */
+	for (unsigned i = 0; i < trace->count; i++) {
+		const struct rh_fpc_step *s = &trace->steps[i];
+		const struct rh_probe *p = &s->probe;
+		uint32_t word = p->read ? p->reply : s->value;
+		printf("fpc: %u %s %s +%u %#x field=%u was=%#x late=%#x status=%#x irq=%#x idle=%#x us=%u error=%d%s%s\n",
+		    i + 1, s->phase, p->read ? "read" : "write", s->offset, word,
+		    word & (s->offset == FPC_ENABLE ? FPC_ENABLE_FIELD : FPC_VOLTAGE_FIELD), p->was, p->late,
+		    p->status, p->irq, p->idle, p->us, s->error, p->stop ? ": " : "", p->stop ? p->stop : "");
+	}
+}
+
+static void
+rh_fpc_say_end(const char *way, const struct rh_fpc_end *end)
+{
+	if (end->phase) {
+		printf("fpc: %s stopped at %s: %s, want=%#x got=%#x\n", way, end->phase,
+		    end->why ? end->why : "no reason kept", end->want, end->got);
+	}
+}
+
+/*
+ * fpc_diag=vote. What the sequencer answers for L13A, and nothing else: no
+ * vote, no pin. A read does use TCS1, which is handed back as it was found.
+ *
+ * L13A alone cannot show why the pulse of 2027-01-01 was not undone: every
+ * word it reads there was accepted in that round too. The question is what
+ * a read returns AFTER a vote of ours. So the next ordinary votes of this
+ * boot, which the radios and the cameras cast anyway, are read back too, in
+ * the order the pulse does it. Their number is bounded, and one reading
+ * without an answer ends it: the vote itself stands, TCS1 stays quarantined,
+ * and only a later vote for that same rail is refused, as for any request
+ * that still waits. (rh_send_state() calls this with rh_lock held.)
+ */
+static unsigned rh_fpc_controls[2];     /* how many are still to be read: of votes for off, for on */
+
+static void
+rh_fpc_control(uint32_t address, unsigned mv, bool enable)
+{
+	if (!rh_fpc_controls[enable] || !ml_get_interrupts_enabled()) return;
+	rh_fpc_controls[enable]--;
+
+	struct rh_fpc_trace trace = { .base = address };
+	uint32_t en = ~0u, volts = ~0u;
+	int error = EBUSY;
+	bool returned = true;
+	if (rh_fpc_borrow(&trace)) {
+		error = rh_fpc_look(&trace, &en, &volts);
+		returned = rh_fpc_give_back(&trace, true);
+	}
+	if (!error && returned) {
+		printf("fpc: control %#x: wrote enable=%u voltage=%u, read %#x %#x: %s\n", address, enable, mv, en, volts,
+		    en == enable && volts == mv ? "SAME" : "DIFFERENT");
+		if (en == enable && volts == mv) return;
+		rh_fpc_say_steps(&trace);
+		return;
+	}
+	/* Nothing sent (the lock was taken): the next one may do. Anything else: no more of them. */
+	if (trace.count || !returned) rh_fpc_controls[0] = rh_fpc_controls[1] = 0;
+	rh_fpc_say_steps(&trace);
+	rh_fpc_say_end("control", &trace.first);
+	rh_fpc_say_end("control", &trace.back);
+	printf("fpc: control %#x: NO READING, error=%d slot=%s, %u more may come\n", address, error,
+	    returned ? "returned" : "QUARANTINED", rh_fpc_controls[0] + rh_fpc_controls[1]);
+}
+
+int
+umi_rpmh_fpc_vote(bool *restored)
+{
+	struct rh_fpc_trace trace = {0};
+	uint32_t en = ~0u, mv = ~0u;
+
+	*restored = true;
+	if (!ml_get_interrupts_enabled() || !rh_take()) {
+		printf("fpc: vote stopped at start: interrupts off or the votes' lock taken\n");
+		return EBUSY;
+	}
+	int error = rh_fpc_open(&trace, "vote");
+	if (!error) {
+		error = rh_fpc_look(&trace, &en, &mv);
+		*restored = rh_fpc_give_back(&trace, true);
+		if (!*restored && !error) error = EIO;
+	}
+	if (!error) {
+		rh_fpc_controls[0] = 4;         /* (a camera's rails as it is closed) */
+		rh_fpc_controls[1] = 10;        /* (Wi-Fi's six and Bluetooth's four) */
+	}
+	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
+	rh_fpc_say_steps(&trace);
+	rh_fpc_say_end("vote", &trace.first);
+	rh_fpc_say_end("vote", &trace.back);
+	if (!error) {
+		printf("fpc: vote: ldoa13 enable=%#x voltage=%#x: %s\n", en, mv,
+		    en == 0 && (mv == 0 || mv == FPC_MV) ? "what the pulse starts from" :
+		    (en & ~FPC_ENABLE_FIELD) || (mv & ~FPC_VOLTAGE_FIELD) ? "BITS BEYOND THE FIELDS" :
+		    en ? "ALREADY VOTED ON" : "ANOTHER VOLTAGE");
+	}
+	return error;
+}
+
 int
 umi_rpmh_fpc_cycle(bool (*prepare)(void *), void (*pulse)(void *), void *arg, bool *restored)
 {
-	uint32_t base = 0, mv = ~0u, en = ~0u, check = ~0u;
-	bool touched_enable = false, touched_voltage = false;
-	int error = EIO;
+	struct rh_fpc_trace trace = {0};
+	struct rh_fpc_end *end = &trace.first;
+	uint32_t mv = ~0u, en = ~0u, check = ~0u;
+	bool touched_enable = false, touched_voltage = false, ran = false;
 
 	*restored = true;
-	if (!ml_get_interrupts_enabled() || !rh_take()) return EBUSY;
-	if (rh_poisoned || rh_slot1_quarantined) goto out;
-	error = rh_map();
-	if (!error) error = rh_lookup("ldoa13", &base);
+	if (!ml_get_interrupts_enabled() || !rh_take()) {
+		printf("fpc: pulse stopped at start: interrupts off or the votes' lock taken\n");
+		return EBUSY;
+	}
+	int error = rh_fpc_open(&trace, "pulse");
 	if (error) goto out;
 
-	error = EBUSY;
-	if (!lck_mtx_try_lock(&hakios_rsc_lock)) goto out;
-	if (!rh_fpc_available(base)) goto unlock;
-	const uint32_t msg = rh_read(rh_tcs, FPC_SLOT + RH_MSGID);
-	const uint32_t addr = rh_read(rh_tcs, FPC_SLOT + RH_ADDR);
-	const uint32_t data = rh_read(rh_tcs, FPC_SLOT + RH_DATA);
-	error = rh_fpc_command(base, FPC_ENABLE, 0, &en);
-	if (!error && en != 0) error = EBUSY;
-	if (!error) error = rh_fpc_command(base, FPC_VOLTAGE, 0, &mv);
-	if (!error && mv != 0 && mv != FPC_MV) error = EBUSY;
-	if (!error && !prepare(arg)) error = EBUSY;
+	error = rh_fpc_command(&trace, end, "first-enable", FPC_ENABLE, 0, &en);
+	if (!error && en != 0) error = rh_fpc_stop(end, "first-enable", "the rail is voted on", 0, en, EBUSY);
+	if (!error) error = rh_fpc_command(&trace, end, "first-voltage", FPC_VOLTAGE, 0, &mv);
+	if (!error && mv != 0 && mv != FPC_MV) {
+		error = rh_fpc_stop(end, "first-voltage", "another voltage is voted", FPC_MV, mv, EBUSY);
+	}
+	if (!error && !prepare(arg)) error = rh_fpc_stop(end, "pins", "see the pins' line", 1, 0, EBUSY);
 	if (!error && mv == 0) {
 		touched_voltage = true;
-		error = rh_fpc_set(base, FPC_VOLTAGE, FPC_MV);
+		error = rh_fpc_set(&trace, end, "set-voltage", FPC_VOLTAGE, FPC_MV);
 	}
 	if (!error) {
 		touched_enable = true;
-		error = rh_fpc_set(base, FPC_ENABLE, 1);
+		error = rh_fpc_set(&trace, end, "set-enable", FPC_ENABLE, 1);
 	}
-	if (!error) error = rh_fpc_command(base, FPC_VOLTAGE, 0, &check);
-	if (!error && check != FPC_MV) error = EIO;
-	if (!error) pulse(arg);
+	if (!error) error = rh_fpc_command(&trace, end, "check-voltage", FPC_VOLTAGE, 0, &check);
+	if (!error && check != FPC_MV) {
+		error = rh_fpc_stop(end, "check-voltage", "the vote reads back different", FPC_MV, check, EIO);
+	}
+	if (!error) {
+		ran = true;
+		pulse(arg);
+	}
 
 	/* Do not erase a voltage vote until disable is confirmed. Never
 	 * retry on a slot with an outstanding or ambiguous transaction. */
-	if (touched_enable && rh_fpc_set(base, FPC_ENABLE, 0)) *restored = false;
-	if (touched_voltage && *restored && rh_fpc_set(base, FPC_VOLTAGE, mv)) *restored = false;
-	if (rh_slot1_quarantined || !rh_free(1) || !rh_sync(FPC_SLOT + RH_MSGID, msg) ||
-	    !rh_sync(FPC_SLOT + RH_ADDR, addr) || !rh_sync(FPC_SLOT + RH_DATA, data)) {
-		rh_slot1_quarantined = true;
-	}
-	if (!*restored || rh_slot1_quarantined) {
-		rh_slot1_quarantined = true;
-		*restored = false;
-		if (!error) error = EIO;
-		printf("fpc: L13A or TCS1 restore unconfirmed, TCS1 quarantined\n");
-	}
-unlock:
-	lck_mtx_unlock(&hakios_rsc_lock);
+	if (touched_enable && rh_fpc_set(&trace, &trace.back, "undo-enable", FPC_ENABLE, 0)) *restored = false;
+	if (touched_voltage && *restored && rh_fpc_set(&trace, &trace.back, "undo-voltage", FPC_VOLTAGE, mv)) *restored = false;
+	*restored = rh_fpc_give_back(&trace, *restored);
+	if (!*restored && !error) error = EIO;
 out:
 	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
+	rh_fpc_say_steps(&trace);
+	rh_fpc_say_end("pulse", &trace.first);
+	rh_fpc_say_end("undo", &trace.back);
+	printf("fpc: pulse: %s; votes changed: voltage=%d enable=%d\n", ran ? "the reset was worked" : "the reset was left low",
+	    touched_voltage, touched_enable);
+	if (!*restored) printf("fpc: L13A or TCS1 restore unconfirmed, TCS1 quarantined\n");
 	return error;
 }
