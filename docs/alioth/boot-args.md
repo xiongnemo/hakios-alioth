@@ -135,7 +135,7 @@ back up to fourteen votes that the Wi-Fi, Bluetooth and camera drivers cast in t
 |---|---|
 | `fpc: vote: ldoa13 enable=0 voltage=0: what the pulse starts from` | L13A is free, nobody here has asked for it since the start (`voltage=0xce8`: a request for 3304 mV is left over) |
 | `... ALREADY VOTED ON`, `... ANOTHER VOLTAGE` | somebody asks for it already: no pulse |
-| `... BITS BEYOND THE FIELDS`, `fpc: control ... DIFFERENT` | a read does not return the vote as it was written. The numbered lines above it show the whole word, the defined field, and the reply register before the request (`was`) and after the clean-up (`late`): no pulse until the comparison is understood |
+| `... BITS BEYOND THE FIELDS`, `fpc: control ... DIFFERENT` | a read does not return the vote as it was written. The numbered lines beside it show the whole word, the defined field, and the reply register before the request (`was`) and after the clean-up (`late`): no pulse until the comparison is understood |
 | `fpc: control ... SAME` | what was written, off or on, is what is read |
 | `fpc: vote stopped at STEP: REASON`, `fpc: control ... NO READING` | the step that ended it, with the value wanted and the one found |
 | `fpc: vote ended: error=0 slot=returned` | the end of the first two reads. `QUARANTINED`: the command slot stays out of use for this boot |

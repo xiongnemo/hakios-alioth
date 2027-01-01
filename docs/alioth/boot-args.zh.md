@@ -131,7 +131,7 @@ bootcpu=7 cpus=7 adsp=1 adsp_umi=1 sound=4 gpu=1 fb_threads=4 fb_filter=0 cpufre
 |---|---|
 | `fpc: vote: ldoa13 enable=0 voltage=0: what the pulse starts from` | L13A 空闲，开机以来这边没有请求过它（`voltage=0xce8` 表示留有一个 3304 mV 的请求） |
 | `... ALREADY VOTED ON`、`... ANOTHER VOLTAGE` | 已经有人在请求它：不做脉冲 |
-| `... BITS BEYOND THE FIELDS`、`fpc: control ... DIFFERENT` | 读回的值与写下的票不一样。上面带编号的行给出整个字、有定义的位，以及应答寄存器在请求之前（`was`）和清理之后（`late`）的值。弄清比较方法之前不做脉冲 |
+| `... BITS BEYOND THE FIELDS`、`fpc: control ... DIFFERENT` | 读回的值与写下的票不一样。旁边带编号的行给出整个字、有定义的位，以及应答寄存器在请求之前（`was`）和清理之后（`late`）的值。弄清比较方法之前不做脉冲 |
 | `fpc: control ... SAME` | 写什么就读到什么，开和关都算 |
 | `fpc: vote stopped at 步骤: 原因`、`fpc: control ... NO READING` | 在哪一步停下，以及期望值和实际值 |
 | `fpc: vote ended: error=0 slot=returned` | 前两次读取结束。`QUARANTINED` 表示这次启动不再使用该命令槽 |
