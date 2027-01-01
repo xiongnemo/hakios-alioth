@@ -29,7 +29,7 @@
 | USB | 部分 | 实机试过 AFC、键鼠和在 Filza 里只读访问硬盘。「文件」还列不出盘里的内容。 |
 | 充电和休眠 | 部分 | 日志记录了充电和面板休眠，熄屏耗电仍高。 |
 | 保留数据和免电脑启动 | 部分 | iOS 的数据可以留在 DSU 里。2026-12-26 在开发机上用 iOS Boot 装过 kit 1.15 做出的双启动镜像，能进 iOS，关机后回到 Android。别的手机还没有反馈。 |
-| 录屏 | 不能 | 实机日志显示录制端收不到视频帧（[#15](https://github.com/xiongnemo/hakios-alioth/issues/15)）。 |
+| 录屏 | 能 | 从控制中心录，存进相册；2027-01-02 实测约每秒 21 张，声音还没试（[#15](https://github.com/xiongnemo/hakios-alioth/issues/15)）。 |
 
 ## 截图
 
@@ -53,7 +53,7 @@
 
 ## 还不能用的
 
-- 不能登录 Apple 账号，不支持隔空投送、指纹和距离传感器。语音备忘录能录音，系统录屏仍不能用。
+- 不能登录 Apple 账号，不支持隔空投送、指纹和距离传感器。
 - 2026-12-12 测得熄屏电流约 336 mA。面板和 GPU 已经休眠，显示引擎仍然通电。
 - [DSU](devices/redmi-k40/kit/README-kit.md#保留数据) 占用手机存储，不用重新分区，系统镜像不加密。[双启动](docs/alioth/dualboot.md)还会写入 `boot_a`，平常开机仍进 Android。用 [iOS Boot](https://github.com/xiongnemo/alioth-boot-switch) 可指定下一次进 iOS。
 

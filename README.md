@@ -29,7 +29,7 @@ The last column distinguishes hands-on checks and screenshots from logs and test
 | USB | Partial | Phone tests, AFC, keyboard, mouse and read-only disks in Filza. Files cannot list disk contents. |
 | Charging and sleep | Partial | Logs show charging and panel sleep. Screen-off drain remains high. |
 | Keeping data and booting without a PC | Partial | Phone tests. iOS keeps its data on DSU. A dual-boot image made with kit 1.15 was installed with iOS Boot on our phone on 2026-12-26. It started iOS and returned to Android. No other phone has been reported. |
-| Screen recording | No | Phone logs, capture gets no video frames ([#15](https://github.com/xiongnemo/hakios-alioth/issues/15)). |
+| Screen recording | Yes | From Control Center, saved in Photos, about 21 pictures a second in the test of 2027-01-02. Sound not tested ([#15](https://github.com/xiongnemo/hakios-alioth/issues/15)). |
 
 ## Screenshots
 
@@ -53,7 +53,7 @@ Use the [source build instructions](devices/redmi-k40/kit/README-kit.md#from-the
 
 ## Not yet
 
-- No Apple account sign-in, AirDrop, fingerprint reader or proximity sensor. Screen recording remains broken. Recording audio in Voice Memos is separate.
+- No Apple account sign-in, AirDrop, fingerprint reader or proximity sensor.
 - Screen-off draw was about 336 mA on 2026-12-12. The GPU and panel go off, but the display engine stays powered.
 - [DSU](devices/redmi-k40/kit/README-kit.md#keeping-ioss-data-optional) uses phone storage without repartitioning. The system image is unencrypted. [Dual boot](docs/alioth/dualboot.md) also writes `boot_a`. Android stays the normal start and [iOS Boot](https://github.com/xiongnemo/alioth-boot-switch) selects iOS once.
 

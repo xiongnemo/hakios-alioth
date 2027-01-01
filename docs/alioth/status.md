@@ -106,7 +106,7 @@ app (0.4) writes the image built on a PC, starts iOS, and writes the backup back
 
 | Area | Current limitation |
 |---|---|
-| Screen recording | No video reaches the recorder. [Issue #15](https://github.com/xiongnemo/hakios-alioth/issues/15) remains open. |
+| Screen recording | Works since 2027-01-02, at 720x1558 from the screen and about 21 pictures a second. Whether it records sound is not tested. [Issue #15](https://github.com/xiongnemo/hakios-alioth/issues/15). |
 | Power with the screen off | The panel sleeps and the GPU powers off, but the display engine stays powered. About 336 mA measured on 2026-12-12, roughly 13 hours from full. |
 | Files and USB disks | The drive appears but its contents do not. Filza can browse the disk. Writes with `usbmsc_write=1` have not been tested. |
 | Data after reboot | `start.bat` boots from RAM. Without a kept volume, settings, photos and installed apps are lost at restart. The kit reinstalls its bundled apps. `保存应用状态.bat` saves app data to the PC for the next boot. |
