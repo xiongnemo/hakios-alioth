@@ -10,7 +10,7 @@
 #   --rev REV    as committed at REV
 #   --mutations  instead of the tests: every deliberate break of mutations.sh, each of which a test must catch
 #   TEST         only these (psci_sleep_test gic_v3_irq_test umi_keys_test cpufreq_sleep_test battery_time_test
-#                fb_compose_test lowbatt_test)
+#                fb_compose_test lowbatt_test fpc_test fpc_pulse_test)
 #
 # CC / CXX choose the compilers (cc, c++); HOSTTESTS_LOG=1 prints the kernel's log after a failed scenario.
 set -uo pipefail
@@ -56,7 +56,7 @@ fi
 
 B=$(mktemp -d "${TMPDIR:-/tmp}/hosttests.XXXXXX")
 trap 'rm -rf "$B"' EXIT
-ht_sources "$B" "$what" || exit 1
+ht_sources "$B" "$what" "${tests[*]}" || exit 1
 ht_stubs "$B"
 ht_flags "$B"
 if [ "$what" = worktree ]; then

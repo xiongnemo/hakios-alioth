@@ -772,6 +772,7 @@ hakios_screen_init(void)
 extern void umi_touch_init(void);
 extern void umi_keys_init(void);
 extern void hakios_prof_init(void);
+extern void hakios_fpc_init(void);
 
 void
 hakios_input_init(void)
@@ -804,6 +805,7 @@ hakios_input_init(void)
 	touch_sync_call = thread_call_allocate_with_priority(touch_sync_elapsed, NULL, THREAD_CALL_PRIORITY_HIGH);
 	hakios_screen_init();
 	hakios_cpufreq_init();
+	hakios_fpc_init();      /* fpc_diag: after DDR setup, before the touch drivers use RPMh */
 	hakios_virtio_input_init();
 	umi_touch_init();
 	umi_keys_init();

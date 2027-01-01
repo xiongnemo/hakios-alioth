@@ -229,3 +229,26 @@ m lowbatt_test $F 'lowbatt_force_s = value;' '' \
 	'lowbatt_force_s= ignored'
 m lowbatt_test $F $'\thakios_var_save_on_return();' '' \
 	'the way out forced without the data volume synced'
+
+F=bsd/dev/hakios.fpc.c
+m fpc_test $F 'char mode[8];' 'return; char mode[8];' 'no GPIO diagnostics as before'
+m fpc_test $F 'strcmp(mode, "read") != 0' 'false' 'other arguments enable the read'
+m fpc_test $F 'if (!hakios_board_is_alioth() || PAGE_SIZE != 0x4000)' 'if (false)' 'no board guard'
+m fpc_test $F '0x0f917000UL' '0x0f517000UL' 'IRQ in the wrong tile'
+m fpc_test $F 'regs[1]' 'regs[0]' 'CFG reported as the level'
+m fpc_test $F 'VM_PROT_READ, true' 'VM_PROT_READ | 2, true' 'writable mapping'
+m fpc_test $F 'ml_io_unmap(page, PAGE_SIZE);' '' 'temporary mapping leaked'
+m fpc_test $F 'pin->io != ~0u' 'true' 'an unavailable input reported high'
+
+F=bsd/dev/hakios.fpc.c
+m fpc_pulse_test $F 'delay(5000);' 'delay(50);' 'reset shortened'
+m fpc_pulse_test $F 'test.held == 0 && test.released == 1' 'test.released == 1' 'stuck high called a rise'
+m fpc_pulse_test $F 'fpc_write(test->irq, test->saved_irq.cfg);' '' 'IRQ pull left changed'
+m fpc_pulse_test $F '!(regs[2] & 0x11)' 'true' 'armed GPIO reused'
+F=bsd/dev/umi_rpmh.c
+m fpc_pulse_test $F 'if (!error && en != 0)' 'if (false)' 'an inherited enable reclaimed'
+m fpc_pulse_test $F 'FPC_MV 3304u' 'FPC_MV 3008u' 'wrong board voltage'
+m fpc_pulse_test $F 'if (!error && check != FPC_MV)' 'if (false)' 'no final voltage check'
+m fpc_pulse_test $F 'if (touched_enable && rh_fpc_set' 'if (false && rh_fpc_set' 'enable not removed'
+m fpc_pulse_test $F 'if (touched_voltage && *restored' 'if (false && *restored' 'voltage not returned'
+m fpc_pulse_test $F '((irq & bit) || progress)' 'true' 'stale completion accepted'

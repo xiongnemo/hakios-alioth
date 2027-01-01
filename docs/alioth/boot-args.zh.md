@@ -117,6 +117,16 @@ bootcpu=7 cpus=7 adsp=1 adsp_umi=1 sound=4 gpu=1 fb_threads=4 fb_filter=0 cpufre
 | `touch_guard=1` | 关 | 1（默认 0：和以前一样） | /dev/hakios-touch 只让一个程序读（第一个打开的，也就是 backboardd；root 除外，其他程序再打开会得到 EBUSY）。写只允许 root，以及 backboardd（USB 键盘的指示灯）、bluetoothd（`bt_hid`）、assistivetouchd（`at_home`）；这三个都按可执行文件路径和父进程是 launchd 来认。其他程序得到 EPERM。来自上游 cc73dc8c | 还没跑 |
 | `touch_dark_stop=1` | 关 | 1（关） | 熄屏时触摸屏每 50 毫秒看一次；加上它，在 iOS 不要任何触摸时（backboardd 的 TouchDetectionMode 为 0xff：熄屏且轻点唤醒关闭）完全不看，直到亮屏。轻点唤醒打开时照旧每 50 毫秒 | 2026-12-06 写好，还没在手机上跑过 |
 
+## 侧边传感器诊断
+
+默认关闭，仅限 alioth。`fpc_diag=read` 只记录一次 GPIO23 和 GPIO24 的配置、输入电平及输出锁存值。
+先看读数，再决定是否单独用 `fpc_diag=pulse` 启动一次内存版内核。
+
+脉冲测试要求两个脚都空闲，应用处理器对 L13A 的使能请求为关。内核请求 3304 mV 并读回核对，
+在 GPIO24 拉低复位和释放复位后各读一次 GPIO23。`rise=1` 表示两次分别读到 0、1。
+最后拉低复位，恢复并检查供电请求和引脚。若显示 `RESTORE UNCONFIRMED`，停止测试，
+此时供电请求或命令槽可能还未归还。只在主机模型上验证过。全程不向传感器发送命令。
+
 ## 声音
 
 | 参数 | 默认值 | 取值 | 作用 | 实测 |
