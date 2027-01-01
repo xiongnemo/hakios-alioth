@@ -6,6 +6,7 @@
 typedef vm_offset_t vm_map_offset_t;
 typedef int vm_prot_t;
 #define VM_PROT_READ 1
+#define VM_PROT_WRITE 2
 #define VM_WIMG_IO 7
 
 static const char *mode;
@@ -23,7 +24,16 @@ PE_parse_boot_arg_str(const char *name, char *dst, int size)
 	return true;
 }
 
+#define volatile(...) ("" ::: "memory")
 #include "bsd/dev/hakios.fpc.c"
+#undef volatile
+
+int umi_rpmh_fpc_cycle(bool (*prepare)(void *), void (*pulse)(void *), void *arg, bool *restored)
+{
+	(void)prepare; (void)pulse; (void)arg; (void)restored;
+	CHECK(false, "power path entered by read");
+	return EBUSY;
+}
 
 bool
 hakios_board_is_alioth(void)

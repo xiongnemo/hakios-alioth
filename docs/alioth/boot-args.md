@@ -120,6 +120,17 @@ own event, or for N ms at most, and wakes at once when work arrives.
 | `touch_guard=1` | Off | 1 (default 0: as before) | /dev/hakios-touch: one reader (the first to open it, backboardd; root aside, EBUSY for a second). Writes are root's, and those of backboardd (the USB keyboards' lights), bluetoothd (`bt_hid`) and assistivetouchd (`at_home`), each checked by its path and its parent launchd. Any other program gets EPERM. From upstream cc73dc8c | not yet run |
 | `touch_dark_stop=1` | Off | 1 (off) | with the display off the touch screen is looked at every 50 ms; with this, not at all while iOS wants no touch (backboardd's TouchDetectionMode 0xff: the display off with Tap to Wake off) -- until the display is on again. Tap to Wake on: every 50 ms as before | written 2026-12-06, not yet run on the phone |
 
+## Side sensor diagnostics
+
+Off by default. On alioth only, `fpc_diag=read` logs the initial GPIO23 and GPIO24 configurations, input
+levels and output latches once. Check that result before considering `fpc_diag=pulse` in a separate RAM boot.
+
+The pulse option requires idle pins and a disabled application processor vote for L13A. It requests 3304 mV,
+checks that vote and samples GPIO23 while GPIO24 holds reset low and again after release. `rise=1` means
+the samples were 0 then 1. The probe reasserts reset, restores its votes and pins and checks the result.
+`RESTORE UNCONFIRMED` means stop testing. A vote or a command slot may still be held.
+Tested on a host model only. No sensor commands are sent.
+
 ## Sound
 
 | Boot argument | Default | Values | Effect | Measurements |

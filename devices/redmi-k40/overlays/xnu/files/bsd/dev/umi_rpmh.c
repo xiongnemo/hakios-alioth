@@ -43,6 +43,8 @@ int umi_rpmh_camera_vreg(unsigned rail, bool enable);
 #define RH_TRIGGER      (1u << 24)
 #define RH_ISSUED       (1u << 8)
 #define RH_COMPLETE     (1u << 16)
+#define RH_REPLY        0x40u
+#define RH_READ_ACK     (8u | (1u << 8))
 #define RH_WRITE_ACK    (8u | (1u << 8) | (1u << 16))
 #define RH_DB_MAGIC     0x0c0330dbu
 #define RH_DB_HEADER    144u
@@ -57,6 +59,7 @@ static uint32_t rh_db_size;
 static unsigned rh_ncpt;
 static unsigned rh_lock;
 static bool rh_poisoned;
+static bool rh_slot1_quarantined;     /* only the FPC probe borrows TCS1 exclusively */
 static uint32_t rh_uncertain_irq;
 
 /*
@@ -249,6 +252,7 @@ rh_lookup(const char *res, uint32_t *address)
 static bool
 rh_free(unsigned t)
 {
+	if (t == 1 && rh_slot1_quarantined) return false;
 	uint32_t b = t * RH_TCS_STRIDE;
 	/* UEFI leaves AMC_EN set on an empty idle ACTIVE slot. No trigger,
 	 * commands, wait mask or pending completion may remain. */
@@ -260,15 +264,25 @@ rh_free(unsigned t)
 	    !(rh_read(rh_tcs, RH_IRQ_STATUS) & (1u << t));
 }
 
-/* One ACTIVE request of up to three commands (address + offsets[c] = values[c]) to one resource. */
+/* Only the one-command FPC transactions use TCS1 exclusively. The non-NULL
+ * reply selects a read (Linux rpmh-rsc.c, pre-v3 register layout). */
+struct rh_probe {
+	uint32_t *reply;
+};
+
+/* One ACTIVE request of up to three commands to one resource. */
 static int
-rh_send_cmds_locked(uint32_t address, const uint32_t *offsets, const uint32_t *values, unsigned commands)
+rh_send_cmds_locked(uint32_t address, const uint32_t *offsets, const uint32_t *values, unsigned commands,
+    const struct rh_probe *probe)
 {
+	bool *quarantine = probe ? &rh_slot1_quarantined : &rh_poisoned;
+	bool reading = probe && probe->reply;
+	if (probe && (commands != 1 || *quarantine)) return EIO;
 	int chosen = -1;
 	for (unsigned t = 0; t < RH_ACTIVE_N; ++t) {
 		uint32_t b = t * RH_TCS_STRIDE;
 		uint32_t enabled = rh_read(rh_tcs, b + RH_ENABLE);
-		printf("UMI RPMH: ACTIVE TCS%u idle=%#x control=%#x enable=%#x wait=%#x\n",
+		if (!probe) printf("UMI RPMH: ACTIVE TCS%u idle=%#x control=%#x enable=%#x wait=%#x\n",
 		    t, rh_read(rh_tcs, b + RH_STATUS), rh_read(rh_tcs, b + RH_CONTROL),
 		    enabled, rh_read(rh_tcs, b + RH_WAIT));
 		if (enabled & ~((1u << rh_ncpt) - 1u)) {
@@ -281,7 +295,7 @@ rh_send_cmds_locked(uint32_t address, const uint32_t *offsets, const uint32_t *v
 				return EBUSY;
 			}
 		}
-		if (chosen < 0 && rh_free(t)) {
+		if (chosen < 0 && (!probe || t == 1) && rh_free(t)) {
 			chosen = (int)t;
 		}
 	}
@@ -299,26 +313,26 @@ rh_send_cmds_locked(uint32_t address, const uint32_t *offsets, const uint32_t *v
 	rh_uncertain_irq = bit;
 	/* Only this TCS's source is masked. Other sources/CPU IRQs remain intact. */
 	if (!rh_sync(RH_IRQ_EN, irq_en & ~bit)) {
-		rh_poisoned = true;
+		*quarantine = true;
 		return EIO;
 	}
 	if (!rh_free(t)) {
 		/* No payload was touched. Do not acknowledge somebody else's IRQ. */
 		if (!rh_sync(RH_IRQ_EN, (rh_read(rh_tcs, RH_IRQ_EN) & ~bit) | (irq_en & bit))) {
-			rh_poisoned = true;
+			*quarantine = true;
 		}
 		return EBUSY;
 	}
 	/* From here an uncertain write/timeout quarantines our slot for this boot. */
-	rh_poisoned = true;
+	*quarantine = true;
 	uint32_t command_mask = (1u << commands) - 1;
-	printf("UMI RPMH: TCS%u ACTIVE %#x = %u commands=%u second=%u irq-enable=%#x\n",
+	if (!probe) printf("UMI RPMH: TCS%u ACTIVE %#x = %u commands=%u second=%u irq-enable=%#x\n",
 	    t, address, values[0], commands, commands > 1 ? values[1] : 0, irq_en);
 	for (unsigned c = 0; c < commands; ++c) {
 		uint32_t cmd = b + c * RH_CMD_STRIDE;
-		if (!rh_sync(cmd + RH_MSGID, RH_WRITE_ACK) ||
+		if (!rh_sync(cmd + RH_MSGID, reading ? RH_READ_ACK : RH_WRITE_ACK) ||
 		    !rh_sync(cmd + RH_ADDR, address + offsets[c]) ||
-		    !rh_sync(cmd + RH_DATA, values[c])) {
+		    (!reading && !rh_sync(cmd + RH_DATA, values[c]))) {
 			return EIO;
 		}
 	}
@@ -356,12 +370,13 @@ rh_send_cmds_locked(uint32_t address, const uint32_t *offsets, const uint32_t *v
 		}
 		delay(1);
 	}
-	printf("UMI RPMH: TCS%u done=%d latch=%d irq=%#x idle=%#x control=%#x cmd-status=%#x/%#x/%#x\n",
+	if (!probe || !done) printf("UMI RPMH: TCS%u done=%d latch=%d irq=%#x idle=%#x control=%#x cmd-status=%#x/%#x/%#x\n",
 	    t, done, latch_irq, irq, idle, rh_read(rh_tcs, b + RH_CONTROL), status[0], status[1], status[2]);
 	if (!done) {
 		printf("UMI RPMH: timeout; TCS quarantined, IRQ remains masked; no reset/retry\n");
 		return ETIMEDOUT;
 	}
+	if (reading) *probe->reply = rh_read(rh_tcs, b + RH_REPLY);
 	/* Proven completion: clear trigger before mode, then free only our commands. */
 	if (!rh_sync(RH_IRQ_EN, rh_read(rh_tcs, RH_IRQ_EN) & ~bit) ||
 	    !rh_sync(b + RH_CONTROL, RH_AMC_EN) || !rh_sync(b + RH_CONTROL, inherited_control) ||
@@ -373,8 +388,8 @@ rh_send_cmds_locked(uint32_t address, const uint32_t *offsets, const uint32_t *v
 	    !rh_sync(RH_IRQ_EN, (rh_read(rh_tcs, RH_IRQ_EN) & ~bit) | (irq_en & bit))) {
 		return EIO;
 	}
-	rh_poisoned = false;
-	printf("UMI RPMH: ACTIVE vote complete (rail voltage requires hardware verification)\n");
+	*quarantine = false;
+	if (!probe) printf("UMI RPMH: ACTIVE vote complete (rail voltage requires hardware verification)\n");
 	return 0;
 }
 
@@ -386,7 +401,7 @@ rh_send_cmds(uint32_t address, const uint32_t *offsets, const uint32_t *values, 
 	 */
 	if (ml_get_interrupts_enabled()) lck_mtx_lock(&hakios_rsc_lock);
 	else if (!lck_mtx_try_lock(&hakios_rsc_lock)) return EBUSY;
-	int error = rh_send_cmds_locked(address, offsets, values, commands);
+	int error = rh_send_cmds_locked(address, offsets, values, commands, NULL);
 	if (rh_poisoned && rh_uncertain_irq) {
 		uint32_t irq_en = rh_read(rh_tcs, RH_IRQ_EN);
 		if (irq_en != 0xffffffffu) (void)rh_sync(RH_IRQ_EN, irq_en & ~rh_uncertain_irq);
@@ -668,6 +683,120 @@ umi_rpmh_bluetooth_power(void)
 		printf("UMI RPMH: Bluetooth %s minimum=%u mV\n", rails[i].resource, rails[i].mv);
 		error = rh_send(addresses[i], rails[i].mv, false);
 	}
+out:
+	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
+	return error;
+}
+
+/*
+ * PM8150 L13A, only the two alternative side sensor nodes on alioth.
+ * A read returns the application processors' own DRV2 vote, not the
+ * aggregate of all voters. No SLEEP, WAKE, mode or direct PMIC writes.
+ * Keep both locks across the pulse. The caller must leave reset asserted.
+ */
+#define FPC_MV 3304u
+#define FPC_VOLTAGE 0u
+#define FPC_ENABLE 4u
+#define FPC_SLOT RH_TCS_STRIDE
+
+int umi_rpmh_fpc_cycle(bool (*prepare)(void *), void (*pulse)(void *), void *arg, bool *restored);
+
+static int
+rh_fpc_command(uint32_t base, uint32_t offset, uint32_t value, uint32_t *reply)
+{
+	struct rh_probe probe = { .reply = reply };
+	int error = rh_send_cmds_locked(base, &offset, &value, 1, &probe);
+	if (rh_slot1_quarantined && rh_uncertain_irq) {
+		uint32_t irq_en = rh_read(rh_tcs, RH_IRQ_EN);
+		if (irq_en != ~0u) (void)rh_sync(RH_IRQ_EN, irq_en & ~rh_uncertain_irq);
+	}
+	rh_uncertain_irq = 0;
+	return error;
+}
+
+static int
+rh_fpc_set(uint32_t base, uint32_t offset, uint32_t value)
+{
+	uint32_t readback = ~0u;
+	int error = rh_fpc_command(base, offset, value, NULL);
+	if (!error) error = rh_fpc_command(base, offset, 0, &readback);
+	if (error) return error;
+	return readback == value ? 0 : EIO;
+}
+
+static bool
+rh_fpc_available(uint32_t base)
+{
+	/* Only this board's known geometry. Reject a pending vote in any of
+	 * the eight ordinary command sets, including SLEEP and WAKE. */
+	if (rh_read(rh_rsc, 0) != 0x20000 || rh_read(rh_rsc, 0x0c) != 0x800c8104 ||
+	    !rh_free(1)) return false;
+	for (unsigned t = 0; t < RH_NORMAL_N; t++) {
+		uint32_t b = t * RH_TCS_STRIDE;
+		uint32_t enabled = rh_read(rh_tcs, b + RH_ENABLE);
+		if (enabled >> rh_ncpt) return false;
+		for (unsigned c = 0; c < rh_ncpt; c++) {
+			if (!(enabled & (1u << c))) continue;
+			uint32_t addr = rh_read(rh_tcs, b + RH_ADDR + c * RH_CMD_STRIDE);
+			if (addr == ~0u || (addr & ~15u) == base) return false;
+		}
+	}
+	return true;
+}
+
+int
+umi_rpmh_fpc_cycle(bool (*prepare)(void *), void (*pulse)(void *), void *arg, bool *restored)
+{
+	uint32_t base = 0, mv = ~0u, en = ~0u, check = ~0u;
+	bool touched_enable = false, touched_voltage = false;
+	int error = EIO;
+
+	*restored = true;
+	if (!ml_get_interrupts_enabled() || !rh_take()) return EBUSY;
+	if (rh_poisoned || rh_slot1_quarantined) goto out;
+	error = rh_map();
+	if (!error) error = rh_lookup("ldoa13", &base);
+	if (error) goto out;
+
+	error = EBUSY;
+	if (!lck_mtx_try_lock(&hakios_rsc_lock)) goto out;
+	if (!rh_fpc_available(base)) goto unlock;
+	const uint32_t msg = rh_read(rh_tcs, FPC_SLOT + RH_MSGID);
+	const uint32_t addr = rh_read(rh_tcs, FPC_SLOT + RH_ADDR);
+	const uint32_t data = rh_read(rh_tcs, FPC_SLOT + RH_DATA);
+	error = rh_fpc_command(base, FPC_ENABLE, 0, &en);
+	if (!error && en != 0) error = EBUSY;
+	if (!error) error = rh_fpc_command(base, FPC_VOLTAGE, 0, &mv);
+	if (!error && mv != 0 && mv != FPC_MV) error = EBUSY;
+	if (!error && !prepare(arg)) error = EBUSY;
+	if (!error && mv == 0) {
+		touched_voltage = true;
+		error = rh_fpc_set(base, FPC_VOLTAGE, FPC_MV);
+	}
+	if (!error) {
+		touched_enable = true;
+		error = rh_fpc_set(base, FPC_ENABLE, 1);
+	}
+	if (!error) error = rh_fpc_command(base, FPC_VOLTAGE, 0, &check);
+	if (!error && check != FPC_MV) error = EIO;
+	if (!error) pulse(arg);
+
+	/* Do not erase a voltage vote until disable is confirmed. Never
+	 * retry on a slot with an outstanding or ambiguous transaction. */
+	if (touched_enable && rh_fpc_set(base, FPC_ENABLE, 0)) *restored = false;
+	if (touched_voltage && *restored && rh_fpc_set(base, FPC_VOLTAGE, mv)) *restored = false;
+	if (rh_slot1_quarantined || !rh_free(1) || !rh_sync(FPC_SLOT + RH_MSGID, msg) ||
+	    !rh_sync(FPC_SLOT + RH_ADDR, addr) || !rh_sync(FPC_SLOT + RH_DATA, data)) {
+		rh_slot1_quarantined = true;
+	}
+	if (!*restored || rh_slot1_quarantined) {
+		rh_slot1_quarantined = true;
+		*restored = false;
+		if (!error) error = EIO;
+		printf("fpc: L13A or TCS1 restore unconfirmed, TCS1 quarantined\n");
+	}
+unlock:
+	lck_mtx_unlock(&hakios_rsc_lock);
 out:
 	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
 	return error;

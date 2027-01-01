@@ -3,28 +3,30 @@
 
 HT_ROOT=$(cd "$HERE/../../.." && pwd)
 HT_OVERLAY=devices/redmi-k40/overlays/xnu/files
-HT_TESTS="psci_sleep_test gic_v3_irq_test umi_keys_test cpufreq_sleep_test battery_time_test fb_compose_test lowbatt_test fpc_test"
+HT_TESTS="psci_sleep_test gic_v3_irq_test umi_keys_test cpufreq_sleep_test battery_time_test fb_compose_test lowbatt_test fpc_test fpc_pulse_test"
 # the overlay's files the tests compile (at their paths under the overlay)
 HT_SOURCES="osfmk/arm64/psci_smp.c osfmk/arm64/psci_smp.h osfmk/arm64/gic_v3_irq.c bsd/dev/umi_keys.c
 	bsd/dev/hakios.cpufreq.c iokit/Kernel/hakios.battery.cpp bsd/sys/hakios.input.h bsd/sys/hakios.board.h
-	iokit/Kernel/MiniFBCompose.h bsd/dev/hakios.lowbatt.c bsd/dev/hakios.fpc.c"
+	iokit/Kernel/MiniFBCompose.h bsd/dev/hakios.lowbatt.c"
 # the kernel's headers they include, each a stand-in that includes the fake kernel
 HT_STUBS="mach/mach_types.h mach/vm_types.h kern/clock.h kern/cpu_number.h kern/debug.h kern/kalloc.h kern/misc_protos.h
 	kern/processor.h kern/sched_prim.h kern/simple_lock.h kern/thread.h kern/timer_queue.h kern/locks.h
 	libkern/kernel_mach_header.h libkern/libkern.h machine/atomic.h machine/machine_routines.h arm/caches_internal.h
 	arm/cpu_data_internal.h arm/cpu_internal.h arm/machine_cpu.h arm/machine_routines.h arm/rtclock.h arm64/proc_reg.h
 	os/atomic_private.h pexpert/pexpert.h pexpert/device_tree.h pexpert/arm64/board_config.h vm/pmap.h vm/vm_kern.h
-	sys/systm.h sys/sysctl.h sys/reboot.h mach/vm_param.h mach/vm_prot.h vm/memory_types.h"
+	sys/systm.h sys/sysctl.h sys/reboot.h mach/vm_param.h mach/vm_prot.h vm/memory_types.h sys/errno.h"
 HT_IOKIT_STUBS="IOKit/IOLib.h IOKit/IOPlatformExpert.h IOKit/pwr_mgt/IOPM.h IOKit/pwr_mgt/IOPMPowerSource.h
 	libkern/c++/OSBoolean.h libkern/c++/OSDictionary.h libkern/c++/OSNumber.h libkern/c++/OSSymbol.h"
 HT_CC=${CC:-cc}
 HT_CXX=${CXX:-c++}
 HT_NICE="nice -n 19"            # (the owner's rule: keep this computer's CPU light)
 
-# ht_sources DIR WHAT: the overlay's files under DIR/src; WHAT is "worktree" or a revision (HEAD, a hash ...)
+# ht_sources DIR WHAT TESTS: the overlay's files under DIR/src; WHAT is "worktree" or a revision (HEAD, a hash ...)
 ht_sources() {
-	local dir=$1 what=$2 f
-	for f in $HT_SOURCES; do
+	local dir=$1 what=$2 tests=${3:-$HT_TESTS} f sources=$HT_SOURCES
+	# Older branches lack these files. Keep --rev usable for unrelated tests.
+	case " $tests " in *" fpc_test "*|*" fpc_pulse_test "*) sources="$sources bsd/dev/hakios.fpc.c bsd/dev/umi_rpmh.c" ;; esac
+	for f in $sources; do
 		mkdir -p "$dir/src/$(dirname "$f")"
 		if [ "$what" = worktree ]; then
 			cp "$HT_ROOT/$HT_OVERLAY/$f" "$dir/src/$f" || return 1
