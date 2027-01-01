@@ -11,7 +11,7 @@ shaders, which never hang, were never measured.
 
 --- a/src/freedreno/ir3/ir3_shader.c	2026-12-23 14:51:46.071742700 +1100
 +++ b/src/freedreno/ir3/ir3_shader.c	2026-12-23 14:51:46.087997200 +1100
-@@ -25,6 +25,47 @@
+@@ -25,6 +25,49 @@
  
  #include "disasm.h"
  
@@ -46,11 +46,13 @@ shaders, which never hang, were never measured.
 +   char line[384];
 +   int n = snprintf(line, sizeof(line),
 +                    "ir3[%s %d]: %s %s (%s): %u instr, %u nops, full regs %d, half %d -> footprint %u vec4, "
-+                    "branchstack %u, %s wide, %d waves, constlen %u, last baryf %u\n",
++                    "branchstack %u, %s wide, %d waves, constlen %u, last baryf %u%s\n",
 +                    who != NULL ? who : "?", (int)getpid(), _mesa_shader_stage_to_abbrev(v->type),
 +                    v->name != NULL ? v->name : "-", cached ? "disk cache" : "compiled", i->instrs_count,
 +                    i->nops_count, i->max_reg + 1, i->max_half_reg + 1, regs, v->branchstack,
-+                    i->double_threadsize ? "128" : "64", i->max_waves, v->constlen, i->last_baryf);
++                    i->double_threadsize ? "128" : "64", i->max_waves, v->constlen, i->last_baryf,
++                    /* (metal_isam_ssbo=1: nothing else of this driver is a bindless texture) */
++                    v->bindless_tex && !v->fb_read ? ", buffers by isam" : "");
 +
 +   if (n > 0)
 +      (void)!write(console >= 0 ? console : 2, line, MIN2((size_t)n, sizeof(line) - 1));
@@ -59,7 +61,7 @@ shaders, which never hang, were never measured.
  static uint16_t
  const_imm_index_to_reg(const struct ir3_const_state *const_state, unsigned i)
  {
-@@ -379,8 +420,10 @@
+@@ -379,8 +422,10 @@
        v->binning->disasm_info.write_disasm = write_disasm;
     }
  
@@ -71,7 +73,7 @@ shaders, which never hang, were never measured.
  
     if (!shader->nir_finalized) {
        ir3_nir_post_finalize(shader);
-@@ -412,6 +455,7 @@
+@@ -412,6 +457,7 @@
        goto fail;
  
     ir3_disk_cache_store(shader, v);
