@@ -246,6 +246,104 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 	}
 }
 
+/* An exact opt-in for live frames only. Reject duplicate or malformed
+ * words so that a test pattern or a partial value cannot enable the trial. */
+bool
+isp_ae30_requested(const char *args)
+{
+	static const char *const words[] = { "cam=5", "cam_ae30=3", "cam_fake=0", "cam_pattern=0" };
+	unsigned seen = 0;
+
+	while (*(args += strspn(args, " \t"))) {
+		size_t n = strcspn(args, " \t");
+		for (unsigned i = 0; i < sizeof(words) / sizeof(words[0]); ++i) {
+			size_t key = strcspn(words[i], "=");
+
+			if (n < key || memcmp(args, words[i], key) || (n > key && args[key] != '=')) {
+				continue;
+			}
+			if ((seen & (1u << i)) || n != strlen(words[i]) || memcmp(args, words[i], n)) {
+				return false;
+			}
+			seen |= 1u << i;
+		}
+		args += n;
+	}
+	return (seen & 3) == 3;        /* cam and cam_ae30 are required */
+}
+
+/* The K40 kernel reports the physical sensor index plus one in reserved[0].
+ * A logical rear camera alone can also be the ultra-wide or the macro.
+ * Acknowledge the last request even when the app just lowered its rate cap. */
+void
+isp_ae_feedback(struct isp *isp, const struct hakios_camera_frame *f, double max_fps)
+{
+	uint32_t longest = isp->max_frame_lines ? isp->max_frame_lines : 2 * f->frame_lines_min;
+	uint64_t period_ns = (uint64_t)f->frame_lines_min * f->line_ns;
+
+	isp->ae30 = max_fps >= 30 && f->sensor == 1 && f->reserved[0] == 2 &&
+	    f->width == 4000 && f->height == 3000 && f->frame_lines_min == 3054 &&
+	    period_ns >= 33000000 && period_ns <= 34000000 &&
+	    f->margin == 40 && f->gain_unity == 256 && f->gain_max == 4096 &&
+	    f->frame_lines >= f->frame_lines_min && f->frame_lines <= longest &&
+	    longest <= 6108 && longest <= f->frame_lines_max;
+	if (isp->pending_digital && isp->asked_lines == f->exposure_lines &&
+	    isp->asked_gain == f->gain && isp->asked_frame_lines == f->frame_lines) {
+		isp->digital = isp->pending_digital;
+		isp->pending_digital = 0;
+		isp->asked = false;
+	}
+}
+
+void
+isp_ae_refused(struct isp *isp)
+{
+	isp->pending_digital = 0;
+	isp->asked = false;
+}
+
+/* IMX582 only. The requested total is in exposure lines at unity
+ * gain. Use the first 30 Hz frame's integration time, then analog gain,
+ * then digital gain. Only lengthen the period if 3.2x is insufficient.
+ * Limit each step from the frame the sensor actually returned. */
+static void
+continuous_exposure(const struct hakios_camera_frame *f, uint32_t longest, double want,
+    uint32_t *lines, uint32_t *gain, uint32_t *frame, double *digital)
+{
+	const double budget = 3.2f; /* same precision as isp.digital at saturation */
+	const uint32_t fast = f->frame_lines_min - f->margin;
+	const uint32_t current = f->frame_lines - f->margin;
+	const uint32_t step = current / 10;
+	uint32_t period = (uint32_t)ceil(want / (16 * budget));
+	if (period < fast) period = fast;
+	if (period > longest - f->margin) period = longest - f->margin;
+
+	/* Keep up to 2% spare integration time instead of rocking between
+	 * two periods. Shorten all the way when well inside the fast range. */
+	if (period < current && current - period <= current / 50 && want > fast * 16 * budget * .98)
+		period = current;
+	if (period < current - step) period = current - step;
+	if (period > current + step) period = current + step;
+	*frame = period + f->margin;
+
+	/* Preserve the total exposure at the reachable frame length.
+	 * In bright light even unity gain may need a shorter shutter. */
+	if (want < period) {
+		*lines = want < 4 ? 4 : (uint32_t)(want + .5);
+		*gain = f->gain_unity;
+		*digital = 1;
+	} else {
+		double total_gain = want / period;
+		/* At the 15 Hz floor, lowering the old 4x ceiling would only
+		 * darken the frame. Reserve 3.2x for the faster periods. */
+		const double ceiling = *frame == 6108 ? 4 : budget;
+
+		*lines = period;
+		*gain = total_gain >= 16 ? f->gain_max : (uint32_t)(total_gain * f->gain_unity + .5);
+		*digital = total_gain <= 16 ? 1 : total_gain >= 16 * ceiling ? ceiling : total_gain / 16;
+	}
+}
+
 /*
  * Green's mean towards 15 % of white, unless that would put 1 % of the picture into white. The
  * exposure, longest first: the frame's lines at the shortest frame, then gain to 16x, then frames up
@@ -261,7 +359,7 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	uint32_t lines, gain, frame_lines = 0;
 	double digital = 1;
 
-	if (isp->asked && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain)) {
+	if (isp->pending_digital || (isp->asked && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain))) {
 		return false;                   /* (the last change not in the frames yet) */
 	}
 	/* (the measured levels are the sensor's: digital gain is applied to the picture only) */
@@ -270,11 +368,15 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 		ratio = 0.9 * WHITE / bright > target / mean * 0.5 ? 0.9 * WHITE / bright : target / mean * 0.5;
 	}
 	ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
-	if (ratio > 0.94 && ratio < 1.06) {
+	const bool settled = ratio > 0.94 && ratio < 1.06;
+	if (settled && !isp->ae30) {
 		return false;
 	}
-	want = now * pow(ratio, 0.7);
-	if (want <= fast) {
+	/* A settled scene can still fit a shorter frame at the same total exposure. */
+	want = settled ? now : now * pow(ratio, 0.7);
+	if (isp->ae30) {
+		continuous_exposure(f, longest, want, &lines, &gain, &frame_lines, &digital);
+	} else if (want <= fast) {
 		lines = want < 4 ? 4 : (uint32_t)want;
 		gain = f->gain_unity;
 	} else if (want <= (double)fast * 16) {
@@ -293,7 +395,15 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 		}
 		gain = (uint32_t)(g * f->gain_unity);
 	}
-	isp->digital = (float)digital;
+	if (isp->ae30) {
+		if (lines == f->exposure_lines && gain == f->gain && frame_lines == f->frame_lines) {
+			isp->digital = (float)digital;
+			return false;     /* no sensor write for software gain alone */
+		}
+		isp->pending_digital = (float)digital;
+	} else {
+		isp->digital = (float)digital;
+	}
 	isp->asked_lines = lines;
 	isp->asked_gain = gain;
 	isp->asked_frame_lines = frame_lines;
