@@ -439,6 +439,8 @@ rh_send_cmds(uint32_t address, const uint32_t *offsets, const uint32_t *values, 
 	return error;
 }
 
+static void rh_fpc_control(uint32_t address, unsigned mv, bool enable);
+
 static int
 rh_send_state(uint32_t address, unsigned mv, bool set_ldo_mode, bool enable)
 {
@@ -446,7 +448,9 @@ rh_send_state(uint32_t address, unsigned mv, bool set_ldo_mode, bool enable)
 	 * their inherited mode; a PMIC5 LDO mode must not be applied to an SMPS. */
 	const uint32_t offsets[3] = {0, set_ldo_mode ? 8u : 4u, 4};
 	const uint32_t values[3] = {mv, set_ldo_mode ? 7u : (uint32_t)enable, (uint32_t)enable};
-	return rh_send_cmds(address, offsets, values, set_ldo_mode ? 3 : 2);
+	int error = rh_send_cmds(address, offsets, values, set_ldo_mode ? 3 : 2);
+	if (!error) rh_fpc_control(address, mv, enable);        /* (fpc_diag=vote only; no say in the result) */
+	return error;
 }
 
 static int
@@ -734,6 +738,7 @@ out:
 #define FPC_VOLTAGE_FIELD 0x1fffu
 #define FPC_SLOT RH_TCS_STRIDE
 
+int umi_rpmh_fpc_vote(bool *restored);
 int umi_rpmh_fpc_cycle(bool (*prepare)(void *), void (*pulse)(void *), void *arg, bool *restored);
 
 /* What ended a probe: the first reason only, with the value wanted and the one found. */
@@ -898,6 +903,15 @@ rh_fpc_open(struct rh_fpc_trace *trace, const char *mode)
 	return rh_fpc_borrow(trace) ? 0 : EBUSY;
 }
 
+/* The two reads and nothing else. Both values are kept as they came. */
+static int
+rh_fpc_look(struct rh_fpc_trace *trace, uint32_t *en, uint32_t *mv)
+{
+	int error = rh_fpc_command(trace, &trace->first, "enable", FPC_ENABLE, 0, en);
+	if (!error) error = rh_fpc_command(trace, &trace->first, "voltage", FPC_VOLTAGE, 0, mv);
+	return error;
+}
+
 static void
 rh_fpc_say_steps(const struct rh_fpc_trace *trace)
 {
@@ -921,6 +935,85 @@ rh_fpc_say_end(const char *way, const struct rh_fpc_end *end)
 		printf("fpc: %s stopped at %s: %s, want=%#x got=%#x\n", way, end->phase,
 		    end->why ? end->why : "no reason kept", end->want, end->got);
 	}
+}
+
+/*
+ * fpc_diag=vote. What the sequencer answers for L13A, and nothing else: no
+ * vote, no pin. A read does use TCS1, which is handed back as it was found.
+ *
+ * L13A alone cannot show why the pulse of 2027-01-01 was not undone: every
+ * word it reads there was accepted in that round too. The question is what
+ * a read returns AFTER a vote of ours. So the next ordinary votes of this
+ * boot, which the radios and the cameras cast anyway, are read back too, in
+ * the order the pulse does it. Their number is bounded, and one reading
+ * without an answer ends it: the vote itself stands, TCS1 stays quarantined,
+ * and only a later vote for that same rail is refused, as for any request
+ * that still waits. (rh_send_state() calls this with rh_lock held.)
+ */
+static unsigned rh_fpc_controls[2];     /* how many are still to be read: of votes for off, for on */
+
+static void
+rh_fpc_control(uint32_t address, unsigned mv, bool enable)
+{
+	if (!rh_fpc_controls[enable] || !ml_get_interrupts_enabled()) return;
+	rh_fpc_controls[enable]--;
+
+	struct rh_fpc_trace trace = { .base = address };
+	uint32_t en = ~0u, volts = ~0u;
+	int error = EBUSY;
+	bool returned = true;
+	if (rh_fpc_borrow(&trace)) {
+		error = rh_fpc_look(&trace, &en, &volts);
+		returned = rh_fpc_give_back(&trace, true);
+	}
+	if (!error && returned) {
+		printf("fpc: control %#x: wrote enable=%u voltage=%u, read %#x %#x: %s\n", address, enable, mv, en, volts,
+		    en == enable && volts == mv ? "SAME" : "DIFFERENT");
+		if (en == enable && volts == mv) return;
+		rh_fpc_say_steps(&trace);
+		return;
+	}
+	/* Nothing sent (the lock was taken): the next one may do. Anything else: no more of them. */
+	if (trace.count || !returned) rh_fpc_controls[0] = rh_fpc_controls[1] = 0;
+	rh_fpc_say_steps(&trace);
+	rh_fpc_say_end("control", &trace.first);
+	rh_fpc_say_end("control", &trace.back);
+	printf("fpc: control %#x: NO READING, error=%d slot=%s, %u more may come\n", address, error,
+	    returned ? "returned" : "QUARANTINED", rh_fpc_controls[0] + rh_fpc_controls[1]);
+}
+
+int
+umi_rpmh_fpc_vote(bool *restored)
+{
+	struct rh_fpc_trace trace = {0};
+	uint32_t en = ~0u, mv = ~0u;
+
+	*restored = true;
+	if (!ml_get_interrupts_enabled() || !rh_take()) {
+		printf("fpc: vote stopped at start: interrupts off or the votes' lock taken\n");
+		return EBUSY;
+	}
+	int error = rh_fpc_open(&trace, "vote");
+	if (!error) {
+		error = rh_fpc_look(&trace, &en, &mv);
+		*restored = rh_fpc_give_back(&trace, true);
+		if (!*restored && !error) error = EIO;
+	}
+	if (!error) {
+		rh_fpc_controls[0] = 4;         /* (a camera's rails as it is closed) */
+		rh_fpc_controls[1] = 10;        /* (Wi-Fi's six and Bluetooth's four) */
+	}
+	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
+	rh_fpc_say_steps(&trace);
+	rh_fpc_say_end("vote", &trace.first);
+	rh_fpc_say_end("vote", &trace.back);
+	if (!error) {
+		printf("fpc: vote: ldoa13 enable=%#x voltage=%#x: %s\n", en, mv,
+		    en == 0 && (mv == 0 || mv == FPC_MV) ? "what the pulse starts from" :
+		    (en & ~FPC_ENABLE_FIELD) || (mv & ~FPC_VOLTAGE_FIELD) ? "BITS BEYOND THE FIELDS" :
+		    en ? "ALREADY VOTED ON" : "ANOTHER VOLTAGE");
+	}
+	return error;
 }
 
 int

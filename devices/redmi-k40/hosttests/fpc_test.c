@@ -28,6 +28,13 @@ PE_parse_boot_arg_str(const char *name, char *dst, int size)
 #include "bsd/dev/hakios.fpc.c"
 #undef volatile
 
+int umi_rpmh_fpc_vote(bool *restored)
+{
+	(void)restored;
+	CHECK(false, "RPMh entered by read");
+	return EBUSY;
+}
+
 int umi_rpmh_fpc_cycle(bool (*prepare)(void *), void (*pulse)(void *), void *arg, bool *restored)
 {
 	(void)prepare; (void)pulse; (void)arg; (void)restored;

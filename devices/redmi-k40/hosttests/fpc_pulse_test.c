@@ -458,6 +458,138 @@ irq_pending(void)
 	CHECK(logged("pulse stopped at first-enable: answered, but its interrupt stays pending") && logged("irq=0x12 "), "not named");
 }
 
+/* ---- fpc_diag=vote: reads, and nothing else -------------------------------------------------------- */
+
+static void
+look(const char *result)
+{
+	mode = "vote";
+	run();
+	CHECK(!maps && !pin_writes && !changes, "a look that touched a pin or a vote");
+	CHECK(logged(result), "missing: %s", result);
+}
+
+static void
+vote_clean(void)
+{
+	setup();
+	look("fpc: vote: ldoa13 enable=0 voltage=0: what the pulse starts from\n");
+	CHECK(sent == 2 && logged("1 enable read +4 0 field=0 ") && logged("2 voltage read +0 0 field=0 ") &&
+	    logged("fpc: vote ended: error=0 slot=returned\n"), "the two reads");
+}
+
+static void vote_preset(void) { setup(); voltage = 3304; look("enable=0 voltage=0xce8: what the pulse starts from"); }
+static void vote_held(void) { setup(); voltage = 3304; enabled = 1; look("enable=0x1 voltage=0xce8: ALREADY VOTED ON"); }
+static void vote_other(void) { setup(); voltage = 3008; look("enable=0 voltage=0xbc0: ANOTHER VOLTAGE"); }
+static void vote_bits(void) { setup(); wrong = 2; look("enable=0 voltage=0xffffffff: BITS BEYOND THE FIELDS"); }
+
+static void
+vote_refused(void)
+{
+	setup();
+	slot[0x18/4] = 0;
+	look("vote stopped at TCS1: not idle (status), want=0x1 got=0\n");
+	CHECK(!sent && logged("vote ended: error=16 slot=returned"), "borrowed TCS1");
+}
+
+static void
+vote_stuck(void)
+{
+	setup();
+	stuck = 2;
+	look("vote stopped at voltage: no completion");
+	CHECK(sent == 2 && !rh_free(1) && rh_free(0) && !rh_poisoned && logged("vote ended: error=60 slot=QUARANTINED") == (ETIMEDOUT == 60) &&
+	    logged("slot=QUARANTINED"), "a slot without an answer was handed back");
+}
+
+static void
+vote_twice(void)
+{
+	setup();
+	look("vote ended: error=0 slot=returned");
+	mode = "pulse";
+	run();
+	CHECK(logged("held=0 released=1 rise=1 restored=yes"), "the look left something behind");
+}
+
+/* The ordinary votes after the look: the same results as without it, each read back on TCS1. */
+static void
+controls(const char *on, const char *off)
+{
+	setup();
+	look("vote ended: error=0 slot=returned");
+	regular = true;
+	CHECK(umi_rpmh_pdphy_ldo() == 0 && rail == 0x41f00 && rail_votes[0] == 3072 && rail_votes[1] == 1, "the vote for on");
+	CHECK(umi_rpmh_camera_ldo("ldoc7", 2856, false) == 0 && rail == 0x42600 && !rail_votes[1], "the vote for off");
+	short_lines();
+	CHECK(logged(on), "missing: %s", on);
+	CHECK(logged(off), "missing: %s", off);
+	CHECK(!rh_lock && !fake_locks_held && !rh_poisoned && !changes && !pin_writes, "a control changed something");
+	CHECK(slot[0x30/4] == 8 && slot[0x34/4] == 0x40400 && slot[0x38/4] == 999, "payload leaked");
+}
+
+static void
+controls_same(void)
+{
+	controls("fpc: control 0x41f00: wrote enable=1 voltage=3072, read 0x1 0xc00: SAME\n",
+	    "fpc: control 0x42600: wrote enable=0 voltage=2856, read 0 0xb28: SAME\n");
+	CHECK(sent == 6, "reads %u", sent);
+	for (unsigned i = 0; i < 12; i++) {
+		CHECK(umi_rpmh_pdphy_ldo() == 0 && umi_rpmh_camera_ldo("ldoc7", 2856, false) == 0, "ordinary votes");
+	}
+	CHECK(sent == 2 + 2 * (10 + 4), "the controls have no end: %u reads", sent);
+}
+
+static void
+controls_late(void)
+{
+	answer = LATE;
+	controls("control 0x41f00: wrote enable=1 voltage=3072, read 0 0x1: DIFFERENT",
+	    "control 0x42600: wrote enable=0 voltage=2856, read 0xc00 0: DIFFERENT");
+	CHECK(logged("1 enable read +4 0 field=0 was=0 late=0x1 "), "the steps of a difference");
+}
+
+static void
+controls_tagged(void)
+{
+	answer = TAGGED;
+	controls("read 0x80000001 0x80000c00: DIFFERENT", "read 0x80000000 0x80000b28: DIFFERENT");
+}
+
+static void
+controls_slow_off(void)
+{
+	answer = SLOW_OFF;
+	controls("read 0x1 0xc00: SAME", "read 0x1 0xb28: DIFFERENT");
+}
+
+static void
+controls_stuck(void)
+{
+	setup();
+	look("vote ended: error=0 slot=returned");
+	regular = true;
+	stuck = 3;
+	CHECK(umi_rpmh_pdphy_ldo() == 0 && rail_votes[1] == 1, "the vote pays for its control");
+	CHECK(umi_rpmh_camera_ldo("ldoc7", 2856, true) == 0 && rail == 0x42600 && rail_votes[1] == 1, "another rail pays for it");
+	/* (TCS1 still holds the request for that rail: TCS0 is not put at stake on a rail that does not answer) */
+	CHECK(umi_rpmh_pdphy_ldo() == EBUSY && !rh_poisoned, "a second request to a rail that does not answer");
+	CHECK(sent == 3 && logged("control 0x41f00: NO READING") && logged("slot=QUARANTINED, 0 more may come") &&
+	    log_count("NO READING") == 1 && !rh_poisoned && rh_free(0) && !rh_free(1), "another read after one without an answer");
+}
+
+static void
+controls_busy(void)
+{
+	setup();
+	look("vote ended: error=0 slot=returned");
+	regular = true;
+	slot[0x18/4] = 0;
+	CHECK(umi_rpmh_pdphy_ldo() == 0 && sent == 2 && logged("slot=returned, 13 more may come"), "a slot in use was taken");
+	slot[0x18/4] = 1;
+	CHECK(umi_rpmh_pdphy_ldo() == 0 && sent == 4 && logged("read 0x1 0xc00: SAME"), "no reading once it is free");
+}
+
 static void
 pin_failure(void)
 {
@@ -495,5 +627,9 @@ static const struct fake_scenario cases[] = {
 	TEST(disable_lost), TEST(restore_lost), TEST(busy_lock), TEST(late_busy), TEST(pin_failure), TEST(ordinary),
 	TEST(enable_only), TEST(leftover), TEST(late_replies), TEST(late_replies_preset), TEST(tagged_replies), TEST(slow_off),
 	TEST(no_zero), TEST(irq_pending),
+	TEST(vote_clean), TEST(vote_preset), TEST(vote_held), TEST(vote_other), TEST(vote_bits), TEST(vote_refused),
+	TEST(vote_stuck), TEST(vote_twice),
+	TEST(controls_same), TEST(controls_late), TEST(controls_tagged), TEST(controls_slow_off), TEST(controls_stuck),
+	TEST(controls_busy),
 };
 FAKE_MAIN(cases)

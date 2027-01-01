@@ -122,14 +122,35 @@ own event, or for N ms at most, and wakes at once when work arrives.
 
 ## Side sensor diagnostics
 
-Off by default. On alioth only, `fpc_diag=read` logs the initial GPIO23 and GPIO24 configurations, input
-levels and output latches once. Check that result before considering `fpc_diag=pulse` in a separate RAM boot.
+Off by default, alioth only, each word in a RAM boot of its own, in this order.
+
+`fpc_diag=read` logs the initial GPIO23 and GPIO24 configurations, input levels and output latches once.
+
+`fpc_diag=vote` touches no pin and votes for nothing. It asks RPMh what it holds of the application
+processors' own request for L13A (not the rail's voltage, and not what other processors ask for), then reads
+back up to fourteen votes that the Wi-Fi, Bluetooth and camera drivers cast in that boot anyway: start with
+`wifi=1 umi_bt=1 cam=5`, and open and close Camera once for the votes that switch a rail off.
+
+| Line | Meaning |
+|---|---|
+| `fpc: vote: ldoa13 enable=0 voltage=0: what the pulse starts from` | L13A is free, nobody here has asked for it since the start (`voltage=0xce8`: a request for 3304 mV is left over) |
+| `... ALREADY VOTED ON`, `... ANOTHER VOLTAGE` | somebody asks for it already: no pulse |
+| `... BITS BEYOND THE FIELDS`, `fpc: control ... DIFFERENT` | a read does not return the vote as it was written. The numbered lines above it show the whole word, the defined field, and the reply register before the request (`was`) and after the clean-up (`late`): no pulse until the comparison is understood |
+| `fpc: control ... SAME` | what was written, off or on, is what is read |
+| `fpc: vote stopped at STEP: REASON`, `fpc: control ... NO READING` | the step that ended it, with the value wanted and the one found |
+| `fpc: vote ended: error=0 slot=returned` | the end of the first two reads. `QUARANTINED`: the command slot stays out of use for this boot |
+
+`fpc_diag=pulse` only after a `vote` round that said `ldoa13 enable=0 voltage=0` and `SAME` on every control line,
+one with `enable=0` among them.
 
 The pulse option requires idle pins and a disabled application processor vote for L13A. It requests 3304 mV,
 checks that vote and samples GPIO23 while GPIO24 holds reset low and again after release. `rise=1` means
 the samples were 0 then 1. The probe reasserts reset, restores its votes and pins and checks the result.
-`RESTORE UNCONFIRMED` means stop testing. A vote or a command slot may still be held.
-Tested on a host model only. No sensor commands are sent.
+`fpc: pulse stopped at ...` and `fpc: pins stopped at ...` name the step that ended the way in, `fpc: undo
+stopped at ...` the one that could not be taken back, and `the reset was worked` or `left low` says whether there was a pulse.
+`RESTORE UNCONFIRMED` means stop testing. A vote or a command slot may still be held, until the phone restarts.
+On the phone once (2027-01-01): `RESTORE UNCONFIRMED`, from a build that did not say where. `vote` and these
+lines are tested on a host model only. No sensor commands are sent.
 
 ## Sound
 

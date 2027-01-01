@@ -249,6 +249,7 @@ m fpc_pulse_test $F 'if (!idle) goto out;' '' 'the pulse goes on with pins in us
 m fpc_pulse_test $F 'if (!fpc_idle(test->irq, &irq, false)) return' 'if (false) return' 'GPIO23 not looked at again before the first write'
 m fpc_pulse_test $F 'if (!pins_restored || !power_restored) {' 'if (!pins_restored) {' 'a rise called after an unconfirmed undo'
 m fpc_pulse_test $F 'return fpc_stop(test, step, want, got);' 'return false;' 'the pin that stopped the pulse not named'
+m fpc_pulse_test $F 'if (strcmp(mode, "vote") == 0) {' 'if (false) {' 'fpc_diag=vote goes to the pins'
 F=bsd/dev/umi_rpmh.c
 m fpc_pulse_test $F 'if (!error && en != 0)' 'if (false)' 'an inherited enable reclaimed'
 m fpc_pulse_test $F 'FPC_MV 3304u' 'FPC_MV 3008u' 'wrong board voltage'
@@ -264,3 +265,8 @@ m fpc_pulse_test $F 'if (!restored) rh_slot1_quarantined = true;' '' 'TCS1 hande
 m fpc_pulse_test $F '!rh_sync(FPC_SLOT + RH_DATA, trace->data)' 'false' 'the borrowed slot keeps our data'
 m fpc_pulse_test $F 'if (!end->phase) *end' '*end' 'the last reason reported, not the first'
 m fpc_pulse_test $F 'if (probe) probe->late = rh_read(rh_tcs, b + RH_REPLY);' '' 'a reply after its completion not shown'
+m fpc_pulse_test $F 'rh_fpc_command(trace, &trace->first, "voltage", FPC_VOLTAGE, 0, mv)' \
+	'rh_fpc_set(trace, &trace->first, "voltage", FPC_VOLTAGE, FPC_MV)' 'fpc_diag=vote votes'
+m fpc_pulse_test $F 'if (!rh_fpc_controls[enable] || ' 'if (' 'votes read back without fpc_diag=vote, and for ever'
+m fpc_pulse_test $F 'if (trace.count || !returned) rh_fpc_controls[0]' 'if (false) rh_fpc_controls[0]' 'reading on after one without an answer'
+m fpc_pulse_test $F 'en == enable && volts == mv ? "SAME"' 'true ? "SAME"' 'a difference called the same'

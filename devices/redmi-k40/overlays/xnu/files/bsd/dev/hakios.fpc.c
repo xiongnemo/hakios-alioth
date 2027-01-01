@@ -8,6 +8,10 @@
  * the south, with a 4 KiB stride. Only CFG and IN_OUT are sampled in read
  * mode.
  *
+ * fpc_diag=vote maps neither pin and votes for nothing. It reads what RPMh
+ * holds of the application processors' request for L13A, and reads back a
+ * few votes that the radios and the cameras cast anyway (umi_rpmh.c).
+ *
  * fpc_diag=pulse separately checks the interrupt configuration and
  * tests the IRQ level with and without reset, borrowing only the AP vote.
  *
@@ -22,6 +26,7 @@
 #include <sys/systm.h>
 #include <vm/memory_types.h>
 
+extern int umi_rpmh_fpc_vote(bool *restored);
 extern int umi_rpmh_fpc_cycle(bool (*prepare)(void *), void (*pulse)(void *), void *arg, bool *restored);
 extern void hakios_tl(const char *, ...) __printflike(1, 2);
 extern vm_offset_t io_map(vm_map_offset_t, vm_size_t, unsigned int, vm_prot_t, bool);
@@ -250,11 +255,17 @@ hakios_fpc_init(void)
 	struct fpc_pin irq, reset;
 
 	if (!PE_parse_boot_arg_str("fpc_diag", mode, sizeof(mode)) ||
-	    (strcmp(mode, "read") != 0 && strcmp(mode, "pulse") != 0)) {
+	    (strcmp(mode, "read") != 0 && strcmp(mode, "vote") != 0 && strcmp(mode, "pulse") != 0)) {
 		return;
 	}
 	if (!hakios_board_is_alioth() || PAGE_SIZE != 0x4000) {
 		hakios_tl("fpc: skipped on this board\n");
+		return;
+	}
+	if (strcmp(mode, "vote") == 0) {
+		bool returned = false;
+		int error = umi_rpmh_fpc_vote(&returned);
+		hakios_tl("fpc: vote ended: error=%d slot=%s\n", error, returned ? "returned" : "QUARANTINED");
 		return;
 	}
 	if (strcmp(mode, "pulse") == 0) {
