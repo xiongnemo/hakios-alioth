@@ -229,3 +229,13 @@ m lowbatt_test $F 'lowbatt_force_s = value;' '' \
 	'lowbatt_force_s= ignored'
 m lowbatt_test $F $'\thakios_var_save_on_return();' '' \
 	'the way out forced without the data volume synced'
+
+F=bsd/dev/hakios.fpc.c
+m fpc_test $F 'char mode[8];' 'return; char mode[8];' 'no GPIO diagnostics as before'
+m fpc_test $F 'strcmp(mode, "read") != 0' 'false' 'other arguments enable the read'
+m fpc_test $F 'if (!hakios_board_is_alioth())' 'if (false)' 'no board guard'
+m fpc_test $F '0x0f917000UL' '0x0f517000UL' 'IRQ in the wrong tile'
+m fpc_test $F 'regs[1]' 'regs[0]' 'CFG reported as the level'
+m fpc_test $F 'VM_PROT_READ, true' 'VM_PROT_READ | 2, true' 'writable mapping'
+m fpc_test $F 'ml_io_unmap(page, PAGE_SIZE);' '' 'temporary mapping leaked'
+m fpc_test $F 'pin->io != ~0u' 'true' 'an unavailable input reported high'

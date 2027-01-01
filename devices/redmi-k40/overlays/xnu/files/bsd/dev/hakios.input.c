@@ -772,6 +772,7 @@ hakios_screen_init(void)
 extern void umi_touch_init(void);
 extern void umi_keys_init(void);
 extern void hakios_prof_init(void);
+extern void hakios_fpc_init(void);
 
 void
 hakios_input_init(void)
@@ -807,6 +808,7 @@ hakios_input_init(void)
 	hakios_virtio_input_init();
 	umi_touch_init();
 	umi_keys_init();
+	hakios_fpc_init();      /* fpc_diag=read: snapshot GPIO23 and GPIO24 once */
 	hakios_goodix_init();
 	hakios_buttons_init();
 	hakios_battery_init();
