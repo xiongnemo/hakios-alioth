@@ -423,6 +423,26 @@ opaque_layer1_alone(void)
 	free(l1.pixels);
 }
 
+/* A frame that shows nothing is black, whichever way iOS says so; the old rule knew one of them (issue 20). */
+static void
+a_frame_without_layers_is_black(void)
+{
+	/* (layer 0 set to none: both rules) */
+	CHECK(fb_starts_black(false, 1, 0, 0) && fb_starts_black(true, 1, 0, 0), "layer 0 set to none");
+	/* (the layers cleared, none set, as iOS goes dark) */
+	CHECK(!fb_starts_black(false, 0, 0, 0), "the old rule knows this one already");
+	CHECK(fb_starts_black(true, 0, 0, 0), "the layers cleared");
+	/* (layer 1 alone set to none) */
+	CHECK(fb_starts_black(true, 2, 0, 0), "layer 1 set to none, no other there");
+	/* (a surface named that is gone: nothing can be drawn) */
+	CHECK(!fb_starts_black(false, 1, 1, 0) && fb_starts_black(true, 1, 1, 0), "the surface is gone");
+	/* (a layer there is drawn as ever, and nothing wiped first) */
+	for (uint32_t there = 1; there < 16; there++) {
+		CHECK(!fb_starts_black(true, there, there, there) && !fb_starts_black(false, there, there, there), "layers %#x wiped", there);
+	}
+	CHECK(!fb_starts_black(true, 0, 1, 1), "a layer kept from the swap before");
+}
+
 static const struct fake_scenario scenarios[] = {
 	{ "scan_rows_as_counted", scan_rows_as_counted },
 	{ "reach_as_counted", reach_as_counted },
@@ -432,5 +452,6 @@ static const struct fake_scenario scenarios[] = {
 	{ "empty_layer1_is_layer0", empty_layer1_is_layer0 },
 	{ "speck_in_the_next_row_counts", speck_in_the_next_row_counts },
 	{ "opaque_layer1_alone", opaque_layer1_alone },
+	{ "a_frame_without_layers_is_black", a_frame_without_layers_is_black },
 };
 FAKE_MAIN(scenarios)
