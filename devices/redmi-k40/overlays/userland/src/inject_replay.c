@@ -1,5 +1,5 @@
 /*
- * replay_display=1, 20F66. Limit the virtual display at its source. Keep the
+ * replay_display (on by default since 2027-01-02, =0: off), 20F66. Limit the virtual display at its source. Keep the
  * system clone, security policy, IOSurface handoff, encoder and stop path.
  * No panel readback, no extra image or rescale on the CPU. Only the system's
  * request can create a controller. Smaller or slower requests stay that way.
@@ -97,8 +97,10 @@ static void
 replay_init(void)
 {
 	const char *name = getprogname();
+	/* The three observers look at the system's counters once a second and say them, and do nothing else: asked for by replay_trace=1. */
+	const bool watch = avc_boot_word(" replay_trace=1");
 	if (name && !strcmp(name, "replayd")) {
-		begin_observation(1, 0);
+		if (watch) begin_observation(1, 0);
 		if (avc_wanted()) {
 			avc_register();
 		}
@@ -107,7 +109,7 @@ replay_init(void)
 			_dyld_register_func_for_add_image(replay_install);
 		}
 	}
-	if (name && (!strcmp(name, "mediaserverd") || !strcmp(name, "backboardd"))) {
+	if (watch && name && (!strcmp(name, "mediaserverd") || !strcmp(name, "backboardd"))) {
 		begin_observation(0, !strcmp(name, "mediaserverd"));
 	}
 }

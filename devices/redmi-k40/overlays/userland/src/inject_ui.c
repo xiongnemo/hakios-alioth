@@ -3505,7 +3505,7 @@ sms_line_probe(void)
 }
 
 /*
- * (2027-01-02) avc_sw=1: an application that writes a movie asks the VideoToolbox of its own process whether there is an encoder
+ * (2027-01-02) avc_sw: an application that writes a movie asks the VideoToolbox of its own process whether there is an encoder
  * (src/avc_register.h). So it is made known there, once that framework is in the process, and off the thread that loads it.
  */
 static void

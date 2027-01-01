@@ -3004,7 +3004,7 @@ hakios_init(void)
 		}
 		opengl_es();
 		window_server_fixes();
-		if (boot_word(arguments, "replay_display=1")) rp_install(length);
+		if (!boot_word(arguments, "replay_display=0")) rp_install(length);
 		if (!boot_word(arguments, "slpi=0") || strstr(arguments, "cblog=1") != NULL) {
 			cb_log_on(strstr(arguments, "cblog=1") != NULL);
 		}

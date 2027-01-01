@@ -1646,7 +1646,7 @@ replay_display(const char *arg, const char *path, int room)
 	char stock[1024], marked[1024], current[1024];
 	struct stat st;
 	const char *temp, *text;
-	int want = arg && strcmp(arg, "1") == 0;
+	int want = arg == NULL || strcmp(arg, "1") == 0;        /* (on by default since 2027-01-02; replay_display=0: none) */
 	int old, fd, ok;
 	ssize_t n, off, on;
 

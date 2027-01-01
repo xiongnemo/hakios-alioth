@@ -20,15 +20,20 @@
 #include <string.h>
 #include <sys/sysctl.h>
 
-/* Boot-arg avc_sw=1, or replay_display=1, which cannot do without it; avc_sw=0 is neither. */
 static bool
-avc_wanted(void)
+avc_boot_word(const char *word)
 {
 	char args[2048] = " ";
 	size_t bytes = sizeof(args) - 2;
 
-	return sysctlbyname("kern.bootargs", args + 1, &bytes, NULL, 0) == 0 && strstr(args, " avc_sw=0") == NULL &&
-	    (strstr(args, " avc_sw=1") != NULL || strstr(args, " replay_display=1") != NULL);
+	return sysctlbyname("kern.bootargs", args + 1, &bytes, NULL, 0) == 0 && strstr(args, word) != NULL;
+}
+
+/* On by default since 2027-01-02, when the first recording was saved and seen in Photos. Boot-arg avc_sw=0: none of it. */
+static bool
+avc_wanted(void)
+{
+	return !avc_boot_word(" avc_sw=0");
 }
 
 static int

@@ -140,14 +140,14 @@ with tempfile.TemporaryDirectory() as tmp:
     run('1', before)  # missing library
     lib.touch()
     orig = dest.stat().st_ino
-    for a in ('', '0', '10', 'true'):
+    for a in ('0', '10', 'true'):
         run(a, before)
     assert dest.stat().st_ino == orig
-    run('1', after, True, kept=False)
+    run('', after, True, kept=False)  # the default
     first = dest.stat().st_ino
     run('1', after, True)
     assert dest.stat().st_ino == first
-    run('', before)
+    run('0', before)
     run('1', before, True, fail=True)  # failed kernel configuration rolls back
     conf.write_text('base' + 'a' * 4088)
     run('1', before)
