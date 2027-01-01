@@ -46,6 +46,9 @@ const char *air_metallib_type_name(int type);
 
 /* -- what the translated shader expects of the runtime ---------------------- */
 
+/* Gallium storage images retain 16 slots even with wider compute views. */
+#define AIR_MAX_IMAGES 16
+
 enum air_resource_kind {
    AIR_RESOURCE_CONSTANT_BUFFER,    /* UBO at .index */
    AIR_RESOURCE_DEVICE_BUFFER,      /* SSBO at .index */
