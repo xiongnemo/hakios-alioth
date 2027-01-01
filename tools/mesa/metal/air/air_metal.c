@@ -593,6 +593,8 @@ struct rwa_compute {
    unsigned next_state;           /* the entry made next once all are taken */
 };
 
+static void isam_stage_log(const struct air_shader_info *info);   /* (metal_isam_ssbo=1; beside console_line) */
+
 /* The argument-buffer recorder, whose own block is further down beside the encode calls
  * but which the three destroy functions above it have to reach: a resource destroyed
  * after it was encoded has to be scrubbed out of the records that name it.
@@ -1715,55 +1717,25 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen, bool base_grou
    air_finalize_for_gallium(nir, screen->caps.fs_position_is_sysval, base_group);
 }
 
-/* The descriptor has dword granularity. Reserve a constant binding only
- * for a stage that needs sub-dword addressing. Include narrow members of
- * otherwise dword-aligned structs, without relaxing those structs' own
- * offset validation. Native uint/float-only shaders keep their old NIR.
- * This operates on the pipeline's private translation after both caches.
- */
+/* A constant binding for the low bits of the offsets of buffers declared with bytes or halves (air_ssbo_bytes.h), in a
+ * stage that has one: every other device buffer is bound at a multiple of a word (buffer_offset_ok). On the pipeline's
+ * private translation, after both caches. */
 static bool
 prepare_ssbo_bytes(struct rwa_device *device, nir_shader *nir, const struct air_shader_info *info,
                    struct air_ssbo_bytes *layout, char *why, size_t why_size)
 {
    *layout = (struct air_ssbo_bytes){ 0 };
-   uint32_t used = 0, device_mask = 0;
+   uint32_t used = 0, slots = 0;
    for (unsigned i = 0; i < info->num_resources; i++) {
       const struct air_resource *r = &info->resources[i];
       if (r->index >= 32 || (r->unused && r->argbuf_set == ~0u))
          continue;
-      uint32_t bit = 1u << r->index;
       if (r->kind == AIR_RESOURCE_CONSTANT_BUFFER)
-         used |= bit;
-      if (r->kind != AIR_RESOURCE_DEVICE_BUFFER)
-         continue;
-      device_mask |= bit;
-      if (r->type_align == 1)
-         layout->byte_mask |= bit;
-      else if (r->type_align == 2)
-         layout->half_mask |= bit;
+         used |= 1u << r->index;
+      else if (r->kind == AIR_RESOURCE_DEVICE_BUFFER && (r->type_align == 1 || r->type_align == 2))
+         slots |= 1u << r->index;
    }
-   if (!device_mask)
-      return true;
-
-   nir_foreach_function_impl(impl, nir) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            bool store = intr->intrinsic == nir_intrinsic_store_ssbo;
-            if (!store && intr->intrinsic != nir_intrinsic_load_ssbo)
-               continue;
-            unsigned bits = store ? intr->src[0].ssa->bit_size : intr->def.bit_size;
-            if (bits >= 32 && nir_intrinsic_align(intr) >= 4)
-               continue;
-            unsigned slot = nir_src_as_uint(intr->src[store ? 1 : 0]);
-            if (slot < 32 && (device_mask & (1u << slot)) && !(layout->half_mask & (1u << slot)))
-               layout->byte_mask |= 1u << slot;
-         }
-      }
-   }
-   if (!(layout->byte_mask | layout->half_mask))
+   if (!slots)
       return true;
 
    /* Preserve the software renderer's separate constant data. FD650
@@ -1772,11 +1744,12 @@ prepare_ssbo_bytes(struct rwa_device *device, nir_shader *nir, const struct air_
                     RWA_LP_CONSTANT_UBOS - !!nir->constant_data_size : RWA_SW_CONSTANT_UBO;
    uint32_t free_slots = BITFIELD_MASK(limit) & ~used;
    if (!free_slots) {
-      say(why, why_size, "no free constant buffer for device byte ranges");
+      say(why, why_size, "no free constant buffer for the offsets of device buffers of bytes");
       return false;
    }
    layout->ubo = __builtin_ctz(free_slots);
-   air_lower_ssbo_bytes(nir, layout->ubo, layout->byte_mask, layout->half_mask);
+   if (air_lower_ssbo_bytes(nir, layout->ubo, slots))
+      layout->slots = slots;
    return true;
 }
 
@@ -5339,6 +5312,7 @@ compute_create(struct rwa_device *device, const void *bitcode, size_t size,
 
    if (!prepare_ssbo_bytes(device, compute->nir, &compute->info, &compute->ssbo_bytes, why, why_size))
       goto fail;
+   isam_stage_log(&compute->info);
    if (info)
       *info = compute->caps;
    return compute;
@@ -6184,7 +6158,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
     */
    struct pipe_shader_buffer sb[PIPE_MAX_SHADER_BUFFERS] = { 0 };
    unsigned num_ssbo = 0, writable = 0;
-   const uint32_t byte_slots = layout->byte_mask | layout->half_mask;
+   const uint32_t byte_slots = layout->slots;
    uint32_t *words = device->ssbo_words[k >= 0 ? k : 2];
    if (byte_slots)
       memset(words, 0, sizeof(device->ssbo_words[0]));
@@ -6256,21 +6230,14 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
             return -1;
          }
          sb[r->index].buffer = b->res;
-         if (byte_slots & (1u << r->index)) {
-            /* Round only the descriptor. The constant block retains the
-             * true start and end of this binding, including an empty one. */
-            size_t end = (b->size + 3) & ~(size_t)3;
-            if (end > b->res->width0 || boffset > b->size) {
-               say(why, why_size, "%s buffer %u lacks space for the last device dword", name, r->index);
-               return -1;
-            }
-            sb[r->index].buffer_offset = (unsigned)boffset & ~3u;
-            sb[r->index].buffer_size = end - sb[r->index].buffer_offset;
-            air_set_ssbo_bytes(words, r->index, boffset, b->size - boffset);
-         } else {
-            sb[r->index].buffer_offset = (unsigned)boffset;
-            sb[r->index].buffer_size = b->size - MIN2(b->size, boffset);
-         }
+         /* The descriptor counts whole words from a word: the one the binding begins in, whose low bits the shader
+          * adds (air_ssbo_bytes.h), to the one the buffer ends in, which rwa_buffer_create made room for. The last
+          * ushort of 510 bytes is in a word a count rounded down leaves out. */
+         size_t end = MIN2((b->size + 3) & ~(size_t)3, (size_t)b->res->width0);
+         sb[r->index].buffer_offset = (unsigned)boffset & ~3u;
+         sb[r->index].buffer_size = end - MIN2(end, sb[r->index].buffer_offset);
+         if (byte_slots & (1u << r->index))
+            air_set_ssbo_bytes(words, r->index, boffset);
          num_ssbo = MAX2(num_ssbo, r->index + 1);
          if (r->write)
             writable |= 1u << r->index;
@@ -6513,7 +6480,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
 
    if (byte_slots) {
       /* The descriptor can be unchanged when only the low bits moved.
-       * Always bind the 144 bytes of driver constants, never a copy of
+       * Always bind the 16 bytes of driver constants, never a copy of
        * the application's device buffer. */
       struct pipe_constant_buffer cb = {
          .user_buffer = words, .buffer_size = sizeof(device->ssbo_words[0]),
@@ -9349,6 +9316,8 @@ translate_disk(struct rwa_device *device, void *mem_ctx, const void *bitcode, si
          _mesa_sha1_update(&sha, "split-locals", 12);
       if (air_fp_contract_enabled())     /* (2026-12-22, metal_fp_contract=1: the same) */
          _mesa_sha1_update(&sha, "fp-contract", 11);
+      if (air_isam_ssbo_enabled())       /* (metal_isam_ssbo=1: the same) */
+         _mesa_sha1_update(&sha, "isam-ssbo", 9);
       if (air_simd32_width()) {          /* (W10 P3.5, metal_simd32=1: the same, with the cluster's width) */
          char k[16];
          _mesa_sha1_update(&sha, k, (size_t)snprintf(k, sizeof(k), "simd32-%u", air_simd32_width()));
@@ -9673,6 +9642,18 @@ simd32_stage_log(const struct air_shader_info *info)
          fprintf(stderr, "hakiosmetal: %s: %s\n", info->entry_point ? info->entry_point : "a shader", info->notes[i]);
 }
 
+/* boot-arg metal_isam_ssbo=1: the first shaders of a process that read device buffers through the texture cache, each
+ * in a line on the console (air_to_nir.c sample_read_only_buffers's note, which the translation caches keep too) */
+static void
+isam_stage_log(const struct air_shader_info *info)
+{
+   static unsigned said;
+   for (unsigned i = 0; air_isam_ssbo_enabled() && i < info->num_notes; i++)
+      if (info->notes[i] && !strncmp(info->notes[i], "metal_isam_ssbo=1", 17) &&
+          __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 16)
+         console_line("%s: %s\n", info->entry_point ? info->entry_point : "a shader", info->notes[i]);
+}
+
 /* (the K40's, 11-17) one stage module of a render pipeline, counted once (rwa_device.seen_*); nothing for a stage
  * with no module */
 static void
@@ -9920,6 +9901,7 @@ render_create(struct rwa_device *device,
          goto fail;
       }
       simd32_stage_log(&render->finfo);
+      isam_stage_log(&render->finfo);
    }
    if (render->finfo.stage != MESA_SHADER_FRAGMENT) {
       say(why, why_size, "%s is a %s shader, and this makes render pipelines with a "
@@ -9975,6 +9957,7 @@ render_create(struct rwa_device *device,
          goto fail;
       }
       simd32_stage_log(&render->vinfo);
+      isam_stage_log(&render->vinfo);
       if (render->vinfo.stage != MESA_SHADER_VERTEX) {
          say(why, why_size, "%s is a %s shader, and the vertex stage of a render pipeline "
                             "takes a vertex function",

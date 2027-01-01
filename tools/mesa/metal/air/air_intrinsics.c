@@ -1392,9 +1392,9 @@ barrier_op(struct air_ctx *c, const struct air_inst *in, mesa_scope scope)
     * takes the same arguments and is the same barrier over the SIMD group
     * (Core Image's stdlib: simdgroup.barrier(2, 1)).
     */
-   uint64_t flags = 2;
-   if (in->num_operands > 1)
-      air_const_uint(in->operands[1], &flags); /* left alone when not readable */
+   uint64_t flags = 2;   /* left alone when not readable */
+   if (in->num_operands <= 1 || !air_const_uint(in->operands[1], &flags) || (flags & ~15ull))
+      c->ordered_ssbo = true;
 
    nir_variable_mode modes = 0;
    if (flags & 1)
@@ -3290,8 +3290,10 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return barrier_op(c, in, SCOPE_WORKGROUP);
    if (n.num >= 2 && !strcmp(n.part[0], "simdgroup") && !strcmp(n.part[1], "barrier"))
       return barrier_op(c, in, SCOPE_SUBGROUP);
-   if (!strcmp(n.part[0], "atomic"))
+   if (!strcmp(n.part[0], "atomic")) {
+      c->ordered_ssbo = true;   /* a fence too, and an atomic load may end as a plain load_ssbo */
       return atomic_op(c, in, &n);
+   }
    if (!strcmp(n.part[0], "discard_fragment"))
       return discard_op(c, in);
    /* (W10 P3.3) simdgroup_matrix, simdgroup_async_copy and its events */

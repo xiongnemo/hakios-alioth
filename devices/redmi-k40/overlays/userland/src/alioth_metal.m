@@ -4000,6 +4000,18 @@ mesa_available(void)
 		if (bootarg_off(args, "metal_compute_views")) {
 			setenv("HAKIOS_METAL_COMPUTE_VIEWS", "0", 0);
 		}
+		/* metal_isam_ssbo=1: a 16- or 32-bit load from a `device const` buffer goes through the texture cache (ir3's
+		 * isam), not past it (ldib), in a stage that writes no device buffer (air_to_nir.c sample_read_only_buffers)
+		 * and is not the worse for it (tools/mesa/metal/ir3-without-isam.patch), and freedreno flushes and invalidates
+		 * that cache before the next such stage of a batch when a shader of the batch wrote memory
+		 * (fd6-write-before-isam.patch). HAKIOS_METAL_ISAM_SSBO for both, read at the first translation and the first
+		 * draw or dispatch, after this. Part of the translation cache's key. Off by default: made for scattered reads
+		 * of large tables (System Check's metal.read.price) */
+		if ((at = strstr(args, "metal_isam_ssbo=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_METAL_ISAM_SSBO") == NULL) {
+			setenv("HAKIOS_METAL_ISAM_SSBO", "1", 0);
+			rw_print("metal_isam_ssbo=1: loads from read-only device buffers may go through the texture cache\n");
+		}
 		/* Restore the former 64-byte check on FD650 device buffer offsets. */
 		if (bootarg_off(args, "metal_ssbo_dword")) {
 			setenv("HAKIOS_METAL_SSBO_DWORD", "0", 0);

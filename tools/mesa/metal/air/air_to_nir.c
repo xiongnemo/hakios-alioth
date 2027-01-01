@@ -3277,7 +3277,15 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       struct air_ptr p = { .binding = index, .pointee = t->elem };
       enum air_resource_kind rk;
       switch (as) {
-      case 1: p.class = AIR_PTR_SSBO; rk = AIR_RESOURCE_DEVICE_BUFFER; break;
+      case 1:
+         p.class = AIR_PTR_SSBO;
+         rk = AIR_RESOURCE_DEVICE_BUFFER;
+         if (!absent && li >= 0 && md_op_global(c->m, node, (unsigned)li + 1) >= 0)
+            c->computed_ssbo = true;
+         else if (!absent && read && !write && index < 32 && md_key(node, "air.coherent") < 0 &&
+                  md_key(node, "air.volatile") < 0)
+            c->direct_reads |= 1u << index;
+         break;
       case 2: p.class = AIR_PTR_UBO; rk = AIR_RESOURCE_CONSTANT_BUFFER; break;
       case 3:
          p.class = AIR_PTR_SHARED;
@@ -4894,6 +4902,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       return true;
    }
    case AIR_OP_LOAD: {
+      if (in->is_volatile)
+         c->ordered_ssbo = true;
       /* (2026-12-14, S2.5) a pointer a module constant holds, with a pipeline's own constants: pointer_in_constant */
       if (c->options && c->options->specialize && in->base.type && in->base.type->kind == AIR_TYPE_POINTER) {
          const struct air_value *held = pointer_in_constant(c, in->operands[0]);
@@ -6923,6 +6933,105 @@ air_translation_times(uint64_t out[4])
       out[i] = __atomic_exchange_n(&air_times[i], 0, __ATOMIC_RELAXED);
 }
 
+/* -- device buffers through the texture cache ----------------------------- */
+
+bool
+air_isam_ssbo_enabled(void)
+{
+   static int on = -1;
+
+   if (on < 0) {
+      const char *e = getenv("HAKIOS_METAL_ISAM_SSBO");
+      on = e && e[0] == '1';
+   }
+   return on;
+}
+
+/*
+ * (metal_isam_ssbo=1) ir3 reads an SSBO with ldib, which goes past the texture cache, unless the load may be moved
+ * freely (ACCESS_CAN_REORDER): then it is an isam from the same descriptor (ir3_compiler_nir.c emit_intrinsic_load_ssbo;
+ * freedreno's a6xx shader buffers are bindless, so the isam takes no texture or sampler slot). A scattered read of a
+ * `device const` table costs several times less that way. The rules are the iOS 27 port's.
+ *
+ * `device const T *` says only that nothing is written through that argument. Another argument, or an image, may name
+ * the same memory, and Metal's buffer indices say nothing of it. So the whole stage has to be free of anything that
+ * writes a device buffer or orders accesses to one; and every device buffer has to be an argument of its own with an
+ * index of its own, not a member of an argument buffer or an index the function constants compute. An image the stage
+ * writes may be the same memory too, which a barrier makes visible to the loads after it: with both, nothing is marked.
+ *
+ * Only 16- and 32-bit loads: a byte keeps its ldib, as isam has no 8-bit read. The descriptor holds 32-bit words either
+ * way; ir3 makes the word load and takes the half out of it, and keeps these flags. And only loads of one or two
+ * components: the A650's isam reads one word (it has no isam.v), so a float4 is one ldib but four isam, with a
+ * coordinate pair each. ir3 then keeps the variant without isam where the other one still costs registers
+ * (tools/mesa/metal/ir3-without-isam.patch).
+ */
+static void
+sample_read_only_buffers(struct air_ctx *c)
+{
+   const struct air_shader_info *si = c->info;
+   nir_shader *s = c->nir;
+
+   if (!air_isam_ssbo_enabled() || !c->direct_reads || c->ordered_ssbo || c->computed_ssbo || si->fbfetch_targets ||
+       (s->info.stage != MESA_SHADER_COMPUTE && s->info.stage != MESA_SHADER_VERTEX &&
+        s->info.stage != MESA_SHADER_FRAGMENT))
+      return;
+
+   bool image_written = false;
+   uint32_t seen = 0;
+   for (unsigned i = 0; i < si->num_resources; i++) {
+      const struct air_resource *r = &si->resources[i];
+      if (r->kind == AIR_RESOURCE_IMAGE && r->write)
+         image_written = true;
+      if (r->kind != AIR_RESOURCE_DEVICE_BUFFER)
+         continue;
+      if (!r->read || r->write || r->argbuf_set != ~0u || r->raster_order_group >= 0 || r->index >= 32 ||
+          (seen & (1u << r->index)))
+         return;
+      seen |= 1u << r->index;
+   }
+
+   /* what the code does, whatever the declarations say -- all of it before the first load is marked */
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic == nir_intrinsic_store_ssbo || in->intrinsic == nir_intrinsic_ssbo_atomic ||
+                in->intrinsic == nir_intrinsic_ssbo_atomic_swap)
+               return;
+            if (image_written && in->intrinsic == nir_intrinsic_barrier &&
+                (nir_intrinsic_memory_modes(in) & (nir_var_mem_ssbo | nir_var_mem_global | nir_var_image)))
+               return;
+         }
+      }
+   }
+
+   unsigned loads = 0;
+   uint32_t buffers = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *ld = nir_instr_as_intrinsic(instr);
+            if (ld->intrinsic != nir_intrinsic_load_ssbo || (ld->def.bit_size != 32 && ld->def.bit_size != 16) ||
+                ld->def.num_components > 2 || !nir_src_is_const(ld->src[0]) ||
+                (nir_intrinsic_access(ld) & (ACCESS_VOLATILE | ACCESS_COHERENT)))
+               continue;
+            unsigned slot = nir_src_as_uint(ld->src[0]);
+            if (slot >= 32 || !(c->direct_reads & seen & (1u << slot)))
+               continue;
+            nir_intrinsic_set_access(ld, nir_intrinsic_access(ld) | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+            loads++;
+            buffers |= 1u << slot;
+         }
+      }
+   }
+   if (loads)
+      air_note(c, "metal_isam_ssbo=1: %u loads may go through the texture cache, device buffers 0x%x", loads, buffers);
+}
+
 /* -- the entry point ---------------------------------------------------- */
 
 nir_shader *
@@ -7279,6 +7388,7 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
          c.nir->scratch_size = 0;
    }
 
+   sample_read_only_buffers(&c);
    nir_index_ssa_defs(nir_shader_get_entrypoint(c.nir));
 
    if (info) {

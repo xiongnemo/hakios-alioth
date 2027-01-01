@@ -1,0 +1,180 @@
+ir3 (the Metal tree only): a shader whose buffer loads may be isam (metal_isam_ssbo=1: air_to_nir.c marks them
+ACCESS_CAN_REORDER) is compiled without isam too, and that variant is kept where isam costs more than it can give.
+
+An A650 has no isam.v. Each isam reads one word and wants a pair of coordinates, where an ldib reads up to four words
+with one. ir3 takes isam for granted ("the tex cache benefit outweighs the benefit of vectorizing"), and on the iOS 27
+port shaders with 36 such loads of four words went to private memory for it. Made here for the A650 (footprint in vec4,
+waves), isam against ldib:
+
+  64 reads in a loop (System Check's metal.read.price)     5 vec4, 16 waves       4 vec4, 16 waves     isam
+  8 scattered words                                        8 vec4, 16 waves       7 vec4, 16 waves     isam
+  36 scattered words, no loop                             21 vec4,  6 waves      10 vec4, 12 waves     ldib
+  64 scattered pairs, no loop                             48 vec4,  2 waves,     21 vec4,  6 waves     ldib
+                                                          512 bytes private
+  4 words side by side                                     4 isam                 1 ldib               ldib
+
+The register an isam nearly always takes more is no reason by itself: it costs nothing until fewer waves fit.
+
+A second compile, for these shaders only. The disk cache keeps the one chosen (its key has the marks in it, as they are
+in the NIR). Nothing is marked with the switch off, and then nothing here runs.
+
+--- a/src/freedreno/ir3/ir3_context.c
++++ b/src/freedreno/ir3/ir3_context.c
+@@ -15,6 +15,28 @@
+ #include "nir_intrinsics_indices.h"
+ #include "util/u_math.h"
+ 
++/* (hakios -- tools/mesa/metal/ir3-without-isam.patch) No shader buffer load of
++ * S by isam, so that loads side by side can be one ldib again.
++ */
++static void
++ldib_only(struct ir3_compiler *compiler,
++          const struct ir3_shader_nir_options *options, nir_shader *s)
++{
++   nir_foreach_function_impl (impl, s) {
++      nir_foreach_block (block, impl) {
++         nir_foreach_instr (instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic == nir_intrinsic_load_ssbo)
++               nir_intrinsic_set_access(intr, nir_intrinsic_access(intr) &
++                                                 ~ACCESS_CAN_REORDER);
++         }
++      }
++   }
++   ir3_optimize_loop(compiler, options, s);
++}
++
+ struct ir3_context *
+ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
+                  struct ir3_shader_variant *so)
+@@ -66,6 +88,8 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
+     */
+ 
+    ctx->s = nir_shader_clone(ctx, shader->nir);
++   if (so->without_isam)
++      ldib_only(compiler, &shader->options.nir_options, ctx->s);
+    ir3_nir_lower_variant(so, &shader->options.nir_options, ctx->s);
+ 
+    bool progress = false;
+--- a/src/freedreno/ir3/ir3_shader.c
++++ b/src/freedreno/ir3/ir3_shader.c
+@@ -334,6 +334,7 @@ alloc_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
+    v->shader_id = shader->id;
+    v->binning_pass = !!nonbinning;
+    v->nonbinning = nonbinning;
++   v->without_isam = nonbinning && nonbinning->without_isam;
+    v->key = *key;
+    v->type = shader->type;
+    v->compiler = shader->compiler;
+@@ -402,6 +403,54 @@ needs_binning_variant(struct ir3_shader_variant *v)
+    return false;
+ }
+ 
++/* (hakios, the K40's Metal -- tools/mesa/metal/ir3-without-isam.patch) V reads
++ * shader buffers by isam where the NIR allows it (ACCESS_CAN_REORDER). Compiled
++ * once more without, and that one returned where isam costs more than it can
++ * give (ir3_isam_costs_more), the other freed. The disk cache keeps the choice.
++ */
++static struct ir3_shader_variant *
++without_isam(struct ir3_shader *shader, struct ir3_shader_variant *v,
++             bool write_disasm, void *mem_ctx)
++{
++   bool isam = false;
++
++   nir_foreach_function_impl (impl, shader->nir) {
++      nir_foreach_block (block, impl) {
++         nir_foreach_instr (instr, block) {
++            if (instr->type == nir_instr_type_intrinsic) {
++               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++               isam |= intr->intrinsic == nir_intrinsic_load_ssbo &&
++                       (nir_intrinsic_access(intr) & ACCESS_CAN_REORDER);
++            }
++         }
++      }
++   }
++   if (!isam)
++      return v;
++
++   struct ir3_shader_variant *w = alloc_variant(shader, &v->key, NULL, mem_ctx);
++   if (!w)
++      return v;
++   w->without_isam = true;
++   w->disasm_info.write_disasm = write_disasm;
++   if (v->binning) {
++      w->binning = alloc_variant(shader, &v->key, w, mem_ctx);
++      if (w->binning)
++         w->binning->disasm_info.write_disasm = write_disasm;
++   }
++   if (v->type == MESA_SHADER_COMPUTE || v->type == MESA_SHADER_KERNEL)
++      w->cs.force_linear_dispatch = v->cs.force_linear_dispatch;
++   ir3_const_state_mut(w)->num_app_ubos = ir3_const_state(v)->num_app_ubos;
++
++   if ((v->binning && !w->binning) || !compile_variant(shader, w) ||
++       !ir3_isam_costs_more(v, w)) {
++      ralloc_free(w);
++      return v;
++   }
++   ralloc_free(v);
++   return w;
++}
++
+ static struct ir3_shader_variant *
+ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
+                bool write_disasm, void *mem_ctx)
+@@ -451,6 +500,8 @@ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
+    if (!compile_variant(shader, v))
+       goto fail;
+ 
++   v = without_isam(shader, v, write_disasm, mem_ctx);
++
+    if (needs_binning_variant(v) && !compile_variant(shader, v->binning))
+       goto fail;
+ 
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -646,6 +646,11 @@ struct ir3_shader_variant {
+    struct ir3_shader_variant *nonbinning;
+    //	};
+ 
++   /* (hakios) compiled with ldib for every shader buffer load, also where the
++    * NIR lets isam do it (ir3_shader.c, without_isam):
++    */
++   bool without_isam;
++
+    struct ir3 *ir; /* freed after assembling machine instructions */
+ 
+    /* shader variants form a linked list: */
+@@ -1409,6 +1414,31 @@ ir3_shader_halfregs(const struct ir3_shader_variant *v)
+    return (2 * (v->info.max_reg + 1)) + (v->info.max_half_reg + 1);
+ }
+ 
++/* (hakios -- ir3_shader.c, without_isam) Whether reading shader buffers by isam
++ * makes a shader the worse one. Without isam.v an isam reads one word and wants
++ * a pair of coordinates, where an ldib reads up to four words with one. So:
++ *
++ *  - private memory the other one does without;
++ *  - registers, where they cost threads in flight. Nearly every isam takes one
++ *    more, and a shader of few registers runs as many waves with it;
++ *  - more than two isam for every ldib they replace (loads side by side, which
++ *    ldib reads as one), unless they are in the preamble, which runs once.
++ */
++static inline bool
++ir3_isam_costs_more(const struct ir3_shader_variant *isam,
++                    const struct ir3_shader_variant *ldib)
++{
++   const struct ir3_info *i = &isam->info, *l = &ldib->info;
++   const int words = (int)i->instrs_per_cat[5] - (int)l->instrs_per_cat[5];
++   const int loads = (int)l->instrs_per_cat[6] - (int)i->instrs_per_cat[6];
++
++   return isam->pvtmem_size > ldib->pvtmem_size ||
++          i->max_waves * (1 + i->double_threadsize) <
++             l->max_waves * (1 + l->double_threadsize) ||
++          (i->preamble_instrs_count <= l->preamble_instrs_count &&
++           words > 2 * loads);
++}
++
+ static inline uint32_t
+ ir3_shader_nibo(const struct ir3_shader_variant *v)
+ {

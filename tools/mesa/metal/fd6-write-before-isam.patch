@@ -1,0 +1,129 @@
+freedreno a6xx (the Metal tree only): HAKIOS_METAL_ISAM_SSBO=1 (alioth_metal.m's boot-arg metal_isam_ssbo=1) -- the
+texture cache flushed, invalidated and waited for before a draw or dispatch that reads buffers through it, when an
+earlier one of the same batch may have written memory. Off: no command stream changes.
+
+ir3 25.0.7 reads a shader buffer with isam when the load may be reordered (has_isam_ssbo, every a6xx), and freedreno
+binds shader buffers bindless on a6xx: the one R32_UINT descriptor of a slot serves ldib, stib and isam, so isam needs
+nothing bound for it, no texture or sampler slot, and no copy. What it needs is the order. A batch invalidates the
+caches once, where it starts, and Gallium leaves the rest to memory_barrier(), which Metal's driver never calls (it
+records in order, and ldib and stib share UCHE) and which would not do: fd6_memory_barrier never sets
+FD6_INVALIDATE_CACHE, and add_flushes gives its flags to the batch of the last dispatch even when a draw comes next.
+
+Not by resource: two Metal objects can be the same memory (a texture made from a buffer, a heap), and Gallium knows them
+as two. Any shader buffer bound writable or image bound for writing marks the batch.
+
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_barrier.h
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_barrier.h
+@@ -6,6 +6,7 @@
+ #ifndef FD6_BARRIER_H_
+ #define FD6_BARRIER_H_
+ 
++#include "freedreno_batch.h"
+ #include "freedreno_context.h"
+ 
+ /**
+@@ -32,4 +33,63 @@ void fd6_barrier_flush(struct fd_batch *batch) assert_dt;
+ 
+ void fd6_barrier_init(struct pipe_context *pctx);
+ 
++/* (hakios, the K40's Metal -- tools/mesa/metal/fd6-write-before-isam.patch)
++ * HAKIOS_METAL_ISAM_SSBO=1: what a draw or dispatch owes the ones before it in
++ * its batch when its shader reads buffers through the texture cache.
++ *
++ * ldib and stib meet in UCHE, so a buffer written by one dispatch and read by
++ * the next was right without the caches being touched. isam reads through the
++ * texture cache in front of it, which nothing in the batch empties: a batch
++ * invalidates once, where it starts (fd6_emit_restore). Nobody asks for it
++ * either. Metal orders the work of an encoder itself, and the driver above
++ * records it in order and calls no memory_barrier(), which would not do here
++ * in any case: it has no FD6_INVALIDATE_CACHE, and add_flushes() gives the
++ * barrier to the compute batch when there is one, also if a draw comes next.
++ *
++ * So the batch remembers that a shader of it may have written memory -- any
++ * shader buffer or image, as two of Metal's objects can share pages -- and the
++ * next draw or dispatch that samples buffers flushes, invalidates and waits
++ * first. One that samples none pays nothing.
++ *
++ * bindless_tex: on a6xx only isam from a shader buffer or image and a
++ * framebuffer read set it, as Gallium's own textures are bindful. A frame-
++ * buffer read after such a write gets the barrier too, which costs it a wait.
++ */
++static inline bool
++fd6_isam_ssbo(void)
++{
++   static int on = -1;
++
++   if (on < 0) {
++      const char *e = getenv("HAKIOS_METAL_ISAM_SSBO");
++
++      on = e && e[0] == '1';
++   }
++   return on;
++}
++
++static inline void
++fd6_isam_barrier(struct fd_batch *batch, bool samples, unsigned stages)
++   assert_dt
++{
++   struct fd_context *ctx = batch->ctx;
++
++   if (samples && batch->shader_writes) {
++      batch->barrier |= FD6_FLUSH_CACHE | FD6_INVALIDATE_CACHE |
++                        FD6_WAIT_FOR_IDLE;
++      batch->shader_writes = false;
++   }
++
++   u_foreach_bit (s, stages) {
++      const struct fd_shaderbuf_stateobj *bufso = &ctx->shaderbuf[s];
++      const struct fd_shaderimg_stateobj *imgso = &ctx->shaderimg[s];
++
++      if (bufso->enabled_mask & bufso->writable_mask)
++         batch->shader_writes = true;
++      u_foreach_bit (i, imgso->enabled_mask)
++         if (imgso->si[i].access & PIPE_IMAGE_ACCESS_WRITE)
++            batch->shader_writes = true;
++   }
++}
++
+ #endif /* FD6_BARRIER_H_ */
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_compute.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_compute.cc
+@@ -182,6 +182,9 @@ fd6_launch_grid(struct fd_context *ctx, const struct pipe_grid_info *info) in_dt
+                        info->grid[0],  info->grid[1],  info->grid[2],
+                        cs->v->shader_id);
+ 
++   if (fd6_isam_ssbo())
++      fd6_isam_barrier(ctx->batch, cs->v->bindless_tex, BIT(MESA_SHADER_COMPUTE));
++
+    if (ctx->batch->barrier)
+       fd6_barrier_flush<CHIP>(ctx->batch);
+ 
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
+@@ -564,6 +564,11 @@ draw_vbos(struct fd_context *ctx, const struct pipe_draw_info *info,
+       ctx->batch->barrier |= FD6_FLUSH_CCU_COLOR | FD6_INVALIDATE_CACHE;
+    ctx->batch->prev_draw_read_fb = emit.fs->fb_read;
+ 
++   /* (the binning pass runs the same vertex shader, or less of it) */
++   if (fd6_isam_ssbo())
++      fd6_isam_barrier(ctx->batch, emit.vs->bindless_tex || emit.fs->bindless_tex,
++                       BIT(MESA_SHADER_VERTEX) | BIT(MESA_SHADER_FRAGMENT));
++
+    if (ctx->batch->barrier)
+       fd6_barrier_flush<CHIP>(ctx->batch);
+ 
+--- a/src/gallium/drivers/freedreno/freedreno_batch.h
++++ b/src/gallium/drivers/freedreno/freedreno_batch.h
+@@ -133,6 +133,12 @@ struct fd_batch {
+     */
+    const struct fd_gmem_stateobj *gmem_state;
+ 
++   /* (hakios, HAKIOS_METAL_ISAM_SSBO=1) a draw or dispatch of this batch may
++    * have written a shader buffer or image since its caches were last flushed
++    * and invalidated (fd6_barrier.h, fd6_isam_barrier):
++    */
++   bool shader_writes;
++
+    /* Driver specific barrier/flush flags: */
+    unsigned barrier;
+ 
