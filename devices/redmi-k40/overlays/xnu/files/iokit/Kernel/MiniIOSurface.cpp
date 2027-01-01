@@ -204,6 +204,8 @@ static TUNABLE(uint32_t, gSurfaceClear, "surf_clear", 1);
 static TUNABLE(uint32_t, gSurfaceWrap, "surf_wrap", 1);
 /* (12-04) boot-arg surf_events=1: IOSurface shared events (selectors 36..42, 45); 0, the default: refused, as before */
 static TUNABLE(uint32_t, gSurfaceEvents, "surf_events", 0);
+/* surface_port_use=1: a surface is in use for as long as a port for it lives (surfacePortUse() below). Default off. */
+static TUNABLE(uint32_t, gSurfacePortUse, "surface_port_use", 0);
 
 void
 MiniIOSurfaceClearKept(void)
@@ -1000,6 +1002,23 @@ MiniIOSurfaceUse(MiniIOSurface * s, int delta)
 	IOLockUnlock(gSurfaceLock);
 }
 
+/*
+ * With the lock held. A port made for a surface is one more use of it, whoever holds the port, until the port is gone: the header
+ * of IOSurfaceCreateMachPort() says so ("Any live mach ports created from an IOSurfaceRef implicity increase the IOSurface's
+ * global use count by one until the port is deleted"). CoreVideo's pools hand out the next surface for which
+ * IOSurfaceIsInUse() is false. Without this there is a moment in which nobody is said to use it: the sender has let go and the
+ * other program has not taken it yet, and an application that writes a movie draws its next picture over one that is not encoded.
+ */
+static void
+surfacePortUse(MiniIOSurface * s, int delta)
+{
+	if (gSurfacePortUse == 0 || s->info.prohibitUseCount != 0) {
+		return;
+	}
+	s->useCount[0] += delta;
+	s->shared()->useCount = (uint64_t) s->useCount[1] << 32 | s->useCount[0];
+}
+
 MiniIOSurface *
 MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat)
 {
@@ -1043,7 +1062,12 @@ OSDefineMetaClassAndStructors(IOSurfaceSendRight, OSObject);
 void
 IOSurfaceSendRight::free(void)
 {
-	MiniIOSurfaceDrop(surface);
+	if (surface != NULL) {
+		IOLockLock(gSurfaceLock);
+		surfacePortUse(surface, -1);
+		surfaceUnhold(surface);
+		IOLockUnlock(gSurfaceLock);
+	}
 	surface = NULL;
 	OSObject::free();
 }
@@ -1755,6 +1779,7 @@ IOSurfaceRootUserClient::makeSendRight(task_t task, MiniIOSurface * s)
 	}
 	IOLockLock(gSurfaceLock);
 	surfaceHold(s);                         /* for as long as the send right exists */
+	surfacePortUse(s, 1);
 	IOLockUnlock(gSurfaceLock);
 	right->surface = s;
 	copyPortNameForObjectInTask(task, right, &name);
