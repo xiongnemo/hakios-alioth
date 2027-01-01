@@ -84,7 +84,8 @@ static thread_call_t thread_call_allocate(void (*f)(thread_call_param_t,thread_c
 static bool thread_call_enter_delayed(thread_call_t c,uint64_t d) {(void)c;(void)d;return false;}
 static void clock_interval_to_deadline(uint32_t n,uint64_t scale,uint64_t *d) {*d=now+n*scale;}
 static uint64_t mach_absolute_time(void) {return now;}
-static bool PE_parse_boot_argn(const char *n,void *v,int size) {(void)n;(void)v;(void)size;return false;}
+static const char *arg_name;static int arg_value;
+static bool PE_parse_boot_argn(const char *n,void *v,int size) {if(!arg_name||strcmp(n,arg_name)||size!=4)return false;memcpy(v,&arg_value,4);return true;}
 static int copyin(user_addr_t p,void *v,size_t n) {if(!p)return EFAULT;memcpy(v,(void *)p,n);return 0;}
 static int copyout(const void *v,user_addr_t p,size_t n) {if(!p)return EFAULT;memcpy((void *)p,v,n);return 0;}
 #define memset_s mock_memset_s
@@ -225,6 +226,12 @@ int main(void) {
  assert(ioctl_request(true,22,NULL,0,NULL)==0);assert(!join_pending);drain();assert(!join_calls);
  reset();select_network('A');struct {uint32_t version,radios,state[4];} off={.version=1,.radios=1};
  assert(ioctl_request(true,19,&off,sizeof(off),NULL)==0);assert(!join_pending);drain();assert(!join_calls);
+ /* The bounds auto-join asks for once: answered unless wifi_rssi_bounds=0, or it turns every known network down. */
+ struct {uint32_t version;int32_t least,most,threshold;} bounds={0};
+ assert(ioctl_request(false,106,&bounds,sizeof(bounds),NULL)==0&&bounds.version==1&&bounds.least==-19&&bounds.most==65&&bounds.threshold==-80);
+ arg_name="wifi_rssi_threshold";arg_value=-70;assert(ioctl_request(false,106,&bounds,sizeof(bounds),NULL)==0&&bounds.threshold==-70);
+ arg_value=7;assert(ioctl_request(false,106,&bounds,sizeof(bounds),NULL)==0&&bounds.threshold==-80);
+ arg_name="wifi_rssi_bounds";arg_value=0;assert(ioctl_request(false,106,&bounds,sizeof(bounds),NULL)==EOPNOTSUPP);arg_name=NULL;
  free(heard);free(scanned);puts("PASS: K40 Wi-Fi Settings control-path regressions");return 0;
 }
 '''

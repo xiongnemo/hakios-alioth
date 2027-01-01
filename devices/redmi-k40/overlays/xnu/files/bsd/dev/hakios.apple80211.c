@@ -427,24 +427,27 @@ get(struct apple80211req *request)
 		return 0;
 	case 106: {
 		/*
-		 * (2026-12-06, W8) Boot-arg wifi_rssi_bounds=1 (default 0: refused, as before): the bounds wifid's auto-join
+		 * (2026-12-06, W8) Boot-arg wifi_rssi_bounds (default 1 since 2027-01-02; 0: refused, as before): the bounds wifid's auto-join
 		 * weighs a known network's strength by (RSSI_BOUNDS, asked once as wifid starts -- "get 106 (RSSI_BOUNDS) 1
 		 * times, answered 0 times" in this port's runs): version 1, the least and the most RSSI it counts with (its own
 		 * defaults, -19 and 65, unchanged), and the threshold in dBm. Upstream found wifid then keeps a threshold of 7,
 		 * above every network ever heard, and turns each known network down ("Below minimum RSSI threshold"): only a
 		 * tap joins one. wifi_rssi_threshold=DBM: the weakest network auto-join takes, -127 to -1 (default -80). The
-		 * layout is upstream's (found by the OnePlus Nord 2 port of iOS, frxncyyy/ios-denniz); 16.5's is not checked.
+		 * layout is upstream's (found by the OnePlus Nord 2 port of iOS, frxncyyy/ios-denniz). On the phone with 16.5: a
+		 * network wifid knows, its password in the keychain and no network joined by the kernel, was joined by wifid itself
+		 * 0 of 3 times without the answer and 3 of 3 with it (remembered; then twice after Wi-Fi was off and on).
 		 * from oosexgang/hakios-xnu-kernel common 876a7887: apple80211: RSSI_BOUNDS answered, so that auto-join takes
 		 * known networks
 		 */
-		uint32_t on = 0;
+		uint32_t on = 1;
 		struct {
 			uint32_t version;
 			int32_t least, most, threshold;
 		} answer = { .version = 1, .least = -19, .most = 65, .threshold = -80 };
 		int32_t threshold = 0;
 
-		if (!PE_parse_boot_argn("wifi_rssi_bounds", &on, sizeof(on)) || on == 0) {
+		(void)PE_parse_boot_argn("wifi_rssi_bounds", &on, sizeof(on));
+		if (on == 0) {
 			return EOPNOTSUPP;
 		}
 		if (PE_parse_boot_argn("wifi_rssi_threshold", &threshold, sizeof(threshold)) && threshold >= -127 &&

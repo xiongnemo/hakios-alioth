@@ -13,13 +13,14 @@
 
 ¹ 要用默认的 HFS 卷，需要有 DSU 并传入 `ufs=2 ufs_write=1`，否则数据放在内存盘里。
 
-## kit 1.15 之后改为默认开启的三项
+## kit 1.15 之后改为默认开启的四项
 
 | 默认开 | 作用 | 关闭方法 |
 |---|---|---|
 | [`touch_skip_zero=1`](../../devices/redmi-k40/overlays/xnu/files/pexpert/arm/pe_bootargs.c) | 忽略 FocalTech 的全零报告和原点处的空槽，抬手事件照常处理。 | `touch_skip_zero=0` |
 | [`metal_split_zs=1`](../../devices/redmi-k40/overlays/userland/src/alioth_metal.m) | 支持同一趟绘制把深度和模板分别放在两张纹理里。 | `metal_split_zs=0` |
 | [`sysapps_rescan=1`](../../devices/redmi-k40/overlays/userland/src/ipainstall.m) | 开机时检查 `/Applications` 的变化。写 `2` 则每次都重新登记。 | `sysapps_rescan=0` |
+| [`wifi_rssi_bounds=1`](../../devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.apple80211.c) | iOS 自己加入认识的 Wi-Fi。 | `wifi_rssi_bounds=0` |
 
 ## 默认值从哪里来
 
@@ -85,7 +86,7 @@ bootcpu=7 cpus=7 adsp=1 adsp_umi=1 sound=4 gpu=1 fb_threads=4 fb_filter=0 cpufre
 | `wifi_ps_dark=1` | 关 | 1（关） | 面板睡眠时打开 Wi-Fi 的省电（ath11k 的 WMI sta power-save），唤醒时关掉——之前一直关着，每个信标帧都会到处理器。没有连上网络时什么都不变 | 2026-12-06 写好，还没在手机上跑过 |
 | `wifi_leave_quiet=1` | 关 | 1（关） | 没有连着网络时收到断开请求，不再告诉 wifid「连接断了」。wifid 每次连接前都会先发一两次断开；「忽略此网络」之后什么都没连着，这些假的「断了」在下一次连 802.1X 网络时才到，wifid 就放弃了（-3905），连接请求根本没到驱动：忽略后重新加入在约 40 ms 内失败。0：照旧 | 原因从一次 802.1X 测试的日志里读出；12-06 在手机上验证过（run 150659）：「忽略此网络」后重新加入同一个 802.1X 网络——先弹证书确认，关联后 2.4 秒拿到密钥 |
 | `wifi_set_root=1` | 关 | 1（默认 0：和以前一样） | Apple80211 的设置类请求（加入、密钥、开关、断开、扫描）只有 root 能发，和 Apple 自己的驱动一样；查询类谁都能发。wifid 是 root。系统的 eapolclient（由 configd、wifid 或 launchd 启动）不管是哪个 uid，都还能设置 CIPHER_KEY 和 PMK_CACHE_CLEAR，所以 802.1X 照样能连。不管开没开，每个进程第一次发设置请求时都会把它的 uid 记进日志。来自上游 b26b7041 | 还没在手机上跑（12-06：能编译） |
-| `wifi_rssi_bounds=1` | 关 | 1（默认 0：和以前一样拒绝） | 回答 wifid 启动时问的 RSSI_BOUNDS（106）：版本 1、-19、65、门限 -80 dBm（`wifi_rssi_threshold=DBM` 可改，-127 到 -1）。上游发现不回答时自动加入会拒绝已知网络。格式用的是上游的，16.5 的没核对过。来自上游 876a7887 | 还没跑 |
+| `wifi_rssi_bounds=0` | 开 | 0（2027-01-02 起默认 1） | 写 `0` 则和以前一样拒绝 RSSI_BOUNDS（106）。默认会回答 wifid 启动时问的这一项：版本 1、-19、65、门限 -80 dBm（`wifi_rssi_threshold=DBM` 可改，-127 到 -1）。不回答的话，iOS 不会自己加入认识的网络，只能手动点。来自上游 876a7887 | 手机实测，2027-01-02，数据在内存里、`wifi_file=0`：已知网络、密码在钥匙串里，不回答时 iOS 自己加入 0/3 次，回答后 3/3 次。上次开机记住的网络（数据保留）还没试 |
 | `wifi_wpa3_refuse=1` | 关 | 1（默认 0：和以前一样） | 只要求 WPA3 个人版（SAE）或 PSK-SHA256 的加入请求立刻拒绝，并在日志里说明原因，原来连着的网络不断。WPA2/WPA3 混合网络按 WPA2 加入；802.1X 不拒绝。来自上游 d02a3a4c | 还没跑 |
 | `wifi_wpa_strict=MASK` | 关 | 0–0x3f（默认 0：和以前一样） | 加强 WPA2 握手和收包检查。1：只有每项检查都通过的第 3 条消息才拿来定密钥；重发的组密钥只回应，不再装一次。2：第 3 条消息里的 RSN 元素必须和信标里的一样。4：丢掉校验失败或 Michael 校验失败的帧，以及装好密钥以后驱动没解密的帧（不开也会计数）。8：认证和关联的回应只在正在等的时候才算。16：组密钥更新在锁里复制，同一编号的新密钥替换旧的。32：出错路径的清理。来自上游 90ba7305、0e04210d、6f242b55、027b5563 | 电脑上测试：tools/wpa-test 的 195 项照样全过，另加 276 项 strict 测试（伪造的第 1 条消息不再让加入失败；RSN 不一致会被拒绝） |
 | `sensor_dark=1` | 关 | 1（关） | backboardd 里我们的库每 100 毫秒看一次方向、每 250 毫秒看一次光线；SpringBoard 熄屏后改成各每秒一次——亮屏后一秒内恢复原来的频率 | 2026-12-06 写好，还没在手机上跑过 |
