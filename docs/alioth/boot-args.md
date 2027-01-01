@@ -514,6 +514,7 @@ The IR LED on top of the phone, driven by the serial engine QUP0 SE2 as an SPI t
 | `np_probe=1` | Off | 1 (default: off) | a diagnostic: `libhakios.np.dylib` in SpringBoard writes the layer trees of the Now Playing view controllers it sees (CoverSheet's, Control Center's) to the console and `/var/tmp/libhakios.np.txt` | showed that the lock screen's platter is not SpringBoard's own (12-01) |
 | `ipa_sign=keep` | Sign all | `keep`, or `0` for never (default: sign every IPA when installing it) | an IPA that was already signed on the computer (marked `.hakios-adhoc`) is installed as is, without being signed again | 4.1 s less signing in the busiest first minute (5 IPAs) |
 | `ramfs_swap=1` | Off | 1 | the RAM file system supports renamex `RENAME_SWAP` / `RENAME_EXCL`, so usermanagerd can save its keybags | works, but on its own SpringBoard comes up about 10 s later: lsd's persona queries then succeed and cost more than the quick failure did |
+| `ramfs_seclude=0` | On | 0 (default 1 since 2027-01-02) | `ramfs_seclude=0` refuses renamex `RENAME_SECLUDE` on the RAM file system as before. By default a file with one name that nobody has open is renamed. Photos takes files from other programs into its library only so, and said “Operation not supported” to a finished screen recording. HFS+ volumes have it too | on the phone: see `avc_sw` |
 
 Test roots only (their `loc_enable --all`): `loc_poll=N` (seconds between its app scans, default 10) and
 `loc_photos_v2=0` (leaves the Photos rows at version 1 and does not restart tccd; no measured gain).

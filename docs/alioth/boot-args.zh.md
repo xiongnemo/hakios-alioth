@@ -494,6 +494,7 @@ BTLEServer；`BTLE=0` 不放进去，见 `devices/redmi-k40/overlays/userland/bu
 | `np_probe=1` | 关 | 1（默认关） | 诊断用：SpringBoard 里的 `libhakios.np.dylib` 把它看到的「正在播放」视图控制器（锁屏的、控制中心的）的图层树写到控制台和 `/var/tmp/libhakios.np.txt` | 12-01：查出锁屏的面板不是 SpringBoard 自己画的 |
 | `ipa_sign=keep` | 全部签名 | `keep`，`0` 是从不签名（默认：安装时每个 IPA 都签名） | 已经在电脑上签过名的 IPA（标着 `.hakios-adhoc`）直接装，不再签一次 | 开机最忙的第一分钟少了 4.1 秒签名（5 个 IPA） |
 | `ramfs_swap=1` | 关 | 1 | 内存文件系统支持 renamex 的 `RENAME_SWAP` / `RENAME_EXCL`，usermanagerd 能保存它的钥匙包 | 能用，但只开它的话 SpringBoard 晚约 10 秒出来：lsd 查人格的请求变成能成功了，成功比马上失败花得多 |
+| `ramfs_seclude=0` | 开 | 0（2027-01-02 起默认 1） | 写 `0` 则和以前一样，内存文件系统拒绝 renamex 的 `RENAME_SECLUDE`。默认允许：只有一个名字、没人打开的文件可以这样改名。相册收别的程序给它的文件只用这种方式，被拒绝时报“Operation not supported”，录好的录屏也存不进去。HFS+ 卷也一样支持了 | 手机结果见 `avc_sw` |
 
 只给测试 root 用（它们的 `loc_enable --all`）：`loc_poll=N`（隔几秒把 App 扫一遍，默认 10）和
 `loc_photos_v2=0`（照片的记录留在第 1 版，不重启 tccd；量不出提升）。
