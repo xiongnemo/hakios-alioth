@@ -14,6 +14,7 @@
 static int rp_cancel(id controller, uint64_t serial);
 #include "replay_observe.h"
 #include "replay_watch.h"
+#include "avc_register.h"
 
 static CGSize
 replay_size(CGSize s)
@@ -98,6 +99,9 @@ replay_init(void)
 	const char *name = getprogname();
 	if (name && !strcmp(name, "replayd")) {
 		begin_observation(1, 0);
+		if (avc_wanted()) {
+			avc_register();
+		}
 		replay_install(NULL, 0);
 		if (!original) {
 			_dyld_register_func_for_add_image(replay_install);

@@ -143,6 +143,20 @@ property_of(CFStringRef name)
 	return NULL;
 }
 
+/* A name that is not among them, asked for or set: said, the first thirty times, as the writer may give the file up over it. */
+static OSStatus
+unknown(const char *what, CFStringRef name, OSStatus status)
+{
+	static unsigned said;
+	char text[96] = "-";
+
+	if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 30) {
+		if (name != NULL && CFGetTypeID(name) == CFStringGetTypeID()) CFStringGetCString(name, text, sizeof(text), kCFStringEncodingUTF8);
+		say("hakios: avc: %s %s: %d\n", what, text, (int)status);
+	}
+	return status;
+}
+
 static bool
 fits(enum kind kind, CFTypeRef value)
 {
@@ -159,9 +173,9 @@ set_property(CMBaseObjectRef o, CFStringRef name, CFTypeRef value)
 	const struct property *p = property_of(name);
 	OSStatus status = noErr;
 
-	if (p == NULL) return kVTPropertyNotSupportedErr;
-	if (p->fixed) return kVTPropertyReadOnlyErr;
-	if (value != NULL && !fits(p->kind, value)) return kVTParameterErr;
+	if (p == NULL) return unknown("no property to set:", name, kVTPropertyNotSupportedErr);
+	if (p->fixed) return unknown("read only:", name, kVTPropertyReadOnlyErr);
+	if (value != NULL && !fits(p->kind, value)) return unknown("another kind of value for", name, kVTParameterErr);
 	pthread_mutex_lock(&e->lock);
 	if (e->properties == NULL) {
 		status = kVTInvalidSessionErr;
@@ -183,7 +197,7 @@ copy_property(CMBaseObjectRef o, CFStringRef name, CFAllocatorRef allocator, voi
 
 	if (out == NULL) return kVTParameterErr;
 	*(CFTypeRef *)out = NULL;
-	if (property_of(name) == NULL) return kVTPropertyNotSupportedErr;
+	if (property_of(name) == NULL) return unknown("no property to read:", name, kVTPropertyNotSupportedErr);
 	if (CFEqual(name, kVTCompressionPropertyKey_NumberOfPendingFrames)) {
 		const int none = 0;
 
@@ -422,6 +436,8 @@ encode_frame(CMBaseObjectRef o, VTVideoEncoderFrame frame, CVPixelBufferRef pict
 	if ((format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange && format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ||
 	    CVPixelBufferGetWidth(picture) != (size_t)e->size.width || CVPixelBufferGetHeight(picture) != (size_t)e->size.height ||
 	    (j = calloc(1, sizeof(*j))) == NULL) {
+		if (e->failed++ == 0) say("hakios: avc: a picture of %zux%zu %08x for a session of %dx%d: refused\n", picture != NULL ? CVPixelBufferGetWidth(picture) : 0,
+		    picture != NULL ? CVPixelBufferGetHeight(picture) : 0, (unsigned)format, e->size.width, e->size.height);
 		return kVTParameterErr;
 	}
 	*j = (struct job) { e, frame, CVPixelBufferRetain(picture), at, duration, key != NULL && CFEqual(key, kCFBooleanTrue) };
@@ -474,6 +490,7 @@ start_session(CMBaseObjectRef o, VTVideoEncoderSession session, CMVideoDimension
 
 	status = set_attributes(session, wanted);
 	CFRelease(wanted), CFRelease(empty), CFRelease(list), CFRelease(a), CFRelease(h), CFRelease(w), CFRelease(one[1]), CFRelease(one[0]);
+	say("hakios: avc: a session of %dx%d begins: %d\n", size.width, size.height, (int)status);
 	return status;
 }
 
@@ -485,6 +502,7 @@ invalidate(CMBaseObjectRef o)
 	struct encoder *e = of(o);
 
 	if (e->queue != NULL) dispatch_sync_f(e->queue, NULL, nothing);
+	if (e->session != NULL && !e->open) say("hakios: avc: the session of %dx%d ends without a picture\n", e->size.width, e->size.height);
 	if (e->open) {
 		say("hakios: avc: %llu pictures of %dx%d (%llu keys, %llu left out, %llu failed), %llu bytes, %.1f ms each, the longest %.1f; "
 		    "chroma split %llu bytes each\n", (unsigned long long)e->pictures, e->size.width, e->size.height, (unsigned long long)e->keys,

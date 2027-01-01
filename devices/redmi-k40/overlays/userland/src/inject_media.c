@@ -452,52 +452,9 @@ register_hevc_encoder(void)
  * looks for the iPhone's hardware's only, and H264SW.videocodec's VCPAVCRegisterEncoder is an empty function like VCPHEVC's --
  * with no encoder behind it, this time. So every H.264 file failed at its first picture: screen recording (issue #15) ended with
  * "failure to process first sample buffer" after 922 pictures had reached it. Ours is openh264's (src/avc_encoder.c), loaded when
- * the first session is made.
+ * the first session is made; src/avc_register.h says who else has to know it.
  */
-static int
-make_avc_encoder(uint32_t codec, CFAllocatorRef allocator, void **out)
-{
-	static int (*create)(uint32_t, CFAllocatorRef, void **);
-	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-	int status;
-
-	pthread_mutex_lock(&lock);
-	if (create == NULL) {
-		void *library = dlopen("/redwood/lib/libhakios.avc.dylib", RTLD_NOW | RTLD_LOCAL);
-
-		create = library != NULL ? dlsym(library, "hakios_avc_create_instance") : NULL;
-		say("hakios: mediaserverd: the H.264 encoder %s%s\n", create != NULL ? "is loaded" : "cannot be loaded: ",
-		    create != NULL ? "" : dlerror());
-	}
-	pthread_mutex_unlock(&lock);
-	status = create != NULL ? create(codec, allocator, out) : -12908;       /* kVTCouldNotFindVideoEncoderErr */
-	if (status != 0) say("hakios: mediaserverd: no H.264 encoder made (%d)\n", status);
-	return status;
-}
-
-static void
-register_avc_encoder(void)
-{
-	void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW | RTLD_GLOBAL);
-	int (*register_encoder)(uint32_t, CFDictionaryRef, void *) = vt != NULL ? dlsym(vt, "VTRegisterVideoEncoderWithInfo") : NULL;
-	CFStringRef *id_key = vt != NULL ? dlsym(vt, "kVTVideoEncoderList_EncoderID") : NULL;
-	CFStringRef *name_key = vt != NULL ? dlsym(vt, "kVTVideoEncoderList_EncoderName") : NULL;
-	CFStringRef *hardware_key = vt != NULL ? dlsym(vt, "kVTVideoEncoderList_IsHardwareAccelerated") : NULL;
-	int status;
-
-	if (register_encoder == NULL || id_key == NULL || name_key == NULL || hardware_key == NULL) {
-		say("hakios: mediaserverd: no H.264 encoder registered: VideoToolbox without VTRegisterVideoEncoderWithInfo\n");
-		return;
-	}
-	const void *keys[] = { *id_key, *name_key, *hardware_key };
-	const void *values[] = { CFSTR("com.hakios.videoencoder.avc"), CFSTR("H.264 (openh264, software)"), kCFBooleanFalse };
-	CFDictionaryRef info = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
-	    &kCFTypeDictionaryValueCallBacks);
-
-	status = register_encoder('avc1', info, (void *)make_avc_encoder);
-	CFRelease(info);
-	say("hakios: mediaserverd: the software H.264 encoder (openh264) registered for 'avc1' (%d)\n", status);
-}
+#include "avc_register.h"
 
 /*
  * (2026-12-14) boot-arg cam_nofence=1 (off by default): a preview sink's fence support is left off. Magnifier's
@@ -1020,6 +977,6 @@ hakios_media_init(void)
 		say("hakios: mediaserverd: the kernel has a camera (/dev/hakios-camera)\n");
 		register_hevc_encoder();
 	}
-	if (!boot_word("avc_sw=0") && (boot_word("avc_sw=1") || boot_word("replay_display=1"))) register_avc_encoder();
+	if (!boot_word("avc_sw=0") && (boot_word("avc_sw=1") || boot_word("replay_display=1"))) avc_register();
 	_dyld_register_func_for_add_image(image_added);         /* also called for every image already there */
 }

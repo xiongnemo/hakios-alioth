@@ -49,6 +49,7 @@
 #include <unistd.h>
 
 #include "wmm2025.h"
+#include "avc_register.h"       /* (2027-01-02: the software H.264 encoder, for applications that write movies) */
 #include "metal_allow.h"        /* (2026-12-13: who gets Metal, shared with the Metal plug-in, src/alioth_metal_plugin.m) */
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);
@@ -3503,6 +3504,31 @@ sms_line_probe(void)
 	sms_probe();
 }
 
+/*
+ * (2027-01-02) avc_sw=1: an application that writes a movie asks the VideoToolbox of its own process whether there is an encoder
+ * (src/avc_register.h). So it is made known there, once that framework is in the process, and off the thread that loads it.
+ */
+static void
+avc_registered(__unused void *none)
+{
+	avc_register();
+}
+
+static void
+avc_image(const struct mach_header *header, __unused intptr_t by)
+{
+	static bool seen;
+	static const char name[] = "/VideoToolbox.framework/VideoToolbox";
+	Dl_info info;
+	size_t length;
+
+	if (!seen && dladdr(header, &info) != 0 && info.dli_fname != NULL && (length = strlen(info.dli_fname)) >= sizeof(name) - 1 &&
+	    strcmp(info.dli_fname + length - (sizeof(name) - 1), name) == 0) {
+		dispatch_async_f(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), NULL, avc_registered);
+		seen = true;
+	}
+}
+
 __attribute__((constructor))
 static void
 hakios_ui_init(void)
@@ -3519,6 +3545,9 @@ hakios_ui_init(void)
 	metal_for_allowed();
 	mrui_no_backdrop();
 	app_opengl_es();
+	if (avc_wanted()) {
+		_dyld_register_func_for_add_image(avc_image);
+	}
 	cls = objc_getClass("CIContext");
 	method = cls ? class_getClassMethod(cls, sel_registerName("internalContextWithEAGLContext:options:")) : NULL;
 	original = method ? method_getImplementation(method) : NULL;
