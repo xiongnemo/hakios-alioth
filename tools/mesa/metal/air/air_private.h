@@ -138,6 +138,12 @@ struct air_argbuf {
 };
 
 struct air_ctx {
+   /* (metal_isam_ssbo=1, air_to_nir.c sample_read_only_buffers) the direct device arguments declared read only, by
+    * buffer index; a volatile or atomic access, or a barrier whose flags are not known; a device buffer whose index
+    * the function constants compute */
+   uint32_t direct_reads;
+   bool ordered_ssbo, computed_ssbo;
+
    void *mem_ctx;
    const struct air_module *m;
    const struct air_function *fn;

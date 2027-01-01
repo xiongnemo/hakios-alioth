@@ -555,6 +555,12 @@ bool air_split_locals_enabled(void);
  * once a process; part of the translation cache's key (air_metal.c translate_disk). */
 bool air_fp_contract_enabled(void);
 
+/* Boot-arg metal_isam_ssbo=1 (HAKIOS_METAL_ISAM_SSBO=1 in a host build): 16- and 32-bit loads from a device buffer
+ * nothing in the stage can write are marked reorderable (air_to_nir.c sample_read_only_buffers), which ir3 reads
+ * through the texture cache (isam) and not around it (ldib). Off by default. Read once a process; part of the
+ * translation cache's key (air_metal.c translate_disk). */
+bool air_isam_ssbo_enabled(void);
+
 /* On by default. Independent boot switches for the scalar clip plane and
  * Metal integer bit operations. Both participate in the disk cache key. */
 bool air_scalar_clip_enabled(void);

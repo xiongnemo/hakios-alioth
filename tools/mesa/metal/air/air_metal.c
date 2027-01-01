@@ -593,6 +593,8 @@ struct rwa_compute {
    unsigned next_state;           /* the entry made next once all are taken */
 };
 
+static void isam_stage_log(const struct air_shader_info *info);   /* (metal_isam_ssbo=1; beside console_line) */
+
 /* The argument-buffer recorder, whose own block is further down beside the encode calls
  * but which the three destroy functions above it have to reach: a resource destroyed
  * after it was encoded has to be scrubbed out of the records that name it.
@@ -5310,6 +5312,7 @@ compute_create(struct rwa_device *device, const void *bitcode, size_t size,
 
    if (!prepare_ssbo_bytes(device, compute->nir, &compute->info, &compute->ssbo_bytes, why, why_size))
       goto fail;
+   isam_stage_log(&compute->info);
    if (info)
       *info = compute->caps;
    return compute;
@@ -9313,6 +9316,8 @@ translate_disk(struct rwa_device *device, void *mem_ctx, const void *bitcode, si
          _mesa_sha1_update(&sha, "split-locals", 12);
       if (air_fp_contract_enabled())     /* (2026-12-22, metal_fp_contract=1: the same) */
          _mesa_sha1_update(&sha, "fp-contract", 11);
+      if (air_isam_ssbo_enabled())       /* (metal_isam_ssbo=1: the same) */
+         _mesa_sha1_update(&sha, "isam-ssbo", 9);
       if (air_simd32_width()) {          /* (W10 P3.5, metal_simd32=1: the same, with the cluster's width) */
          char k[16];
          _mesa_sha1_update(&sha, k, (size_t)snprintf(k, sizeof(k), "simd32-%u", air_simd32_width()));
@@ -9637,6 +9642,18 @@ simd32_stage_log(const struct air_shader_info *info)
          fprintf(stderr, "hakiosmetal: %s: %s\n", info->entry_point ? info->entry_point : "a shader", info->notes[i]);
 }
 
+/* boot-arg metal_isam_ssbo=1: the first shaders of a process that read device buffers through the texture cache, each
+ * in a line on the console (air_to_nir.c sample_read_only_buffers's note, which the translation caches keep too) */
+static void
+isam_stage_log(const struct air_shader_info *info)
+{
+   static unsigned said;
+   for (unsigned i = 0; air_isam_ssbo_enabled() && i < info->num_notes; i++)
+      if (info->notes[i] && !strncmp(info->notes[i], "metal_isam_ssbo=1", 17) &&
+          __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 16)
+         console_line("%s: %s\n", info->entry_point ? info->entry_point : "a shader", info->notes[i]);
+}
+
 /* (the K40's, 11-17) one stage module of a render pipeline, counted once (rwa_device.seen_*); nothing for a stage
  * with no module */
 static void
@@ -9884,6 +9901,7 @@ render_create(struct rwa_device *device,
          goto fail;
       }
       simd32_stage_log(&render->finfo);
+      isam_stage_log(&render->finfo);
    }
    if (render->finfo.stage != MESA_SHADER_FRAGMENT) {
       say(why, why_size, "%s is a %s shader, and this makes render pipelines with a "
@@ -9939,6 +9957,7 @@ render_create(struct rwa_device *device,
          goto fail;
       }
       simd32_stage_log(&render->vinfo);
+      isam_stage_log(&render->vinfo);
       if (render->vinfo.stage != MESA_SHADER_VERTEX) {
          say(why, why_size, "%s is a %s shader, and the vertex stage of a render pipeline "
                             "takes a vertex function",
