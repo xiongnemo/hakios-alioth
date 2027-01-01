@@ -4014,8 +4014,14 @@ sampler_state_from_metal(const struct rwa_sampler_state *st, struct pipe_sampler
        */
       .unnormalized_coords = !st->normalized_coordinates,
       .max_anisotropy = st->max_anisotropy > 1 ? st->max_anisotropy : 0,
-      .min_lod = st->lod_min,
-      .max_lod = st->lod_max,
+      /* (2027-01-01) Within what the GPU's word holds, 4.8 bits: freedreno multiplies by 256 and cuts the rest off
+       * (A6XX_TEX_SAMP_1_MAX_LOD), and 65504 -- the highest level of every `constexpr sampler` whose shader names none --
+       * is 0 in the twelve bits that stay. Such a sampler never left level 0, mip_filter or not; nor did one an
+       * application clamped at 16, 32, 64 or 256. FLT_MAX, MTLSamplerDescriptor's own default, saturated to all ones
+       * and hid it. No texture has more than 15 levels.
+       */
+      .min_lod = CLAMP(st->lod_min, 0.0f, 4095.0f / 256.0f),
+      .max_lod = CLAMP(st->lod_max, 0.0f, 4095.0f / 256.0f),
    };
    /* transparent black, which is both Metal's default border colour and what
     * clamp_to_zero reads by definition. Written out rather than left to the zeroing
