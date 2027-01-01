@@ -36,6 +36,7 @@ This supersedes the summary in `NOTICE`, which stays as the short, canonical lis
 | lzfse | `xnuloader/mkidentity.sh` (when no decoder present) | Apple, github.com/lzfse/lzfse | BSD-3-Clause |
 | ath11k (Wi-Fi driver) | `tools/mk-ath11k.sh` | Linux | BSD-3-Clause-Clear |
 | Mesa (GL=1 images) | `tools/mk-mesa.sh` | Mesa project | MIT and others |
+| openh264 2.7.0, its encoder (`libhakios.avc.dylib`) | `tools/mk-openh264.sh` | Cisco Systems | BSD 2-clause |
 | Procursus / Sileo packages | `tools/mk-jb.sh` | Procursus team | their own licenses |
 | Phone firmware (GPU, Wi-Fi, DSP, modem, haptics, cameras) | `devices/poco-x5-pro/pull-firmware.sh` | Qualcomm / Xiaomi | vendor's — user's own device |
 

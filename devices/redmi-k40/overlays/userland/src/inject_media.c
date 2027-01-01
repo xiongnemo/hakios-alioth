@@ -448,6 +448,15 @@ register_hevc_encoder(void)
 }
 
 /*
+ * (2027-01-02) boot-arg avc_sw=1 (off by default; replay_display=1 asks for it too): an encoder for 'avc1'. VTLoadVideoEncoders
+ * looks for the iPhone's hardware's only, and H264SW.videocodec's VCPAVCRegisterEncoder is an empty function like VCPHEVC's --
+ * with no encoder behind it, this time. So every H.264 file failed at its first picture: screen recording (issue #15) ended with
+ * "failure to process first sample buffer" after 922 pictures had reached it. Ours is openh264's (src/avc_encoder.c), loaded when
+ * the first session is made; src/avc_register.h says who else has to know it.
+ */
+#include "avc_register.h"
+
+/*
  * (2026-12-14) boot-arg cam_nofence=1 (off by default): a preview sink's fence support is left off. Magnifier's
  * viewfinder is an AVSpatialOverCaptureVideoPreviewLayer; for that layer class AVFoundation asks for a primary capture
  * rect, and here -[FigCapturePreviewSinkPipeline _buildImageQueuePreviewSinkPipeline:...] turns that into
@@ -968,5 +977,6 @@ hakios_media_init(void)
 		say("hakios: mediaserverd: the kernel has a camera (/dev/hakios-camera)\n");
 		register_hevc_encoder();
 	}
+	if (!boot_word("avc_sw=0") && (boot_word("avc_sw=1") || boot_word("replay_display=1"))) avc_register();
 	_dyld_register_func_for_add_image(image_added);         /* also called for every image already there */
 }

@@ -386,6 +386,9 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		# ... and inside an application, to say what killed it (src/inject_app.c)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.app.dylib -lobjc \
 			-o obj/libhakios.app.dylib src/inject_app.c
+		# Only replay_display=1 adds this to replayd and the two virtual port hosts.
+		$DYN -dynamiclib -install_name /redwood/lib/libhakios.replay.dylib -lobjc -framework CoreFoundation -framework CoreVideo -framework CoreMedia \
+			-o obj/libhakios.replay.dylib src/inject_replay.c
 		# ... and inside every application and app extension, to keep CoreImage off an OpenGL ES that does
 		# not work there (src/inject_ui.c)
 		# (CoreFoundation since 2026-12-22: OpenGLES's bundle lookups watched, #16)
@@ -428,6 +431,14 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.media.dylib -framework CoreFoundation -framework CoreMedia \
 			-framework CoreVideo -framework IOSurface -lobjc \
 			-o obj/libhakios.media.dylib src/inject_media.c src/camera_device.c src/camera_isp.c
+		# ... which hands VideoToolbox this H.264 encoder (src/avc_encoder.c on openh264, tools/mk-openh264.sh; avc_sw=1):
+		# iOS has none in software, and screen recording writes nothing else. A library of its own, loaded by the first session
+		../tools/mk-openh264.sh
+		AV=../xnu-deps/build/openh264
+		$DYN -O2 -Wall -Wextra -fvisibility=hidden -Wl,-exported_symbol,_hakios_avc_create_instance -dynamiclib \
+			-install_name /redwood/lib/libhakios.avc.dylib -I$(echo $AV/openh264-*/codec/api/wels) -framework CoreFoundation \
+			-framework CoreMedia -framework CoreVideo -framework VideoToolbox -o obj/libhakios.avc.dylib src/avc_encoder.c \
+			$AV/out/libopenh264.a -lc++
 		# ... and inside appstored (STOREFRONT=1), which answers with a storefront and watches for a bag
 		# request being built (src/inject_store.c)
 		# (-lc++abi for __cxa_throw: every C++ exception thrown in the process is watched, which is how
@@ -595,9 +606,11 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	[ "${BLUETOOTH-0}" != 1 ] || cp obj/libhakios.bluetooth.dylib root/lib/
 	[ "${BLUETOOTH-0}" != 1 ] || [ ! -f obj/libhakios.bthid.dylib ] || cp obj/libhakios.bthid.dylib root/lib/
 	[ -f obj/libhakios.media.dylib ] && cp obj/libhakios.media.dylib root/lib/     # (as with cpu_test)
+	[ -f obj/libhakios.avc.dylib ] && cp obj/libhakios.avc.dylib root/lib/
 	[ -f obj/libhakios.store.dylib ] && cp obj/libhakios.store.dylib root/lib/
 	[ -f obj/libhakios.fairplay.dylib ] && cp obj/libhakios.fairplay.dylib root/lib/
 	[ -f obj/libhakios.app.dylib ] && cp obj/libhakios.app.dylib root/lib/
+	[ -f obj/libhakios.replay.dylib ] && cp obj/libhakios.replay.dylib root/lib/
 	[ -f obj/libhakios.ui.dylib ] && cp obj/libhakios.ui.dylib root/lib/
 	[ -f obj/libhakios.commcenter.dylib ] && cp obj/libhakios.commcenter.dylib root/lib/
 	[ -f obj/libhakios.at.dylib ] && cp obj/libhakios.at.dylib root/lib/
@@ -672,6 +685,11 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	rm -f root/etc/var.skel.bak
 	# ... and the files of ours it puts there (var/): those under mobile/ belong to the user mobile
 	cp -r var root/var
+	# init only switches our own exact template, including on a kept volume.
+	cp var/mobile/Library/Preferences/com.apple.coremedia.plist root/etc/replay.off
+	sed '/<key>wirelessdisplay_max_count<\/key>/{n;s|<integer>0</integer>|<integer>1</integer><!-- hakios: replay_display -->|;}' \
+	    root/etc/replay.off > root/etc/replay.on
+	grep -q '<integer>1</integer><!-- hakios: replay_display -->' root/etc/replay.on
 	# (and the directories they are in that iOS's template has not: init copies a file only into a directory that is
 	# there, and makes a directory only once -- one made twice stops the list -- so only those missing are added:
 	# var/preferences/SystemConfiguration, for configd's preferences.plist with the device's name, which

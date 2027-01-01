@@ -1125,6 +1125,43 @@ ramfs_swap_enabled(void)
 	return ramfs_swap_wanted != 0;
 }
 
+/*
+ * renamex_np(RENAME_SECLUDE) (2027-01-02, issue #15): a rename only of a file that nobody else can reach any more: one name, not
+ * open, not mapped. Photos takes every file that another program gives it into its library so (+[PLFileUtilities
+ * secureMoveItemAtURL:...]), and knows no other way where this is refused: "Operation not supported", and a finished screen
+ * recording ended as "failed to save due to: Failed due to Photos failure". The conditions and their errors are HFS Plus's
+ * (hfs_vnops.c, CN_SECLUDE_RENAME); EBUSY is tried again by Photos for a sixth of a second. Boot-arg ramfs_seclude=0: refused, as
+ * before.
+ */
+static bool
+ramfs_seclude_enabled(void)
+{
+	static int wanted = -1;
+
+	if (wanted < 0) {
+		int on = 1;
+
+		PE_parse_boot_argn("ramfs_seclude", &on, sizeof(on));
+		wanted = on != 0;
+	}
+	return wanted != 0;
+}
+
+static int
+ramfs_seclude(struct vnop_renamex_args *ap)
+{
+	if (vnode_isdir(ap->a_fvp)) {
+		return EISDIR;
+	}
+	if (RAMFS_NODE(ap->a_fvp)->rn_nlink != 1) {
+		return EMLINK;
+	}
+	if (vnode_usecount(ap->a_fvp) > 0 || vnode_iocount(ap->a_fvp) > 1) {    /* (one is this rename's own) */
+		return EBUSY;
+	}
+	return ramfs_rename_names(ap->a_fdvp, ap->a_fvp, ap->a_fcnp, ap->a_tdvp, ap->a_tcnp, false);
+}
+
 /* DIR is NODE or lies below it. rm_lock held. */
 static bool
 ramfs_is_below(struct ramfs_mount *rm, struct ramfs_node *dir, struct ramfs_node *node)
@@ -1146,6 +1183,9 @@ ramfs_renamex(struct vnop_renamex_args *ap)
 	struct ramfs_dirent *fde, *tde;
 	int error = 0;
 
+	if (ap->a_flags == VFS_RENAME_SECLUDE && ramfs_seclude_enabled()) {
+		return ramfs_seclude(ap);
+	}
 	if (!ramfs_swap_enabled() || (ap->a_flags & ~(VFS_RENAME_SWAP | VFS_RENAME_EXCL)) != 0 ||
 	    ap->a_flags == (VFS_RENAME_SWAP | VFS_RENAME_EXCL)) {
 		return ENOTSUP;

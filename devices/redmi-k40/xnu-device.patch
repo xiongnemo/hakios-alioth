@@ -507,7 +507,7 @@ diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
 +		.vfc_reserved1 = 0,
 +		.vfc_reserved2 = 0,
 +		.vfc_vfsflags = VFC_VFSLOCALARGS | VFC_VFSREADDIR_EXTENDED | VFC_VFS64BITREADY | VFC_VFSVNOP_PAGEOUTV2 |
-+		    VFC_VFSVNOP_PAGEINV2 | VFC_VFSNATIVEXATTR,
++		    VFC_VFSVNOP_PAGEINV2 | VFC_VFSNATIVEXATTR | VFC_VFSVNOP_SECLUDE_RENAME, /* (as its kext registers it) */
 +		.vfc_descptr = NULL,
 +		.vfc_descsize = 0,
 +		.vfc_sysctl = NULL
