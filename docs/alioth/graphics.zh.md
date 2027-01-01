@@ -61,4 +61,4 @@ System Check 1.9 的 `metal.prog.overlap` 直接检查这种重叠：有这个�
 
 - 系统自己的程序（桌面）画图用的是 OpenGL ES。合成器可以改用 Metal（`ca_metal=1`，默认关）：试过的界面都画得对（2026-12-14），但还没有 OpenGL ES 时流畅。测距仪不在系统镜像里。苹果地图从 2026-12-24 起重新放进系统镜像，用移植的 Metal 驱动画（默认通过 Metal 自己的发现机制交给它，`metal_plugin`）：手机上没有 SIM 也能通过 Wi-Fi 加载地图，标准地图和卫星视图都画得对，导航、搜索和公交没试过。
 
-2026-12-26 的 System Check 第 74 版中，Metal 通过 134 项、失败 0 项、跳过 4 项，GPU 通过 84 项，Pixels 通过 444 项、跳过 15 项。分离深度和模板附件的对照见[开机参数](boot-args.zh.md)里的 `metal_split_zs` 和 [#19](https://github.com/xiongnemo/hakios-alioth/issues/19)。
+2027-01-01 的 System Check 第 91 版中，Metal 共 210 项，通过 166 项，失败 0 项，崩溃 0 项，跳过 44 项（驱动没有声明支持的功能，或者对应的开机参数没开）。其中 `metal.bounds` 这一组会用到 Metal 允许的每个槽位、大小、格式和贴图层级，并检查旁边的内存有没有被写坏。同一个内核用第 74 版测，GPU 通过 84 项，Pixels 通过 444 项、跳过 15 项。分离深度和模板附件的对照见[开机参数](boot-args.zh.md)里的 `metal_split_zs` 和 [#19](https://github.com/xiongnemo/hakios-alioth/issues/19)。

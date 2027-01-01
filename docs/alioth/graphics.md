@@ -71,4 +71,4 @@ Not there yet:
   (given to it by default through Metal's own discovery, `metal_plugin`): on the phone its map tiles load over Wi-Fi
   without a SIM and the standard map and the satellite view draw right, directions, search and transit were not tried.
 
-On 2026-12-26 System Check build 74 reported 134 Metal tests passed, 0 failed, 4 skipped. The GPU tab passed 84 and Pixels passed 444 with 15 skipped. See [the boot arguments](boot-args.md) for the `metal_split_zs` comparison and [#19](https://github.com/xiongnemo/hakios-alioth/issues/19).
+On 2027-01-01 System Check build 91 reported 166 Metal tests passed, 0 failed, 0 crashed, 44 skipped (of 210; the skipped ones ask for what this driver says it does not have, or for a boot argument that was off). Its `metal.bounds` group uses every slot, size, format and mip level Metal allows and looks for writes beside them. With build 74 the same kernel passed 84 of the GPU tab and 444 of Pixels with 15 skipped. See [the boot arguments](boot-args.md) for the `metal_split_zs` comparison and [#19](https://github.com/xiongnemo/hakios-alioth/issues/19).

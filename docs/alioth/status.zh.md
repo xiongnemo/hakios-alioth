@@ -80,6 +80,7 @@
 | 手指按住滑动 | 约 75% 的帧是 120 Hz 节奏，其余约 16 ms |
 | 合成器每帧 CPU 时间 | 约 3.1 ms |
 | Minecraft PE 1.2.10 / Terraria 1.2 / 模拟人生 3 梦想大道 | 每秒 60.6 / 60.6 / 62 帧（62 是上限） |
+| System Check（2027-01-01，Metal 用第 91 版，其余用第 74 版，内存启动） | Metal 166 / 0 / 44（通过 / 失败 / 跳过），没有崩溃。GPU 84 项全过，Pixels 444 / 0 / 15，Flutter 8 项全过，GPU 没有卡死。Yamanote Rush 4.6.0 用 16 天的线路各开一次，一分钟后都还在运行。kit 1.16 上会闪退。 |
 | System Check（2026-12-26，第 74 版，内存启动） | K40 日志按通过、失败、跳过统计。Metal 134 / 0 / 4，GPU 84 项全过，Pixels 444 / 0 / 15，GPU 没有卡死。启用 @ShouChenICU 的 [#19](https://github.com/xiongnemo/hakios-alioth/issues/19) 补丁后 `metal.depth.split` 通过，设 `metal_split_zs=0` 则失败。 |
 | GPU 地址空间 | 6 个客户端，25 分钟切换 33012 次，没有一次被拒绝，没有 SMMU 错误；每帧提交和不隔离时一样 0.2–0.5 ms |
 | Wi-Fi 吞吐量（TCP，手机和电脑在同一个 5 GHz 网络里） | 手机到电脑 309–426 Mbit/s，电脑到手机 112–181 Mbit/s；ping 平均 2–3 ms。加上 `wifi_he=1`（Wi-Fi 6，11 月 26 日起默认开）后路由器改用 HE MCS 9、两路、80 MHz 发送，TCP 速度不变 |
