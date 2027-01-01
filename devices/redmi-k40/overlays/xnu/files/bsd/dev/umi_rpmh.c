@@ -727,15 +727,22 @@ out:
  * Keep both locks across the pulse. The caller must leave reset asserted.
  *
  * What a read may hold (Linux qcom-rpmh-regulator.c): bit 0 of the enable
- * register, bits 12:0 of the voltage, in mV. Nothing says what the other
- * bits are. The probe compares the whole word, so the log prints the whole
- * word: a bit beyond the field must be seen, not masked into a success.
+ * register, bits 12:0 of the voltage, in mV. Measured on the phone with
+ * fpc_diag=vote (2027-01-02): a register nobody here voted on answers 0;
+ * after a vote it answers the value and bit 31 (1800 mV: 0x80000708, on:
+ * 0x80000001), for seven rails of seven. No vote for off was among them: an
+ * off with the bit and one without it are both taken. The pulse of
+ * 2027-01-01 compared that bit too, and ended as a vote that had not been
+ * undone. So bit 31, and it alone, is left out of a comparison. Any other
+ * bit beyond the field is still a difference, and the log prints the whole
+ * word.
  */
 #define FPC_MV 3304u
 #define FPC_VOLTAGE 0u
 #define FPC_ENABLE 4u
 #define FPC_ENABLE_FIELD 1u
 #define FPC_VOLTAGE_FIELD 0x1fffu
+#define FPC_VOTED 0x80000000u           /* this processor has voted on the register */
 #define FPC_SLOT RH_TCS_STRIDE
 
 int umi_rpmh_fpc_vote(bool *restored);
@@ -794,6 +801,13 @@ rh_fpc_command(struct rh_fpc_trace *trace, struct rh_fpc_end *end, const char *p
 	return 0;
 }
 
+/* What was voted, of what a read answered. All ones is no answer, and stays what it is. */
+static uint32_t
+rh_fpc_value(uint32_t reply)
+{
+	return reply == ~0u ? reply : reply & ~FPC_VOTED;
+}
+
 static int
 rh_fpc_set(struct rh_fpc_trace *trace, struct rh_fpc_end *end, const char *phase, uint32_t offset, uint32_t value)
 {
@@ -801,7 +815,7 @@ rh_fpc_set(struct rh_fpc_trace *trace, struct rh_fpc_end *end, const char *phase
 	int error = rh_fpc_command(trace, end, phase, offset, value, NULL);
 	if (!error) error = rh_fpc_command(trace, end, phase, offset, 0, &readback);
 	if (error) return error;
-	return readback == value ? 0 : rh_fpc_stop(end, phase, "the vote reads back different", value, readback, EIO);
+	return rh_fpc_value(readback) == value ? 0 : rh_fpc_stop(end, phase, "the vote reads back different", value, readback, EIO);
 }
 
 /* Why TCS1 is not free: the register that says so, in the order rh_free() asks. */
@@ -967,9 +981,10 @@ rh_fpc_control(uint32_t address, unsigned mv, bool enable)
 		returned = rh_fpc_give_back(&trace, true);
 	}
 	if (!error && returned) {
+		bool same = rh_fpc_value(en) == enable && rh_fpc_value(volts) == mv;
 		printf("fpc: control %#x: wrote enable=%u voltage=%u, read %#x %#x: %s\n", address, enable, mv, en, volts,
-		    en == enable && volts == mv ? "SAME" : "DIFFERENT");
-		if (en == enable && volts == mv) return;
+		    same ? "SAME" : "DIFFERENT");
+		if (same) return;
 		rh_fpc_say_steps(&trace);
 		return;
 	}
@@ -1008,10 +1023,11 @@ umi_rpmh_fpc_vote(bool *restored)
 	rh_fpc_say_end("vote", &trace.first);
 	rh_fpc_say_end("vote", &trace.back);
 	if (!error) {
+		uint32_t on = rh_fpc_value(en), level = rh_fpc_value(mv);
 		printf("fpc: vote: ldoa13 enable=%#x voltage=%#x: %s\n", en, mv,
-		    en == 0 && (mv == 0 || mv == FPC_MV) ? "what the pulse starts from" :
-		    (en & ~FPC_ENABLE_FIELD) || (mv & ~FPC_VOLTAGE_FIELD) ? "BITS BEYOND THE FIELDS" :
-		    en ? "ALREADY VOTED ON" : "ANOTHER VOLTAGE");
+		    on == 0 && (level == 0 || level == FPC_MV) ? "what the pulse starts from" :
+		    (on & ~FPC_ENABLE_FIELD) || (level & ~FPC_VOLTAGE_FIELD) ? "BITS BEYOND THE FIELDS" :
+		    on ? "ALREADY VOTED ON" : "ANOTHER VOLTAGE");
 	}
 	return error;
 }
@@ -1033,13 +1049,14 @@ umi_rpmh_fpc_cycle(bool (*prepare)(void *), void (*pulse)(void *), void *arg, bo
 	if (error) goto out;
 
 	error = rh_fpc_command(&trace, end, "first-enable", FPC_ENABLE, 0, &en);
-	if (!error && en != 0) error = rh_fpc_stop(end, "first-enable", "the rail is voted on", 0, en, EBUSY);
+	if (!error && rh_fpc_value(en) != 0) error = rh_fpc_stop(end, "first-enable", "the rail is voted on", 0, en, EBUSY);
 	if (!error) error = rh_fpc_command(&trace, end, "first-voltage", FPC_VOLTAGE, 0, &mv);
-	if (!error && mv != 0 && mv != FPC_MV) {
+	uint32_t before = rh_fpc_value(mv);     /* what is voted again at the end */
+	if (!error && before != 0 && before != FPC_MV) {
 		error = rh_fpc_stop(end, "first-voltage", "another voltage is voted", FPC_MV, mv, EBUSY);
 	}
 	if (!error && !prepare(arg)) error = rh_fpc_stop(end, "pins", "see the pins' line", 1, 0, EBUSY);
-	if (!error && mv == 0) {
+	if (!error && before == 0) {
 		touched_voltage = true;
 		error = rh_fpc_set(&trace, end, "set-voltage", FPC_VOLTAGE, FPC_MV);
 	}
@@ -1048,7 +1065,7 @@ umi_rpmh_fpc_cycle(bool (*prepare)(void *), void (*pulse)(void *), void *arg, bo
 		error = rh_fpc_set(&trace, end, "set-enable", FPC_ENABLE, 1);
 	}
 	if (!error) error = rh_fpc_command(&trace, end, "check-voltage", FPC_VOLTAGE, 0, &check);
-	if (!error && check != FPC_MV) {
+	if (!error && rh_fpc_value(check) != FPC_MV) {
 		error = rh_fpc_stop(end, "check-voltage", "the vote reads back different", FPC_MV, check, EIO);
 	}
 	if (!error) {
@@ -1059,7 +1076,7 @@ umi_rpmh_fpc_cycle(bool (*prepare)(void *), void (*pulse)(void *), void *arg, bo
 	/* Do not erase a voltage vote until disable is confirmed. Never
 	 * retry on a slot with an outstanding or ambiguous transaction. */
 	if (touched_enable && rh_fpc_set(&trace, &trace.back, "undo-enable", FPC_ENABLE, 0)) *restored = false;
-	if (touched_voltage && *restored && rh_fpc_set(&trace, &trace.back, "undo-voltage", FPC_VOLTAGE, mv)) *restored = false;
+	if (touched_voltage && *restored && rh_fpc_set(&trace, &trace.back, "undo-voltage", FPC_VOLTAGE, before)) *restored = false;
 	*restored = rh_fpc_give_back(&trace, *restored);
 	if (!*restored && !error) error = EIO;
 out:

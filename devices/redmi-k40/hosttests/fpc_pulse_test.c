@@ -55,16 +55,19 @@ ml_io_unmap(vm_offset_t va, vm_size_t size)
 static uint32_t rsc[0x10000 / 4], db[0x20000 / 4], gic[0x10000 / 4];
 static uint32_t *tcs = rsc + 0xd00 / 4, *slot = rsc + (0xd00 + 0x2a0) / 4;
 static uint32_t voltage, enabled;
+static bool voted[2];           /* the sensor's two registers: has this processor voted on them in this boot? */
 static unsigned sent, changes, highs, stuck, wrong, drop, fail_input, sticky;
 static bool silent, held_high, high;
 static uint64_t at[4], on_at, off_at;
 
-/* What a read of a vote returns. Linux documents EXACT for the defined bits. The other four are the
- * ways a real sequencer could differ that end a pulse exactly as the phone's did on 2027-01-01. */
+/* What a read of a vote returns. TAGGED is the phone (fpc_diag=vote, 2027-01-02): every scenario that does
+ * not choose another one runs with it. Linux documents EXACT for the defined bits. The other four are the
+ * ways a sequencer could differ that end a pulse as the phone's ended on 2027-01-01. */
 static enum {
+	TAGGED,         /* bit 31 once this processor has voted */
 	EXACT,
+	FOREIGN,        /* another bit beyond the field once this processor has voted */
 	LATE,           /* the reply register changes after the completion: a read sees the one before */
-	TAGGED,         /* a bit beyond the field once this processor has voted */
 	SLOW_OFF,       /* a rail voted off still reads on */
 	NO_ZERO,        /* a vote for 0 mV is answered and not taken */
 } answer;
@@ -131,7 +134,8 @@ barrier(void)
 	if (sent == stuck) return;    /* stale DONE and response, no fresh IRQ */
 	if (slot[0x30/4] == 0x108) {
 		uint32_t reply = *vote;
-		if (answer == TAGGED && (other || changes)) reply |= 0x80000000u;
+		if (answer == TAGGED && (other || voted[(addr & 4) / 4])) reply |= 0x80000000u;
+		if (answer == FOREIGN && (other || voted[(addr & 4) / 4])) reply |= 0x40000000u;
 		if (answer == SLOW_OFF && (addr & 4) && (other || off_at)) reply = 1;
 		if (sent == wrong) reply = 0xffffffffu;
 		if (answer == LATE) {
@@ -146,6 +150,7 @@ barrier(void)
 			else off_at = fake_now_ns;
 		} else CHECK(!enabled && (value == 3304 || value == 0), "unsafe voltage");
 		changes++;
+		if (sent != drop) voted[(addr & 4) / 4] = true;
 		if (sent != drop && !(answer == NO_ZERO && vote == &voltage && !value)) *vote = value;
 	}
 	tcs[0x04/4] |= 2;
@@ -220,6 +225,23 @@ responds(void)
 	    at[2] >= at[1] + 5000000 && at[3] >= at[2] + 5000000 && off_at >= at[3], "timing");
 	CHECK(logged("held=0 released=1") && logged("restored=yes"), "missing evidence");
 	CHECK(log_count(" error=0\n") == 11 && !logged("stopped at") && logged("the reset was worked"), "steps of a good pulse");
+	if (answer == TAGGED) CHECK(logged("4 set-voltage read +0 0x80000ce8 field=3304 ") &&
+	    logged("11 undo-voltage read +0 0x80000000 field=0 "), "the whole word in the log");
+}
+
+/* The same with a sequencer that answers the value and nothing more. */
+static void responds_exact(void) { answer = EXACT; responds(); }
+
+/* Once more in the same boot: the registers now say that a vote for off and for 0 mV stands. */
+static void
+responds_twice(void)
+{
+	responds();
+	hakios_fpc_init();
+	CHECK(highs == 4 && changes == 8 && !enabled && !voltage && log_count("rise=1 restored=yes") == 2 && !logged("stopped at"),
+	    "a second pulse after the votes of the first");
+	CHECK(logged("1 first-enable read +4 0x80000000 field=0 ") && logged("2 first-voltage read +0 0x80000000 field=0 "),
+	    "what the second one starts from");
 }
 
 static void
@@ -373,13 +395,13 @@ stuck_on(void)
 
 static void disable_lost(void)
 {
-	uncertain(0, 8, "undo stopped at undo-enable: the vote reads back different, want=0 got=0x1");
+	uncertain(0, 8, "undo stopped at undo-enable: the vote reads back different, want=0 got=0x80000001");
 	CHECK(voltage == 3304 && enabled, "lost vote");
 }
 
 static void restore_lost(void)
 {
-	uncertain(0, 10, "undo stopped at undo-voltage: the vote reads back different, want=0 got=0xce8");
+	uncertain(0, 10, "undo stopped at undo-voltage: the vote reads back different, want=0 got=0x80000ce8");
 	CHECK(voltage == 3304 && !enabled, "lost voltage");
 }
 
@@ -421,13 +443,14 @@ late_replies_preset(void)
 	    "undo stopped at undo-enable: the vote reads back different", false);
 }
 
+/* Bit 31 was measured; no other bit is let through with it. */
 static void
-tagged_replies(void)
+foreign_replies(void)
 {
-	answer = TAGGED;
-	as_on_the_phone("pulse stopped at set-voltage: the vote reads back different, want=0xce8 got=0x80000ce8\n",
-	    "undo stopped at undo-voltage: the vote reads back different, want=0 got=0x80000000\n", false);
-	CHECK(logged("4 set-voltage read +0 0x80000ce8 field=3304 "), "the field beside the whole word");
+	answer = FOREIGN;
+	as_on_the_phone("pulse stopped at set-voltage: the vote reads back different, want=0xce8 got=0x40000ce8\n",
+	    "undo stopped at undo-voltage: the vote reads back different, want=0 got=0x40000000\n", false);
+	CHECK(logged("4 set-voltage read +0 0x40000ce8 field=3304 "), "the field beside the whole word");
 }
 
 static void
@@ -483,6 +506,22 @@ static void vote_held(void) { setup(); voltage = 3304; enabled = 1; look("enable
 static void vote_other(void) { setup(); voltage = 3008; look("enable=0 voltage=0xbc0: ANOTHER VOLTAGE"); }
 static void vote_bits(void) { setup(); wrong = 2; look("enable=0 voltage=0xffffffff: BITS BEYOND THE FIELDS"); }
 
+/* After a pulse in the same boot, and with a level of somebody's own. */
+static void
+vote_after(void)
+{
+	responds();
+	mode = "vote";
+	hakios_fpc_init();
+	CHECK(logged("fpc: vote: ldoa13 enable=0x80000000 voltage=0x80000000: what the pulse starts from\n") && changes == 4, "votes for off");
+	voltage = 3008;
+	hakios_fpc_init();
+	CHECK(logged("enable=0x80000000 voltage=0x80000bc0: ANOTHER VOLTAGE\n"), "another level");
+	enabled = 1;
+	hakios_fpc_init();
+	CHECK(logged("enable=0x80000001 voltage=0x80000bc0: ALREADY VOTED ON\n"), "on");
+}
+
 static void
 vote_refused(void)
 {
@@ -531,6 +570,7 @@ controls(const char *on, const char *off)
 static void
 controls_same(void)
 {
+	answer = EXACT;
 	controls("fpc: control 0x41f00: wrote enable=1 voltage=3072, read 0x1 0xc00: SAME\n",
 	    "fpc: control 0x42600: wrote enable=0 voltage=2856, read 0 0xb28: SAME\n");
 	CHECK(sent == 6, "reads %u", sent);
@@ -552,8 +592,14 @@ controls_late(void)
 static void
 controls_tagged(void)
 {
-	answer = TAGGED;
-	controls("read 0x80000001 0x80000c00: DIFFERENT", "read 0x80000000 0x80000b28: DIFFERENT");
+	controls("read 0x80000001 0x80000c00: SAME\n", "read 0x80000000 0x80000b28: SAME\n");
+}
+
+static void
+controls_foreign(void)
+{
+	answer = FOREIGN;
+	controls("read 0x40000001 0x40000c00: DIFFERENT", "read 0x40000000 0x40000b28: DIFFERENT");
 }
 
 static void
@@ -587,7 +633,7 @@ controls_busy(void)
 	slot[0x18/4] = 0;
 	CHECK(umi_rpmh_pdphy_ldo() == 0 && sent == 2 && logged("slot=returned, 13 more may come"), "a slot in use was taken");
 	slot[0x18/4] = 1;
-	CHECK(umi_rpmh_pdphy_ldo() == 0 && sent == 4 && logged("read 0x1 0xc00: SAME"), "no reading once it is free");
+	CHECK(umi_rpmh_pdphy_ldo() == 0 && sent == 4 && logged("read 0x80000001 0x80000c00: SAME"), "no reading once it is free");
 }
 
 static void
@@ -618,18 +664,18 @@ ordinary(void)
 
 #define TEST(n) { #n, n }
 static const struct fake_scenario cases[] = {
-	TEST(responds), TEST(preset), TEST(no_rise), TEST(high_throughout),
+	TEST(responds), TEST(responds_exact), TEST(responds_twice), TEST(preset), TEST(no_rise), TEST(high_throughout),
 	TEST(not_alioth), TEST(missing_page), TEST(muxed), TEST(delegated),
 	TEST(armed), TEST(driven), TEST(high_line), TEST(other_id), TEST(bad_db),
 	TEST(occupied), TEST(queued), TEST(unknown_level), TEST(inherited), TEST(bad_reply),
 	TEST(mv_dropped), TEST(enable_dropped), TEST(enable_check), TEST(mv_check),
 	TEST(first_high), TEST(second_high), TEST(stale), TEST(stuck_on),
 	TEST(disable_lost), TEST(restore_lost), TEST(busy_lock), TEST(late_busy), TEST(pin_failure), TEST(ordinary),
-	TEST(enable_only), TEST(leftover), TEST(late_replies), TEST(late_replies_preset), TEST(tagged_replies), TEST(slow_off),
+	TEST(enable_only), TEST(leftover), TEST(late_replies), TEST(late_replies_preset), TEST(foreign_replies), TEST(slow_off),
 	TEST(no_zero), TEST(irq_pending),
 	TEST(vote_clean), TEST(vote_preset), TEST(vote_held), TEST(vote_other), TEST(vote_bits), TEST(vote_refused),
-	TEST(vote_stuck), TEST(vote_twice),
-	TEST(controls_same), TEST(controls_late), TEST(controls_tagged), TEST(controls_slow_off), TEST(controls_stuck),
+	TEST(vote_stuck), TEST(vote_twice), TEST(vote_after),
+	TEST(controls_same), TEST(controls_late), TEST(controls_tagged), TEST(controls_foreign), TEST(controls_slow_off), TEST(controls_stuck),
 	TEST(controls_busy),
 };
 FAKE_MAIN(cases)
