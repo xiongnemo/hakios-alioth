@@ -124,7 +124,7 @@ slots(void)
                                               .kind = AIR_RESOURCE_TEXTURE };
    }
    if (check_bindings(&d, &info, cs.slots, &binds, table, 31, "slots", why, sizeof(why)) ||
-       bind_stage(&d, PIPE_SHADER_COMPUTE, &info, cs.own_sampler, cs.compare_sampler, NULL,
+       bind_stage(&d, PIPE_SHADER_COMPUTE, &info, &cs.ssbo_bytes, cs.own_sampler, cs.compare_sampler, NULL,
                   &binds, table, 31, "slots", &bound, false, why, sizeof(why))) {
       printf("slots: %s\n", why);
       return 1;
@@ -301,11 +301,354 @@ atomic_sub(void)
    return checked != 20 || bad;
 }
 
+/* Exercise the actual stage binder and the FD650 dword descriptor, including
+ * descriptor reuse between draws whose only difference is their low bits. */
+static struct pipe_shader_buffer byte_sb;
+static uint32_t byte_cb[AIR_SSBO_BYTES_WORDS];
+static unsigned byte_errors, byte_cb_count;
+
+static void
+byte_constant(struct pipe_context *p, enum pipe_shader_type stage, unsigned slot,
+              bool take, const struct pipe_constant_buffer *cb)
+{
+   if (slot || !cb || !cb->user_buffer || cb->buffer_size != sizeof(byte_cb))
+      byte_errors++;
+   else {
+      memcpy(byte_cb, cb->user_buffer, sizeof(byte_cb));
+      byte_cb_count++;
+   }
+}
+
+static void
+byte_storage(struct pipe_context *p, enum pipe_shader_type stage, unsigned start, unsigned n,
+             const struct pipe_shader_buffer *sb, unsigned writable)
+{
+   if (start || n != 1 || sb->buffer != &storage[0])
+      byte_errors++;
+   else
+      byte_sb = sb[0];
+}
+
+/* Fold the actual address arithmetic after Mesa has expanded the stores
+ * to masked atomics and the loads to aligned dword reads. Inject only
+ * the UBO and backing words. Compare every output lane and every byte
+ * of the destination (including prefix and padding) with the API span. */
+static unsigned read_lanes, write_lanes, checked_pairs;
+
+static void
+byte_fold(nir_shader *nir)
+{
+   bool progress;
+   do {
+      progress = nir_opt_constant_folding(nir);
+      progress |= nir_opt_dead_cf(nir);
+      progress |= nir_copy_prop(nir);
+      progress |= nir_opt_dce(nir);
+   } while (progress);
+}
+
+static unsigned
+byte_nir(struct rwa_device *d, const struct air_shader_info *info, unsigned len, unsigned off)
+{
+   unsigned width = info->resources[0].type_align;
+   bool write = info->resources[0].write;
+   unsigned n = (len - off) / width, first = n > 2 ? n - 2 : 0;
+   static const nir_shader_compiler_options options = { 0 };
+   nir_builder b = nir_builder_init_simple_shader(info->stage, &options, "device");
+   nir_shader *nir = b.shader;
+   nir->info.num_ssbos = 2;
+   uint8_t bytes[512], expected[512];
+   for (unsigned i = 0; i < sizeof(bytes); i++)
+      bytes[i] = expected[i] = 0xd0 + i;
+
+   unsigned wanted[2][4] = { 0 }, valid = 0;
+   const unsigned access = ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE;
+   for (unsigned k = 0; k < 2; k++) {
+      nir_def *at = nir_imm_int(&b, k ? 0u - width : first * width);
+      nir_def *idx = nir_imm_int(&b, 0);
+      if (write) {
+         nir_def *v = nir_imm_ivec4_intN(&b, 11, 12, 13, 14, width * 8);
+         nir_store_ssbo(&b, v, idx, at, .align_mul = width, .write_mask = 15);
+      } else {
+         nir_def *v = nir_load_ssbo(&b, 4, width * 8, idx, at, .align_mul = width, .access = access);
+         nir_store_ssbo(&b, nir_u2u32(&b, v), nir_imm_int(&b, 1), nir_imm_int(&b, 16 * k),
+                        .align_mul = 4, .write_mask = 15);
+      }
+   }
+   for (unsigned i = 0; i < 4 && first + i < n; i++) {
+      unsigned pos = off + (first + i) * width;
+      if (write) {
+         uint32_t value = 11 + i;
+         memcpy(expected + pos, &value, width);
+      } else {
+         memcpy(&wanted[0][i], expected + pos, width);
+      }
+      valid++;
+   }
+
+   struct air_ssbo_bytes layout;
+   char why[128];
+   unsigned bad = !prepare_ssbo_bytes(d, nir, info, &layout, why, sizeof(why));
+   nir_validate_shader(nir, "device byte addresses");
+   nir_lower_mem_access_bit_sizes(nir, &(nir_lower_mem_access_bit_sizes_options){
+      .callback = sw_mem_access_size_align, .modes = nir_var_mem_ssbo,
+      .may_lower_unaligned_stores_to_atomics = true });
+   nir_validate_shader(nir, "device byte dword access");
+
+   for (unsigned round = 0; round < 2; round++) {
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic) continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            bool ubo = intr->intrinsic == nir_intrinsic_load_ubo;
+            if (round ? intr->intrinsic != nir_intrinsic_load_ssbo : !ubo) continue;
+            if (!nir_src_is_const(intr->src[1]) || intr->def.bit_size != 32) {
+               bad++;
+               continue;
+            }
+            unsigned offset = nir_src_as_uint(intr->src[1]);
+            bad += (offset & 3) || nir_src_as_uint(intr->src[0]) != (ubo ? layout.ubo : 0) ||
+                   (!ubo && nir_intrinsic_access(intr) != access);
+            b.cursor = nir_before_instr(instr);
+            nir_def *v[NIR_MAX_VEC_COMPONENTS];
+            for (unsigned i = 0; i < intr->def.num_components; i++) {
+               uint32_t x = 0;
+               unsigned p = offset + i * 4;
+               if (ubo && p < sizeof(byte_cb))
+                  x = byte_cb[p / 4];
+               else if (!ubo && p < byte_sb.buffer_size)
+                  memcpy(&x, bytes + byte_sb.buffer_offset + p, 4);
+               else if (ubo)
+                  bad++;
+               v[i] = nir_imm_int(&b, x);
+            }
+            nir_def_rewrite_uses(&intr->def, nir_vec(&b, v, intr->def.num_components));
+            nir_instr_remove(instr);
+         }
+      }
+      nir_metadata_preserve(b.impl, nir_metadata_none);
+      byte_fold(nir);
+   }
+   unsigned stores = 0, atomics = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic) continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_store_ssbo && !write && nir_src_is_const(intr->src[0])) {
+            unsigned k = nir_src_as_uint(intr->src[2]) / 16;
+            bad += k >= 2 || nir_src_as_uint(intr->src[1]) != 1;
+            for (unsigned i = 0; k < 2 && i < 4; i++)
+               bad += nir_src_comp_as_uint(intr->src[0], i) != wanted[k][i];
+            stores++;
+         } else if (intr->intrinsic == nir_intrinsic_ssbo_atomic && write &&
+                    nir_src_is_const(intr->src[1]) && nir_src_is_const(intr->src[2])) {
+            unsigned p = nir_src_as_uint(intr->src[1]);
+            uint32_t x, mask = nir_src_as_uint(intr->src[2]);
+            if ((p & 3) || p >= byte_sb.buffer_size) {
+               bad++;
+               continue;
+            }
+            p += byte_sb.buffer_offset;
+            memcpy(&x, bytes + p, 4);
+            if (nir_intrinsic_atomic_op(intr) == nir_atomic_op_iand) x &= mask;
+            else if (nir_intrinsic_atomic_op(intr) == nir_atomic_op_ior) x |= mask;
+            else bad++;
+            memcpy(bytes + p, &x, 4);
+            atomics++;
+         } else {
+            bad++;
+         }
+      }
+   }
+   bad += write ? atomics != valid * 2 : stores != 2;
+   bad += memcmp(bytes, expected, sizeof(bytes)) != 0;
+   if (write) write_lanes += 8;
+   else read_lanes += 8;
+   checked_pairs += atomics / 2;
+   if (bad && !byte_errors)
+      printf("NIR failure at stage %d width %u write %u len %u off %u: %u\n",
+             info->stage, width, write, len, off, bad);
+   ralloc_free(nir);
+   return bad;
+}
+
+/* A byte stream can contain properly aligned atomics. Check both atomic
+ * forms at slot 30, the packed upper delta word, and a busy UBO slot 0.
+ * Also check that a uint-only kernel acquires no hidden UBO. */
+static int
+byte_atomics(void)
+{
+   struct rwa_device device = { 0 };
+   struct air_resource r[] = {
+      { .kind = AIR_RESOURCE_CONSTANT_BUFFER, .argbuf_set = ~0u },
+      { .kind = AIR_RESOURCE_DEVICE_BUFFER, .index = 30, .argbuf_set = ~0u },
+   };
+   struct air_shader_info info = { .resources = r, .num_resources = 2 };
+   unsigned bad = 0, checked = 0;
+   for (unsigned width = 1; width <= 4; width *= 2) {
+      r[1].type_align = width;
+      struct air_ctx c = { 0 };
+      start_kernel(&c);
+      c.nir->info.num_ubos = 1;
+      c.nir->info.num_ssbos = 31;
+      nir_builder *b = &c.b;
+      nir_def *idx = nir_imm_int(b, 30), *x = nir_imm_int(b, 42);
+      unsigned offsets[] = { 4 - width, 0, 8 - width, 0u - width };
+      for (unsigned i = 0; i < ARRAY_SIZE(offsets); i++) {
+         nir_def *off = nir_imm_int(b, offsets[i]);
+         nir_def *a = nir_ssbo_atomic(b, 32, idx, off, x, .atomic_op = nir_atomic_op_iadd);
+         nir_def *s = nir_ssbo_atomic_swap(b, 32, idx, off, x, x, .atomic_op = nir_atomic_op_cmpxchg);
+         nir_store_ssbo(b, nir_vec2(b, a, s), nir_imm_int(b, 1), nir_imm_int(b, i * 8),
+                        .align_mul = 4, .write_mask = 3);
+      }
+      char why[128];
+      struct air_ssbo_bytes layout;
+      bad += !prepare_ssbo_bytes(&device, c.nir, &info, &layout, why, sizeof(why));
+      nir_validate_shader(c.nir, "device byte atomics");
+      if (width == 4) {
+         bad += layout.byte_mask || layout.half_mask || c.nir->info.num_ubos != 1;
+         ralloc_free(c.nir);
+         continue;
+      }
+      bad += layout.ubo != 1 || c.nir->info.num_ubos != 2;
+      uint32_t words[AIR_SSBO_BYTES_WORDS] = { 0 };
+      air_set_ssbo_bytes(words, 30, width, 9 - width);
+      nir_foreach_block(block, b->impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic) continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_ubo) continue;
+            unsigned word = nir_src_as_uint(intr->src[1]) / 4;
+            bad += nir_src_as_uint(intr->src[0]) != 1 || word >= ARRAY_SIZE(words);
+            b->cursor = nir_before_instr(instr);
+            nir_def_rewrite_uses(&intr->def, nir_imm_int(b, word < ARRAY_SIZE(words) ? words[word] : 0));
+            nir_instr_remove(instr);
+         }
+      }
+      nir_metadata_preserve(b->impl, nir_metadata_none);
+      byte_fold(c.nir);
+      unsigned seen = 0, zeros = 0;
+      nir_foreach_block(block, b->impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic) continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_store_ssbo) {
+               if (!nir_src_as_uint(intr->src[2])) continue;
+               bad += !nir_src_is_const(intr->src[0]) || nir_src_comp_as_uint(intr->src[0], 0) ||
+                      nir_src_comp_as_uint(intr->src[0], 1);
+               zeros++;
+               continue;
+            }
+            bad += (intr->intrinsic != nir_intrinsic_ssbo_atomic &&
+                    intr->intrinsic != nir_intrinsic_ssbo_atomic_swap) ||
+                   !nir_src_is_const(intr->src[1]) || nir_src_as_uint(intr->src[1]) != 4;
+            seen++;
+         }
+      }
+      bad += seen != 2 || zeros != 3;
+      checked += seen + 2 * zeros;
+      ralloc_free(c.nir);
+   }
+   printf("NIR: %u byte-stream atomics, uint-only fast path, %u errors\n", checked, bad);
+   return bad;
+}
+
+static int
+byte_bindings(void)
+{
+   struct pipe_screen screen = { .get_name = fd650_name };
+   struct pipe_context pipe = { .set_constant_buffer = byte_constant, .set_shader_buffers = byte_storage };
+   struct rwa_device d = { .screen = &screen, .pipe = &pipe, .ssbo_offset_align = 64 };
+   struct rwa_buffer b = { .device = &d, .res = &storage[0] }, *buffers[] = { &b };
+   struct rwa_bindings binds = { .buffers = buffers, .buffer_count = 1 };
+   struct rwa_buffer_bind table = { .buffer = &b };
+   struct air_resource r = { .argbuf_set = ~0u, .kind = AIR_RESOURCE_DEVICE_BUFFER };
+   struct air_shader_info info = { .resources = &r, .num_resources = 1 };
+   struct rwa_compute cs = { 0 };
+   struct rwa_bound bound = { 0 };
+   unsigned refused = 0, accepted = 0, tables = 0, short_views = 0, cases = 0;
+   const uint8_t swz[] = { PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W };
+   const enum pipe_shader_type stages[] = { PIPE_SHADER_VERTEX, PIPE_SHADER_FRAGMENT, PIPE_SHADER_COMPUTE };
+   char why[256];
+   device_switches(&d);
+   d.bind_filter = true;
+   for (unsigned s = 0; s < ARRAY_SIZE(stages); s++)
+   for (unsigned width = 1; width <= 2; width++)
+   for (unsigned write = 0; write <= 1; write++)
+   for (unsigned len = 1; len <= 9; len++)
+   for (unsigned off = 0; off <= 7; off++) {
+      cases++;
+      info.stage = (gl_shader_stage)stages[s];
+      table.offset = off;
+      b.size = len;
+      storage[0].width0 = (len + 3) & ~3u;
+      r.type_align = width;
+      r.read = !write;
+      r.write = write;
+      bool ok = !check_bindings(&d, &info, cs.slots, &binds, &table, 1, "bytes", why, sizeof(why));
+      if (off > len || off % width) {
+         accepted += ok;
+         continue;
+      }
+      byte_cb_count = 0;
+      cs.ssbo_bytes.byte_mask = width == 1;
+      cs.ssbo_bytes.half_mask = width == 2;
+      if (!ok || bind_stage(&d, stages[s], &info, &cs.ssbo_bytes, cs.own_sampler, cs.compare_sampler, NULL,
+                            &binds, &table, 1, "bytes", &bound, true, why, sizeof(why))) {
+         refused++;
+         continue;
+      }
+      tables += byte_cb_count != 1 || byte_cb[0] != len - off || (byte_cb[32] & 3) != (off & 3);
+      byte_errors += byte_nir(&d, &info, len, off);
+      uint32_t desc[FDL6_TEX_CONST_DWORDS];
+      fdl6_buffer_view_init(desc, PIPE_FORMAT_R32_UINT, swz, 0x1000 + byte_sb.buffer_offset, byte_sb.buffer_size);
+      unsigned base = ((desc[2] >> 16) & 63) * 4;
+      short_views += base != (off & ~3u) || base + 4 * desc[1] != storage[0].width0 ||
+                     base + byte_sb.buffer_size > storage[0].width0;
+   }
+   /* The 510-byte ushort stream from metal.read.only, as the member of
+    * an argument buffer. Check exact tail reads and masked writes with
+    * and without a two-byte slice. Never extend an undersized BO. */
+   struct rwa_buffer encoded = { .device = &d, .size = 8 };
+   table = (struct rwa_buffer_bind){ .buffer = &encoded };
+   b.size = 510;
+   storage[0].width0 = 512;
+   r.argbuf_set = r.argbuf_id = 0;
+   for (unsigned offset = 0; offset <= 2; offset += 2) {
+      d.draw_lean = offset != 0;
+      byte_errors += !!rwa_argbuf_encode_buffer(&encoded, 0, 0, &b, offset, why, sizeof(why));
+      for (unsigned write = 0; write <= 1; write++) {
+         r.read = !write;
+         r.write = write;
+         if (check_bindings(&d, &info, cs.slots, &binds, &table, 1, "member", why, sizeof(why)) ||
+             bind_stage(&d, PIPE_SHADER_COMPUTE, &info, &cs.ssbo_bytes, cs.own_sampler, cs.compare_sampler,
+                        NULL, &binds, &table, 1, "member", &bound, false, why, sizeof(why))) {
+            byte_errors++;
+            continue;
+         }
+         byte_errors += byte_sb.buffer_size != 512 || byte_cb[0] != 510 - offset ||
+                        byte_nir(&d, &info, b.size, offset);
+      }
+   }
+   storage[0].width0 = b.size;
+   byte_errors += !bind_stage(&d, PIPE_SHADER_COMPUTE, &info, &cs.ssbo_bytes, cs.own_sampler, cs.compare_sampler,
+                              NULL, &binds, &table, 1, "member", &bound, false, why, sizeof(why));
+   argbuf_forget_all(&encoded);
+
+   printf("device: %u cases, %u legal refused, %u invalid accepted, %u bad ranges, %u short views, %u bind errors\n",
+          cases, refused, accepted, tables, short_views, byte_errors);
+   printf("NIR: %u read lanes, %u write lanes, %u masked stores\n", read_lanes, write_lanes, checked_pairs);
+   return refused || accepted || tables || short_views || byte_errors;
+}
+
+
 int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
    int rc = ssbo_offsets() | slots() | flat_vertex() | pack_curves(true) | pack_curves(false) | atomic_sub();
+   rc |= byte_atomics();
+   rc |= byte_bindings();
    glsl_type_singleton_decref();
    return rc;
 }
