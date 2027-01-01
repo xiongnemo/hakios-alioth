@@ -7936,9 +7936,9 @@ attribute_type_name(enum air_attribute_base_type t)
  * on this hardware is 0 (docs/metal.md 10.18 found what a NULL vertex state does).
  */
 struct rwa_vertex_state {
-   struct pipe_vertex_element element[16];   /* NIR's sixteen generic slots */
+   struct pipe_vertex_element element[RWA_MAX_VERTEX_ATTRIBUTES];
    unsigned count;
-   unsigned attribute[16];                   /* Metal's [[attribute(n)]] per element */
+   unsigned attribute[RWA_MAX_VERTEX_ATTRIBUTES];   /* Metal's [[attribute(n)]] per element */
    unsigned stream_mask;                     /* buffer indices fetched from */
    unsigned stream_count;                    /* the highest of them plus one */
    unsigned stride[RWA_MAX_VERTEX_BUFFERS];  /* per buffer index, for the draw's bounds */
@@ -7970,7 +7970,7 @@ build_vertex_state(const struct air_shader_info *vinfo,
       }
       if (a->driver_location >= ARRAY_SIZE(out->element)) {
          say(why, why_size, "%s puts vertex attribute %u at driver location %u, past the "
-                            "%u NIR has generic slots for", vname, a->index,
+                            "%u this library has room for", vname, a->index,
              a->driver_location, (unsigned)ARRAY_SIZE(out->element));
          return false;
       }

@@ -1,0 +1,29 @@
+freedreno a6xx: NSAMP no more than the sixteen samplers there are (hakios, the Metal tree).
+
+ir3's num_samp is the highest texture index read plus the images, and both NTEX and NSAMP took it. NTEX has eight bits,
+NSAMP five, and the register's setter cuts what does not fit without a word. Since a kernel may read 31 textures
+(fd6-compute-views.patch), one that reads texture 30 and writes an image comes to 32: NSAMP 0, and every sample() of it
+went through a zeroed sampler state. No stage has more than sixteen samplers.
+
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_compute.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_compute.cc
+@@ -89,7 +89,7 @@
+                      COND(v->bindless_ubo, A6XX_SP_CS_CONFIG_BINDLESS_UBO) |
+                      A6XX_SP_CS_CONFIG_NIBO(ir3_shader_nibo(v)) |
+                      A6XX_SP_CS_CONFIG_NTEX(v->num_samp) |
+-                     A6XX_SP_CS_CONFIG_NSAMP(v->num_samp)); /* SP_CS_CONFIG */
++                     A6XX_SP_CS_CONFIG_NSAMP(MIN2(v->num_samp, 16))); /* SP_CS_CONFIG */
+ 
+    uint32_t local_invocation_id = v->cs.local_invocation_id;
+    uint32_t work_group_id = v->cs.work_group_id;
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_program.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_program.cc
+@@ -396,7 +396,7 @@
+          COND(v->bindless_ubo, A6XX_SP_VS_CONFIG_BINDLESS_UBO) |
+          A6XX_SP_VS_CONFIG_NIBO(ir3_shader_nibo(v)) |
+          A6XX_SP_VS_CONFIG_NTEX(v->num_samp) |
+-         A6XX_SP_VS_CONFIG_NSAMP(v->num_samp);
++         A6XX_SP_VS_CONFIG_NSAMP(MIN2(v->num_samp, 16));
+ }
+ 
+ template <chip CHIP>

@@ -16528,6 +16528,9 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 		if (_resolve[index] == nil) {
 			RW_ONCE("a late colour store action asks for a resolve with no resolveTexture; nothing is resolved\n");
 		}
+	} else if (index < 8 && _resolveLate[index] != nil && action != MTLStoreActionMultisampleResolve &&
+		   action != MTLStoreActionStoreAndMultisampleResolve) {
+		_resolve[index] = nil;      /* (the last action given counts) */
 	}
 	/* (2026-12-23, metal_draw_trace=N) and every one, while a frame is said */
 	if (__builtin_expect(alioth_trace_live, 0) && index < 8) {
@@ -16543,6 +16546,9 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 	if ((action == MTLStoreActionMultisampleResolve || action == MTLStoreActionStoreAndMultisampleResolve) &&
 	    _depthResolve == nil) {
 		_depthResolve = _depthResolveLate;     /* (2027-01-01: as for a colour attachment, above) */
+	} else if (_depthResolveLate != nil && action != MTLStoreActionMultisampleResolve &&
+		   action != MTLStoreActionStoreAndMultisampleResolve) {
+		_depthResolve = nil;
 	}
 }
 - (void)setStencilStoreAction:(NSUInteger)action               { _stencilStore = action; }
