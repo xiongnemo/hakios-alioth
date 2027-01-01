@@ -428,6 +428,14 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.media.dylib -framework CoreFoundation -framework CoreMedia \
 			-framework CoreVideo -framework IOSurface -lobjc \
 			-o obj/libhakios.media.dylib src/inject_media.c src/camera_device.c src/camera_isp.c
+		# ... which hands VideoToolbox this H.264 encoder (src/avc_encoder.c on openh264, tools/mk-openh264.sh; avc_sw=1):
+		# iOS has none in software, and screen recording writes nothing else. A library of its own, loaded by the first session
+		../tools/mk-openh264.sh
+		AV=../xnu-deps/build/openh264
+		$DYN -O2 -Wall -Wextra -fvisibility=hidden -Wl,-exported_symbol,_hakios_avc_create_instance -dynamiclib \
+			-install_name /redwood/lib/libhakios.avc.dylib -I$(echo $AV/openh264-*/codec/api/wels) -framework CoreFoundation \
+			-framework CoreMedia -framework CoreVideo -framework VideoToolbox -o obj/libhakios.avc.dylib src/avc_encoder.c \
+			$AV/out/libopenh264.a -lc++
 		# ... and inside appstored (STOREFRONT=1), which answers with a storefront and watches for a bag
 		# request being built (src/inject_store.c)
 		# (-lc++abi for __cxa_throw: every C++ exception thrown in the process is watched, which is how
@@ -595,6 +603,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	[ "${BLUETOOTH-0}" != 1 ] || cp obj/libhakios.bluetooth.dylib root/lib/
 	[ "${BLUETOOTH-0}" != 1 ] || [ ! -f obj/libhakios.bthid.dylib ] || cp obj/libhakios.bthid.dylib root/lib/
 	[ -f obj/libhakios.media.dylib ] && cp obj/libhakios.media.dylib root/lib/     # (as with cpu_test)
+	[ -f obj/libhakios.avc.dylib ] && cp obj/libhakios.avc.dylib root/lib/
 	[ -f obj/libhakios.store.dylib ] && cp obj/libhakios.store.dylib root/lib/
 	[ -f obj/libhakios.fairplay.dylib ] && cp obj/libhakios.fairplay.dylib root/lib/
 	[ -f obj/libhakios.app.dylib ] && cp obj/libhakios.app.dylib root/lib/
