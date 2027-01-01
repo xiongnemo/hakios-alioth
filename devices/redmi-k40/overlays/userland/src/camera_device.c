@@ -68,6 +68,15 @@ boot_arg_number(const char *name, unsigned otherwise)
 	return otherwise;
 }
 
+static bool
+continuous_ae_requested(void)
+{
+	char args[1100] = "";
+	size_t n = sizeof(args) - 1;
+
+	return sysctlbyname("kern.bootargs", args, &n, NULL, 0) == 0 && isp_ae30_requested(args);
+}
+
 void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
 void
@@ -499,7 +508,7 @@ struct stream {
 	pthread_mutex_t metadata_lock;  /* (not `lock': AddAttachmentsToSampleBuffer may come while a frame is given out) */
 	unsigned        stills_wanted;  /* photographs asked for by StillImageCaptureNow, not yet given */
 	int             format_index;
-	double          min_fps, max_fps;
+	_Atomic double  min_fps, max_fps;       /* the worker also reads MaximumFrameRate */
 	float           zoom;           /* ZoomFactor: the picture is the middle 1/zoom of the sensor each way */
 	const struct camera *camera;
 	CFStringRef     port;
@@ -1663,6 +1672,11 @@ give_frame(struct stream *s, const struct isp *isp, const struct hakios_camera_f
 		if (make(out, isp, f, raw, metadata, NULL, &m[i])) {
 			give(out, &m[i], f);
 			out->win_given++;
+			if (still && isp->ae30) {
+				say("IMX582 ae30 still active=3 exposure_ms=%.2f gain256=%u digital=%.3f frame=%u pending=%u",
+				    f->exposure_lines * (double)f->line_ns / 1e6, f->gain, isp->digital,
+				    f->frame_lines, isp->pending_digital != 0);
+			}
 		}
 		out->win_time += mach_absolute_time() - t;
 		if (still) {
@@ -2117,6 +2131,7 @@ worker(void *context)
 		return NULL;
 	}
 	isp_init(&isp);
+	const bool ae30 = s->camera->sensor == 1 && continuous_ae_requested();
 	/* boot-arg cam_stats=N: the exposure's and white balance's statistics from every Nth cell each way (4, the old
 	   way, by default; 8 reads a quarter as many: WEEK-1121 E1) */
 	isp.stats_step = boot_arg_number("cam_stats", 8);
@@ -2255,6 +2270,14 @@ worker(void *context)
 			took.began = t_read;
 		}
 		took.read += t_stats - t_read;
+		if (ae30) {
+			isp_ae_feedback(&isp, f, s->max_fps);
+			if (s->frames % 60 == 0 && f->reserved[0] == 2) {
+				say("IMX582 ae30 mode=3 active=%u lines=%u frame=%u gain256=%u digital=%.3f pending=%u",
+				    isp.ae30 ? 3u : 0u, f->exposure_lines, f->frame_lines, f->gain, isp.digital,
+				    isp.pending_digital != 0);
+			}
+		}
 		isp_measure(&isp, f, raw, &st);
 		isp_awb(&isp, &st);
 		/* (redmi-k40: the sensor itself, which iOS's back camera may be any of: reserved[0], its index + 1) */
@@ -2273,7 +2296,12 @@ worker(void *context)
 		isp.zoom = s->zoom;
 		isp.turned = s->camera->turned;
 		if (isp_ae(&isp, f, &st, &c)) {
-			(void)write(device, &c, sizeof(c));
+			if (write(device, &c, sizeof(c)) != (ssize_t)sizeof(c) && isp.ae30) {
+				isp_ae_refused(&isp);
+				if (s->frames % 60 == 0) {
+					say("IMX582 ae30 request refused, retry from current frame");
+				}
+			}
 		}
 		if (s->af_now) {
 			s->af_now = false;

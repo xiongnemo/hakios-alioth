@@ -135,6 +135,53 @@ the OLED may show the same screen for a long test run. Returning to the loader s
 dims its text to a single line after two minutes without a command.
 Verified: Control Center's slider changes the panel's brightness. Automatic brightness: the ambient light sensor on the sensor DSP (`slpi=1`) feeds CoreBrightness.
 
+### Continuous exposure
+
+`cam=5 cam_ae30=3` opts the 4000×3000 IMX582 into continuous exposure if the stream allows
+30 fps. Omit `cam_ae30` or set it to `0` to restore the original behaviour. Other cameras,
+test patterns, synthetic frames, duplicate arguments and unsupported values leave the trial
+off. The K40 userland media library uses the existing camera frame header and needs no
+kernel or GPU change.
+
+The CPU ISP varies the sensor frame length between 3054 and 6108 lines. Each step uses
+at most 10% of the last reported integration window (frame length less 40 lines). A 2%
+dead zone prevents small reductions near the gain limit. Digital gain changes together
+with the sensor settings once the header confirms shutter, analog gain and frame length.
+A software-only change needs no sensor write. The still renderer takes the same frame
+immediately. Higher digital gain may make the photograph noisier.
+
+The faster periods use at most 16× analog and 3.2× digital gain. At 6108 lines only,
+the original 4× digital ceiling remains available. Capping a 4× scene at 3.2× here
+would lose 20% of the integrated exposure with no increase in frame rate.
+
+These host simulations start with a 66.2 ms shutter, 16× analog gain and a steady
+scene at target brightness. Rates describe sensor timing. Actual preview throughput,
+noise and still quality need measurement on hardware.
+
+| Initial digital gain | Final digital gain | Frame lines | Sensor fps | Sensor writes |
+|---|---|---|---|---|
+| 1.56× | 3.141× | 3054 | 30.02 | 7 |
+| 2.64× | 3.199× | 5047 | 18.17 | 2 |
+| 4× | 4× | 6108 | 15.01 | 0 |
+
+Compare the `IMX582 ae30 mode=3` and `IMX582 ae30 still` lines with `time a frame` in
+the camera log. `active=3` means the policy was enabled for this frame. `pending=1`
+means the next sensor settings have yet to arrive.
+
+Run the host tests from the repository root with GCC or Clang.
+
+```sh
+src=devices/redmi-k40/overlays/userland/src
+out=$(mktemp -d)
+for cc in gcc clang; do
+    "$cc" -std=gnu11 -O2 -Wall -Wextra -Werror -I"$src" -Iuserland/src \
+        devices/redmi-k40/tools/test-camera-ae.c "$src/camera_isp.c" -lm -o "$out/test-ae" &&
+        "$out/test-ae" || exit 1
+done
+rm "$out/test-ae"
+rmdir "$out"
+```
+
 ## Infrared (IR blaster)
 
 `ir=N` (default 2 since 2026-12-25; `ir=0`: nothing at all) gives `/dev/hakios-ir` (`overlays/xnu/files/bsd/dev/hakios.ir.c`,
