@@ -91,7 +91,7 @@ struct ir3_shader *ir3_get_shader(struct ir3_shader_state *hwcso);
 
 /* FD650 compute may use 31 sampler views. Sampler states, image
  * bindings and graphics stages retain the existing 16-slot limit. */
-#define RWA_MAX_TEXTURES 16
+#define RWA_MAX_TEXTURES AIR_MAX_IMAGES
 #define RWA_COMPUTE_VIEWS 31
 
 struct rwa_device {
@@ -12400,6 +12400,11 @@ reflect_arguments(const struct air_shader_info *info, void *mem_ctx, struct rwa_
        * sampler is nothing the API binds
        */
       if (r->argbuf_set != ~0u || r->inline_sampler)
+         continue;
+      /* Consecutive storage images expanded from one direct parameter
+       * are one Metal argument. Its first resource carries the span. */
+      if (i && r->kind == AIR_RESOURCE_IMAGE && r->write && r->array_length > 1 &&
+          info->resources[i - 1].param == r->param)
          continue;
       if (n >= max) {
          say(why, why_size, "%s has more than %u arguments to reflect", fname, max);

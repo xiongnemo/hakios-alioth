@@ -103,7 +103,8 @@ val_is_pointerish(const struct air_val *v)
 static bool
 same_ptr(const struct air_ptr *a, const struct air_ptr *b)
 {
-   if (a->class != b->class || a->binding != b->binding || a->is_image != b->is_image || a->local != b->local)
+   if (a->class != b->class || a->binding != b->binding || a->is_image != b->is_image ||
+       a->write_array != b->write_array || a->array_length != b->array_length || a->local != b->local)
       return false;
    if (a->offset == b->offset)
       return true;
@@ -1062,7 +1063,7 @@ load_texture_table(struct air_ctx *c, struct air_ptr table)
    struct air_ptr q = { .class = AIR_PTR_TEXTURE, .binding = table.binding, .is_image = table.is_image };
    if (!table.offset || nir_src_is_const(nir_src_for_ssa(table.offset))) {
       uint32_t off = table.offset ? (uint32_t)nir_src_as_uint(nir_src_for_ssa(table.offset)) : 0;
-      if (off % 8)
+      if (off % 8 || off / 8 >= table.array_length)
          return air_error(c, "instruction: a load %u bytes into a texture array", off), NULL;
       q.binding += off / 8;
       return air_val_ptr(c, q);
@@ -1085,7 +1086,7 @@ air_keep_texture_handles(struct air_ctx *c, struct air_ptr dst, struct air_ptr t
    if (table.offset && !nir_src_is_const(nir_src_for_ssa(table.offset)))
       return air_error(c, "intrinsic: memcpy out of a texture array at a place not known while translating");
    uint32_t from = table.offset ? (uint32_t)nir_src_as_uint(nir_src_for_ssa(table.offset)) : 0;
-   if (from % 8 || bytes % 8)
+   if (from % 8 || bytes % 8 || from > table.array_length * 8u || bytes > table.array_length * 8u - from)
       return air_error(c, "intrinsic: memcpy of %u bytes out of a texture array", (unsigned)bytes);
    for (uint64_t off = 0; off < bytes; off += 8) {
       struct air_ptr h = { .class = AIR_PTR_TEXTURE, .binding = table.binding + (from + (uint32_t)off) / 8,
@@ -3180,6 +3181,49 @@ pointer_in_constant(struct air_ctx *c, const struct air_value *addr)
    return e && e->type && e->type->kind == AIR_TYPE_POINTER ? e : NULL;
 }
 
+/* A writable handle must name a storage texture. In particular depth
+ * textures and a read/sample declaration never become writable because
+ * the surrounding parameter happens to carry air.write. */
+static bool
+write_texture_element(const char *name)
+{
+   if (strncmp(name, "texture2d<", 10) && strncmp(name, "texture3d<", 10) &&
+       strncmp(name, "texturecube<", 12))
+      return false;
+   const char *scalar = strchr(name, '<') + 1;
+   static const char *const types[] = { "half", "float", "int", "uint", "short", "ushort" };
+   for (unsigned i = 0; i < ARRAY_SIZE(types); i++) {
+      size_t len = strlen(types[i]);
+      if (!strncmp(scalar, types[i], len) && scalar[len] == ',') {
+         const char *access = scalar + len + 1;
+         while (*access == ' ') ++access;
+         return !strcmp(access, "write>");
+      }
+   }
+   return false;
+}
+
+/* air.location_index and the declared array length have to agree.
+ * Each storage image gets its own element type for view validation. */
+static const char *
+write_array_element(struct air_ctx *c, const char *name, uint64_t count)
+{
+   if (!name || strncmp(name, "array<", 6))
+      return NULL;
+   const char *element = name + 6;
+   const char *comma = strrchr(element, ',');
+   if (!comma)
+      return NULL;
+   const char *p = comma + 1;
+   while (*p == ' ') ++p;
+   unsigned n = 0;
+   while (*p >= '0' && *p <= '9' && n <= count) n = 10 * n + (*p++ - '0');
+   if (n != count || strcmp(p, ">"))
+      return NULL;
+   const char *tn = ralloc_strndup(c->mem_ctx, element, comma - element);
+   return write_texture_element(tn) ? tn : NULL;
+}
+
 static bool
 translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_varying)
 {
@@ -3270,7 +3314,7 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
 
    if (md_key(node, "air.texture") >= 0) {
       uint64_t index = 0;
-      md_key_int(node, "air.location_index", &index);
+      bool fixed_index = md_key_int(node, "air.location_index", &index);
       /* (12-06, metal_fc_locations) an index computed from function constants: fc_location */
       bool absent = false;
       if (!fc_location(c, node, &index, &absent))
@@ -3296,19 +3340,36 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          .binding = index,
          .is_image = write || cube_read,
       };
-      /* (11-27, HAKIOS_AIR_PTR_SLOTS=1) `array<texture2d<T>, N>`: air.location_index L, N -- N textures from L on,
-       * and the parameter a table of their handles (Photos' grid renderer's shaderStatic2DTextures / 3D) */
+      /* A write array with fixed handle indices needs no local pointer
+       * storage. Sampled tables retain their pointer-slots switch. */
       uint64_t count = 1;
       int li = md_key(node, "air.location_index");
-      if (li >= 0 && !md_int(node, li + 2, &count))
+      bool has_count = li >= 0 && md_int(node, li + 2, &count);
+      if (!has_count)
          count = 1;
-      if (count > 1 && air_pointer_slots_enabled()) {
-         if (count > 32)
+      bool write_array = write && (count > 1 || (tname && !strncmp(tname, "array<", 6)));
+      if (write_array || (count > 1 && air_pointer_slots_enabled())) {
+         const char *element = NULL;
+         if (write_array) {
+            if (t->kind != AIR_TYPE_POINTER || read || sample || md_key(node, "air.read_write") >= 0 ||
+                md_key(node, "air.sampler") >= 0 || !fixed_index || !has_count || !count ||
+                index >= AIR_MAX_IMAGES || count > AIR_MAX_IMAGES - index ||
+                !(element = write_array_element(c, tname, count)))
+               return air_error(c, "interface: invalid direct write texture array");
+         } else if (count > 32) {
             return air_error(c, "interface: an array of %u textures", (unsigned)count);
-         for (unsigned k = 0; k < count && !absent; k++)
-            add_resource(c, write || cube_read ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index + k, 0,
-                         sample || read, write, param, node);
+         }
+         for (unsigned k = 0; k < count && !absent; k++) {
+            struct air_resource *r = add_resource(c, p.is_image ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE,
+                                                  index + k, 0, sample || read, write, param, node);
+            if (!r)
+               return false;
+            if (write_array)
+               r->type_name = element;
+         }
          p.class = AIR_PTR_TEXTURE_TABLE;
+         p.array_length = count;
+         p.write_array = write_array;
          c->params[param] = air_val_ptr(c, p);
          return true;
       }
@@ -3770,6 +3831,22 @@ load_through_choice(struct air_ctx *c, struct air_val *v, const struct air_type 
 
 static bool store_through_choice(struct air_ctx *c, const struct air_val *p, nir_def *v, unsigned align);
 
+/* Resolve a write-array GEP before narrowing the index to 32 bits.
+ * A dynamic index or a wrapped byte offset must never alias output zero. */
+static bool
+write_array_step(struct air_ctx *c, struct air_ptr *p, const struct air_value *idx, uint64_t stride)
+{
+   uint64_t i;
+   if (!air_const_uint(idx, &i))
+      return air_error(c, "instruction: write texture array indexed at run time");
+   if (!i)
+      return true;
+   if (!stride || i > (8u * p->array_length - 1) / stride)
+      return air_error(c, "instruction: write texture array index out of range");
+   *p = air_ptr_add(c, *p, nir_imm_int(&c->b, i * stride));
+   return true;
+}
+
 static bool
 gep_into(struct air_ctx *c, struct air_val *base, const struct air_inst *in,
          struct air_val **out)
@@ -3797,7 +3874,10 @@ gep_into(struct air_ctx *c, struct air_val *base, const struct air_inst *in,
    /* index 0 steps over objects of the source type */
    uint64_t stride = air_type_alloc_size(c->m, t);
    uint64_t first_const;
-   if (!air_const_uint(in->operands[1], &first_const) || first_const != 0) {
+   if (p.write_array) {
+      if (!write_array_step(c, &p, in->operands[1], stride))
+         return false;
+   } else if (!air_const_uint(in->operands[1], &first_const) || first_const != 0) {
       nir_def *first = air_get_ssa(c, in->operands[1]);
       if (!first)
          return false;
@@ -3816,13 +3896,20 @@ gep_into(struct air_ctx *c, struct air_val *base, const struct air_inst *in,
          if (n >= t->num_members)
             return air_error(c, "instruction: struct field %u of %u", n, t->num_members);
          uint64_t off = air_struct_member_offset(c->m, t, n);
+         if (p.write_array && off >= 8u * p.array_length)
+            return air_error(c, "instruction: write texture array field out of range");
          if (off)
             p = air_ptr_add(c, p, nir_imm_int(&c->b, off));
          t = t->members[n];
       } else if (t->kind == AIR_TYPE_ARRAY || t->kind == AIR_TYPE_VECTOR) {
          uint64_t es = t->kind == AIR_TYPE_ARRAY ? air_type_alloc_size(c->m, t->elem)
                                                  : MAX2(air_type_bit_size(t->elem) / 8, 1);
-         p = air_ptr_add(c, p, nir_imul_imm(&c->b, nir_u2u32(&c->b, idx), es));
+         if (p.write_array) {
+            if (!write_array_step(c, &p, in->operands[i], es))
+               return false;
+         } else {
+            p = air_ptr_add(c, p, nir_imul_imm(&c->b, nir_u2u32(&c->b, idx), es));
+         }
          t = t->elem;
       } else {
          return air_error(c, "instruction: getelementptr into a scalar");
@@ -4878,6 +4965,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          return true;
       }
       if (p->ptr.class == AIR_PTR_TEXTURE_TABLE && in->base.type && in->base.type->kind == AIR_TYPE_POINTER) {
+         if (p->ptr.write_array && in->base.type->addrspace != 1)
+            return air_error(c, "instruction: write texture array load is not a texture handle");
          struct air_val *res = load_texture_table(c, p->ptr);
          if (!res)
             return false;
@@ -5907,7 +5996,8 @@ wrap_library_function(struct air_ctx *c, const struct air_md *out_md,
 static bool
 same_place(const struct air_ptr *a, const struct air_ptr *b)
 {
-   return a->class == b->class && a->binding == b->binding && a->is_image == b->is_image && a->local == b->local;
+   return a->class == b->class && a->binding == b->binding && a->is_image == b->is_image &&
+          a->write_array == b->write_array && a->array_length == b->array_length && a->local == b->local;
 }
 
 /* (the K40's, 11-17) the classes whose offset is a run-time byte offset that a load or a store takes as it is */

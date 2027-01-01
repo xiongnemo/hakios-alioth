@@ -39,7 +39,7 @@ enum air_ptr_class {
     */
    AIR_PTR_ARGBUF,
 
-   /* (11-27, HAKIOS_AIR_PTR_SLOTS=1) an ARRAY OF TEXTURES (`array<texture2d<T>, N>`, a parameter with
+   /* An ARRAY OF TEXTURES (`array<texture2d<T>, N>`, a parameter with
     * air.location_index L, N): .binding is L, .offset bytes into it -- each element is one 8-byte handle
     * (struct metal::texture2d { ptr addrspace(1) }). A load out of it is the handle of texture L + offset / 8.
     */
@@ -56,6 +56,8 @@ struct air_ptr {
    enum air_ptr_class class;
    unsigned binding;
    bool is_image;                    /* a texture the shader writes: an image, not a view */
+   bool write_array;                 /* direct array of write-only textures */
+   uint8_t array_length;             /* direct texture table length */
    nir_def *offset;                  /* bytes, 32-bit; NULL means zero */
    const struct air_type *pointee;   /* for sizes, and for loads without a type */
    /* (2026-12-21, HAKIOS_AIR_SPLIT_LOCALS=1) an AIR_PTR_SCRATCH pointer into an alloca that is a local of its own
