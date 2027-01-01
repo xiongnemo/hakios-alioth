@@ -331,8 +331,10 @@ byte_storage(struct pipe_context *p, enum pipe_shader_type stage, unsigned start
 
 /* Fold the actual address arithmetic after Mesa has expanded the stores
  * to masked atomics and the loads to aligned dword reads. Inject only
- * the UBO and backing words. Compare every output lane and every byte
- * of the destination (including prefix and padding) with the API span. */
+ * the UBO and backing words. Every lane inside the binding must be the
+ * buffer's own bytes. One outside it is undefined in Metal, and here it is
+ * what its address says: a byte of a word the descriptor has, or nothing.
+ * So the whole backing (prefix, padding and guard) is compared as well. */
 static unsigned read_lanes, write_lanes, checked_pairs;
 
 static void
@@ -361,10 +363,11 @@ byte_nir(struct rwa_device *d, const struct air_shader_info *info, unsigned len,
    for (unsigned i = 0; i < sizeof(bytes); i++)
       bytes[i] = expected[i] = 0xd0 + i;
 
-   unsigned wanted[2][4] = { 0 }, valid = 0;
+   unsigned wanted[2][4] = { 0 }, valid = 0, lost = 0;
    const unsigned access = ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE;
    for (unsigned k = 0; k < 2; k++) {
-      nir_def *at = nir_imm_int(&b, k ? 0u - width : first * width);
+      const uint32_t start = k ? 0u - width : first * width;
+      nir_def *at = nir_imm_int(&b, start);
       nir_def *idx = nir_imm_int(&b, 0);
       if (write) {
          nir_def *v = nir_imm_ivec4_intN(&b, 11, 12, 13, 14, width * 8);
@@ -374,15 +377,27 @@ byte_nir(struct rwa_device *d, const struct air_shader_info *info, unsigned len,
          nir_store_ssbo(&b, nir_u2u32(&b, v), nir_imm_int(&b, 1), nir_imm_int(&b, 16 * k),
                         .align_mul = 4, .write_mask = 15);
       }
-   }
-   for (unsigned i = 0; i < 4 && first + i < n; i++) {
-      unsigned pos = off + (first + i) * width;
-      if (write) {
-         uint32_t value = 11 + i;
-         memcpy(expected + pos, &value, width);
-      } else {
-         memcpy(&wanted[0][i], expected + pos, width);
+      for (unsigned i = 0; i < 4; i++) {
+         const uint32_t from_word = (off & 3) + start + i * width;
+         if (from_word / 4 >= byte_sb.buffer_size / 4) {
+            lost++;
+            continue;
+         }
+         const unsigned pos = byte_sb.buffer_offset + from_word;
+         const uint32_t value = 11 + i;
+         if (write)
+            memcpy(expected + pos, &value, width);
+         else
+            memcpy(&wanted[k][i], bytes + pos, width);
       }
+   }
+   /* and plainly, the lanes that Metal defines: the last N of the span */
+   for (unsigned i = 0; i < 4 && first + i < n; i++) {
+      const unsigned pos = off + (first + i) * width;
+      uint32_t value = 0;
+      memcpy(&value, bytes + pos, width);
+      if (!write && wanted[0][i] != value)
+         return 1;
       valid++;
    }
 
@@ -429,7 +444,7 @@ byte_nir(struct rwa_device *d, const struct air_shader_info *info, unsigned len,
       nir_metadata_preserve(b.impl, nir_metadata_none);
       byte_fold(nir);
    }
-   unsigned stores = 0, atomics = 0;
+   unsigned stores = 0, atomics = 0, dropped = 0;
    nir_foreach_block(block, b.impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic) continue;
@@ -444,8 +459,9 @@ byte_nir(struct rwa_device *d, const struct air_shader_info *info, unsigned len,
                     nir_src_is_const(intr->src[1]) && nir_src_is_const(intr->src[2])) {
             unsigned p = nir_src_as_uint(intr->src[1]);
             uint32_t x, mask = nir_src_as_uint(intr->src[2]);
-            if ((p & 3) || p >= byte_sb.buffer_size) {
-               bad++;
+            bad += p & 3;
+            if (p / 4 >= byte_sb.buffer_size / 4) {
+               dropped++;
                continue;
             }
             p += byte_sb.buffer_offset;
@@ -460,7 +476,7 @@ byte_nir(struct rwa_device *d, const struct air_shader_info *info, unsigned len,
          }
       }
    }
-   bad += write ? atomics != valid * 2 : stores != 2;
+   bad += write ? atomics != 2 * (8 - lost) || dropped != 2 * lost || (n && !valid) : stores != 2;
    bad += memcmp(bytes, expected, sizeof(bytes)) != 0;
    if (write) write_lanes += 8;
    else read_lanes += 8;
@@ -472,11 +488,12 @@ byte_nir(struct rwa_device *d, const struct air_shader_info *info, unsigned len,
    return bad;
 }
 
-/* A byte stream can contain properly aligned atomics. Check both atomic
- * forms at slot 30, the packed upper delta word, and a busy UBO slot 0.
- * Also check that a uint-only kernel acquires no hidden UBO. */
+/* A byte stream can contain properly aligned atomics, and words read through
+ * a byte pointer. Check both atomic forms at slot 30, the packed upper delta
+ * word, and a busy UBO slot 0. A load and a store of a uint4 stay one access
+ * each. Also check that a uint-only kernel acquires no hidden UBO. */
 static int
-byte_atomics(void)
+byte_words(void)
 {
    struct rwa_device device = { 0 };
    struct air_resource r[] = {
@@ -493,26 +510,29 @@ byte_atomics(void)
       c.nir->info.num_ssbos = 31;
       nir_builder *b = &c.b;
       nir_def *idx = nir_imm_int(b, 30), *x = nir_imm_int(b, 42);
-      unsigned offsets[] = { 4 - width, 0, 8 - width, 0u - width };
+      const unsigned offsets[] = { 4 - width, 8 - width, 16 - width };
       for (unsigned i = 0; i < ARRAY_SIZE(offsets); i++) {
          nir_def *off = nir_imm_int(b, offsets[i]);
-         nir_def *a = nir_ssbo_atomic(b, 32, idx, off, x, .atomic_op = nir_atomic_op_iadd);
-         nir_def *s = nir_ssbo_atomic_swap(b, 32, idx, off, x, x, .atomic_op = nir_atomic_op_cmpxchg);
-         nir_store_ssbo(b, nir_vec2(b, a, s), nir_imm_int(b, 1), nir_imm_int(b, i * 8),
-                        .align_mul = 4, .write_mask = 3);
+         nir_ssbo_atomic(b, 32, idx, off, x, .atomic_op = nir_atomic_op_iadd);
+         nir_ssbo_atomic_swap(b, 32, idx, off, x, x, .atomic_op = nir_atomic_op_cmpxchg);
       }
+      nir_def *at = nir_imm_int(b, 16 - width);
+      nir_def *v = nir_load_ssbo(b, 4, 32, idx, at, .align_mul = 16, .access = ACCESS_NON_WRITEABLE);
+      nir_store_ssbo(b, v, idx, at, .align_mul = 16, .write_mask = 15);
+
       char why[128];
       struct air_ssbo_bytes layout;
       bad += !prepare_ssbo_bytes(&device, c.nir, &info, &layout, why, sizeof(why));
-      nir_validate_shader(c.nir, "device byte atomics");
-      if (width == 4) {
-         bad += layout.byte_mask || layout.half_mask || c.nir->info.num_ubos != 1;
-         ralloc_free(c.nir);
-         continue;
-      }
-      bad += layout.ubo != 1 || c.nir->info.num_ubos != 2;
+      bad += nir_lower_mem_access_bit_sizes(c.nir, &(nir_lower_mem_access_bit_sizes_options){
+         .callback = sw_mem_access_size_align, .modes = nir_var_mem_ssbo,
+         .may_lower_unaligned_stores_to_atomics = true });
+      nir_validate_shader(c.nir, "words in a device byte stream");
+      const bool narrow = width < 4;
+      bad += layout.slots != (narrow ? 1u << 30 : 0) || c.nir->info.num_ubos != 1u + narrow ||
+             (narrow && layout.ubo != 1);
       uint32_t words[AIR_SSBO_BYTES_WORDS] = { 0 };
-      air_set_ssbo_bytes(words, 30, width, 9 - width);
+      air_set_ssbo_bytes(words, 30, 4 + width);
+      unsigned constants = 0;
       nir_foreach_block(block, b->impl) {
          nir_foreach_instr_safe(instr, block) {
             if (instr->type != nir_instr_type_intrinsic) continue;
@@ -523,33 +543,39 @@ byte_atomics(void)
             b->cursor = nir_before_instr(instr);
             nir_def_rewrite_uses(&intr->def, nir_imm_int(b, word < ARRAY_SIZE(words) ? words[word] : 0));
             nir_instr_remove(instr);
+            constants++;
          }
       }
+      bad += !narrow != !constants;
       nir_metadata_preserve(b->impl, nir_metadata_none);
       byte_fold(c.nir);
-      unsigned seen = 0, zeros = 0;
+      unsigned atomics = 0, loads = 0, stores = 0;
       nir_foreach_block(block, b->impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic) continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic == nir_intrinsic_store_ssbo) {
-               if (!nir_src_as_uint(intr->src[2])) continue;
-               bad += !nir_src_is_const(intr->src[0]) || nir_src_comp_as_uint(intr->src[0], 0) ||
-                      nir_src_comp_as_uint(intr->src[0], 1);
-               zeros++;
-               continue;
+            const bool store = intr->intrinsic == nir_intrinsic_store_ssbo;
+            const nir_src *off = &intr->src[store ? 2 : 1];
+            const uint32_t added = narrow ? width : 0;
+            if (store || intr->intrinsic == nir_intrinsic_load_ssbo) {
+               bad += intr->num_components != 4 || nir_intrinsic_align_mul(intr) != 16 ||
+                      (!store && nir_intrinsic_access(intr) != ACCESS_NON_WRITEABLE) ||
+                      !nir_src_is_const(*off) || nir_src_as_uint(*off) != 16 - width + added;
+               *(store ? &stores : &loads) += 1;
+            } else {
+               bad += (intr->intrinsic != nir_intrinsic_ssbo_atomic &&
+                       intr->intrinsic != nir_intrinsic_ssbo_atomic_swap) || !nir_src_is_const(*off) ||
+                      nir_src_as_uint(*off) != offsets[MIN2(atomics / 2, 2)] + added;
+               atomics++;
             }
-            bad += (intr->intrinsic != nir_intrinsic_ssbo_atomic &&
-                    intr->intrinsic != nir_intrinsic_ssbo_atomic_swap) ||
-                   !nir_src_is_const(intr->src[1]) || nir_src_as_uint(intr->src[1]) != 4;
-            seen++;
          }
       }
-      bad += seen != 2 || zeros != 3;
-      checked += seen + 2 * zeros;
+      bad += atomics != 6 || loads != 1 || stores != 1;
+      checked += atomics + loads + stores;
       ralloc_free(c.nir);
    }
-   printf("NIR: %u byte-stream atomics, uint-only fast path, %u errors\n", checked, bad);
+   printf("NIR: %u atomics and uint4 accesses of byte streams, each still one, uint-only fast path, %u errors\n",
+          checked, bad);
    return bad;
 }
 
@@ -591,14 +617,13 @@ byte_bindings(void)
          continue;
       }
       byte_cb_count = 0;
-      cs.ssbo_bytes.byte_mask = width == 1;
-      cs.ssbo_bytes.half_mask = width == 2;
+      cs.ssbo_bytes.slots = 1;
       if (!ok || bind_stage(&d, stages[s], &info, &cs.ssbo_bytes, cs.own_sampler, cs.compare_sampler, NULL,
                             &binds, &table, 1, "bytes", &bound, true, why, sizeof(why))) {
          refused++;
          continue;
       }
-      tables += byte_cb_count != 1 || byte_cb[0] != len - off || (byte_cb[32] & 3) != (off & 3);
+      tables += byte_cb_count != 1 || byte_cb[0] != (off & 3);
       byte_errors += byte_nir(&d, &info, len, off);
       uint32_t desc[FDL6_TEX_CONST_DWORDS];
       fdl6_buffer_view_init(desc, PIPE_FORMAT_R32_UINT, swz, 0x1000 + byte_sb.buffer_offset, byte_sb.buffer_size);
@@ -626,13 +651,14 @@ byte_bindings(void)
             byte_errors++;
             continue;
          }
-         byte_errors += byte_sb.buffer_size != 512 || byte_cb[0] != 510 - offset ||
+         byte_errors += byte_sb.buffer_size != 512 || byte_cb[0] != (offset & 3) ||
                         byte_nir(&d, &info, b.size, offset);
       }
    }
    storage[0].width0 = b.size;
-   byte_errors += !bind_stage(&d, PIPE_SHADER_COMPUTE, &info, &cs.ssbo_bytes, cs.own_sampler, cs.compare_sampler,
-                              NULL, &binds, &table, 1, "member", &bound, false, why, sizeof(why));
+   byte_errors += bind_stage(&d, PIPE_SHADER_COMPUTE, &info, &cs.ssbo_bytes, cs.own_sampler, cs.compare_sampler,
+                             NULL, &binds, &table, 1, "member", &bound, false, why, sizeof(why)) ||
+                  byte_sb.buffer_offset + byte_sb.buffer_size > storage[0].width0;
    argbuf_forget_all(&encoded);
 
    printf("device: %u cases, %u legal refused, %u invalid accepted, %u bad ranges, %u short views, %u bind errors\n",
@@ -647,7 +673,7 @@ main(void)
 {
    glsl_type_singleton_init_or_ref();
    int rc = ssbo_offsets() | slots() | flat_vertex() | pack_curves(true) | pack_curves(false) | atomic_sub();
-   rc |= byte_atomics();
+   rc |= byte_words();
    rc |= byte_bindings();
    glsl_type_singleton_decref();
    return rc;
