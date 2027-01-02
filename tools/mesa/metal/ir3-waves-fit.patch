@@ -1,0 +1,146 @@
+ir3 (the Metal tree only): HAKIOS_IR3_FIT_WAVES=N -- a fragment shader of the doubled threadsize (128) is kept to the registers
+that let two such waves in, where it misses them by little. Unset or 0: as Mesa. Part of ir3's disk-cache key.
+
+Yamanote Rush's YR/Toon (8,300 instructions, 33 texture samples) takes 22 of the 50 ms of a frame on the K40 (2027-01-02, with
+metal_flat_fs), and the ALUs stand still for about half of them. In one of its 165 blocks 157 half registers live at once, 19.6
+vec4 -- the soft shadow's sixteen fetches, their coordinates and weights all made beforehand -- and every other block
+needs fewer than 128. Mesa gives the program 32 vec4 then, as the A650's file of 64 holds one wave of 128 either way, and while
+that wave waits for a texture there is no other to run. 16 vec4 would let two in.
+
+Three things: the coordinates of a fetch that has to wait for the queue of eight wait with it; in a block with more than nine
+fetches to come, a wait is not filled with values needed much later; and what is still over, by N vec4 at the most, is spilled.
+For YR/Toon the first two are enough: 157 -> 127, 32 registers -> 16, no spill, 8,260 -> 8,632 instructions (fewer registers leave
+the last scheduler less room).
+
+--- a/src/freedreno/ir3/ir3_disk_cache.c
++++ b/src/freedreno/ir3/ir3_disk_cache.c
+@@ -30,9 +30,13 @@
+    int v = g != NULL ? atoi(g) : 0;
+    const char *h = getenv("HAKIOS_IR3_NO_EI");
+    bool no_ei = h != NULL && h[0] == '1';
++   /* (2027-01-02) HAKIOS_IR3_FIT_WAVES too (tools/mesa/metal/ir3-waves-fit.patch) */
++   const char *w = getenv("HAKIOS_IR3_FIT_WAVES");
++   int fit = w != NULL ? atoi(w) : 0;
+ 
+    return (n > 0 && n <= 1024 ? (uint64_t)n << 48 : 0) ^ (m > 0 && m <= 256 ? (uint64_t)m << 36 : 0) ^
+-          (v > 0 && v <= 256 ? (uint64_t)v << 24 : 0) ^ (no_ei ? (uint64_t)1 << 62 : 0);
++          (v > 0 && v <= 256 ? (uint64_t)v << 24 : 0) ^ (no_ei ? (uint64_t)1 << 62 : 0) ^
++          (fit > 0 && fit <= 8 ? (uint64_t)fit << 16 : 0);
+ }
+ 
+ /*
+--- a/src/freedreno/ir3/ir3_ra.c
++++ b/src/freedreno/ir3/ir3_ra.c
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <stdlib.h>
+ #include "ir3_ra.h"
+ #include "util/rb_tree.h"
+ #include "util/u_math.h"
+@@ -2381,6 +2382,27 @@
+    return (target - 1) * 2 * 4;
+ }
+ 
++/* (hakios, the Metal tree only -- tools/mesa/metal/ir3-waves-fit.patch) HAKIOS_IR3_FIT_WAVES=N: a fragment shader of the
++ * doubled threadsize that misses a second wave by N vec4 or fewer spills what is over (below), and the scheduler lets
++ * values that nothing needs yet wait (ir3_sched.c). A wave alone in the register file stands still at every texture it
++ * waits for. 0: as without.
++ */
++unsigned ir3_hakios_fit_waves(void);
++
++unsigned
++ir3_hakios_fit_waves(void)
++{
++   static int over = -1;
++
++   if (over < 0) {
++      const char *e = getenv("HAKIOS_IR3_FIT_WAVES");
++      int n = e != NULL ? atoi(e) : 0;
++
++      over = n > 0 && n <= 8 ? n : 0;
++   }
++   return over;
++}
++
+ static void
+ add_pressure(struct ir3_pressure *pressure, struct ir3_register *reg,
+              bool merged_regs)
+@@ -2642,6 +2664,14 @@
+          MAX2(limit_pressure.full, ctx->compiler->reg_size_vec4 / 2 * 16);
+    }
+ 
++   /* (hakios, ir3_hakios_fit_waves() above) no more than what two such waves leave each */
++   if (ir3_hakios_fit_waves() != 0 && v->type == MESA_SHADER_FRAGMENT && v->mergedregs && v->compiler->has_pvtmem) {
++      unsigned have = DIV_ROUND_UP(max_pressure.full, 2 * 4), fit = v->compiler->reg_size_vec4 / 4;
++
++      if (have > fit && have <= fit + ir3_hakios_fit_waves() && ir3_should_double_threadsize(v, have))
++         limit_pressure.full = fit * 2 * 4;
++   }
++
+    /* If requested, lower the limit so that spilling happens more often. */
+    if (ir3_shader_debug & IR3_DBG_SPILLALL)
+       calc_min_limit_pressure(v, live, &limit_pressure);
+--- a/src/freedreno/ir3/ir3_sched.c
++++ b/src/freedreno/ir3/ir3_sched.c
+@@ -71,6 +71,9 @@
+  * these into src modifiers..
+  */
+ 
++/* (hakios, tools/mesa/metal/ir3-waves-fit.patch) HAKIOS_IR3_FIT_WAVES: ir3_ra.c says what it is */
++unsigned ir3_hakios_fit_waves(void);
++
+ struct ir3_sched_ctx {
+    struct ir3_compiler *compiler;
+    struct ir3_block *block; /* the current block */
+@@ -85,6 +88,7 @@
+ 
+    int remaining_kills;
+    int remaining_tex;
++   bool fit_waves;            /* (hakios) a fragment shader, HAKIOS_IR3_FIT_WAVES set */
+ 
+    bool error;
+ 
+@@ -616,6 +620,19 @@
+    if (ctx->ss_index - ctx->first_outstanding_ss_index >= 8 && is_ss_producer(instr))
+       return true;
+ 
++   /* (hakios, tools/mesa/metal/ir3-waves-fit.patch) the coordinates of a fetch that waits for that queue wait with it: a
++    * shadow filter of sixteen fetches had eight times three registers of them ready and nowhere to go
++    */
++   if (ctx->fit_waves && ctx->sy_index - ctx->first_outstanding_sy_index >= 8 && instr->opc == OPC_META_COLLECT &&
++       instr->uses && instr->uses->entries > 0 && live_effect(instr) > 0) {
++      bool only = true;
++
++      foreach_ssa_use (use, instr)
++         only = only && is_sy_producer(use);
++      if (only)
++         return true;
++   }
++
+    return false;
+ }
+ 
+@@ -780,6 +797,13 @@
+ 
+       unsigned distance = nearest_use(n->instr);
+ 
++      /* (hakios, as in should_defer()) where many fetches are still to come, a wait is not filled with values that are
++       * needed more than 32 instructions further on
++       */
++      if (defer && ctx->fit_waves && ctx->remaining_tex > 9 && distance != ~0u && distance > n->instr->ip + 32 &&
++          live_effect(n->instr) > 0)
++         continue;
++
+       if (!chosen || rank > chosen_rank ||
+           (rank == chosen_rank && distance < chosen_distance)) {
+          chosen = n;
+@@ -1132,6 +1156,7 @@
+ 
+    ctx->remaining_kills = 0;
+    ctx->remaining_tex = 0;
++   ctx->fit_waves = ctx->block->shader->type == MESA_SHADER_FRAGMENT && ir3_hakios_fit_waves() != 0;
+    foreach_instr_safe (instr, &ctx->unscheduled_list) {
+       if (is_kill_or_demote(instr))
+          ctx->remaining_kills++;

@@ -4178,6 +4178,17 @@ mesa_available(void)
 				    n / 2);
 			}
 		}
+		/* (2027-01-02) boot-arg metal_fit_waves=N (off, 1-8): a fragment shader that runs 128 wide and misses room for a
+		 * second wave by little is scheduled for fewer registers, and spills what is still over, by N vec4 at the most --
+		 * ir3's HAKIOS_IR3_FIT_WAVES (tools/mesa/metal/ir3-waves-fit.patch, keyed in its disk cache). Yamanote Rush's
+		 * scene shader: 32 registers -> 16 */
+		if ((at = strstr(args, "metal_fit_waves=")) != NULL && (at == args || at[-1] == ' ') && at[16] >= '1' &&
+		    at[16] <= '8' && getenv("HAKIOS_IR3_FIT_WAVES") == NULL) {
+			char v[2] = { at[16], '\0' };
+
+			setenv("HAKIOS_IR3_FIT_WAVES", v, 0);
+			rw_print("metal_fit_waves=%s: fragment shaders kept to the registers that let two waves in\n", v);
+		}
 		/* (2026-12-24) boot-arg metal_fs_end_nops=N (off, 1-256): N nops before every fragment shader's end -- ir3's
 		 * HAKIOS_IR3_FS_END_NOPS (tools/mesa/metal/ir3-fs-end-nops.patch, keyed in its disk cache). Mesa issue 16389
 		 * ("[Turnip/A650] Hangs in several games") found ~30 there stopped its hangs; a test road for Yamanote Rush's */
