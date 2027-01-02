@@ -306,11 +306,15 @@ fbc_pair_row(uint32_t * __restrict to, int32_t cx0, int32_t cx1, const uint32_t 
  * counted. iOS going dark clears the layers instead (SWAP_LAYERS_CLEARED, none set): then the buffer went to the panel as it
  * was, which with direct scan-out is the boot logo, for no frame is ever drawn into it. With the panel asleep nobody sees
  * it; with panel_sleep=0 it is what a wake shows first (issue 20).
+ *
+ * Before the first picture of all nothing is wiped: the buffer holds the kernel's text then. DRAWN says that one was put
+ * together here, SCANNED that one was scanned out of its own surface. The old rule knows only the first, and where every
+ * frame is scanned out, from the first on, it never wiped anything (seen on the phone, 2027-01-02).
  */
 static inline bool
-fb_starts_black(bool blank_black, uint32_t set, uint32_t named, uint32_t there)
+fb_starts_black(bool blank_black, bool drawn, bool scanned, uint32_t set, uint32_t named, uint32_t there)
 {
-	return blank_black ? (named & there) == 0 : (set & 1) != 0 && named == 0;
+	return blank_black ? (drawn || scanned) && (named & there) == 0 : drawn && (set & 1) != 0 && named == 0;
 }
 
 #endif /* MINI_FB_COMPOSE_H */

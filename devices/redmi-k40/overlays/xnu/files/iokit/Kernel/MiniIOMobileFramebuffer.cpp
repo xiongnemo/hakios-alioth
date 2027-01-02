@@ -381,6 +381,7 @@ public:
 	uint32_t        fSwapsShown;
 	uint32_t        fLayersShown;           /* which layers the last swap had a surface in */
 	bool            fGraphics;              /* the text console has been told to stop */
+	bool            fScanned;               /* a frame has been scanned out of its own surface (fb_starts_black()) */
 	/*
 	 * A frame goes to the panel when the GPU is done with it: a thread of ours waits for that
 	 * and copies it there, and whoever made the frame is back at the next one meanwhile. One
@@ -916,9 +917,9 @@ surfaceOpaque(MiniIOSurface * s)
  * processors every frame (14 to 20 ms, cdd509b9), as before topHides().
  */
 static TUNABLE(uint32_t, gLayersUp, "fb_layers_up", 0);
-/* (2027-01-02, issue 20) fb_blank_black=1: a frame without any layer is black however iOS says so, not the boot logo that
- * lies in the buffer frames are put together in (fb_starts_black()). Off until it has been seen on a phone with panel_sleep=0. */
-static TUNABLE(uint32_t, gBlankBlack, "fb_blank_black", 0);
+/* (2027-01-02, issue 20) a frame without any layer is black however iOS says so, not the boot logo that lies in the buffer
+ * frames are put together in (fb_starts_black()). fb_blank_black=0: as before. */
+static TUNABLE(uint32_t, gBlankBlack, "fb_blank_black", 1);
 
 /*
  * (the K40's, 2026-12-21) fb_compose=1 (off by default; it includes fb_layers_up=1): a frame of two layers of the
@@ -2366,7 +2367,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	layers = direct != NULL ? 1u : 0u;
 	fHoleX0 = fHoleY0 = fHoleX1 = fHoleY1 = 0;      /* (nothing below the first layer drawn) */
-	if (direct == NULL && fGraphics) {
+	fScanned = fScanned || direct != NULL;
+	if (direct == NULL && (fGraphics || fScanned)) {
 		static unsigned said;
 		uint32_t named = 0, there = 0;
 
@@ -2374,12 +2376,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			named |= swapWord(swap, SWAP_SURFACE(layer)) != 0 ? 1u << layer : 0;
 			there |= surfaces[layer] != NULL ? 1u << layer : 0;
 		}
-		const bool black = fb_starts_black(gBlankBlack != 0, set, named, there);
+		const bool black = fb_starts_black(gBlankBlack != 0, fGraphics, fScanned, set, named, there);
 
 		if ((named & there) == 0 && said < 12) {
 			said++;
 			hakios_tl("display: swap %u shows nothing: layers set %#x cleared %#x named %#x there %#x: %s\n", swapWord(swap, SWAP_ID),
-			    set, swapWord(swap, SWAP_LAYERS_CLEARED), named, there, black ? "black" : "our own buffer AS IT WAS (fb_blank_black=1: black)");
+			    set, swapWord(swap, SWAP_LAYERS_CLEARED), named, there, black ? "black" : "our own buffer AS IT WAS (fb_blank_black=0)");
 		}
 		if (black) {
 			/* every layer taken away: nothing is shown, the screen is black */

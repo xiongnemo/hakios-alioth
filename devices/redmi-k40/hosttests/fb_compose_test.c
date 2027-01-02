@@ -428,19 +428,25 @@ static void
 a_frame_without_layers_is_black(void)
 {
 	/* (layer 0 set to none: both rules) */
-	CHECK(fb_starts_black(false, 1, 0, 0) && fb_starts_black(true, 1, 0, 0), "layer 0 set to none");
+	CHECK(fb_starts_black(false, true, false, 1, 0, 0) && fb_starts_black(true, true, false, 1, 0, 0), "layer 0 set to none");
 	/* (the layers cleared, none set, as iOS goes dark) */
-	CHECK(!fb_starts_black(false, 0, 0, 0), "the old rule knows this one already");
-	CHECK(fb_starts_black(true, 0, 0, 0), "the layers cleared");
+	CHECK(!fb_starts_black(false, true, false, 0, 0, 0), "the old rule knows this one already");
+	CHECK(fb_starts_black(true, true, false, 0, 0, 0), "the layers cleared");
 	/* (layer 1 alone set to none) */
-	CHECK(fb_starts_black(true, 2, 0, 0), "layer 1 set to none, no other there");
+	CHECK(fb_starts_black(true, true, false, 2, 0, 0), "layer 1 set to none, no other there");
 	/* (a surface named that is gone: nothing can be drawn) */
-	CHECK(!fb_starts_black(false, 1, 1, 0) && fb_starts_black(true, 1, 1, 0), "the surface is gone");
+	CHECK(!fb_starts_black(false, true, false, 1, 1, 0) && fb_starts_black(true, true, false, 1, 1, 0), "the surface is gone");
 	/* (a layer there is drawn as ever, and nothing wiped first) */
 	for (uint32_t there = 1; there < 16; there++) {
-		CHECK(!fb_starts_black(true, there, there, there) && !fb_starts_black(false, there, there, there), "layers %#x wiped", there);
+		CHECK(!fb_starts_black(true, true, false, there, there, there) && !fb_starts_black(false, true, false, there, there, there), "layers %#x wiped", there);
 	}
-	CHECK(!fb_starts_black(true, 0, 1, 1), "a layer kept from the swap before");
+	CHECK(!fb_starts_black(true, true, false, 0, 1, 1), "a layer kept from the swap before");
+	/* (every frame so far scanned out of its surface, none put together here: the K40 from its first frame on) */
+	CHECK(fb_starts_black(true, false, true, 0, 0, 0), "after frames that were all scanned out");
+	CHECK(!fb_starts_black(false, false, true, 1, 0, 0), "the old rule wipes here already");
+	CHECK(!fb_starts_black(true, false, true, 1, 1, 1), "a layer there, after such frames, wiped");
+	/* (no picture yet: the kernel's text stays) */
+	CHECK(!fb_starts_black(true, false, false, 0, 0, 0) && !fb_starts_black(false, false, false, 1, 0, 0), "the boot's text wiped");
 }
 
 static const struct fake_scenario scenarios[] = {
