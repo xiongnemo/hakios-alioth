@@ -204,8 +204,8 @@ static TUNABLE(uint32_t, gSurfaceClear, "surf_clear", 1);
 static TUNABLE(uint32_t, gSurfaceWrap, "surf_wrap", 1);
 /* (12-04) boot-arg surf_events=1: IOSurface shared events (selectors 36..42, 45); 0, the default: refused, as before */
 static TUNABLE(uint32_t, gSurfaceEvents, "surf_events", 0);
-/* surface_port_use=1: a surface is in use for as long as a port for it lives (surfacePortUse() below). Default off. */
-static TUNABLE(uint32_t, gSurfacePortUse, "surface_port_use", 0);
+/* A surface is in use for as long as a port for it lives (surfacePortUse() below). On since 2027-01-02, surface_port_use=0: not. */
+static TUNABLE(uint32_t, gSurfacePortUse, "surface_port_use", 1);
 
 void
 MiniIOSurfaceClearKept(void)
@@ -1008,6 +1008,8 @@ MiniIOSurfaceUse(MiniIOSurface * s, int delta)
  * global use count by one until the port is deleted"). CoreVideo's pools hand out the next surface for which
  * IOSurfaceIsInUse() is false. Without this there is a moment in which nobody is said to use it: the sender has let go and the
  * other program has not taken it yet, and an application that writes a movie draws its next picture over one that is not encoded.
+ * On the phone, 2027-01-02, four movies of 60 pictures, written and read by a program: in each some pictures were those of one to
+ * eight later, in reading too, where it is the decoder that draws. With it, none in four.
  *
  * Not so a port that is asked for with SURFACE_PORT_WIRES: an IOSurfaceWiringAssertion, kept so that the surface's memory stays,
  * which goes to nobody. iOS 27's CoreVideo keeps one for every pixel buffer: counted, no buffer of a pool was ever free again.
