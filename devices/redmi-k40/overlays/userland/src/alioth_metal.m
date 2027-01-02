@@ -3805,6 +3805,16 @@ mesa_available(void)
 			rw_print("metal_half_f32=%s: half arithmetic done in 32 bits%s\n", v,
 			    v[0] == '2' ? ", from half texture reads and fragment inputs too" : "");
 		}
+		/* (2027-01-02, a test road, off) metal_flat_fs=N: a fragment stage of more than N NIR instructions gives one
+		 * colour and calculates nothing: what it costs is the difference (air_finalize.c flat_fs; HAKIOS_AIR_FLAT_FS) */
+		if ((at = strstr(args, "metal_flat_fs=")) != NULL && (at == args || at[-1] == ' ') &&
+		    at[14] >= '1' && at[14] <= '9' && getenv("HAKIOS_AIR_FLAT_FS") == NULL) {
+			char v[8];
+
+			snprintf(v, sizeof(v), "%d", atoi(at + 14));
+			setenv("HAKIOS_AIR_FLAT_FS", v, 0);
+			rw_print("metal_flat_fs=%s: fragment stages of more instructions give one colour (A TEST ROAD: wrong pictures)\n", v);
+		}
 		/* (2026-12-23, a diagnostic, off) metal_draw_mark=1: after every draw the GPU writes a mark of it to one word of
 		 * freedreno's control buffer as it leaves the render backend, so that a hung GPU tells which draw it is stuck
 		 * at (tools/mesa/metal/fd6-draw-mark.patch says why: Yamanote Rush's hang); hkdrm_rd keeps the word and its

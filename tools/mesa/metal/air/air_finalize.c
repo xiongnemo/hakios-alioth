@@ -17,6 +17,8 @@
 #include "util/hash_table.h"
 #include "nir_builder.h"
 #include "nir_air.h"
+#include "util/log.h"
+#include <stdlib.h>
 
 static int
 type_size_vec4(const struct glsl_type *type, bool bindless)
@@ -746,6 +748,75 @@ half_f32(nir_shader *nir)
    return progress;
 }
 
+/*
+ * (2027-01-02) metal_flat_fs=N (HAKIOS_AIR_FLAT_FS=N): A TEST ROAD, off. A fragment stage of more than N NIR instructions
+ * gives 0.5 in every component it writes and calculates nothing: what is left of a pass's time is then its geometry and the
+ * tiles, and the difference is what the stage costs. A stage that discards, writes its depth or writes memory keeps that.
+ * The translations kept on disk are made before this, so none of it stays behind.
+ */
+static unsigned
+flat_fs_over(void)
+{
+   static int over = -1;
+
+   if (over < 0) {
+      const char *e = getenv("HAKIOS_AIR_FLAT_FS");
+      long n = e ? strtol(e, NULL, 10) : 0;
+      over = n > 0 && n < 1000000 ? (int)n : 0;
+   }
+   return over;
+}
+
+static bool
+flat_fs(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   unsigned count = 0;
+   uint64_t done = 0;      /* (location * 4 + component of the outputs stored at the end already) */
+
+   nir_foreach_block(block, impl)
+      nir_foreach_instr(instr, block) {
+         instr->pass_flags = 0;
+         count++;
+      }
+   if (count <= flat_fs_over())
+      return false;
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir_foreach_block_safe(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_output)
+            continue;
+         unsigned location = nir_intrinsic_io_semantics(intr).location, slot = location * 4 + nir_intrinsic_component(intr);
+         if (location < FRAG_RESULT_DATA0 && location != FRAG_RESULT_COLOR)
+            continue;      /* (depth, stencil, the coverage) */
+         if (instr->pass_flags != 0)
+            continue;      /* (one of ours) */
+         if (slot < 64 && !(done & (1ull << slot))) {
+            nir_def *v = intr->src[0].ssa;
+            nir_intrinsic_instr *last = nir_instr_as_intrinsic(nir_instr_clone(nir, instr));
+            b.cursor = nir_after_impl(impl);
+            nir_def *half = nir_imm_floatN_t(&b, 0.5, v->bit_size);
+            nir_def *all[NIR_MAX_VEC_COMPONENTS];
+            for (unsigned i = 0; i < v->num_components; i++)
+               all[i] = half;
+            last->src[0] = nir_src_for_ssa(nir_vec(&b, all, v->num_components));
+            last->src[1] = nir_src_for_ssa(nir_imm_int(&b, 0));
+            last->instr.pass_flags = 1;
+            nir_builder_instr_insert(&b, &last->instr);
+            done |= 1ull << slot;
+         }
+         if (slot < 64)
+            nir_instr_remove(instr);
+      }
+   }
+   mesa_logi("HAKIOS_AIR_FLAT_FS: a fragment stage of %u instructions gives one colour (a test road)", count);
+   nir_metadata_preserve(impl, nir_metadata_none);
+   return true;
+}
+
 void
 air_finalize_for_gallium(nir_shader *nir, bool fs_position_is_sysval, bool base_group)
 {
@@ -869,5 +940,13 @@ air_finalize_for_gallium_io(nir_shader *nir, bool fs_position_is_sysval, bool ba
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_copy_prop);
       NIR_PASS(_, nir, nir_opt_dce);
+   }
+   if (lower_io && nir->info.stage == MESA_SHADER_FRAGMENT && flat_fs_over() > 0 && flat_fs(nir)) {
+      bool more;
+      do {
+         more = false;
+         NIR_PASS(more, nir, nir_opt_dce);
+         NIR_PASS(more, nir, nir_opt_dead_cf);
+      } while (more);
    }
 }
