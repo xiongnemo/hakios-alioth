@@ -1,0 +1,72 @@
+freedreno/a6xx (the Metal tree only): the coarse depth test (LRZ) for 32-bit depth buffers too, with HAKIOS_FD_LRZ_Z32=1
+(alioth_metal.m's boot-arg metal_fd_lrz_z32=1); off by default.
+
+fd6_setup_slices() gives an LRZ buffer to 16- and 24-bit depth only. Turnip gives one to every depth format, D32 and D32S8
+among them (tu_image.cc), on the same GPU. Metal has no other depth on an iPhone than 32-bit ones, so not one Metal pass had it:
+in Yamanote Rush FD_MESA_DEBUG=nolrz changed nothing (the K40, 2027-01-02: 15.0 frames a second both ways).
+
+Two things are said of such a buffer beside it. It is kept once for a resource, so only a texture of one layer and one level
+has it. And what a blit or a clear of the texture writes into the depth is not in it: it is not valid any more then.
+
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
+@@ -244,6 +244,26 @@
+                         FD_BO_NOMAP, "lrz");
+ }
+ 
++/*
++ * (hakios, the K40's Metal, 2027-01-02 -- tools/mesa/metal/fd6-lrz-z32.patch) HAKIOS_FD_LRZ_Z32=1: a 32-bit depth buffer has an LRZ
++ * buffer too, as with Turnip (tu_image.cc asks only whether there is depth). One LRZ buffer is kept for the whole resource:
++ * only where that is one picture, or what one layer hides would be hidden in the next.
++ */
++static bool
++hakios_lrz_z32(const struct pipe_resource *prsc)
++{
++   static int on = -1;
++
++   if (on < 0) {
++      const char *e = getenv("HAKIOS_FD_LRZ_Z32");
++
++      on = e != NULL && e[0] == '1';
++      if (on)
++         mesa_logi("HAKIOS_FD_LRZ_Z32=1: 32-bit depth buffers have an LRZ buffer");
++   }
++   return on && prsc->array_size <= 1 && prsc->last_level == 0 && prsc->depth0 <= 1;
++}
++
+ template <chip CHIP>
+ static uint32_t
+ fd6_setup_slices(struct fd_resource *rsc)
+@@ -258,7 +278,8 @@
+                prsc->width0, prsc->height0, prsc->depth0, prsc->last_level + 1,
+                prsc->array_size, prsc->target == PIPE_TEXTURE_3D, false, false, NULL);
+ 
+-   if (!FD_DBG(NOLRZ) && has_depth(prsc->format) && !is_z32(prsc->format))
++   if (!FD_DBG(NOLRZ) && has_depth(prsc->format) &&
++       (!is_z32(prsc->format) || hakios_lrz_z32(prsc)))
+       setup_lrz<CHIP>(rsc);
+ 
+    return rsc->layout.size;
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc
+@@ -1033,6 +1033,9 @@
+       fprintf(stderr, "\n");
+    }
+ 
++   if (rsc->lrz)   /* (hakios, fd6-lrz-z32.patch: as in fd6_blit()) */
++      rsc->lrz_valid = false;
++
+    if (!can_do_clear(prsc, level, box)) {
+       u_default_clear_texture(pctx, prsc, level, box, data);
+       return;
+@@ -1464,6 +1467,10 @@
+ static bool
+ fd6_blit(struct fd_context *ctx, const struct pipe_blit_info *info) assert_dt
+ {
++   /* (hakios, fd6-lrz-z32.patch) what is copied into a depth buffer is not in its LRZ buffer */
++   if (fd_resource(info->dst.resource)->lrz)
++      fd_resource(info->dst.resource)->lrz_valid = false;
++
+    if (info->mask & PIPE_MASK_ZS)
+       return handle_zs_blit<CHIP>(ctx, info);
+ 

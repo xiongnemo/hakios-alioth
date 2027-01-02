@@ -4193,6 +4193,16 @@ mesa_available(void)
 			setenv("MESA_LOG_FILE", "/dev/console", 0);
 			rw_print("metal_fd_sync_prog=0: no wait for idle before a draw whose program changes (as before 12-24)\n");
 		}
+		/* (2027-01-02) boot-arg metal_fd_lrz_z32=1 (off): the GPU's coarse depth test (LRZ) for 32-bit depth too --
+		 * gallium's HAKIOS_FD_LRZ_Z32 (tools/mesa/metal/fd6-lrz-z32.patch). Mesa leaves those formats out, and they are what
+		 * Metal applications use: in Yamanote Rush nothing that is hidden was ever left out, and each such pixel ran the
+		 * scene's shader of some 8,500 instructions */
+		if ((at = strstr(args, "metal_fd_lrz_z32=1")) != NULL && (at == args || at[-1] == ' ') &&
+		    getenv("HAKIOS_FD_LRZ_Z32") == NULL) {
+			setenv("HAKIOS_FD_LRZ_Z32", "1", 0);
+			setenv("MESA_LOG_FILE", "/dev/console", 0);
+			rw_print("metal_fd_lrz_z32=1: the coarse depth test for 32-bit depth buffers\n");
+		}
 		/* (2026-12-24) boot-arg metal_vs_end_nops=N (off, 1-256): N nops before every vertex shader's end -- ir3's
 		 * HAKIOS_IR3_VS_END_NOPS (tools/mesa/metal/ir3-vs-nops-noei.patch, keyed in its disk cache); the Qualcomm
 		 * driver's "VS instruction count at least 64" (Mesa issue 16389); a test road */
