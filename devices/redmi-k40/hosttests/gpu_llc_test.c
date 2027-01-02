@@ -92,14 +92,22 @@ as_before(void)
 }
 
 static void
-untouched_without_the_argument(void)
+untouched_with_0(void)
 {
 	phone();
-	CHECK(!llc_start(GBIF_BASE) && writes == 0, "%u writes", writes);
 	boot_args = "gpu_llc=0";
 	CHECK(!llc_start(GBIF_BASE) && writes == 0, "%u writes", writes);
+}
+
+/* without the boot-arg, and with a size there is not: 1 MB */
+static void
+on_by_default(void)
+{
+	phone();
+	CHECK(llc_start(GBIF_BASE) && llc.mb == 1 && bank[2][(0x21004 + 8 * 12) / 4] == 0x10000010, "%u MB", llc.mb);
+	CHECK(llc_stop(GBIF_BASE, true) && as_before(), "not as before");
 	boot_args = "gpu_llc=4";
-	CHECK(!llc_start(GBIF_BASE) && writes == 0, "%u writes", writes);
+	CHECK(llc_start(GBIF_BASE) && llc.mb == 1, "%u MB", llc.mb);
 }
 
 static void
@@ -231,7 +239,8 @@ others_stay(void)
 }
 
 static const struct fake_scenario scenarios[] = {
-	{ "untouched_without_the_argument", untouched_without_the_argument },
+	{ "untouched_with_0", untouched_with_0 },
+	{ "on_by_default", on_by_default },
 	{ "on_as_the_vendor_has_it", on_as_the_vendor_has_it },
 	{ "its_size", its_size },
 	{ "all_back_at_the_end", all_back_at_the_end },

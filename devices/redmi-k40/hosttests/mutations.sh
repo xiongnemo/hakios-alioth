@@ -285,3 +285,4 @@ m gpu_llc_test $F '(llc.route & LLC_ID_MASK) != 0' 'false' 'slices the bus names
 m gpu_llc_test $F 'llc.dis_tried = true;' '' 'a write only some banks took not undone'
 m gpu_llc_test $F 'was->state[i] != 2' 'false' 'a slice in use taken over'
 m gpu_llc_test $F 'if (llc.online) {' 'if (true) {' 'the route written after the end'
+m gpu_llc_test $F 'uint32_t value = 1;' 'uint32_t value = 0;' 'off without the boot-arg'

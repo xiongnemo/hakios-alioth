@@ -1,5 +1,5 @@
 /*
- * The system cache of the SM8250 for the GPU's own buffers (boot-arg gpu_llc=N, 2027-01-02): one file with
+ * The system cache of the SM8250 for the GPU's own buffers (on since 2027-01-02, boot-arg gpu_llc=N): one file with
  * hakios.adreno.c, which includes it, apart so that hosttests/gpu_llc_test.c can run it against registers of its own.
  *
  * Between everything on the chip and the memory stands a cache of 3 MB in four banks (the LLCC). Every request passes
@@ -15,7 +15,10 @@
  * LLC_NWA). Only the buffers a program has made for the GPU get it -- write-combined memory, nobody else's. The
  * ring, the fences, the surfaces that others make (the screen's among them) stay as they were.
  *
- * gpu_llc=1, 2 or 3: how many MB slice 12 may have at the most. 0 or absent: nothing here is touched.
+ * On this port: Yamanote Rush 19.0 -> 20.0-20.5 frames a second (twice in turn), its binning 9.2 -> 7.9 ms and its shadow map
+ * 7.2 -> 6.1; 3 MB no better than 1.
+ *
+ * gpu_llc=1, 2 or 3: how many MB slice 12 may have at the most; 1 without the boot-arg. 0: nothing here is touched.
  * Anything not as expected at the start: refused, all put back, and the GPU goes on without.
  */
 
@@ -55,16 +58,14 @@ static struct {
 	bool changed, routed, online, poisoned, dis_tried;
 } llc;
 
-/* how many MB boot-arg gpu_llc asks for; 0: none */
+/* how many MB: boot-arg gpu_llc, 1 without it; 0: none */
 static uint32_t
 llc_wanted(void)
 {
-	uint32_t value = 0;
+	uint32_t value = 1;
 
-	if (!PE_parse_boot_argn("gpu_llc", &value, sizeof(value)) || value > 3) {
-		return 0;
-	}
-	return value;
+	PE_parse_boot_argn("gpu_llc", &value, sizeof(value));
+	return value <= 3 ? value : 1;
 }
 
 static void
