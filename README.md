@@ -19,7 +19,7 @@ The last column distinguishes hands-on checks and screenshots from logs and test
 |---|---|---|
 | Display | Works | K40 logs, panel TE every 8.2 ms at 120 Hz. On the phone, brightness, dark mode and rotation. |
 | Touch, buttons, vibration | Works | Owner tried taps, drags and pinches on the stock panel. Replacement panels vary ([#18](https://github.com/xiongnemo/hakios-alioth/issues/18)). |
-| Graphics and Metal | Partial | System Check build 91, Metal 166 passed, 0 failed, 44 skipped. Heavy 3D games can be slow. |
+| Graphics and Metal | Partial | System Check build 95, Metal 170 passed, 0 failed, 44 skipped. Heavy 3D games can be slow. |
 | Wi-Fi and Bluetooth | Works | Phone screenshots and tests, network selection, pairing, audio, LE keyboard and pointer. |
 | Speakers and microphone | Works | Phone tests: CS35L41 playback and Voice Memos. With kit 1.16's calibration tables read from a file, both amplifiers start and play (2027-01-01). |
 | Cameras and torch | Partial | Phone tests, main and front preview and photos, one rear camera per boot, torch in Control Center. |
