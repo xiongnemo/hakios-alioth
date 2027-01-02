@@ -1370,6 +1370,9 @@ struct gpu_space {
 	uint64_t *last_entry, *last_table;      /* the level 2 entry looked up last, and its table */
 	uint32_t last_changed;                  /* the table an entry was written in last */
 	uint32_t last_fence;                    /* its last submission (gpu_ring_switch=1: the core may be at it still) */
+	uint16_t idle[256];                     /* (gpu_big) its tables a 2 MB page has taken the place of, all empty */
+	uint32_t idle_count;
+	bool replaced;                          /* (gpu_big) the SMMU may remember where one of them was (hakios_gpu_mapped_in()) */
 };
 
 /* tables of spaces that are gone (hakios_gpu_space_free()), cleared, for the next ones made (2026-12-25: 2048, was 512 --
@@ -1384,6 +1387,9 @@ space_new_table(struct gpu_space *space)
 	static unsigned spare_left;
 	uint64_t *table;
 
+	if (space->idle_count != 0) {
+		return space->tables[space->idle[--space->idle_count]].table;
+	}
 	if (space->table_count == SPACE_TABLES) {
 		return NULL;
 	}
@@ -1484,6 +1490,74 @@ space_map(struct gpu_space *space, uint64_t address, uint64_t phys, uint64_t att
 	level3[address >> 12 & 0x1ff] = phys == 0 && attributes == 0 ? 0 : phys | attributes | PTE_PAGE;
 	space_changed(space, level3);
 	return true;
+}
+
+/*
+ * (2027-01-02, gpu_big) 2 MB in one entry of the level above, where the memory is in one piece and both ends of it at a
+ * multiple of 2 MB: the SMMU then remembers one page for it, not 512 of 4 KB. False, and nothing changed: not possible
+ * (the caller enters it page by page). A table that was there is empty and kept for the next one wanted.
+ */
+#define PTE_BLOCK               1ull
+#define SPACE_BLOCK             0x200000ull
+
+static bool
+space_map_block(struct gpu_space *space, uint64_t address, uint64_t phys, uint64_t attributes)
+{
+	uint64_t *level2, *entry;
+
+	if (address >> 39 || ((address | phys) & (SPACE_BLOCK - 1)) != 0 || phys == 0 ||
+	    (space->root == NULL && (space->root = space_new_table(space)) == NULL) ||
+	    (level2 = space_next(space, &space->root[address >> 30 & 0x1ff])) == NULL) {
+		return false;
+	}
+	entry = &level2[address >> 21 & 0x1ff];
+	if (*entry & 1) {
+		uint32_t at = 0;
+
+		while (at < space->table_count && space->tables[at].phys != (*entry & PTE_ADDRESS)) {
+			at++;
+		}
+		if ((*entry & 3) != PTE_TABLE || at == space->table_count ||
+		    space->idle_count == sizeof(space->idle) / sizeof(space->idle[0])) {
+			return false;
+		}
+		for (unsigned i = 0; i < 512; i++) {
+			if (space->tables[at].table[i] != 0) {
+				return false;           /* (some of it is in use) */
+			}
+		}
+		space->idle[space->idle_count++] = (uint16_t)at;
+		space->replaced = true;
+	}
+	*entry = phys | attributes | PTE_BLOCK;
+	space_changed(space, entry);
+	if (space->last_entry == entry) {
+		space->last_entry = NULL;
+	}
+	return true;
+}
+
+/* What is at an address taken away: a 4 KB page, or the 2 MB that begin there. Returns how much it was. */
+static uint64_t
+space_unmap(struct gpu_space *space, uint64_t address)
+{
+	uint64_t *level2, *entry;
+
+	if ((address & (SPACE_BLOCK - 1)) == 0 && address >> 39 == 0 && space->root != NULL &&
+	    (space->root[address >> 30 & 0x1ff] & 1) &&
+	    (level2 = space_next(space, &space->root[address >> 30 & 0x1ff])) != NULL) {
+		entry = &level2[address >> 21 & 0x1ff];
+		if ((*entry & 3) == PTE_BLOCK) {
+			*entry = 0;
+			space_changed(space, entry);
+			if (space->last_entry == entry) {
+				space->last_entry = NULL;
+			}
+			return SPACE_BLOCK;
+		}
+	}
+	space_map(space, address, 0, 0);
+	return 4096;
 }
 
 /* Memory of ours that the GPU block sees at an address of its own. */
@@ -4623,6 +4697,47 @@ hakios_gpu_address(uint64_t size)
 	return 0;
 }
 
+/* (gpu_big) The same at a multiple of 2 MB; 0: none such is free. */
+uint64_t hakios_gpu_address_big(uint64_t size);
+
+uint64_t
+hakios_gpu_address_big(uint64_t size)
+{
+	if (size == 0 || size > UINT64_MAX - 0x20000ull) {
+		return 0;
+	}
+	size = (size + 0xffff) & ~0xffffull;
+	for (unsigned i = 0; i < gpu_free_count; i++) {
+		uint64_t start = gpu_free[i].start, end = start + gpu_free[i].size;
+		uint64_t address = (start + SPACE_BLOCK - 1) & ~(SPACE_BLOCK - 1);
+
+		if (address < start || address > end || end - address < size) {
+			continue;
+		}
+		if (address == start) {
+			gpu_free[i].start += size;
+			gpu_free[i].size -= size;
+			if (gpu_free[i].size == 0) {
+				memmove(&gpu_free[i], &gpu_free[i + 1], (--gpu_free_count - i) * sizeof(gpu_free[0]));
+			}
+			return address;
+		}
+		if (address + size == end) {
+			gpu_free[i].size = address - start;
+			return address;
+		}
+		if (gpu_free_count == sizeof(gpu_free) / sizeof(gpu_free[0])) {
+			return 0;
+		}
+		memmove(&gpu_free[i + 1], &gpu_free[i], (gpu_free_count++ - i) * sizeof(gpu_free[0]));
+		gpu_free[i].size = address - start;
+		gpu_free[i + 1].start = address + size;
+		gpu_free[i + 1].size = end - address - size;
+		return address;
+	}
+	return 0;
+}
+
 void
 hakios_gpu_address_free(uint64_t address, uint64_t size)
 {
@@ -4697,8 +4812,8 @@ hakios_gpu_unmap(uint64_t address, uint64_t size)
 {
 	uint32_t context = smmu_context(&core_space);
 
-	for (uint64_t offset = 0; offset < size; offset += 4096) {
-		space_map(&core_space, address + offset, 0, 0);
+	for (uint64_t offset = 0; offset < size;) {
+		offset += space_unmap(&core_space, address + offset);
 	}
 	space_commit(&core_space);
 	if ((hakios_gpu_fixes() & GPU_FIX_TLB_KEEP) && !gpu_kept) {
@@ -4979,11 +5094,34 @@ hakios_gpu_map_own_in(void *space, uint64_t address, uint64_t phys, bool read_on
 	    (llc.online ? LLC_PTE : 0));
 }
 
+/* (gpu_big) 2 MB of it as one page; false: not possible here, page by page then */
+bool hakios_gpu_map_big_in(void *space, uint64_t address, uint64_t phys, bool read_only);
+
+bool
+hakios_gpu_map_big_in(void *space, uint64_t address, uint64_t phys, bool read_only)
+{
+	return space_map_block(space != NULL ? space : &core_space, address, phys, PTE_CORE |
+	    (read_only ? PTE_READ_ONLY : 0) | (llc.online ? LLC_PTE : 0));
+}
+
 void
 hakios_gpu_mapped_in(void *space)
 {
+	struct gpu_space *s = space != NULL ? space : &core_space;
+
 	/* (an invalidate after mapping as well was tried, 2026-11-14 round 66: Flutter Check still black 1 in 8 -- not it) */
-	space_commit(space != NULL ? space : &core_space);
+	space_commit(s);
+	if (s->replaced) {
+		/* (gpu_big) ... but where a page has taken a table's place the SMMU must not go by the table it may remember */
+		uint32_t context = smmu_context(&core_space);
+
+		s->replaced = false;
+		if (gpu_kept) {
+			wr(smmu.base + context + SMMU_CB_TLBIASID, s->context);
+			wr(smmu.base + context + SMMU_CB_TLBSYNC, 1);
+			(void)tlb_synced(context, 0, 0);
+		}
+	}
 }
 
 bool hakios_gpu_unmap_in(void *space, uint64_t address, uint64_t size);
@@ -4995,8 +5133,8 @@ hakios_gpu_unmap_in(void *space, uint64_t address, uint64_t size)
 	struct gpu_space *s = space != NULL ? space : &core_space;
 	uint32_t context = smmu_context(&core_space);
 
-	for (uint64_t offset = 0; offset < size; offset += 4096) {
-		space_map(s, address + offset, 0, 0);
+	for (uint64_t offset = 0; offset < size;) {
+		offset += space_unmap(s, address + offset);
 	}
 	space_commit(s);
 	if ((hakios_gpu_fixes() & GPU_FIX_TLB_KEEP) && !gpu_kept) {

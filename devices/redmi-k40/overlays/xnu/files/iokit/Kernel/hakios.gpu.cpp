@@ -63,6 +63,8 @@ void * hakios_gpu_space_new(void);
 void hakios_gpu_space_free(void * space);
 bool hakios_gpu_map_in(void * space, uint64_t address, uint64_t phys, bool read_only);
 bool hakios_gpu_map_own_in(void * space, uint64_t address, uint64_t phys, bool read_only);
+bool hakios_gpu_map_big_in(void * space, uint64_t address, uint64_t phys, bool read_only);
+uint64_t hakios_gpu_address_big(uint64_t size);
 void hakios_gpu_mapped_in(void * space);
 bool hakios_gpu_unmap_in(void * space, uint64_t address, uint64_t size);       /* (false: gpu_fixes 0x10's TLB not synced) */
 uint32_t hakios_gpu_submit_in(void * space, const uint64_t * addresses, const uint32_t * words, uint32_t count);
@@ -840,6 +842,16 @@ extern "C" void hakios_data_range(uint32_t *size_mb, uint32_t *used_mb, uint32_t
  * gpu_umem=0 puts every buffer in the kernel's range again.
  */
 static TUNABLE(uint32_t, gGPUUmem, "gpu_umem", 1);
+/*
+ * (2027-01-02) Boot-arg gpu_big=1: where 2 MB of a buffer a program made for the GPU lie in one piece of the memory, the
+ * GPU's page tables have them as one page instead of 512 of 4 KB. gpu_big=2: and a buffer of 2 MB or more is asked for in
+ * one piece first (in the kernel's range for big data buffers, while a good part of that is free). The GPU reads tens of
+ * thousands of pages a frame in a game with much geometry, each looked up in tables in the memory; the system cache for
+ * those tables alone made Yamanote Rush's binning a seventh faster (gpu_llc). Off until measured.
+ */
+static TUNABLE(uint32_t, gGPUBig, "gpu_big", 0);
+#define GPU_BIG                 (2ull << 20)
+static struct { uint32_t buffers, pieces, whole, refused; uint64_t bytes, big, us; } gGPUBigStat;      /* (with gGPULock) */
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);       /* osfmk/arm/caches_internal.h */
 
 class HakiosGPUUserClient : public IOUserClient
@@ -1174,7 +1186,15 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 			break;
 		}
 	}
-	if (b == NULL || (b->address = hakios_gpu_address(size)) == 0) {
+	bool big = own && gGPUBig != 0 && size >= GPU_BIG;
+
+	if (b != NULL) {
+		b->address = big ? hakios_gpu_address_big(size) : 0;
+		if (b->address == 0) {
+			b->address = hakios_gpu_address(size);
+		}
+	}
+	if (b == NULL || b->address == 0) {
 		if (gpuRefusalSaid()) {
 			hakios_tl("HakiosGPU: no %s left for a buffer of %llu bytes\n", b ? "addresses" : "handles", size);
 		}
@@ -1191,7 +1211,14 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 		uint64_t run = length >= 4096 ? MIN((uint64_t) length & ~4095ULL, size - offset) : 4096;
 
 		mapped = phys != 0;
+		gGPUBigStat.pieces += big;
 		for (uint64_t k = 0; k < run && mapped; k += 4096) {
+			if (big && run - k >= GPU_BIG && ((b->address + offset + k) & (GPU_BIG - 1)) == 0 && ((phys + k) & (GPU_BIG - 1)) == 0 &&
+			    hakios_gpu_map_big_in(fSpace, b->address + offset + k, phys + k, flags & MSM_BO_GPU_READONLY)) {
+				gGPUBigStat.big += GPU_BIG;
+				k += GPU_BIG - 4096;
+				continue;
+			}
 			mapped = own ? hakios_gpu_map_own_in(fSpace, b->address + offset + k, phys + k, flags & MSM_BO_GPU_READONLY) :
 			    hakios_gpu_map_in(fSpace, b->address + offset + k, phys + k, flags & MSM_BO_GPU_READONLY);
 		}
@@ -1203,6 +1230,14 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 		hakios_gpu_address_free(b->address, size);
 		hakios_tl("HakiosGPU: a buffer of %llu bytes cannot be entered into the GPU's address space\n", size);
 		return NULL;
+	}
+	if (big) {
+		gGPUBigStat.bytes += size;
+		if ((++gGPUBigStat.buffers & (gGPUBigStat.buffers - 1)) == 0) {
+			hakios_tl("HakiosGPU: gpu_big=%u: %u buffers of 2 MB or more, %llu MB in %u pieces, %llu MB of them as pages of 2 MB; %u "
+			    "made in one piece (%llu us each), %u not\n", gGPUBig, gGPUBigStat.buffers, gGPUBigStat.bytes >> 20, gGPUBigStat.pieces,
+			    gGPUBigStat.big >> 20, gGPUBigStat.whole, gGPUBigStat.whole != 0 ? gGPUBigStat.us / gGPUBigStat.whole : 0, gGPUBigStat.refused);
+		}
 	}
 	b->size = size;
 	b->flags = flags;
@@ -1402,7 +1437,23 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 	uint64_t umemFrom = gGPUUmem > 1 ? (uint64_t) gGPUUmem << 10 : 1ull << 20;
 
 	memory = NULL;
-	if (gGPUUmem != 0 && size >= umemFrom) {
+	if (gGPUBig == 2 && size >= GPU_BIG && !gGPUCached) {
+		uint32_t range = 0, taken = 0, hole = 0;
+
+		hakios_data_range(&range, &taken, &hole);
+		if (hole >= (size >> 20) + 512) {       /* (what else needs that range keeps half a gigabyte of it in one piece) */
+			uint64_t from = mach_absolute_time(), ns;
+
+			memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared |
+			    kIOMapWriteCombineCache, (vm_size_t) size, (vm_offset_t) GPU_BIG);
+			absolutetime_to_nanoseconds(mach_absolute_time() - from, &ns);
+			IOLockLock(gGPULock);
+			gGPUBigStat.us += memory != NULL ? ns / NSEC_PER_USEC : 0;
+			memory != NULL ? gGPUBigStat.whole++ : gGPUBigStat.refused++;
+			IOLockUnlock(gGPULock);
+		}
+	}
+	if (memory == NULL && gGPUUmem != 0 && size >= umemFrom) {
 		memory = umemNew(size);
 		umem = memory != NULL;
 	}

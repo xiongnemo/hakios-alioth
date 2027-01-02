@@ -16,6 +16,7 @@
  * ring, the fences, the surfaces that others make (the screen's among them) stay as they were.
  *
  * gpu_llc=1, 2 or 3: how many MB slice 12 may have at the most. 0 or absent: nothing here is touched.
+ * gpu_llc_walks=1 (a test): the walks' slice alone, no buffer gets the attribute.
  * Anything not as expected at the start: refused, all put back, and the GPU goes on without.
  */
 
@@ -307,8 +308,11 @@ llc_start(vm_offset_t gbif_base)
 		(void)llc_stop(gbif_base, true);        /* (the command processor has not started: nothing is under way) */
 		return false;
 	}
-	llc.online = true;
-	printf("adreno: gpu_llc: %u MB of the system cache for the GPU's buffers and 1 MB for its page tables' walks\n", llc.mb);
+	uint32_t walks = 0;
+
+	llc.online = !(PE_parse_boot_argn("gpu_llc_walks", &walks, sizeof(walks)) && walks != 0);
+	printf("adreno: gpu_llc: %u MB of the system cache for the GPU's buffers and 1 MB for its page tables' walks%s\n", llc.mb,
+	    llc.online ? "" : "; gpu_llc_walks=1: no buffer uses it");
 	return true;
 }
 
@@ -316,7 +320,7 @@ llc_start(vm_offset_t gbif_base)
 static void
 llc_route_again(vm_offset_t gbif_base)
 {
-	if (llc.online) {
+	if (llc.routed) {
 		wr(gbif_base + GBIF_SCACHE_CNTL1, llc.route | LLC_IDS);
 	}
 }
