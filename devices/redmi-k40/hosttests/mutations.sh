@@ -274,3 +274,14 @@ m fpc_pulse_test $F 'rh_fpc_command(trace, &trace->first, "voltage", FPC_VOLTAGE
 m fpc_pulse_test $F 'if (!rh_fpc_controls[enable] || ' 'if (' 'votes read back without fpc_diag=vote, and for ever'
 m fpc_pulse_test $F 'if (trace.count || !returned) rh_fpc_controls[0]' 'if (false) rh_fpc_controls[0]' 'reading on after one without an answer'
 m fpc_pulse_test $F 'same ? "SAME"' 'true ? "SAME"' 'a difference called the same'
+F=bsd/dev/hakios.gpu_llc.h
+m gpu_llc_test $F 'next.dis &= ~LLC_SLICES;' 'next.dis = 0;' "everybody's slices given room"
+m gpu_llc_test $F '| 1u << LLC_DRAWS;' '| LLC_SLICES;' 'the walks written to as well'
+m gpu_llc_test $F '(llc.mb * LLC_MB_LINES) << 16' 'LLC_MB_LINES << 16' 'gpu_llc=2 and 3 the same as 1'
+m gpu_llc_test $F 'bool ok = drained;' 'bool ok = true;' 'the cache taken away from a GPU still at work'
+m gpu_llc_test $F 'llc.poisoned = !ok;' 'llc.poisoned = false;' 'started again on a cache in an unknown state'
+m gpu_llc_test $F '!llc_all_are(was)' 'false' 'banks that differ accepted'
+m gpu_llc_test $F '(llc.route & LLC_ID_MASK) != 0' 'false' 'slices the bus names already overwritten'
+m gpu_llc_test $F 'llc.dis_tried = true;' '' 'a write only some banks took not undone'
+m gpu_llc_test $F 'was->state[i] != 2' 'false' 'a slice in use taken over'
+m gpu_llc_test $F 'if (llc.online) {' 'if (true) {' 'the route written after the end'

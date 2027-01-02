@@ -1566,6 +1566,9 @@ space_stream(struct gpu_space *space, uint32_t match, uint32_t stream, uint32_t 
 	return true;
 }
 
+/* (2027-01-02) the SoC's system cache for the GPU's own buffers: boot-arg gpu_llc=N, SM8250 only */
+#include "hakios.gpu_llc.h"
+
 /* Give a context our tables and send a stream through it; `match` is the entry of the stream table to use. */
 static bool
 space_on(struct gpu_space *space, uint32_t match, uint32_t stream, uint32_t mask)
@@ -1586,7 +1589,7 @@ space_on(struct gpu_space *space, uint32_t match, uint32_t stream, uint32_t mask
 	put(&smmu, "cb ttbr1, low", context + SMMU_CB_TTBR1, 0);
 	put(&smmu, "cb ttbr1, high", context + SMMU_CB_TTBR1 + 4, 0);
 	put(&smmu, "cb mair0", context + SMMU_CB_MAIR0, SMMU_MAIR0);
-	put(&smmu, "cb mair1", context + SMMU_CB_MAIR1, 0);
+	put(&smmu, "cb mair1", context + SMMU_CB_MAIR1, space->context == 0 && umi_a650 && llc_wanted() != 0 ? LLC_MAIR1 : 0);
 	put(&smmu, "cb fsr", context + SMMU_CB_FSR, SMMU_FSR_ALL);
 	put(&smmu, "cb tlbiasid", context + SMMU_CB_TLBIASID, space->context);
 	put(&smmu, "cb tlbsync", context + SMMU_CB_TLBSYNC, 1);
@@ -3183,6 +3186,9 @@ step_core_space(void)
 	    umi_a650 ? CORE_STREAM_MASK_UMI : SMMU_STREAM_MASK_REDWOOD)) {
 		return false;
 	}
+	if (umi_a650 && llc_wanted() != 0) {
+		(void)llc_start(gbif.base);             /* (refused: said, and the GPU goes on without) */
+	}
 	if (stream1 == 2) {
 		if ((second_space.root = space_new_table(&second_space)) == NULL) {
 			return false;
@@ -3554,6 +3560,7 @@ step_core_start(void)
 	announce("write the 3D core's registers as Linux does before it starts the command processor: the first writes "
 	    "to the core itself");
 	put(&gbif, "halt", GBIF_HALT, 0);
+	llc_route_again(gbif.base);
 	put(&gpu, "rbbm_gbif_halt", RBBM_GBIF_HALT, 0);
 	put(&gpu, "rbbm_secvid_tsb_cntl", RBBM_SECVID_TSB_CNTL, 0);
 	put64(&gpu, "rbbm_secvid_tsb_trusted_base", RBBM_SECVID_TSB_TRUSTED_BASE, 0);
@@ -4145,6 +4152,9 @@ gpu_block_stop(void)
 		printf("adreno: %u: the GPU block's bus has been halted%s (rbbm_gbif_halt_ack %#x, gbif halt_ack %#x)\n", step,
 		    core_stuck ? ", the 3D core's side too, and stays so" : " and let go again", rd(gpu.base + RBBM_GBIF_HALT_ACK),
 		    rd(gbif.base + GBIF_HALT_ACK));
+	}
+	if (llc.changed) {
+		(void)llc_stop(gbif.base, !core_stuck); /* (gpu_llc: what the cache holds goes to the memory first) */
 	}
 	if (core_is_on) {
 		put(&gmu, "host2gmu_intr_set", GMU_HOST2GMU_INTR_SET, 1u << 31);
@@ -4957,6 +4967,16 @@ bool
 hakios_gpu_map_in(void *space, uint64_t address, uint64_t phys, bool read_only)
 {
 	return space_map(space != NULL ? space : &core_space, address, phys, PTE_CORE | (read_only ? PTE_READ_ONLY : 0));
+}
+
+/* (gpu_llc) The same for a buffer a program has made for the GPU, which nobody else uses: through the system cache too. */
+bool hakios_gpu_map_own_in(void *space, uint64_t address, uint64_t phys, bool read_only);
+
+bool
+hakios_gpu_map_own_in(void *space, uint64_t address, uint64_t phys, bool read_only)
+{
+	return space_map(space != NULL ? space : &core_space, address, phys, PTE_CORE | (read_only ? PTE_READ_ONLY : 0) |
+	    (llc.online ? LLC_PTE : 0));
 }
 
 void

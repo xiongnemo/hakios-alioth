@@ -62,6 +62,7 @@ uint32_t hakios_gpu_submit(const uint64_t * addresses, const uint32_t * words, u
 void * hakios_gpu_space_new(void);
 void hakios_gpu_space_free(void * space);
 bool hakios_gpu_map_in(void * space, uint64_t address, uint64_t phys, bool read_only);
+bool hakios_gpu_map_own_in(void * space, uint64_t address, uint64_t phys, bool read_only);
 void hakios_gpu_mapped_in(void * space);
 bool hakios_gpu_unmap_in(void * space, uint64_t address, uint64_t size);       /* (false: gpu_fixes 0x10's TLB not synced) */
 uint32_t hakios_gpu_submit_in(void * space, const uint64_t * addresses, const uint32_t * words, uint32_t count);
@@ -864,7 +865,8 @@ class HakiosGPUUserClient : public IOUserClient
 	                                                 * (set under gGPULock) */
 
 	struct gpu_buffer * buffer(uint32_t handle);
-	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle);
+	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle,
+	    bool own = false);
 	void freeBuffer(struct gpu_buffer * b);
 	void giveBack(void);
 	bool keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags, bool umem);
@@ -1145,9 +1147,11 @@ HakiosGPUUserClient::buffer(uint32_t handle)
 /*
  * A handle and addresses of the GPU's for `size` bytes of a memory descriptor, from byte `from`
  * of it on (wired memory; both in whole pages). With the lock held; NULL: there is no room.
+ * (gpu_llc) own: made for the GPU by the program, write-combined, nobody else's: the system cache may hold it.
  */
 struct gpu_buffer *
-HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle)
+HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle,
+    bool own)
 {
 	struct gpu_buffer * b = NULL;
 	bool mapped = true;
@@ -1188,7 +1192,8 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 
 		mapped = phys != 0;
 		for (uint64_t k = 0; k < run && mapped; k += 4096) {
-			mapped = hakios_gpu_map_in(fSpace, b->address + offset + k, phys + k, flags & MSM_BO_GPU_READONLY);
+			mapped = own ? hakios_gpu_map_own_in(fSpace, b->address + offset + k, phys + k, flags & MSM_BO_GPU_READONLY) :
+			    hakios_gpu_map_in(fSpace, b->address + offset + k, phys + k, flags & MSM_BO_GPU_READONLY);
 		}
 		offset += run;
 	}
@@ -1454,7 +1459,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 	}
 
 	IOLockLock(gGPULock);
-	b = newBuffer(memory, 0, size, request->flags, &request->handle);
+	b = newBuffer(memory, 0, size, request->flags, &request->handle, !gGPUCached || umem);
 	if (b != NULL) {
 		b->memory = memory;
 		b->kernel = umem ? NULL : (uint8_t *) memory->getBytesNoCopy();
