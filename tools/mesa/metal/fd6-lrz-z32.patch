@@ -1,12 +1,14 @@
-freedreno/a6xx (the Metal tree only): the coarse depth test (LRZ) for 32-bit depth buffers too, with HAKIOS_FD_LRZ_Z32=1
-(alioth_metal.m's boot-arg metal_fd_lrz_z32=1); off by default.
+freedreno/a6xx (the Metal tree only): the coarse depth test (LRZ) for 32-bit depth buffers too. On since 2027-01-02,
+HAKIOS_FD_LRZ_Z32=0 (alioth_metal.m's boot-arg metal_fd_lrz_z32=0): not, as before.
 
-fd6_setup_slices() gives an LRZ buffer to 16- and 24-bit depth only. Turnip gives one to every depth format, D32 and D32S8
-among them (tu_image.cc), on the same GPU. Metal has no other depth on an iPhone than 32-bit ones, so not one Metal pass had it:
-in Yamanote Rush FD_MESA_DEBUG=nolrz changed nothing (the K40, 2027-01-02: 15.0 frames a second both ways).
+fd6_setup_slices() gives an LRZ buffer to 16- and 24-bit depth only, upstream still on that day. Turnip gives one to every depth
+format, D32 and D32S8 among them (tu_image.cc), on the same GPU. Metal has no other depth on an iPhone than 32-bit ones, so not
+one Metal pass had it. Yamanote Rush on the K40, the same minute of the same day's run: 15.0 frames a second without (and
+FD_MESA_DEBUG=nolrz changed nothing), 19.0 with it, twice each in turn; the GPU 65 ms a buffer and 51. System Check as before.
 
-Two things are said of such a buffer beside it. It is kept once for a resource, so only a texture of one layer and one level
-has it. And what a blit or a clear of the texture writes into the depth is not in it: it is not valid any more then.
+Three things go with it. One such buffer is kept for a resource, so only a texture of one layer and one level has it. What a
+blit or a clear of the texture writes into the depth is not in it: it is not valid any more then. And upstream's way round
+a hang of D32S8 with the stencil test (QCTDD05884411_stencil_toggle), which needs LRZ to happen, is taken over.
 
 --- a/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
 +++ b/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
@@ -15,8 +17,8 @@ has it. And what a blit or a clear of the texture writes into the depth is not i
  }
  
 +/*
-+ * (hakios, the K40's Metal, 2027-01-02 -- tools/mesa/metal/fd6-lrz-z32.patch) HAKIOS_FD_LRZ_Z32=1: a 32-bit depth buffer has an LRZ
-+ * buffer too, as with Turnip (tu_image.cc asks only whether there is depth). One LRZ buffer is kept for the whole resource:
++ * (hakios, the K40's Metal, 2027-01-02 -- tools/mesa/metal/fd6-lrz-z32.patch) a 32-bit depth buffer has an LRZ buffer
++ * too (HAKIOS_FD_LRZ_Z32=0: not, as before), as with Turnip (tu_image.cc asks only whether there is depth). One LRZ buffer is kept for the whole resource:
 + * only where that is one picture, or what one layer hides would be hidden in the next.
 + */
 +static bool
@@ -27,9 +29,9 @@ has it. And what a blit or a clear of the texture writes into the depth is not i
 +   if (on < 0) {
 +      const char *e = getenv("HAKIOS_FD_LRZ_Z32");
 +
-+      on = e != NULL && e[0] == '1';
-+      if (on)
-+         mesa_logi("HAKIOS_FD_LRZ_Z32=1: 32-bit depth buffers have an LRZ buffer");
++      on = e == NULL || e[0] != '0';
++      if (!on)
++         mesa_logi("HAKIOS_FD_LRZ_Z32=0: 32-bit depth buffers have no LRZ buffer (as before 2027-01-02)");
 +   }
 +   return on && prsc->array_size <= 1 && prsc->last_level == 0 && prsc->depth0 <= 1;
 +}
@@ -70,3 +72,24 @@ has it. And what a blit or a clear of the texture writes into the depth is not i
     if (info->mask & PIPE_MASK_ZS)
        return handle_zs_blit<CHIP>(ctx, info);
  
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
+@@ -98,7 +98,17 @@
+        * that could discard samples that would otherwise only be
+        * hidden by a later draw.
+        */
+-      return lrz_valid ? A6XX_EARLY_LRZ_LATE_Z : A6XX_LATE_Z;
++      if (!lrz_valid)
++         return A6XX_LATE_Z;
++
++      /* (hakios, fd6-lrz-z32.patch: upstream's quirk QCTDD05884411_stencil_toggle, every a6xx) two such draws one after
++       * the other with D32S8, one with the stencil test and one without, may hang the GPU. Not reached while 32-bit
++       * depth had no LRZ buffer.
++       */
++      if (ctx->batch->framebuffer.zsbuf->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT && zsa->base.stencil[0].enabled)
++         return A6XX_LATE_Z;
++
++      return A6XX_EARLY_LRZ_LATE_Z;
+    } else {
+       return A6XX_EARLY_Z;
+    }
