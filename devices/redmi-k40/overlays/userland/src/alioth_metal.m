@@ -2026,6 +2026,8 @@ struct alioth_trace_pipe {
 	unsigned color_count, sample_count, depth_format, stencil_format;
 	unsigned color_format[8];
 	struct rwa_color_blend blend[8];
+	struct rwa_vertex_layout layout[RWA_MAX_VERTEX_BUFFERS];        /* (2027-01-02) the vertex descriptor's */
+	struct rwa_vertex_attribute attribute[RWA_MAX_VERTEX_ATTRIBUTES];
 };
 
 static void
@@ -2067,7 +2069,40 @@ alioth_trace_pipe_render(const struct rwa_render_shape *shape, id vertex, NSData
 	p->stencil_format = shape->stencil_format;
 	memcpy(p->color_format, shape->color_format, sizeof(p->color_format));
 	memcpy(p->blend, shape->color_blend, sizeof(p->blend));
+	memcpy(p->layout, shape->vertex_layout, sizeof(p->layout));
+	memcpy(p->attribute, shape->vertex_attribute, sizeof(p->attribute));
 	return p;
+}
+
+/* (2027-01-02) how many different vertices a draw's indices name, and how many the GPU has to run when it remembers the
+ * last 32: a mesh that shares no vertex between its triangles reads each as often as it names it */
+static void
+alioth_trace_indices(const void *indices, bool wide, size_t count, size_t *different, size_t *run)
+{
+	size_t room = wide ? (size_t)1 << 24 : 65536;
+	uint8_t *seen = hm_calloc(2027, room / 8, 1);
+	uint32_t last[32];
+	unsigned at = 0;
+
+	*different = *run = 0;
+	memset(last, 0xff, sizeof(last));
+	for (size_t i = 0; seen != NULL && i < count; i++) {
+		uint32_t v = wide ? ((const uint32_t *)indices)[i] : ((const uint16_t *)indices)[i];
+		bool held = false;
+
+		if (v < room && !(seen[v / 8] & 1u << v % 8)) {
+			seen[v / 8] |= (uint8_t)(1u << v % 8);
+			(*different)++;
+		}
+		for (unsigned k = 0; k < 32 && !held; k++) {
+			held = last[k] == v;
+		}
+		if (!held) {
+			last[at++ % 32] = v;
+			(*run)++;
+		}
+	}
+	hm_free(seen);
 }
 
 static unsigned
@@ -2127,7 +2162,7 @@ static void alioth_trace_say(BOOL always, const char *format, ...) __attribute__
 static void
 alioth_trace_say(BOOL always, const char *format, ...)
 {
-	char text[2400];
+	char text[3100];
 	va_list ap;
 	size_t n, at = 0;
 	unsigned line = __atomic_add_fetch(&alioth_trace.lines, 1, __ATOMIC_RELAXED);
@@ -15710,7 +15745,7 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 	      instances:(NSUInteger)instances
 	   baseInstance:(NSUInteger)baseInstance
 {
-	char line[2300];
+	char line[3000];
 	size_t used = 0;
 	const struct alioth_trace_pipe *p = [_pipeline respondsToSelector:@selector(aliothTrace)] ?
 	    [_pipeline aliothTrace] : NULL;
@@ -15811,6 +15846,36 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 		if (_vertexTextures[i] != nil) {
 			TRACE_ADD("%s [%u] ", shown++ == 0 ? "; vertex textures" : "", i);
 			alioth_trace_texture(line, sizeof(line), &used, _vertexTextures[i]);
+		}
+	}
+	/* (2027-01-02) the vertex buffers: their size, where the draw begins in them, the bytes from one vertex to the next, the
+	 * attributes taken from them (offset:MTLVertexFormat) and their MTLStorageMode (0 shared, 2 private); then the
+	 * vertices themselves, of a draw of 3000 indices or more whose index buffer the processor may read */
+	shown = 0;
+	for (unsigned i = 0; p != NULL && i < RW_MAX_BUFFERS && i < RWA_MAX_VERTEX_BUFFERS; i++) {
+		if (_vertexBuffers[i] == nil || p->layout[i].stride == 0) {
+			continue;
+		}
+		TRACE_ADD("%s [%u] #%06x %lu from %lu each %u storage %lu:", shown++ == 0 ? "; vertex buffers" : "", i,
+		    alioth_trace_id(_vertexBuffers[i]), (unsigned long)[(id<MTLBuffer>)_vertexBuffers[i] length],
+		    (unsigned long)_vertexBufferOffsets[i], p->layout[i].stride,
+		    (unsigned long)[(id<MTLBuffer>)_vertexBuffers[i] storageMode]);
+		for (unsigned a = 0; a < RWA_MAX_VERTEX_ATTRIBUTES; a++) {
+			if (p->attribute[a].format != 0 && p->attribute[a].buffer_index == i) {
+				TRACE_ADD(" %u:%u", p->attribute[a].offset, p->attribute[a].format);
+			}
+		}
+	}
+	if (indexBuffer != nil && count >= 3000) {
+		const uint8_t *from = [(id<MTLBuffer>)indexBuffer contents];
+		bool wide = indexType == MTLIndexTypeUInt32;
+
+		TRACE_ADD("; index storage %lu", (unsigned long)[(id<MTLBuffer>)indexBuffer storageMode]);
+		if (from != NULL && indexOffset + count * (wide ? 4 : 2) <= [(id<MTLBuffer>)indexBuffer length]) {
+			size_t different, run;
+
+			alioth_trace_indices(from + indexOffset, wide, count, &different, &run);
+			TRACE_ADD(", %lu different vertices, %lu run", (unsigned long)different, (unsigned long)run);
 		}
 	}
 	alioth_trace_say(NO, "%s", line);
