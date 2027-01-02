@@ -3,7 +3,7 @@
 
 HT_ROOT=$(cd "$HERE/../../.." && pwd)
 HT_OVERLAY=devices/redmi-k40/overlays/xnu/files
-HT_TESTS="psci_sleep_test gic_v3_irq_test umi_keys_test cpufreq_sleep_test battery_time_test fb_compose_test lowbatt_test fpc_test fpc_pulse_test"
+HT_TESTS="psci_sleep_test gic_v3_irq_test umi_keys_test cpufreq_sleep_test battery_time_test fb_compose_test lowbatt_test fpc_test fpc_pulse_test gpu_llc_test"
 # the overlay's files the tests compile (at their paths under the overlay)
 HT_SOURCES="osfmk/arm64/psci_smp.c osfmk/arm64/psci_smp.h osfmk/arm64/gic_v3_irq.c bsd/dev/umi_keys.c
 	bsd/dev/hakios.cpufreq.c iokit/Kernel/hakios.battery.cpp bsd/sys/hakios.input.h bsd/sys/hakios.board.h
@@ -25,6 +25,7 @@ HT_NICE="nice -n 19"            # (the owner's rule: keep this computer's CPU li
 ht_sources() {
 	local dir=$1 what=$2 tests=${3:-$HT_TESTS} f sources=$HT_SOURCES
 	# Older branches lack these files. Keep --rev usable for unrelated tests.
+	case " $tests " in *" gpu_llc_test "*) sources="$sources bsd/dev/hakios.gpu_llc.h" ;; esac
 	case " $tests " in *" fpc_test "*|*" fpc_pulse_test "*) sources="$sources bsd/dev/hakios.fpc.c bsd/dev/umi_rpmh.c" ;; esac
 	for f in $sources; do
 		mkdir -p "$dir/src/$(dirname "$f")"
